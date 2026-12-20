@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: 0BSD
+# A small `top` over the program's own runtime, with the `tui` module: its
+# schedulers, its tasks (the shell's `ps` columns, read through the `debug`
+# module), and three jobs whose progress arrives as background results on
+# the same channel as the keys and the ticks. That channel carries the
+# program's own sum, `AppEvent`: a `Progress` result, or a `TermEvent` holding
+# what `term.events` and `tui.ticker` sent, which the `forward` task moves
+# across. This is how a program puts results of its own beside the terminal's.
+#
+# On a terminal it runs full screen: Up and Down (or k and j) select a task,
+# Tab switches between the task and scheduler tables, q quits. With stdout
+# redirected it prints one frame, drawn from a fixed sample on a test screen,
+# so its output is a golden on both backends.
+#
+# Run it:  velo examples/tui_top.velo
+"""vtop: a full-screen view of this program's own schedulers and tasks."""
+import term
+import tui
+from debug import scheduler_ready_count, tasks_request, tasks_id
+from debug import tasks_state, tasks_type, tasks_priority, tasks_cpu_ns
+from debug import tasks_overruns, uptime_ns, TaskState
+import time
+
+struct TaskRow:
+    """One task as `ps` shows it."""
+    id: int
+    kind: int
+    state: TaskState
+    prio: int
+    cpu_ms: int
+    overruns: int
+
+struct Snapshot:
+    """What the runtime reported at one moment."""
+    uptime_s: int
+    depths: List[int]
+    tasks: List[TaskRow]
+
+struct Progress:
+    """A job's background result: `done` of its steps."""
+    job: int
+    done: int
+
+struct TermEvent:
+    """An event from the terminal or the ticker."""
+    ev: term.Event
+
+type AppEvent = TermEvent | Progress
+
+struct State:
+    """Everything a frame is drawn from."""
+    snap: Snapshot
+    progress: List[int]
+    selected: int
+    tab: int
+    running: bool
+
+# Steps each job counts to.
+const steps: int = 50
+# Scheduler ids looked at; an id with no scheduler is skipped.
+const max_schedulers: int = 16
+
+task snapshot() -> Snapshot:
+    """The live runtime: each scheduler's ready depth, and the tasks it owns."""
+    mut depths: List[int] = []
+    mut rows: List[TaskRow] = []
+    for sid in range(max_schedulers):
+        d: int = scheduler_ready_count(sid)
+        if d >= 0:
+            depths.append(d)
+            n: int = tasks_request(sid)
+            for r in range(max(n, 0)):
+                rows.append(TaskRow(tasks_id(r), tasks_type(r), tasks_state(r),
+                                    tasks_priority(r), tasks_cpu_ns(r) // 1000000,
+                                    tasks_overruns(r)))
+    return Snapshot(uptime_ns() // 1000000000, depths, rows)
+
+task sample() -> Snapshot:
+    """A fixed snapshot, for the frame printed off a terminal."""
+    rows: List[TaskRow] = [TaskRow(1, 86, TaskState.READY, 0, 1520, 2),
+                           TaskRow(2, 118, TaskState.MAILBOX, -2, 12, 0),
+                           TaskRow(3, 118, TaskState.READY, 0, 873, 0),
+                           TaskRow(4, 118, TaskState.IO, 1, 4, 0),
+                           TaskRow(5, 85, TaskState.TIMER, 3, 0, 0)]
+    return Snapshot(3725, [1, 0], rows)
+
+task state_name(s: TaskState) -> str:
+    """A report state as `ps` letters it, spelled out."""
+    names: List[str] = ["run", "sleep", "io", "wait", "stop"]
+    return names[int(s)]
+
+task prio_name(band: int) -> str:
+    """A priority band's two letters (`ps`)."""
+    names: List[str] = ["cr", "ur", "hi", "ut", "no", "lo", "bg", "df"]
+    if band >= -4 and band <= 3:
+        return names[band + 4]
+    return "?"
+
+task kind_letter(k: int) -> str:
+    """A task's type byte, printable or `?`."""
+    if k >= 32 and k < 127:
+        return str(chr(k))
+    return "?"
+
+task rtrim(s: str) -> str:
+    """`s` without its trailing spaces."""
+    mut n: int = len(s)
+    while n > 0 and s[n - 1] == " ":
+        n = n - 1
+    return s[0:n]
+
+task clock(secs: int) -> str:
+    """`secs` as h:mm:ss."""
+    m: int = (secs // 60) % 60
+    s: int = secs % 60
+    mut mm: str = f"{m}"
+    mut ss: str = f"{s}"
+    if m < 10:
+        mm = "0" + mm
+    if s < 10:
+        ss = "0" + ss
+    return f"{secs // 3600}:{mm}:{ss}"
+
+task draw(st: State, mut buf: tui.Buffer) -> None:
+    """One frame of `st`."""
+    area = buf.area()
+    rows = tui.split(area, tui.Direction.VERTICAL, [tui.Length(1), tui.Length(1),
+                                          tui.Length(3), tui.Fill(1),
+                                          tui.Length(1)])
+    bar = term.style(term.black(), term.cyan())
+    buf.fill(rows[0], " ", bar)
+    snap = st.snap
+    title = f" vtop  up {clock(snap.uptime_s)}  tasks {len(snap.tasks)}  schedulers {len(snap.depths)}"
+    tui.paragraph(title, bar).render(rows[0], buf)
+    tui.tabs(["Tasks", "Schedulers"], st.tab,
+             highlight_style=term.style(term.yellow(), mods=term.Modifier.BOLD | term.Modifier.REVERSE)).render(rows[1], buf)
+    cells = tui.split(rows[2], tui.Direction.HORIZONTAL,
+                      [tui.Fill(1), tui.Fill(1), tui.Fill(1)], 1)
+    for i in range(3):
+        b = tui.block(f"job {i}", kind=tui.BorderKind.ROUNDED)
+        b.render(cells[i], buf)
+        tui.gauge(st.progress[i], steps,
+                  filled_style=term.style(term.black(), term.green())).render(b.inner(cells[i]), buf)
+    mut panel = tui.block(kind=tui.BorderKind.PLAIN, title_style=term.style(mods=term.Modifier.BOLD))
+    if st.tab == 0:
+        panel.title = " Tasks "
+    else:
+        panel.title = " Schedulers "
+    panel.render(rows[3], buf)
+    inner = panel.inner(rows[3])
+    if st.tab == 0:
+        mut trs: List[tui.Row] = []
+        for t in snap.tasks:
+            mut rs: term.Style = term.style()
+            if t.state == TaskState.READY:
+                rs = term.style(term.green())
+            trs.append(tui.row([f"{t.id}", kind_letter(t.kind), state_name(t.state),
+                                prio_name(t.prio), f"{t.cpu_ms}", f"{t.overruns}"], rs))
+        tbl = tui.table(trs, [tui.column(tui.Length(5), tui.Align.RIGHT),
+                              tui.column(tui.Length(4)), tui.column(tui.Length(6)),
+                              tui.column(tui.Length(4)),
+                              tui.column(tui.Fill(1), tui.Align.RIGHT),
+                              tui.column(tui.Length(5), tui.Align.RIGHT)],
+                        header=[tui.row(["TID", "TYPE", "STATE", "PRIO", "CPU(ms)", "OVR"])],
+                        selected=st.selected, highlight_symbol="> ")
+        tbl.render(tui.Rect(inner.x, inner.y, max(inner.width - 1, 0), inner.height), buf)
+        tui.scrollbar(len(trs), st.selected, max(inner.height - 1, 1)).render(inner, buf)
+    else:
+        mut srs: List[tui.Row] = []
+        for sid in range(len(snap.depths)):
+            mut what: str = "idle"
+            if snap.depths[sid] > 0:
+                what = "runnable"
+            srs.append(tui.row([f"{sid}", f"{snap.depths[sid]}", what]))
+        tui.table(srs, [tui.column(tui.Length(5), tui.Align.RIGHT),
+                        tui.column(tui.Length(7), tui.Align.RIGHT),
+                        tui.column(tui.Fill(1))],
+                  header=[tui.row(["SID", "READY", "STATE"])]).render(inner, buf)
+    tui.paragraph(" q quit  ↑↓ select  Tab switch", term.style(mods=term.Modifier.DIM)).render(rows[4], buf)
+
+task update(mut st: State, ev: AppEvent) -> None:
+    """`st` after one event."""
+    match ev:
+        case Progress(w, done):
+            st.progress[w] = done
+        case TermEvent(e):
+            on_input(st, e)
+        case _:
+            pass
+
+task on_input(mut st: State, e: term.Event) -> None:
+    """`st` after a key or a tick."""
+    match e:
+        case term.Key(term.Char('q'), mods):
+            st.running = False
+        case term.Key(term.Char('c'), term.KeyModifier.CTRL):
+            st.running = False
+        case term.Key(term.Special(term.SpecialKey.DOWN) | term.Char('j'), mods):
+            st.selected = min(st.selected + 1, len(st.snap.tasks) - 1)
+        case term.Key(term.Special(term.SpecialKey.UP) | term.Char('k'), mods):
+            st.selected = max(st.selected - 1, 0)
+        case term.Key(term.Special(term.SpecialKey.TAB), mods):
+            st.tab = 1 - st.tab
+        case term.Tick(n):
+            st.snap = snapshot()
+            st.selected = min(st.selected, len(st.snap.tasks) - 1)
+        case term.Closed(reason):
+            st.running = False
+        case _:
+            pass
+
+task job(i: int, out: Chan[AppEvent]) -> None:
+    """Counts to `steps`, reporting each step."""
+    for k in range(1, steps + 1):
+        time.sleep(40 + 30 * i)
+        send(out, Progress(i, k))
+
+task forward(src: Chan[term.Event], out: Chan[AppEvent]) -> None:
+    """The terminal's and the ticker's events onto the program's channel."""
+    mut more: bool = True
+    while more:
+        e: term.Event = recv(src)
+        match e:
+            case term.Closed(reason):
+                more = False
+            case _:
+                pass
+        send(out, TermEvent(e))
+
+task main() -> int ! IoError:
+    """Full screen on a terminal; one sample frame elsewhere."""
+    if not term.is_tty() or not term.is_tty(term.Slot.STDIN):
+        mut t = tui.test_terminal(80, 16)
+        mut f = t.frame()
+        draw(State(sample(), [0, 20, 50], 2, 0, True), f)
+        tui.draw(t, f)
+        for l in t.screen.lines():
+            print(rtrim(l))
+        return 0
+    mut t = tui.open_terminal()!
+    defer:
+        tui.close_terminal(t)
+    mut st = State(snapshot(), [0, 0, 0], 0, 0, True)
+    keys: Chan[term.Event] = Chan()
+    events: Chan[AppEvent] = Chan()
+    with Domain() as d:
+        spawn term.events(keys) inside d
+        spawn tui.ticker(keys, 1000) inside d
+        spawn forward(keys, events) inside d
+        for i in range(3):
+            spawn job(i, events) inside d
+        while st.running:
+            mut f = t.frame()
+            draw(st, f)
+            tui.draw(t, f)
+            ev: AppEvent = recv(events)
+            match ev:
+                case TermEvent(e):
+                    if not t.handle(e):
+                        update(st, ev)
+                case _:
+                    update(st, ev)
+        term.stop_events()
+        d.cancel()
+    return 0

@@ -1,0 +1,2247 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard: the orchestrated AI loop's board (gitea #1350). One HTTP server
+# over one SQLite file: the decision queue (DEC records the user rules on), the
+# lanes each orchestrator runs, the landing queue and the landings, the ladder's
+# per-check times and the latest nightly verdict, the milestones, epics and
+# slices with each lane's queue of epics (apps-velo/loopboard_plan.velo), the
+# recent tools/idle_bench.sh runs and the release reports, the boxes'
+# health with the backups' age (apps-velo/loopboard_box.velo) and each box's
+# load over the last day (apps-velo/loopboard_stats.velo).
+# The issues in work are copied onto the board by the orchestrator, which holds
+# the gitea credential, and read at `/issue/<n>` (apps-velo/loopboard_issue.velo).
+#
+#   loopboard serve --port N --db PATH [--stats TSV] [--nightly LOG] [--gitea URL]
+#                   [--notes DIR] [--bench DIR] [--reports DIR] [--secrets DIR]
+#                   [--proc DIR] [--lock FILE] [--backup-status TSV]
+#                   [--scratch DIR] [--probe SCRIPT] [--main DIR] [--scan SCRIPT [--scan-period S]]
+#                   [--landq DIR] [--token-stats TSV] [--bind-all]
+#   loopboard add-writer --db PATH --id ID --role orchestrator|user|box --hash SHA1
+#   loopboard backup --db PATH --out PATH
+#
+# `backup` writes a consistent snapshot of the database with `VACUUM INTO`,
+# safe while a board serves the same file: never copy a live database file.
+# Every connection waits up to `busy_ms` for another connection's lock rather
+# than failing, so a write that meets a running backup waits for it.
+#
+# Reads are open; a write carries a writer's token (`Authorization: Bearer
+# <token>`, or a form's `token` field). The board stores only the token's sha1
+# (`writer` table) and attributes every write to its writer. An orchestrator
+# writer's id is the `orchestrator` of every record it writes. A box writer
+# (role `box`) writes one thing only, its own box row (`POST /box`, the row's
+# id its writer id) and, with it, a load sample (`load_sample`, pruned past
+# 25 h), and every other write refuses it. tools/board.sh is the
+# shell side: it mints tokens, starts and stops the server and posts.
+#
+# SIGN-IN. The user signs in once per browser at `/signin` with the user token;
+# the board answers with a cookie holding a fresh session id (32 bytes from the
+# OS CSPRNG, `secrets`) and stores only its sha1 (`session` table). An
+# orchestrator token is refused there: sessions are for the user role only.
+# The cookie authenticates a ruling and `/signout` only, and such a POST must
+# carry an `Origin` (else a `Referer`) naming the board's own `Host`, or it is
+# 403. `/signout` ends the browser's session; `/signout-all` (an orchestrator,
+# `board.sh signout-all`) ends every one, and re-keying a writer ends its own.
+# No session id, token or hash of either is ever logged or put into a page.
+#
+# FILES SERVED. `GET /brief/<name>` shows `<notes>/brief-<name>.txt` (or
+# `<notes>/<name>.txt` when `<name>` starts `brief-`),
+# `GET /bench/<run>` an idle_bench run's `<bench>/<run>/summary.md` and
+# `GET /landq/report/<week>` landq's weekly capacity report
+# `<notes>/landq-reports/<week>.md`, read per request, never stored. `name_ok` and `plain_file` are the whole guard: a
+# name of `a-z 0-9 -` (a run name may hold `A-Z` too), so never a slash, a dot
+# or an absolute path, mapped to at most two files, which must be a regular file
+# and not a symlink, under a run directory that is not one either. A file
+# holding the text of a token under `--secrets` (or any file, when that dir
+# cannot be read whole) is refused the same way. Every refusal is the same
+# 404. The check and the open are two steps, so a leaf swapped for a symlink
+# in between is followed, and a hard link is a regular file: only the token
+# check stands behind those. Whoever can write the notes dir can do that.
+#
+# PAGES. `/` is the current state (open decisions, the boxes with each
+# one's latest nightly (Linux, the Mac's pushed rc, the Windows nightly's
+# verdict file), backups, lanes with their current epic, next slices and queued
+# epics, the queue, the merge queue's tickets, leases and capacity
+# (loopboard_landq.velo), its ladder-time findings paged by `?findings=N`,
+# the statistics: landings and bounces per window, each box's load over the
+# last day and landq's utilisation (loopboard_stats.velo), the ladders' mean
+# and median wall time over 6 h and a day (loopboard_trends.velo), each
+# platform's nightly report from the store under `--scratch` with `?nightly=<platform>&n=<k>`
+# stepping through its older runs (loopboard_reports.velo), the full log at
+# `/nightly/report/<platform>/<run>` by the served-file guard) and the first
+# page of each history; `/milestones`
+# each milestone's epics, `/bench` the benchmark runs and release reports,
+# `/nightly[?box=ID]` a box's nightly, `/box/<id>[?range=1h|6h|1d|1w|1m]` a
+# box's load, memory and what ran on it (loopboard_load.velo), `/ladder`
+# the check times, `/trends`
+# how long the ladders, landings and nightlies take per day and this week
+# against the last (loopboard_trends.velo); a menu
+# on every page links them. Times and paging: apps-velo/loopboard_page.velo;
+# the nightly: loopboard_nightly.velo;
+# the records and lanes: loopboard_records.velo, loopboard_lanes.velo; the
+# statements and writers: loopboard_store.velo.
+#
+# Its self-test is its own program, apps-velo/loopboard_selftest.velo, so
+# the server's emitted C does not carry it; run with no arguments this one
+# prints its usage.
+#
+# --bind-all sends tokens over the LAN in cleartext (no TLS): use it on a
+# trusted network only.
+#
+# FUTURE (not built): a LANDING LEASE (one landing at a time across machines,
+# with an expiry) is a `lease` row (name 'landing', holder writer, queue id,
+# expires_at) beside `queue`, and a work CLAIM is a `claim` row (issue,
+# orchestrator, lane, expires_at). Both reference rows these tables already
+# carry, so neither needs a migration of them.
+"""loopboard: decisions, lanes and landings of the orchestrated loop."""
+
+import html
+import json
+import path
+import sqlite3
+import subprocess
+from datetime import now
+from secrets import randbits
+from http import Request, Response, header_get, response, response_html
+from http import parse_query, response_json, response_set_header
+from http import serve_ready
+from loopboard_box import BackupAge, BoxFiles, BoxReport, BoxRow, Cell
+from loopboard_box import Probe, backup_ages, backup_cells, iso_epoch
+from loopboard_box import identity_error, linux_row, parse_probe, probe_text, pushed_row, vm_note
+from loopboard_box import cores_of, load_of, mem_available_gb, read_linux, read_small
+from loopboard_box import thresholds_line
+from loopboard_records import Dec, DecIn, RulingIn, Options, Lane, LaneIn
+from loopboard_records import Epic, Plan, Decs
+from loopboard_records import QueueEntry, QueueIn, Landing, LandingIn, Lanes
+from loopboard_records import Queue, Landings, BoxIn
+from loopboard_box import epoch_iso, role_label, utc_iso
+from loopboard_issue import create_issue_schema, decoded_text, is_issue_route
+from loopboard_issue import issue_route
+from loopboard_landq import LandqView, landq_section, landq_view
+from loopboard_lanes import boxes_ok, is_slug, issue_link
+from loopboard_lanes import landing_table, lane_table, name_ok, table_of
+from loopboard_nightly import NightlyRun, linux_page
+from loopboard_nightly import WinVerdict, nightly_run, pushed_page, win_cell
+from loopboard_nightly import win_page, win_verdict
+from loopboard_page import ago_el, history_limit, lane_class, limit_num
+from loopboard_page import is_digits
+from loopboard_page import page, page_links
+from loopboard_page import page_num, time_el
+from loopboard_plan import Adopted, adopt_plans, create_plan_schema
+from loopboard_plan import current_plans, is_plan_route
+from loopboard_plan import landed_plans, live_epics, plan_route
+from loopboard_reports import Report, Shown, is_platform, newest_first
+from loopboard_reports import no_report, platforms, report_index, report_of
+from loopboard_nightly import verdict_field
+from loopboard_reports import report_block, reports_section, run_ok, verdict_secs, verdict_start
+from loopboard_scan import Merged, ScanLane, merge_lanes, scan_landings
+from loopboard_scan import scan_clones, scan_lanes, scan_note, scan_queue, scan_stale_s
+from loopboard_scan import scan_period_s
+from loopboard_load import Range, Sample, Span, box_page, hour_keep_s, range_of, raw_keep_s
+from loopboard_stats import LoadSample, load_sample_s, load_span_s, stats_section
+from loopboard_store import Writer, add_column, answer, json_limit
+from loopboard_trends import CheckWeek, Run, ladder_series, landing_series
+from loopboard_hygiene import Landed, diff_section, hygiene_section
+from loopboard_trends import ladder_avg_section, nightly_counts, nightly_series, trend_series, trends_section
+from loopboard_store import more_rows, no_writer, or_empty, refusal, rows, run
+from loopboard_store import text_of, to_float, to_int, token_hash, writer_for
+import time
+
+struct CheckTime:
+    """One check's times over the chosen window."""
+    name: str
+    runs: int
+    mean: float
+    worst: float
+    fails: int
+
+
+# --- storage ------------------------------------------------------------------
+
+
+task create_schema(db: sqlite3.Db) -> bool:
+    """The tables, created when missing."""
+    ok1: bool = run(db, "CREATE TABLE IF NOT EXISTS writer" + writer_columns, []) and widen_writer_roles(db)
+    ok2: bool = run(db, "CREATE TABLE IF NOT EXISTS dec(id TEXT PRIMARY KEY, orchestrator TEXT NOT NULL, issue INTEGER NOT NULL, question TEXT NOT NULL, options TEXT NOT NULL, recommendation TEXT NOT NULL, ruling TEXT NOT NULL DEFAULT '', ruled_at TEXT NOT NULL DEFAULT '', ruled_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, created_by TEXT NOT NULL)", [])
+    ok3: bool = run(db, "CREATE TABLE IF NOT EXISTS lane(orchestrator TEXT NOT NULL, name TEXT NOT NULL, model TEXT NOT NULL, clone TEXT NOT NULL, branch TEXT NOT NULL, issue INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('working', 'ladder-waiting', 'held', 'done')), report TEXT NOT NULL, brief TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, written_by TEXT NOT NULL, PRIMARY KEY (orchestrator, name))", [])
+    ok4: bool = run(db, "CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY AUTOINCREMENT, orchestrator TEXT NOT NULL, lane TEXT NOT NULL, issue INTEGER NOT NULL, commits TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('queued', 'landing', 'landed', 'failed')), note TEXT NOT NULL, updated_at TEXT NOT NULL, written_by TEXT NOT NULL)", [])
+    ok5: bool = run(db, "CREATE TABLE IF NOT EXISTS landing(id INTEGER PRIMARY KEY AUTOINCREMENT, orchestrator TEXT NOT NULL, queue_id INTEGER NOT NULL, hash TEXT NOT NULL, issue INTEGER NOT NULL, ladder TEXT NOT NULL, review TEXT NOT NULL, ok INTEGER NOT NULL, landed_at TEXT NOT NULL, written_by TEXT NOT NULL)", [])
+    ok6: bool = run(db, "CREATE TABLE IF NOT EXISTS ladder_day(day TEXT NOT NULL, context TEXT NOT NULL, check_name TEXT NOT NULL, runs INTEGER NOT NULL, secs REAL NOT NULL, max_secs REAL NOT NULL, fails INTEGER NOT NULL, PRIMARY KEY (day, context, check_name))", [])
+    ok7: bool = run(db, "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)", [])
+    ok8: bool = run(db, "CREATE TABLE IF NOT EXISTS plan(id INTEGER PRIMARY KEY AUTOINCREMENT, orchestrator TEXT NOT NULL, lane TEXT NOT NULL, pos INTEGER NOT NULL, issue INTEGER NOT NULL, title TEXT NOT NULL, model TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('planned', 'active', 'landed')), brief TEXT NOT NULL, updated_at TEXT NOT NULL, written_by TEXT NOT NULL)", [])
+    ok9: bool = add_column(db, "lane", "brief", "TEXT NOT NULL DEFAULT ''")
+    ok10: bool = run(db, "CREATE TABLE IF NOT EXISTS session(id_hash TEXT PRIMARY KEY, writer TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT NOT NULL)", [])
+    ok11: bool = run(db, "CREATE TABLE IF NOT EXISTS box(id TEXT PRIMARY KEY, cores INTEGER NOT NULL, load REAL NOT NULL, memfree_gb REAL NOT NULL, pressure TEXT NOT NULL, disk_gb REAL NOT NULL, ladders INTEGER NOT NULL, slots INTEGER NOT NULL, nightly_rc INTEGER NOT NULL, nightly_age_s INTEGER NOT NULL, reported_at TEXT NOT NULL)", [])
+    ok13: bool = run(db, "CREATE TABLE IF NOT EXISTS load_sample(box TEXT NOT NULL, at_s INTEGER NOT NULL, load REAL NOT NULL, PRIMARY KEY (box, at_s))", [])
+    ok17: bool = add_column(db, "load_sample", "memfree_gb", "REAL NOT NULL DEFAULT -1") and run(db, "CREATE TABLE IF NOT EXISTS load_hour(box TEXT NOT NULL, hour_s INTEGER NOT NULL, n INTEGER NOT NULL, sum REAL NOT NULL, low REAL NOT NULL, high REAL NOT NULL, mem_sum REAL NOT NULL, mem_n INTEGER NOT NULL, PRIMARY KEY (box, hour_s))", [])
+    # Readings stored before `load_hour` existed are folded into it once.
+    ok18: bool = meta_get(db, "load_hours") == "1" or (run(db, "INSERT OR IGNORE INTO load_hour(box, hour_s, n, sum, low, high, mem_sum, mem_n) SELECT box, at_s - at_s % 3600, count(*), sum(load), min(load), max(load), sum(max(memfree_gb, 0.0)), sum(memfree_gb >= 0) FROM load_sample GROUP BY 1, 2", []) and meta_set(db, "load_hours", "1"))
+    ok14: bool = run(db, "CREATE TABLE IF NOT EXISTS ladder_run(base TEXT NOT NULL, seq INTEGER NOT NULL, context TEXT NOT NULL, tier TEXT NOT NULL, host TEXT NOT NULL, start_s INTEGER NOT NULL, end_s INTEGER NOT NULL, reached INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (base, seq))", [])
+    ok15: bool = run(db, "CREATE TABLE IF NOT EXISTS landing_run(ticket INTEGER PRIMARY KEY, at_s INTEGER NOT NULL, wait_s INTEGER NOT NULL, land_s INTEGER NOT NULL, state TEXT NOT NULL)", []) and add_column(db, "landing_run", "files", "INTEGER NOT NULL DEFAULT -1") and add_column(db, "landing_run", "added", "INTEGER NOT NULL DEFAULT -1") and add_column(db, "landing_run", "deleted", "INTEGER NOT NULL DEFAULT -1")
+    # A database folded before `ladder_run` existed folds the stats file
+    # again from its start, once, so the runs have their history.
+    ok16: bool = meta_get(db, "ladder_runs") == "1" or (meta_set(db, "stats_head", "") and meta_set(db, "ladder_runs", "1"))
+    ok12: bool = add_column(db, "box", "role", "TEXT NOT NULL DEFAULT 'work'") and add_column(db, "box", "host", "TEXT NOT NULL DEFAULT ''") and add_column(db, "box", "platform", "TEXT NOT NULL DEFAULT ''") and add_column(db, "lane", "box", "TEXT NOT NULL DEFAULT ''") and add_column(db, "landing", "subject", "TEXT NOT NULL DEFAULT ''")
+    return ok1 and ok2 and ok3 and ok4 and ok5 and ok6 and ok7 and ok8 and ok9 and ok10 and ok11 and ok12 and ok13 and ok14 and ok15 and ok16 and ok17 and ok18 and create_plan_schema(db) and create_issue_schema(db)
+
+
+# The `writer` table's columns. A CHECK cannot be altered in place, so a
+# table made before the `box` role is rebuilt by `widen_writer_roles`.
+const writer_columns: str = "(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, role TEXT NOT NULL CHECK (role IN ('orchestrator', 'user', 'box')), created_at TEXT NOT NULL)"
+
+
+task widen_writer_roles(db: sqlite3.Db) -> bool:
+    """Rebuilds a `writer` table whose CHECK predates the `box` role, rows
+    kept, in one transaction; True when there is nothing to do."""
+    found: List[List[str]] = rows(db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'writer'", [])
+    if len(found) == 0 or found[0][0].find("'box'") >= 0:
+        return True
+    if not run(db, "BEGIN IMMEDIATE", []):
+        return False
+    again: List[List[str]] = rows(db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'writer'", [])
+    if len(again) == 0 or again[0][0].find("'box'") >= 0:
+        return run(db, "COMMIT", [])
+    mut ok: bool = run(db, "CREATE TABLE writer_widened" + writer_columns, [])
+    ok = ok and run(db, "INSERT INTO writer_widened(id, token_hash, role, created_at) SELECT id, token_hash, role, created_at FROM writer", [])
+    ok = ok and run(db, "DROP TABLE writer", [])
+    ok = ok and run(db, "ALTER TABLE writer_widened RENAME TO writer", [])
+    if not ok:
+        run(db, "ROLLBACK", [])
+        return False
+    return run(db, "COMMIT", [])
+
+
+task add_writer(db: sqlite3.Db, id: str, role: str, hash: str, at: str) -> bool:
+    """Registers (or re-keys) a writer by its token's sha1. A re-key ends the
+    writer's sessions: they were opened with the old token."""
+    run(db, "DELETE FROM session WHERE writer = ? AND EXISTS (SELECT 1 FROM writer WHERE id = ? AND token_hash != ?)", [id, id, hash])
+    return run(db, "INSERT INTO writer(id, token_hash, role, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET token_hash = excluded.token_hash, role = excluded.role", [id, hash, role, at])
+
+
+# --- sessions -----------------------------------------------------------------
+
+# The sign-in cookie's name and lifetime. The cookie has no `Secure` flag: the
+# board is plain HTTP on the LAN, where the cookie is as exposed as a token
+# already is; it is a separate id, so it can be revoked without a re-key.
+const session_cookie: str = "board_session"
+const session_days: int = 90
+
+
+task new_session_id() -> str:
+    """A fresh session id: 32 bytes from the OS CSPRNG (`secrets`, the
+    getrandom/urandom source board.sh mints tokens from) as 64 hex digits."""
+    mut out: str = ""
+    for i in range(8):
+        out += f"{randbits(32):08x}"
+    return out
+
+
+task create_session(db: sqlite3.Db, writer: str, at: str) -> str:
+    """Opens a session for `writer` at `at`; its id ("" on failure). Only the
+    id's sha1 is stored. Expired sessions are dropped first."""
+    run(db, "DELETE FROM session WHERE julianday(created_at) <= julianday(?) - ?", [at, str(session_days)])
+    sid: str = new_session_id()
+    if not run(db, "INSERT INTO session(id_hash, writer, created_at, last_used_at) VALUES (?, ?, ?, ?)", [token_hash(sid), writer, at, at]):
+        return ""
+    return sid
+
+
+task session_writer(db: sqlite3.Db, sid: str, at: str) -> Writer:
+    """The user writer whose live session `sid` is at time `at` (younger than
+    `session_days`); id "" for none, whatever `sid` holds. A use stamps
+    `last_used_at`, at most once a minute."""
+    if sid == "":
+        return Writer("", "")
+    h: str = token_hash(sid)
+    found: List[List[str]] = rows(db, "SELECT w.id, w.role FROM session s JOIN writer w ON w.id = s.writer WHERE s.id_hash = ? AND w.role = 'user' AND julianday(s.created_at) > julianday(?) - ?", [h, at, str(session_days)])
+    if len(found) == 0:
+        return Writer("", "")
+    run(db, "UPDATE session SET last_used_at = ? WHERE id_hash = ? AND julianday(?) - julianday(last_used_at) >= 60.0 / 86400.0", [at, h, at])
+    return Writer(found[0][0], found[0][1])
+
+
+task dec_from_row(r: List[str]) -> Dec:
+    """A `dec` row (in SELECT_DEC's column order) as a record."""
+    mut opts: List[str] = []
+    match json.decode[Options](r[4]):
+        case json.JsonError(m, p):
+            opts = []
+        case json.JsonPathError(m2, p2):
+            opts = []
+        case o:
+            opts = o.items
+    return Dec(r[0], r[1], to_int(r[2]), r[3], opts, r[5], r[6], r[7], r[8], r[9])
+
+
+const select_dec: str = "SELECT id, orchestrator, issue, question, options, recommendation, ruling, ruled_at, ruled_by, created_at FROM dec"
+
+
+task find_dec(db: sqlite3.Db, id: str) -> List[Dec]:
+    """The DEC named `id`, as a list of zero or one."""
+    mut out: List[Dec] = []
+    for r in rows(db, select_dec + " WHERE id = ?", [id]):
+        out.append(dec_from_row(r))
+    return out
+
+
+task open_decs(db: sqlite3.Db) -> List[Dec]:
+    """The open DECs, newest first."""
+    mut out: List[Dec] = []
+    for r in rows(db, select_dec + " WHERE ruling = '' ORDER BY created_at DESC, id", []):
+        out.append(dec_from_row(r))
+    return out
+
+
+task ruled_decs(db: sqlite3.Db, limit: int, offset: int) -> List[Dec]:
+    """`limit` ruled DECs from row `offset`, newest ruling first."""
+    mut out: List[Dec] = []
+    for r in rows(db, select_dec + " WHERE ruling != '' ORDER BY ruled_at DESC, id LIMIT ? OFFSET ?", [str(limit), str(offset)]):
+        out.append(dec_from_row(r))
+    return out
+
+
+task live_lanes(db: sqlite3.Db) -> List[Lane]:
+    """The lanes not done, by orchestrator then name."""
+    mut out: List[Lane] = []
+    for r in rows(db, "SELECT orchestrator, name, model, clone, branch, issue, state, report, brief, updated_at, box FROM lane WHERE state != 'done' ORDER BY orchestrator, name", []):
+        out.append(Lane(r[0], r[1], r[2], r[3], r[4], to_int(r[5]), r[6], r[7], r[8], r[9], r[10]))
+    return out
+
+
+task finished_lanes(db: sqlite3.Db, limit: int, offset: int) -> List[Lane]:
+    """`limit` done lanes from row `offset`, the latest update first."""
+    mut out: List[Lane] = []
+    for r in rows(db, "SELECT orchestrator, name, model, clone, branch, issue, state, report, brief, updated_at, box FROM lane WHERE state = 'done' ORDER BY updated_at DESC, orchestrator, name LIMIT ? OFFSET ?", [str(limit), str(offset)]):
+        out.append(Lane(r[0], r[1], r[2], r[3], r[4], to_int(r[5]), r[6], r[7], r[8], r[9], r[10]))
+    return out
+
+
+task open_queue(db: sqlite3.Db) -> List[QueueEntry]:
+    """The queue entries not yet landed or failed, oldest first."""
+    mut out: List[QueueEntry] = []
+    for r in rows(db, "SELECT id, orchestrator, lane, issue, commits, state, note, updated_at FROM queue WHERE state IN ('queued', 'landing') ORDER BY id", []):
+        out.append(QueueEntry(to_int(r[0]), r[1], r[2], to_int(r[3]), r[4], r[5], r[6], r[7]))
+    return out
+
+
+task landings_page(db: sqlite3.Db, limit: int, offset: int) -> List[Landing]:
+    """`limit` landings from row `offset`, newest first."""
+    mut out: List[Landing] = []
+    for r in rows(db, "SELECT id, orchestrator, queue_id, hash, issue, ladder, review, ok, landed_at, subject FROM landing ORDER BY id DESC LIMIT ? OFFSET ?", [str(limit), str(offset)]):
+        out.append(Landing(to_int(r[0]), r[1], to_int(r[2]), r[3], to_int(r[4]), r[5], r[6], r[7] == "1", r[8], r[9]))
+    return out
+
+
+task all_boxes(db: sqlite3.Db) -> List[BoxReport]:
+    """Every pushed box row, by id."""
+    mut out: List[BoxReport] = []
+    for r in rows(db, "SELECT id, cores, load, memfree_gb, pressure, disk_gb, ladders, slots, nightly_rc, nightly_age_s, reported_at, role, host, platform FROM box ORDER BY id", []):
+        out.append(BoxReport(r[0], to_int(r[1]), to_float(r[2]), to_float(r[3]), r[4], to_float(r[5]), to_int(r[6]), to_int(r[7]), to_int(r[8]), to_int(r[9]), r[10], r[11], r[12], r[13]))
+    return out
+
+
+# The probe's period: the page reloads every 30 s.
+const probe_period_s: int = 30
+# A probe answer older than four periods is unknown: the prober stopped.
+const probe_stale_s: int = 120
+
+
+task store_probe(db: sqlite3.Db, f: BoxFiles, at: str) -> bool:
+    """Runs tools/box_probe.sh once (it parks) and stores its answer and
+    the time `at` for the page."""
+    text: str = probe_text(f)
+    return meta_set(db, "box_probe", text) and meta_set(db, "box_probe_at", at)
+
+
+task cached_probe(db: sqlite3.Db, now_s: int) -> Probe:
+    """The last stored probe answer, unknown when none is younger than
+    `probe_stale_s` at `now_s`."""
+    at: int = iso_epoch(meta_get(db, "box_probe_at"))
+    if at < 0 or now_s - at > probe_stale_s:
+        return parse_probe("")
+    return parse_probe(meta_get(db, "box_probe"))
+
+
+task record_load(db: sqlite3.Db, box: str, at_s: int, load: float, mem: float) -> bool:
+    """Stores `box`'s load and free memory (GB, below 0 for none) at `at_s`
+    unless it has a reading within `load_sample_s` of it (an unread load,
+    below 0 or NaN, is not stored), folds it into its hour's mean, lowest
+    and highest (`load_hour`), and drops raw readings past `raw_keep_s`
+    and an hour and hours past `hour_keep_s`; whether a reading was
+    stored."""
+    if not (load >= 0.0) or at_s < 0:
+        return False
+    run(db, "DELETE FROM load_sample WHERE at_s < ?", [str(at_s - raw_keep_s - 3600)])
+    run(db, "DELETE FROM load_hour WHERE hour_s < ?", [str(at_s - hour_keep_s)])
+    if len(rows(db, "SELECT 1 FROM load_sample WHERE box = ? AND at_s > ? AND at_s < ?", [box, str(at_s - load_sample_s), str(at_s + load_sample_s)])) > 0:
+        return False
+    m: float = mem if mem >= 0.0 else -1.0
+    stored: bool = run(db, "INSERT OR IGNORE INTO load_sample(box, at_s, load, memfree_gb) VALUES (?, ?, ?, ?)", [box, str(at_s), str(load), str(m)])
+    return stored and run(db, "INSERT INTO load_hour(box, hour_s, n, sum, low, high, mem_sum, mem_n) VALUES (?1, ?2, 1, CAST(?3 AS REAL), CAST(?3 AS REAL), CAST(?3 AS REAL), max(CAST(?4 AS REAL), 0.0), ?5) ON CONFLICT(box, hour_s) DO UPDATE SET n = n + 1, sum = sum + CAST(?3 AS REAL), low = min(low, CAST(?3 AS REAL)), high = max(high, CAST(?3 AS REAL)), mem_sum = mem_sum + max(CAST(?4 AS REAL), 0.0), mem_n = mem_n + ?5", [box, str(at_s - at_s % 3600), str(load), str(m), "1" if m >= 0.0 else "0"])
+
+
+task load_samples(db: sqlite3.Db, now_s: int) -> List[LoadSample]:
+    """The stored loads of the last week up to `now_s` (the numbers' longest
+    mean; the sparkline takes its last `load_span_s`), by box then time."""
+    mut out: List[LoadSample] = []
+    for r in rows(db, "SELECT box, at_s, load FROM load_sample WHERE at_s > ? AND at_s <= ? ORDER BY box, at_s", [str(now_s - 7 * 86400), str(now_s)]):
+        out.append(LoadSample(r[0], to_int(r[1]), to_float(r[2])))
+    return out
+
+
+task box_samples(db: sqlite3.Db, box: str, span: int, now_s: int) -> List[Sample]:
+    """`box`'s readings over the `span` seconds up to `now_s`: the raw ones
+    for a span they cover, else the hourly ones (each at its hour's
+    middle, or now for the hour still running)."""
+    mut out: List[Sample] = []
+    since: str = str(now_s - span)
+    if span <= raw_keep_s:
+        for r in rows(db, "SELECT at_s, load, memfree_gb FROM load_sample WHERE box = ? AND at_s > ? AND at_s <= ? ORDER BY at_s", [box, since, str(now_s)]):
+            load: float = to_float(r[1])
+            out.append(Sample(to_int(r[0]), load, load, load, to_float(r[2])))
+        return out
+    for r in rows(db, "SELECT min(hour_s + 1800, CAST(?3 AS INTEGER)), sum / n, low, high, CASE WHEN mem_n > 0 THEN mem_sum / mem_n ELSE -1 END FROM load_hour WHERE box = ?1 AND hour_s > ?2 AND hour_s <= ?3 ORDER BY hour_s", [box, since, str(now_s)]):
+        out.append(Sample(to_int(r[0]), to_float(r[1]), to_float(r[2]), to_float(r[3]), to_float(r[4])))
+    return out
+
+
+task box_prober(dbpath: str, f: BoxFiles) -> int:
+    """`serve`'s companion: the probe every `probe_period_s`, stored over
+    its own connection, and this box's load for the statistics, until
+    cancelled."""
+    db: sqlite3.Db = open_db(dbpath)
+    if db == None:
+        return 1
+    while True:
+        at: str = now().isoformat()
+        store_probe(db, f, at)
+        record_load(db, "linux", iso_epoch(at), load_of(read_small(f.proc + "/loadavg")), mem_available_gb(read_small(f.proc + "/meminfo")))
+        time.sleep(probe_period_s * 1000)
+    return 0
+
+
+task run_scan(script: str, main: str, notes: str, landq: str, clones: List[str]) -> str:
+    """Runs tools/board_scan.sh once (it parks), asking after each of
+    `clones` and the merge queue's state `landq` ("" for none) as well:
+    its rows, "" when it fails."""
+    if script == "" or main == "" or notes == "":
+        return ""
+    mut argv: List[str] = ["sh", script, "--main", main, "--notes", notes]
+    if landq != "":
+        argv.append("--landq")
+        argv.append(landq)
+    for c in clones:
+        argv.append("--clone")
+        argv.append(c)
+    match subprocess.run(argv):
+        case IoError(ep, code):
+            return ""
+        case c:
+            return c.stdout if subprocess.ok(c) else ""
+
+
+task posted_clones(db: sqlite3.Db) -> List[str]:
+    """The clones of the lanes not done, as the orchestrator posted them (an
+    absolute path only)."""
+    mut out: List[str] = []
+    for r in rows(db, "SELECT DISTINCT clone FROM lane WHERE state != 'done' AND clone LIKE '/%'", []):
+        out.append(r[0])
+    return out
+
+
+task store_scan(db: sqlite3.Db, script: str, main: str, notes: str, landq: str, at: str) -> bool:
+    """Scans once and stores the rows and the time `at`; an empty answer (the
+    scan failed) leaves the last good one in place."""
+    text: str = run_scan(script, main, notes, landq, posted_clones(db))
+    if text == "":
+        return False
+    return meta_set(db, "scan", text) and meta_set(db, "scan_at", at) and record_landings(db, text)
+
+
+task record_landings(db: sqlite3.Db, scan: str) -> bool:
+    """landq's ended tickets in the scan `scan` into `landing_run`, so a
+    landing's time outlives landq's 14 days; a ticket read again is
+    replaced (its state may have moved on). A landed ticket's `lqdiff` row
+    (tools/board_scan.sh: files, lines added, lines deleted) sets its diff
+    size."""
+    v: LandqView = landq_view(scan)
+    mut ok: bool = run(db, "BEGIN", [])
+    for e in v.entries:
+        if (e.state.state == "landed" or e.state.state == "bounced") and e.state.land_s > 0:
+            ok = run(db, "INSERT INTO landing_run(ticket, at_s, wait_s, land_s, state) VALUES (?, ?, ?, ?, ?) ON CONFLICT(ticket) DO UPDATE SET at_s = excluded.at_s, wait_s = excluded.wait_s, land_s = excluded.land_s, state = excluded.state", [str(e.ticket.number), str(e.state.at), str(max(0, e.state.wait_s)), str(e.state.land_s), e.state.state]) and ok
+    for line in scan.split("\n"):
+        f: List[str] = line.split("\t")
+        if len(f) == 5 and f[0] == "lqdiff" and is_digits(f[1]) and is_digits(f[2]) and is_digits(f[3]) and is_digits(f[4]):
+            ok = run(db, "UPDATE landing_run SET files = ?, added = ?, deleted = ? WHERE ticket = ?", [f[2], f[3], f[4], f[1]]) and ok
+    return run(db, "COMMIT", []) and ok
+
+
+task scan_prober(dbpath: str, script: str, main: str, notes: str, landq: str, period_s: int) -> int:
+    """`serve`'s second companion: the scan every `period_s`, stored over its
+    own connection, until cancelled."""
+    db: sqlite3.Db = open_db(dbpath)
+    if db == None:
+        return 1
+    while True:
+        store_scan(db, script, main, notes, landq, now().isoformat())
+        time.sleep(period_s * 1000)
+    return 0
+
+
+task meta_get(db: sqlite3.Db, key: str) -> str:
+    """A `meta` value, "" when unset."""
+    found: List[List[str]] = rows(db, "SELECT value FROM meta WHERE key = ?", [key])
+    if len(found) == 0:
+        return ""
+    return found[0][0]
+
+
+task meta_set(db: sqlite3.Db, key: str, value: str) -> bool:
+    """Sets a `meta` value."""
+    return run(db, "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [key, value])
+
+
+task fold_run(db: sqlite3.Db, f: List[str]) -> bool:
+    """One `rung:` row (`f`, its fields; an eighth is the host of a merged
+    Mac row) into `ladder_run`: a `rung:format` starts the next run of its
+    commit, tier, context and host at the rung's start (its end, the row's
+    time, less its seconds); any other rung ends that run no earlier than
+    its own end, and its `rung:ctest` marks it `reached`: a whole run, not
+    one still going or one that died before its tests."""
+    host: str = f[7] if len(f) == 8 else ""
+    base: str = f[1] + "\t" + f[2] + "\t" + f[3] + "\t" + host
+    end: int = iso_epoch(f[0])
+    if end < 0:
+        return False
+    secs: int = to_int(f[5].split(".")[0])
+    reached: str = "1" if f[4] == "rung:ctest" else "0"
+    if f[4] == "rung:format":
+        return run(db, "INSERT INTO ladder_run(base, seq, context, tier, host, start_s, end_s) SELECT ?1, COALESCE(max(seq), 0) + 1, ?2, ?3, ?4, ?5, ?6 FROM ladder_run WHERE base = ?1", [base, f[3], f[2], host, str(end - secs), str(end)])
+    return run(db, "UPDATE ladder_run SET end_s = max(end_s, ?1), reached = max(reached, ?2) WHERE base = ?3 AND seq = (SELECT max(seq) FROM ladder_run WHERE base = ?3)", [str(end), reached, base])
+
+
+task fold_stats(db: sqlite3.Db, text: str, offset: str, size: str) -> int:
+    """Folds whole ladder-stats rows (ts commit tier context check secs
+    result) into `ladder_day`, and every `rung:` row (a merged Mac row's
+    too) into `ladder_run`, and records where the next fold resumes
+    (`offset`) in a file of `size` bytes, one transaction, so no row is
+    folded twice; the count folded."""
+    up: sqlite3.Stmt = sqlite3.prepare(db, "INSERT INTO ladder_day(day, context, check_name, runs, secs, max_secs, fails) VALUES (?, ?, ?, 1, ?, ?, ?) ON CONFLICT(day, context, check_name) DO UPDATE SET runs = runs + 1, secs = secs + excluded.secs, max_secs = max(max_secs, excluded.max_secs), fails = fails + excluded.fails")
+    if up == None:
+        return 0
+    run(db, "BEGIN", [])
+    mut n: int = 0
+    for line in text.split("\n"):
+        f: List[str] = line.split("\t")
+        if (len(f) == 7 or len(f) == 8) and f[4].startswith("rung:"):
+            fold_run(db, f)
+        if len(f) == 7 and len(f[0]) >= 10:
+            secs: float = to_float(f[5])
+            sqlite3.bind_text(up, 1, f[0][0:10])
+            sqlite3.bind_text(up, 2, f[3])
+            sqlite3.bind_text(up, 3, f[4])
+            sqlite3.bind_float(up, 4, secs)
+            sqlite3.bind_float(up, 5, secs)
+            sqlite3.bind_int(up, 6, 1 if f[6] == "fail" else 0)
+            sqlite3.step(up)
+            sqlite3.reset(up)
+            n += 1
+    sqlite3.finalize(up)
+    meta_set(db, "stats_offset", offset)
+    meta_set(db, "stats_size", size)
+    run(db, "COMMIT", [])
+    return n
+
+
+task first_line(file: str) -> str:
+    """A file's first line without its newline, "" when it cannot be read."""
+    match open(file):
+        case IoError(ep, code):
+            return ""
+        case f:
+            line: str = readline(f).strip()
+            close(f)
+            return line
+
+
+task ingest_stats(db: sqlite3.Db, file: str) -> int:
+    """Folds what `file` (tools/ladder_stats.sh's TSV) gained since the last
+    call: only bytes past the stored offset, and only whole lines. A file
+    whose first line changed, or that shrank, was replaced and is folded
+    again from the start. There is no seek, so the bytes before the offset
+    are read and dropped."""
+    p: path.Path = path.make(file)
+    if not path.is_file(p):
+        return 0
+    size: int = size_or_zero(p)
+    offset: int = stats_offset(db, first_line(file), size)
+    if offset < 0:
+        return 0
+    mut fresh: str = ""
+    match open(file):
+        case IoError(ep, code):
+            return 0
+        case f:
+            mut skipped: int = 0
+            mut more: bool = True
+            while more and skipped < offset:
+                piece: str = read(f, min(1048576, offset - skipped))
+                if piece == "":
+                    more = False
+                else:
+                    skipped += len(piece.encode())
+            if more:
+                fresh = read(f)
+            close(f)
+    return fold_fresh(db, fresh, offset, size)
+
+
+task stats_offset(db: sqlite3.Db, head: str, size: int) -> int:
+    """Where to resume folding a stats file of `size` bytes whose first line
+    is `head`: the stored offset, 0 after a replacement (a new first line, or
+    a shrink; the old aggregate is dropped), -1 when nothing changed."""
+    offset: int = to_int(meta_get(db, "stats_offset"))
+    if head != meta_get(db, "stats_head") or size < offset:
+        # One transaction with the offset's reset: a board stopped mid-way
+        # through the refold resumes it from the start, not past rows the
+        # aggregates no longer hold.
+        run(db, "BEGIN", [])
+        run(db, "DELETE FROM ladder_day", [])
+        run(db, "DELETE FROM ladder_run", [])
+        meta_set(db, "stats_head", head)
+        meta_set(db, "stats_size", "")
+        meta_set(db, "stats_offset", "0")
+        run(db, "COMMIT", [])
+        return 0
+    if size == to_int(meta_get(db, "stats_size")):
+        return -1
+    return offset
+
+
+task fold_fresh(db: sqlite3.Db, fresh: str, offset: int, size: int) -> int:
+    """Folds the whole lines of `fresh` (the file past `offset`) and records
+    where the next fold resumes; a partial last line waits for its end."""
+    cut: int = fresh.rfind("\n")
+    if cut < 0:
+        return 0
+    whole: str = fresh[0:cut + 1]
+    return fold_stats(db, whole, str(offset + len(whole.encode())), str(size))
+
+
+task ingest_text(db: sqlite3.Db, text: str) -> int:
+    """`ingest_stats` over a stats file's whole text already in hand (the
+    self-test's fixture)."""
+    raw: bytes = text.encode()
+    nl: int = text.find("\n")
+    head: str = text[0:nl] if nl >= 0 else text
+    offset: int = stats_offset(db, head, len(raw))
+    if offset < 0:
+        return 0
+    match raw[offset:].decode():
+        case ValueError(m, c):
+            return 0
+        case fresh:
+            return fold_fresh(db, fresh, offset, len(raw))
+
+
+task check_times(db: sqlite3.Db, context: str, since: str) -> List[CheckTime]:
+    """Each check's runs, mean and worst seconds and fails for `context`
+    ("all" for every one) on days from `since` ("" for all), slowest mean
+    first."""
+    mut out: List[CheckTime] = []
+    for r in rows(db, "SELECT check_name, sum(runs), sum(secs) / sum(runs), max(max_secs), sum(fails) FROM ladder_day WHERE (? = 'all' OR context = ?) AND day >= ? GROUP BY check_name ORDER BY 3 DESC, 1 LIMIT 300", [context, context, since]):
+        out.append(CheckTime(r[0], to_int(r[1]), to_float(r[2]), to_float(r[3]), to_int(r[4])))
+    return out
+
+
+task read_text(file: str) -> str:
+    """A whole file, "" when it cannot be read."""
+    match open(file):
+        case IoError(ep, code):
+            return ""
+        case f:
+            t: str = read(f)
+            close(f)
+            return t
+
+
+# --- files: briefs, idle_bench runs, release reports ---------------------------
+
+# The most of any one file a request reads.
+const file_cap: int = 1048576
+
+
+task read_capped(file: str, cap: int) -> str:
+    """At most `cap` bytes of a file, "" when it cannot be read."""
+    match open(file):
+        case IoError(ep, code):
+            return ""
+        case f:
+            t: str = read(f, cap)
+            close(f)
+            return t
+
+
+task plain_file(file: str) -> bool:
+    """A regular file that is not a symlink: what a file route may serve."""
+    p: path.Path = path.make(file)
+    return path.is_file(p) and not path.is_symlink(p)
+
+
+task brief_file(notes: str, name: str) -> str:
+    """The file `/brief/<name>` serves, `<notes>/brief-<name>.txt`, or
+    `<notes>/<name>.txt` first when `name` already starts `brief-` (the name
+    the orchestrator posts is the file's own); "" when the route refuses it."""
+    if notes == "" or not name_ok(name, False):
+        return ""
+    mut file: str = notes + "/brief-" + name + ".txt"
+    if name.startswith("brief-"):
+        file = notes + "/" + name + ".txt"
+        if not plain_file(file):
+            file = notes + "/brief-" + name + ".txt"
+    return file if plain_file(file) else ""
+
+
+task landq_report_file(notes: str, week: str) -> str:
+    """The file `/landq/report/<week>` serves,
+    `<notes>/landq-reports/<week>.md`; "" when the route refuses it."""
+    if notes == "" or not name_ok(week, True):
+        return ""
+    dir: str = notes + "/landq-reports"
+    if not run_dir_ok(dir):
+        return ""
+    file: str = dir + "/" + week + ".md"
+    return file if plain_file(file) else ""
+
+
+task run_dir_ok(dir: str) -> bool:
+    """A real directory, not a symlink to one."""
+    p: path.Path = path.make(dir)
+    return path.is_dir(p) and not path.is_symlink(p)
+
+
+task summary_file(bench: str, run: str) -> str:
+    """The file `/bench/<run>` serves, `<bench>/<run>/summary.md`; "" when
+    the route refuses it. A run name holds `A-Z` too (idle_bench stamps are
+    `YYYYMMDDThhmmssZ`)."""
+    if bench == "" or not name_ok(run, True):
+        return ""
+    dir: str = bench + "/" + run
+    if not run_dir_ok(dir):
+        return ""
+    file: str = dir + "/summary.md"
+    return file if plain_file(file) else ""
+
+
+struct Listing:
+    """A directory's names; `ok` False when it could not be listed, and
+    `unread` the entries the listing latch had no room for."""
+    names: List[str]
+    ok: bool
+    unread: int
+
+
+task size_or_zero(p: path.Path) -> int:
+    """A regular file's size, 0 when `p` names none."""
+    match path.size(p):
+        case IoError(f, code):
+            return 0
+        case n:
+            return n
+
+
+task entries(dir: str) -> Listing:
+    """The names in a directory, and whether that is all of them."""
+    mut out: List[str] = []
+    if dir == "":
+        return Listing(out, False, 0)
+    mut n: int = -1
+    match path.dir_request(dir):
+        case IoError(p, code):
+            n = -1
+        case count:
+            n = count
+    unread: int = path.dir_truncated() if n >= 0 else 0
+    for i in range(n):
+        out.append(path.dir_name(i))
+    return Listing(out, n >= 0, unread)
+
+
+task token_value(line: str) -> str:
+    """A token file's line as the token itself: an `Authorization: <scheme>`
+    header reduced to what follows, trailing blanks dropped."""
+    mut t: str = line
+    if t.startswith("Authorization:"):
+        t = t[14:].lstrip()
+        mut i: int = 0
+        raw: bytes = t.encode()
+        while i < len(raw) and ((raw[i] >= 65 and raw[i] <= 90) or (raw[i] >= 97 and raw[i] <= 122)):
+            i += 1
+        t = t[i:].lstrip()
+    return t.rstrip()
+
+
+# How deep `collect_tokens` descends below the secrets dir.
+const token_depth: int = 8
+
+
+task collect_tokens(dir: str, depth: int, mut out: List[str]) -> bool:
+    """Appends the token values under `dir`, subdirectories included (a
+    symlinked one is not entered): each line of each file under 64 KiB,
+    reduced by `token_value`, 16 characters at least. The rule is
+    tools/orch_backup.sh's `token_patterns`. False when a directory could not
+    be listed whole, or lies deeper than `token_depth`."""
+    l: Listing = entries(dir)
+    if not l.ok or l.unread > 0:
+        return False
+    for name in l.names:
+        file: str = dir + "/" + name
+        p: path.Path = path.make(file)
+        if path.is_dir(p):
+            if not path.is_symlink(p):
+                if depth <= 0 or not collect_tokens(file, depth - 1, out):
+                    return False
+        elif path.is_file(p) and size_or_zero(p) < 65536:
+            for line in read_capped(file, 65536).split("\n"):
+                t: str = token_value(line)
+                if len(t) >= 16:
+                    out.append(t)
+    return True
+
+
+task holds_token(text: str, secrets: str) -> bool:
+    """Whether `text` holds the text of a token under `secrets`. A secrets
+    dir that cannot be read whole counts as holding one: refuse, never
+    serve unchecked."""
+    if secrets == "":
+        return False
+    mut tokens: List[str] = []
+    if not collect_tokens(secrets, token_depth, tokens):
+        return True
+    for t in tokens:
+        if text.find(t) >= 0:
+            return True
+    return False
+
+
+task run_stamp(name: str) -> str:
+    """The stamp in a run directory's name: `YYYYMMDDhhmmss` from a
+    `YYYYMMDDThhmmss`, else `YYYYMMDD` from the first eight digits, else ""
+    (the board reads no mtime)."""
+    mut date: str = ""
+    for i in range(len(name) - 7):
+        if is_digits(name[i:i + 8]):
+            if i + 15 <= len(name) and name[i + 8:i + 9] == "T" and is_digits(name[i + 9:i + 15]):
+                return name[i:i + 8] + name[i + 9:i + 15]
+            if date == "":
+                date = name[i:i + 8]
+    return date
+
+
+task stamp_text(stamp: str) -> str:
+    """A `run_stamp` for the page."""
+    if len(stamp) < 8:
+        return "?"
+    day: str = f"{stamp[0:4]}-{stamp[4:6]}-{stamp[6:8]}"
+    if len(stamp) < 14:
+        return day
+    return f"{day} {stamp[8:10]}:{stamp[10:12]}"
+
+
+task stamp_iso(stamp: str) -> str:
+    """A `run_stamp` with a time of day as ISO 8601 UTC; "" for a date alone
+    or no stamp."""
+    if len(stamp) < 14:
+        return ""
+    return f"{stamp[0:4]}-{stamp[4:6]}-{stamp[6:8]}T{stamp[8:10]}:{stamp[10:12]}:{stamp[12:14]}Z"
+
+
+task run_names(bench: str) -> List[str]:
+    """The run directories under `bench`, newest stamp first, then by name."""
+    mut keyed: List[str] = []
+    for name in entries(bench).names:
+        if run_dir_ok(bench + "/" + name):
+            keyed.append((run_stamp(name) + "00000000000000")[0:14] + "\t" + name)
+    keyed.sort()
+    keyed.reverse()
+    mut out: List[str] = []
+    for k in keyed:
+        out.append(k[15:])
+    return out
+
+
+task baseline_ok(dir: str) -> bool:
+    """Whether idle_bench's `find_prev` would take this run as the previous
+    one: it has rows, was not aborted nor started on a busy box, and kept
+    the load abort."""
+    if not plain_file(dir + "/rows.tsv") or size_or_zero(path.make(dir + "/rows.tsv")) == 0:
+        return False
+    if path.exists(path.make(dir + "/.no-abort-on-load")):
+        return False
+    if not plain_file(dir + "/status.tsv"):
+        return True
+    status: str = read_capped(dir + "/status.tsv", file_cap)
+    return status.find("ABORTED") < 0 and status.find("NOT IDLE") < 0
+
+
+task stamp_named(name: str) -> bool:
+    """`find_prev`'s name test, the glob `[0-9]*T*Z`."""
+    return name != "" and is_digits(name[0:1]) and name.find("T") > 0 and name.endswith("Z")
+
+
+task previous_run(bench: str, names: List[str], name: str, summary: str) -> str:
+    """The run `name` is compared with: the `previous run` its summary.md
+    records (what idle_bench compared it with, `none` for a baseline), else
+    the one idle_bench.sh's `find_prev` picks: the greatest stamp-named run
+    below `name` that `baseline_ok` takes. "" when there is none here."""
+    recorded: str = summary_field(summary, "previous run")
+    if recorded == "none":
+        return ""
+    if recorded != "":
+        base: str = recorded[recorded.rfind("/") + 1:]
+        return base if base in names and base != name else ""
+    mut best: str = ""
+    for other in names:
+        if other != name and stamp_named(other) and other < name and other > best and baseline_ok(bench + "/" + other):
+            best = other
+    return best
+
+
+task run_steps(status: str) -> str:
+    """status.tsv's `<step> TAB <STATUS> TAB <secs>` rows as one line."""
+    mut parts: List[str] = []
+    for line in status.split("\n"):
+        f: List[str] = line.split("\t")
+        if len(f) == 3:
+            parts.append(f"{f[0]} {f[1]} {f[2]}s")
+    return ", ".join(parts)
+
+
+task summary_field(summary: str, field: str) -> str:
+    """A `| field | value |` row of summary.md's table, "" when absent."""
+    head: str = "| " + field + " | "
+    for line in summary.split("\n"):
+        if line.startswith(head) and line.endswith(" |"):
+            return line[len(head):len(line) - 2]
+    return ""
+
+
+task decimals(s: str) -> int:
+    """How many digits a number was printed with after its point."""
+    at: int = s.find(".")
+    return len(s) - at - 1 if at >= 0 else 0
+
+
+task print_floor(a: str, b: str) -> float:
+    """One unit in the last printed digit of the coarser of `a` and `b`, in
+    percent of the smaller: a move that small is rounding."""
+    mut q: float = 1.0
+    for i in range(min(decimals(a), decimals(b))):
+        q = q / 10.0
+    m: float = min(to_float(a), to_float(b))
+    return 100.0 * q / m if m > 0.0 else 0.0
+
+
+struct Moved:
+    """The rows that moved between two runs' rows.tsv, each as text."""
+    up: List[str]
+    down: List[str]
+
+
+task moved_rows(prev: str, cur: str, threshold: float) -> Moved:
+    """The rows of `cur` that moved against `prev` (both rows.tsv texts,
+    `<row> TAB <n> TAB <value>`), judged by idle_bench.sh's rule in
+    `write_summary`: up or down by more than `threshold` percent, or than
+    `print_floor` when that is larger."""
+    mut was: Dict[str, str] = {}
+    for line in prev.split("\n"):
+        f: List[str] = line.split("\t")
+        if len(f) == 3:
+            was[f[0] + "\t" + f[1]] = f[2]
+    mut out: Moved = Moved([], [])
+    for line in cur.split("\n"):
+        f: List[str] = line.split("\t")
+        if len(f) == 3 and (f[0] + "\t" + f[1]) in was:
+            p: str = was[f[0] + "\t" + f[1]]
+            pv: float = to_float(p)
+            if pv > 0.0:
+                d: float = (to_float(f[2]) - pv) * 100.0 / pv
+                eff: float = max(threshold, print_floor(p, f[2]))
+                sign: str = "+" if d >= 0.0 else ""
+                row: str = f"{f[0]} #{f[1]}: {p} -> {f[2]} ({sign}{d:.1f}%)"
+                if d > eff + 0.000000001:
+                    out.up.append(row)
+                elif d < 0.0 - eff - 0.000000001:
+                    out.down.append(row)
+    return out
+
+
+struct BenchRun:
+    """One idle_bench run as the board lists it. `steps` "" is a run with no
+    status.tsv: incomplete, never a failure."""
+    name: str
+    date: str
+    at: str
+    commit: str
+    steps: str
+    moved: str
+    regressions: List[str]
+    summary: bool
+
+
+# idle_bench.sh's IDLE_BENCH_NOISE_PCT default, for a run whose summary.md
+# does not record its threshold.
+const default_noise_pct: float = 10.0
+
+
+task bench_runs(bench: str, limit: int) -> List[BenchRun]:
+    """The newest `limit` runs under `bench`, each compared with its
+    `previous_run` at the threshold its own summary.md records."""
+    names: List[str] = run_names(bench)
+    mut out: List[BenchRun] = []
+    for i in range(min(limit, len(names))):
+        dir: str = bench + "/" + names[i]
+        steps: str = run_steps(read_capped(dir + "/status.tsv", file_cap)) if plain_file(dir + "/status.tsv") else ""
+        summary: str = summary_file(bench, names[i])
+        text: str = read_capped(summary, file_cap) if summary != "" else ""
+        commit: str = summary_field(text, "commit")
+        mut threshold: float = default_noise_pct
+        noise: str = summary_field(text, "noise threshold")
+        if noise.endswith("%"):
+            threshold = to_float(noise[0:len(noise) - 1])
+        mut moved: str = "no rows"
+        mut regressions: List[str] = []
+        if plain_file(dir + "/rows.tsv"):
+            prev: str = previous_run(bench, names, names[i], text)
+            moved = "no earlier run to compare"
+            if prev != "" and plain_file(bench + "/" + prev + "/rows.tsv"):
+                m: Moved = moved_rows(read_capped(bench + "/" + prev + "/rows.tsv", file_cap), read_capped(dir + "/rows.tsv", file_cap), threshold)
+                moved = f"{len(m.up)} up, {len(m.down)} down vs {prev}"
+                regressions = m.up
+        out.append(BenchRun(names[i], stamp_text(run_stamp(names[i])), stamp_iso(run_stamp(names[i])), commit if commit != "" else "-", steps, moved, regressions, summary != ""))
+    return out
+
+
+task version_key(v: str) -> str:
+    """A release version as a sortable key: each numeric part padded."""
+    mut parts: List[str] = []
+    for p in v.split("."):
+        parts.append(("000000" + p)[len(p):] if is_digits(p) and len(p) <= 6 else p)
+    return ".".join(parts)
+
+
+task release_reports(reports: str) -> List[str]:
+    """The versions under `reports` (docs/reports/) with a report.md,
+    newest first."""
+    mut keyed: List[str] = []
+    for v in entries(reports).names:
+        ok: bool = name_ok(v.replace(".", "-"), False) and run_dir_ok(reports + "/" + v) and plain_file(reports + "/" + v + "/report.md")
+        if ok:
+            keyed.append(version_key(v) + "\t" + v)
+    keyed.sort()
+    keyed.reverse()
+    mut out: List[str] = []
+    for k in keyed:
+        out.append(k[k.find("\t") + 1:])
+    return out
+
+
+# --- request plumbing ---------------------------------------------------------
+
+task form_value(body: str, key: str) -> str:
+    """The first `key=value` of a urlencoded body or query, decoded; "" when
+    absent."""
+    fields: Dict[str, str] = parse_query(body)
+    if key in fields:
+        return fields[key]
+    return ""
+
+
+task bearer(req: Request) -> str:
+    """The token of an `Authorization: Bearer <token>` header, or ""."""
+    auth: str = header_get(req, "authorization")
+    if auth.startswith("Bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+task cookie_value(req: Request, name: str) -> str:
+    """The value of cookie `name` in the request's `Cookie` header, or ""."""
+    for part in header_get(req, "cookie").split(";"):
+        p: str = part.strip()
+        if p.startswith(name + "="):
+            return p[len(name) + 1:]
+    return ""
+
+
+task authority(url: str) -> str:
+    """The `host[:port]` of an absolute `http://` URL, lowercased; "" for
+    anything else (`null`, a relative URL, `https://`: the board serves
+    plain HTTP only)."""
+    if not url.startswith("http://"):
+        return ""
+    rest: str = url[7:]
+    mut end: int = len(rest)
+    for stop in ["/", "?", "#"]:
+        at: int = rest.find(stop)
+        if at >= 0 and at < end:
+            end = at
+    return rest[0:end].lower()
+
+
+task same_origin(req: Request) -> bool:
+    """Whether the request comes from the board's own pages: its `Origin`,
+    else its `Referer`, names the `Host` it was sent to. What every
+    cookie-authenticated POST must show (the CSRF rule)."""
+    host: str = header_get(req, "host").strip().lower()
+    if host == "":
+        return False
+    origin: str = header_get(req, "origin").strip()
+    source: str = origin if origin != "" else header_get(req, "referer").strip()
+    return authority(source) == host
+
+
+task session_header(sid: str, max_age: int) -> str:
+    """The `Set-Cookie` value that sets (or, `sid` "" and `max_age` 0,
+    clears) the sign-in cookie."""
+    return f"{session_cookie}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
+
+
+task redirect(to: str) -> Response:
+    """`303 See Other` to `to`: where a form post lands the browser."""
+    mut r: Response = response(303, "")
+    response_set_header(r, "location", to)
+    return r
+
+
+# --- pages --------------------------------------------------------------------
+
+
+# The issue links' base when `serve` gets no `--gitea` (a placeholder: a
+# deployment passes its tracker with `--gitea` or board.sh's $BOARD_GITEA).
+const default_gitea: str = "http://localhost:3000/owner/velo"
+
+
+task dec_row(d: Dec, gitea: str, signed_in: bool) -> html.Element:
+    """One DEC as a table row; an open one carries the answer form, with a
+    token field unless the browser is `signed_in`."""
+    mut tr = html.tr()
+    tr.cls("open" if d.ruling == "" else "ruled")
+    tr.add(html.td().text(d.id))
+    tr.add(html.td().text(d.orchestrator + " ").add(issue_link(gitea, d.issue)).add(html.br()).add(html.span().cls("rec").text("filed ").add(time_el(d.created_at))))
+    mut q = html.td().text(d.question)
+    if len(d.options) > 0:
+        q.add(html.br())
+        q.add(html.span().cls("rec").text("options: " + ", ".join(d.options)))
+    tr.add(q)
+    tr.add(html.td().text(d.recommendation))
+    if d.ruling == "":
+        mut f = html.form().attr("method", "post").attr("action", f"/dec/{d.id}/rule")
+        f.add(html.input().attr("name", "answer").attr("size", "10").flag("required"))
+        if not signed_in:
+            f.add(html.input().attr("name", "token").attr("type", "password").attr("placeholder", "token").attr("autocomplete", "current-password"))
+        f.add(html.button().text("rule"))
+        tr.add(html.td().add(f))
+    else:
+        tr.add(html.td().text(f"{d.ruling} ({d.ruled_by}, ").add(time_el(d.ruled_at)).text(")"))
+    return tr
+
+
+task dec_table(decs: List[Dec], gitea: str, signed_in: bool) -> html.Element:
+    """The decision queue as a table."""
+    mut head = html.tr()
+    for h in ["DEC", "from", "question", "recommendation", "ruling"]:
+        head.add(html.th().text(h))
+    mut body = html.tbody()
+    for d in decs:
+        body.add(dec_row(d, gitea, signed_in))
+    return html.table().add(html.thead().add(head)).add(body)
+
+
+task bench_table(runs: List[BenchRun]) -> html.Element:
+    """The recent idle_bench runs, newest first."""
+    mut body = html.tbody()
+    for r in runs:
+        mut tr = html.tr().cls("incomplete" if r.steps == "" else "run")
+        mut name = html.td()
+        if r.summary:
+            name.add(html.a().attr("href", f"/bench/{r.name}").text(r.name))
+        else:
+            name.text(r.name)
+        tr.add(name)
+        tr.add(html.td().add(time_el(r.at) if r.at != "" else html.span().text(r.date)))
+        tr.add(html.td().add(html.code().text(r.commit)))
+        tr.add(html.td().text("incomplete (no status.tsv)" if r.steps == "" else r.steps))
+        mut moved = html.td().text(r.moved)
+        for k in range(min(3, len(r.regressions))):
+            moved.add(html.br())
+            moved.add(html.span().cls("rec").text(r.regressions[k]))
+        tr.add(moved)
+        body.add(tr)
+    return table_of(["run", "date", "commit", "steps", "rows moved"], body)
+
+
+task reports_list(versions: List[str], gitea: str) -> html.Element:
+    """The release reports, each linked to docs/reports/<version>/report.md
+    on gitea (plain text without a base)."""
+    mut p = html.p()
+    if len(versions) == 0:
+        return p.text("no release reports")
+    base: str = gitea[0:len(gitea) - 1] if gitea.endswith("/") else gitea
+    for v in versions:
+        if base == "":
+            p.add(html.text(v + " "))
+        else:
+            p.add(html.a().attr("href", f"{base}/src/branch/master/docs/reports/{v}/report.md").text(v))
+            p.add(html.text(" "))
+    return p
+
+
+task queue_table(entries: List[QueueEntry], gitea: str) -> html.Element:
+    """The landing queue, oldest first."""
+    mut body = html.tbody()
+    for e in entries:
+        mut tr = html.tr().cls(e.state + " " + lane_class(f"{e.orchestrator}/{e.lane}"))
+        tr.add(html.td().text(str(e.id)))
+        tr.add(html.td().text(f"{e.orchestrator}/{e.lane}"))
+        tr.add(html.td().add(issue_link(gitea, e.issue)))
+        tr.add(html.td().text(e.commits))
+        tr.add(html.td().text(e.state))
+        tr.add(html.td().text(e.note))
+        tr.add(html.td().add(time_el(e.updated_at)))
+        body.add(tr)
+    return table_of(["#", "lane", "issue", "commits", "state", "note", "updated"], body)
+
+
+task cell_td(c: Cell, at: str, href: str) -> html.Element:
+    """A cell as a table cell in its level's colour; with a time `at` its
+    text is a relative age that carries that time on hover, and with an
+    `href` it is a link."""
+    mut td = html.td()
+    if at == "" and href == "":
+        td.text(c.text)
+    else:
+        mut inner: html.Element = ago_el(c.text, at) if at != "" else html.span().text(c.text)
+        if href != "":
+            td.add(html.a().attr("href", href).add(inner))
+        else:
+            td.add(inner)
+    if c.level != "":
+        td.cls("lv-" + c.level)
+    return td
+
+
+task with_win_nightly(rows: List[BoxRow], v: WinVerdict, now_s: int) -> List[BoxRow]:
+    """`rows` with the Windows nightly's verdict `v` in the `win` row (a row
+    of its own when no `win` box has pushed one); `rows` as they are
+    without a verdict."""
+    if v.stamp < 0:
+        return rows
+    c: Cell = win_cell(v, now_s)
+    mut out: List[BoxRow] = []
+    mut found: bool = False
+    for r in rows:
+        if r.name == "win":
+            found = True
+            out.append(BoxRow(r.name, r.seen, r.load, r.memory, r.pressure, r.disk, r.ladders, c, r.seen_at, epoch_iso(v.stamp), r.label, r.platform))
+        else:
+            out.append(r)
+    if not found:
+        none: Cell = Cell("-", "")
+        out.append(BoxRow("win", Cell("no box report", "warn"), none, none, none, none, none, c, "", epoch_iso(v.stamp), role_label("work", "win"), "windows"))
+    return out
+
+
+task box_table(rows: List[BoxRow]) -> html.Element:
+    """The boxes, one row each."""
+    mut head = html.tr()
+    for h in ["box", "platform", "last seen", "load", "memory", "pressure", "scratch disk", "ladders", "nightly"]:
+        head.add(html.th().text(h))
+    mut body = html.tbody()
+    for r in rows:
+        mut tr = html.tr()
+        tr.add(html.td().text(r.label))
+        tr.add(html.td().text(r.platform))
+        tr.add(cell_td(r.seen, r.seen_at, ""))
+        tr.add(cell_td(r.load, "", ""))
+        tr.add(cell_td(r.memory, "", ""))
+        tr.add(cell_td(r.pressure, "", ""))
+        tr.add(cell_td(r.disk, "", ""))
+        tr.add(cell_td(r.ladders, "", ""))
+        tr.add(cell_td(r.nightly, r.nightly_at, "/nightly?box=" + r.name))
+        body.add(tr)
+    mut table = html.table().add(html.thead().add(head)).add(body)
+    mut notes: List[str] = []
+    for r in rows:
+        if vm_note(r.name, r.platform) != "":
+            notes.append(vm_note(r.name, r.platform))
+    if len(notes) == 0:
+        return table
+    mut box = html.div().add(table)
+    for n in notes:
+        box.add(html.p().cls("rec").text(n))
+    return box
+
+
+task backup_table(ages: List[BackupAge]) -> html.Element:
+    """The backups, one row per destination."""
+    mut head = html.tr()
+    for h in ["destination", "last good backup", "newer failure"]:
+        head.add(html.th().text(h))
+    mut body = html.tbody()
+    for b in ages:
+        mut tr = html.tr()
+        tr.add(html.td().text(b.dest))
+        cells: List[Cell] = backup_cells(b)
+        tr.add(cell_td(cells[0], b.ok_at, ""))
+        tr.add(cell_td(cells[1], b.fail_at, ""))
+        body.add(tr)
+    return html.table().add(html.thead().add(head)).add(body)
+
+
+task ladder_page(times: List[CheckTime], context: str, days: int, who: str) -> str:
+    """`GET /ladder`: each check's time, slowest mean first."""
+    mut body = html.tbody()
+    for t in times:
+        mut tr = html.tr()
+        tr.add(html.td().text(t.name))
+        tr.add(html.td().text(str(t.runs)))
+        tr.add(html.td().text(f"{t.mean:.2f}"))
+        tr.add(html.td().text(f"{t.worst:.2f}"))
+        tr.add(html.td().text(str(t.fails)))
+        body.add(tr)
+    window: str = "every day" if days <= 0 else f"the last {days} days"
+    mut sec = html.section()
+    sec.add(html.h1().text(f"Ladder times: {context}, {window}"))
+    mut links = html.p()
+    for c in ["lane", "landing", "nightly", "hand", "all"]:
+        links.add(html.a().attr("href", f"/ladder?context={c}&days={days}").text(c))
+        links.add(html.text(" "))
+    sec.add(links)
+    sec.add(table_of(["check", "runs", "mean s", "worst s", "fails"], body))
+    return page("Ladder times", sec, who)
+
+
+struct Older:
+    """Whether each history section has rows older than its page."""
+    decs: bool
+    lanes: bool
+    landings: bool
+
+
+struct Sections:
+    """What `GET /` shows: the current state (open decisions, live lanes with
+    their current epics and slices, the queue) and `page` of each history
+    (ruled decisions, finished lanes, landings). `scan_at` is when the board
+    last read git and the files, "" for never; `landq` what it read of the
+    merge queue (nothing while the scan is stale), `findings` the page of
+    its ladder-time findings shown; `loads` the boxes' stored loads of the
+    last week; `reports` the nightly report each platform's block shows;
+    `cores` each box's cores (0 unknown), in the order of `boxes`;
+    `ladder_runs` the last day's ladder runs (`ladder_series`)."""
+    page: int
+    older: Older
+    open_decs: List[Dec]
+    ruled: List[Dec]
+    lanes: List[Lane]
+    finished: List[Lane]
+    plans: List[Plan]
+    epics: List[Epic]
+    queue: List[QueueEntry]
+    done: List[Landing]
+    boxes: List[BoxRow]
+    backups: List[BackupAge]
+    scan_at: str
+    now_s: int
+    landq: LandqView
+    findings: int
+    loads: List[LoadSample]
+    reports: List[Shown]
+    cores: List[int]
+    ladder_runs: List[Run]
+
+
+task sign_in_line(who: str) -> html.Element:
+    """Who the browser is signed in as, with a sign-out button; else a link
+    to `/signin`."""
+    if who == "":
+        return html.p().add(html.a().attr("href", "/signin").text("sign in"))
+    mut out = html.p().text(f"signed in as {who} ")
+    out.add(html.form().attr("method", "post").attr("action", "/signout").add(html.button().text("sign out")))
+    return out
+
+
+task history_section(mut body: html.Element, title: str, anchor: str, mut table: html.Element, shown: int, page: int, more: bool) -> None:
+    """A history section: its heading, its page of rows and the links to the
+    newer and older pages."""
+    body.add(html.h2().id(anchor).text(title))
+    body.add(table)
+    body.add(page_links("/", anchor, page, shown, more))
+
+
+task overview(v: Sections, gitea: str, who: str) -> str:
+    """`GET /`: who is signed in, open decisions first, then the boxes and
+    the backups (each box's nightly is a column of the box table), the lanes
+    with their epics and slices, the queue, the merge queue and the
+    statistics; the histories (ruled decisions, landings, finished lanes)
+    are paged and never hold the current state."""
+    mut body = html.section()
+    body.add(html.h1().text("Loop board"))
+    body.add(sign_in_line(who))
+    body.add(html.h2().text(f"Decisions ({len(v.open_decs)} open)"))
+    body.add(dec_table(v.open_decs, gitea, who != ""))
+    history_section(body, "Ruled decisions", "decs", dec_table(v.ruled, gitea, who != ""), len(v.ruled), v.page, v.older.decs)
+    body.add(html.h2().text("Boxes"))
+    body.add(box_table(v.boxes))
+    body.add(html.p().cls("rec").text(thresholds_line()))
+    body.add(html.h2().text("Backups"))
+    if len(v.backups) == 0:
+        body.add(html.p().cls("lv-warn").text("no backup status recorded"))
+    else:
+        body.add(backup_table(v.backups))
+    body.add(reports_section(v.reports))
+    body.add(scan_note(v.scan_at, v.now_s))
+    body.add(html.h2().text(f"Lanes ({len(v.lanes)})"))
+    body.add(lane_table(v.lanes, v.plans, v.epics, gitea))
+    body.add(html.h2().text(f"Landing queue ({len(v.queue)})"))
+    body.add(queue_table(v.queue, gitea))
+    body.add(landq_section(v.landq, v.now_s, gitea, v.findings))
+    body.add(stats_section(v.landq, v.boxes, v.loads, v.cores, v.now_s))
+    body.add(ladder_avg_section(v.ladder_runs, v.now_s))
+    history_section(body, "Landings", "landings", landing_table(v.done, gitea), len(v.done), v.page, v.older.landings)
+    history_section(body, "Finished lanes", "lanes", lane_table(v.finished, [], [], gitea), len(v.finished), v.page, v.older.lanes)
+    return page("Loop board", body, who)
+
+
+task bench_page(runs: List[BenchRun], unread: int, reports: List[str], gitea: str, who: str) -> str:
+    """`GET /bench`: the recent benchmark runs and the release reports."""
+    mut body = html.section()
+    body.add(html.h1().text("Benchmark runs"))
+    if unread > 0:
+        body.add(html.p().cls("open").text(f"listing truncated: {unread} entries unread, so newer runs may be missing; prune the idle-bench dir"))
+    body.add(bench_table(runs))
+    body.add(html.h2().text("Release reports"))
+    body.add(reports_list(reports, gitea))
+    return page("Benchmark runs", body, who)
+
+
+task signin_page(who: str) -> str:
+    """`GET /signin`: the one-field form that trades the user token for a
+    session cookie."""
+    mut sec = html.section()
+    sec.add(html.h1().text("Sign in"))
+    if who != "":
+        sec.add(html.p().text(f"signed in as {who}"))
+    mut f = html.form().attr("method", "post").attr("action", "/signin")
+    f.add(html.input().attr("name", "token").attr("type", "password").attr("placeholder", "user token").attr("autocomplete", "current-password").flag("required"))
+    f.add(html.button().text("sign in"))
+    sec.add(f)
+    return page("Sign in", sec, who)
+
+
+task text_page(title: str, text: str, who: str) -> str:
+    """A file's text as an escaped, preformatted page."""
+    mut sec = html.section()
+    sec.add(html.h1().text(title))
+    sec.add(html.pre().text(text))
+    return page(title, sec, who)
+
+
+# --- the server ---------------------------------------------------------------
+
+struct Fixture:
+    """The self-test's stand-ins for the files the board reads: a stats
+    TSV's text, a nightly wrapper log's and its ladder log's. All "" when
+    the board reads the real files."""
+    stats: str
+    wrapper: str
+    ladder_log: str
+
+
+struct Files:
+    """The directories the board reads files from, "" for none: the briefs
+    (`notes`), the idle_bench runs (`bench`), the release reports
+    (`reports`), the tokens no served file may hold (`secrets`), and the
+    transcript counts tools/transcript_stats.py writes (`token_stats`, a
+    file)."""
+    notes: str
+    bench: str
+    reports: str
+    secrets: str
+    token_stats: str
+
+
+struct Board:
+    """The handler: the database, a fixed clock for the self-test ("" is the
+    real one), the ladder-stats TSV and the nightly wrapper log, or the
+    self-test's fixture in their place, the gitea base URL the issue
+    numbers link to ("" links nothing), the directories of `Files` and
+    where this box's readings come from."""
+    db: sqlite3.Db
+    clock: str
+    stats: str
+    nightly: str
+    fixture: Fixture
+    gitea: str
+    files: Files
+    box: BoxFiles
+
+    def latest_nightly(self) -> NightlyRun:
+        """The latest nightly run the wrapper log (or the fixture) records."""
+        if self.fixture.wrapper != "":
+            return nightly_run(self.fixture.wrapper)
+        return nightly_run(read_text(self.nightly) if self.nightly != "" else "")
+
+    def box_rows(self) -> List[BoxRow]:
+        """This box, read now, then every pushed box."""
+        now_s: int = iso_epoch(self.stamp())
+        n: NightlyRun = self.latest_nightly()
+        started: int = iso_epoch(n.started)
+        age: int = max(0, now_s - started) if started >= 0 else -1
+        mut here: BoxRow = linux_row("linux", read_linux(self.box, cached_probe(self.db, now_s), n.verdict if n.commit != "" else "", age))
+        here.nightly_at = utc_iso(n.started) if n.commit != "" else ""
+        mut out: List[BoxRow] = [here]
+        for b in all_boxes(self.db):
+            out.append(pushed_row(b, now_s))
+        return with_win_nightly(out, self.win_nightly(), now_s)
+
+    def win_nightly(self) -> WinVerdict:
+        """The Windows nightly's latest verdict, read now (none without a
+        scratch dir)."""
+        if self.box.scratch == "":
+            return win_verdict("")
+        return win_verdict(read_small(self.box.scratch + "/nightly-win/latest.verdict"))
+
+    def backups(self) -> List[BackupAge]:
+        """Each backup destination's age from orch_backup.sh's status.tsv."""
+        if self.box.backup == "":
+            return []
+        return backup_ages(read_small(self.box.backup), iso_epoch(self.stamp()))
+
+    def fold_stats_in(self) -> int:
+        """Folds what the stats file gained into the ladder aggregate."""
+        if self.fixture.stats != "":
+            return ingest_text(self.db, self.fixture.stats)
+        return ingest_stats(self.db, self.stats)
+
+    def stamp(self) -> str:
+        """Now, as ISO 8601 text."""
+        if self.clock != "":
+            return self.clock
+        return now().isoformat()
+
+    def nightly_log(self, run: NightlyRun, wrapper_log: str) -> str:
+        """The run's ladder log as text, by the same guard as every served
+        file: a regular file (a relative path is read beside the wrapper log)
+        not holding a token under `--secrets`; "" when it is not."""
+        if self.fixture.wrapper != "":
+            return self.fixture.ladder_log
+        mut log: str = run.log
+        if log != "" and not log.startswith("/"):
+            log = str(path.parent(path.make(wrapper_log))) + "/" + log
+        if log == "" or not plain_file(log):
+            return ""
+        text: str = read_capped(log, file_cap)
+        return "" if holds_token(text, self.files.secrets) else text
+
+    def nightly_page(self, box: str, who: str) -> Response:
+        """`GET /nightly`: this box's latest nightly with its log's end, or
+        what a pushed box's last report carried; 404 for a box not known."""
+        now_s: int = iso_epoch(self.stamp())
+        if box == "" or box == "linux":
+            run: NightlyRun = self.latest_nightly()
+            log: str = self.nightly_log(run, self.nightly)
+            return response_html(200, linux_page(run, log, log, now_s, who))
+        if box == "win":
+            v: WinVerdict = self.win_nightly()
+            if v.stamp >= 0:
+                tail_file: str = self.box.scratch + "/nightly-win/latest.tail"
+                tail: str = read_capped(tail_file, file_cap) if plain_file(tail_file) else ""
+                return response_html(200, win_page(v, "" if holds_token(tail, self.files.secrets) else tail, now_s, who))
+        for b in all_boxes(self.db):
+            if b.name == box:
+                return response_html(200, pushed_page(b, is_platform(b.name), report_block(self.shown_of(b.name, "")) if is_platform(b.name) else html.div(), now_s, who))
+        return answer(404, "no such box")
+
+    def report_store(self) -> str:
+        """The nightly report store (tools/nightly_reports.sh) under the
+        scratch dir, "" without one."""
+        return self.box.scratch + "/nightly-reports" if self.box.scratch != "" else ""
+
+    def report_runs(self, platform: str) -> List[str]:
+        """`platform`'s kept runs, newest first: real directories only."""
+        dir: str = self.report_store() + "/" + platform
+        if self.report_store() == "" or not run_dir_ok(dir):
+            return []
+        mut out: List[str] = []
+        for n in newest_first(entries(dir).names):
+            if run_dir_ok(dir + "/" + n):
+                out.append(n)
+        return out
+
+    def report_file(self, platform: str, run: str, name: str) -> str:
+        """The file `name` of a kept run by the served-file guard (a plain
+        file under real directories, the platform and run names checked);
+        "" when there is none."""
+        if self.report_store() == "" or not is_platform(platform) or not run_ok(run):
+            return ""
+        dir: str = self.report_store() + "/" + platform
+        if not run_dir_ok(dir) or not run_dir_ok(dir + "/" + run):
+            return ""
+        file: str = dir + "/" + run + "/" + name
+        return file if plain_file(file) else ""
+
+    def shown_reports(self, picked: str, n_raw: str) -> List[Shown]:
+        """Each platform's run for the section: the newest, or for the
+        platform `picked` the run `n_raw` names. A file holding a token
+        under `--secrets` is not shown."""
+        mut out: List[Shown] = []
+        for p in platforms():
+            out.append(self.shown_of(p, n_raw if p == picked else ""))
+        return out
+
+    def shown_of(self, p: str, n_raw: str) -> Shown:
+        """Platform `p`'s run for `n_raw` (the newest for ""); none kept
+        for a name that is not a platform."""
+        runs: List[str] = self.report_runs(p) if is_platform(p) else []
+        n: int = report_index(n_raw, len(runs))
+        if len(runs) == 0:
+            return Shown(no_report(p), 0, 0)
+        run: str = runs[n]
+        verdict_file: str = self.report_file(p, run, "verdict")
+        verdict: str = read_capped(verdict_file, file_cap) if verdict_file != "" else ""
+        tail_file: str = self.report_file(p, run, "tail")
+        tail: str = read_capped(tail_file, file_cap) if tail_file != "" else ""
+        omitted_file: str = self.report_file(p, run, "log.omitted")
+        omitted: str = read_capped(omitted_file, 64) if omitted_file != "" else ""
+        safe_verdict: str = "" if holds_token(verdict, self.files.secrets) else verdict
+        safe_tail: str = "" if holds_token(tail, self.files.secrets) else tail
+        return Shown(report_of(p, run, safe_verdict, safe_tail, self.report_file(p, run, "log") != "", omitted), n, len(runs))
+
+    def cores_of_box(self, name: str) -> int:
+        """The cores of the box `name` (`cores_in` the stored reports)."""
+        return self.cores_in(name, all_boxes(self.db))
+
+    def cores_in(self, name: str, pushed: List[BoxReport]) -> int:
+        """The cores of the box `name`: this box's from its /proc, a pushed
+        box's from its last report in `pushed`; 0 for none."""
+        if name == "linux":
+            return cores_of(read_small(self.box.proc + "/stat"))
+        for b in pushed:
+            if b.name == name:
+                return b.cores
+        return 0
+
+    def box_spans(self, name: str, since: int) -> List[Span]:
+        """What ran on the box `name` from `since`: its ladder runs by
+        context (this box's are host ""; a merged Mac row's host `mac`) and,
+        for `win`, the Windows nightly's kept runs."""
+        host: str = "" if name == "linux" else name
+        mut out: List[Span] = []
+        for r in rows(self.db, "SELECT context, start_s, end_s FROM ladder_run WHERE host = ? AND end_s >= ? ORDER BY start_s", [host, str(since)]):
+            kind: str = "landing" if r[0] == "landing" else ("nightly" if r[0] == "nightly" else "lane")
+            out.append(Span(kind, to_int(r[1]), to_int(r[2])))
+        if name == "win":
+            for run in self.report_runs("win"):
+                file: str = self.report_file("win", run, "verdict")
+                text: str = read_capped(file, 65536) if file != "" else ""
+                start: int = verdict_start(text, run)
+                secs: int = verdict_secs(text)
+                if secs >= 0 and start + secs >= since:
+                    out.append(Span("nightly", start, start + secs))
+        return out
+
+    def box_route(self, name: str, query: str, who: str) -> Response:
+        """`GET /box/<name>[?range=R]`: a known box's page (this box, a
+        pushed one, or `win`); 404 for any other name."""
+        mut label: str = ""
+        for b in self.box_rows():
+            if b.name == name:
+                label = b.label
+        if label == "" or not name_ok(name, False):
+            return answer(404, "no such box")
+        now_s: int = iso_epoch(self.stamp())
+        self.fold_stats_in()
+        rg: Range = range_of(form_value(query, "range"))
+        return response_html(200, box_page(name, label, self.cores_of_box(name), rg, box_samples(self.db, name, rg.span, now_s), self.box_spans(name, now_s - rg.span), now_s, who))
+
+    def trend_runs(self, now_s: int) -> List[Run]:
+        """The runs of the last 35 days `/trends` draws: the whole ladder
+        runs a series takes (`reached`), the landed tickets, and every
+        platform's kept nightly reports of a real run that ran its tests
+        (rc 0 green or 1 red; a box never idle, unreachable or unbuilt
+        is no run)."""
+        since: str = str(now_s - 35 * 86400)
+        mut out: List[Run] = self.ladder_runs_since(since)
+        for r in rows(self.db, "SELECT at_s, wait_s, land_s FROM landing_run WHERE state = 'landed' AND at_s >= ? ORDER BY at_s", [since]):
+            took: int = to_int(r[1]) + to_int(r[2])
+            out.append(Run(landing_series, to_int(r[0]) - took, float(took)))
+        for p in platforms():
+            for run in self.report_runs(p):
+                file: str = self.report_file(p, run, "verdict")
+                text: str = read_capped(file, 65536) if file != "" else ""
+                secs: int = verdict_secs(text)
+                start: int = verdict_start(text, run)
+                if secs >= 0 and start >= to_int(since) and nightly_counts(verdict_field(text, "run"), verdict_field(text, "rc")):
+                    out.append(Run(nightly_series(p), start, float(secs)))
+        return out
+
+    def ladder_runs_since(self, since: str) -> List[Run]:
+        """The whole ladder runs (`reached`) that started at or after the
+        epoch second `since`, each in the series `ladder_series` names."""
+        mut out: List[Run] = []
+        for r in rows(self.db, "SELECT context, tier, host, start_s, end_s FROM ladder_run WHERE start_s >= ? AND reached = 1 ORDER BY start_s", [since]):
+            name: str = ladder_series(r[0], r[1], r[2])
+            if name != "":
+                out.append(Run(name, to_int(r[3]), float(to_int(r[4]) - to_int(r[3]))))
+        return out
+
+    def check_weeks(self, now_s: int) -> List[CheckWeek]:
+        """Each lane-ladder check's runs and seconds over the last 7 UTC
+        days (today's included) and the 7 before, from `ladder_day`."""
+        this_from: str = epoch_iso(now_s - 6 * 86400)[0:10]
+        last_from: str = epoch_iso(now_s - 13 * 86400)[0:10]
+        mut out: List[CheckWeek] = []
+        for r in rows(self.db, "SELECT check_name, sum(CASE WHEN day >= ?1 THEN runs ELSE 0 END), sum(CASE WHEN day >= ?1 THEN secs ELSE 0 END), sum(CASE WHEN day < ?1 THEN runs ELSE 0 END), sum(CASE WHEN day < ?1 THEN secs ELSE 0 END) FROM ladder_day WHERE context = 'lane' AND day >= ?2 AND check_name NOT LIKE 'rung:%' GROUP BY check_name ORDER BY check_name", [this_from, last_from]):
+            out.append(CheckWeek(r[0], to_int(r[1]), to_float(r[2]), to_int(r[3]), to_float(r[4])))
+        return out
+
+    def trends(self, who: str) -> Response:
+        """`GET /trends`: what the stats file and the scan gained folded
+        in first, then the page: the run times, the landed diffs' size and
+        the token hygiene (`--token-stats`, read now)."""
+        self.fold_stats_in()
+        scan: str = self.scan_text()
+        if scan != "":
+            record_landings(self.db, scan)
+        now_s: int = iso_epoch(self.stamp())
+        mut sec = trends_section(self.trend_runs(now_s), trend_series(), self.check_weeks(now_s), now_s)
+        sec.add(diff_section(self.landed(now_s), now_s))
+        ts: str = self.files.token_stats
+        sec.add(hygiene_section(read_capped(ts, file_cap) if ts != "" and plain_file(ts) else "", now_s))
+        return response_html(200, page("Trends", sec, who))
+
+    def landed(self, now_s: int) -> List[Landed]:
+        """The landed tickets of the last 28 days, oldest first, with their
+        diff size (-1 when the scan gave none)."""
+        mut out: List[Landed] = []
+        for r in rows(self.db, "SELECT ticket, at_s, files, added, deleted FROM landing_run WHERE state = 'landed' AND at_s > ? ORDER BY at_s, ticket", [str(now_s - 28 * 86400)]):
+            out.append(Landed(to_int(r[0]), to_int(r[1]), to_int(r[2]), to_int(r[3]), to_int(r[4])))
+        return out
+
+    def scan_text(self) -> str:
+        """The last scan's rows while it is fresh, "" when there is none or it
+        is older than `scan_stale_s`: the posted rows are shown then."""
+        at: int = iso_epoch(meta_get(self.db, "scan_at"))
+        if at < 0 or iso_epoch(self.stamp()) - at > scan_stale_s:
+            return ""
+        return meta_get(self.db, "scan")
+
+    def sections(self, page: int, findings: int, nightly: str, n: str) -> Sections:
+        """What `GET /` shows with every history at `page`, the
+        ladder-time findings at `findings` and the platform `nightly`'s
+        report `n`. While the scan is
+        fresh, the landings are the commits of origin/master as landq's
+        worktree last saw it (the main repo's without one), the queue is the
+        landing files, and the manifests' lanes join the posted ones."""
+        off: int = (page - 1) * history_limit
+        now_s: int = iso_epoch(self.stamp())
+        scan: str = self.scan_text()
+        mut older: Older = Older(more_rows(self.db, "dec", "ruling != ''", page, history_limit), more_rows(self.db, "lane", "state = 'done'", page, history_limit), more_rows(self.db, "landing", "1 = 1", page, history_limit))
+        mut lanes: List[Lane] = live_lanes(self.db)
+        mut finished: List[Lane] = finished_lanes(self.db, history_limit, off)
+        mut queue: List[QueueEntry] = open_queue(self.db)
+        mut done: List[Landing] = landings_page(self.db, history_limit, off)
+        if scan != "":
+            m: Merged = merge_lanes(lanes, finished, scan_lanes(scan, now_s), scan_clones(scan, now_s), page == 1)
+            lanes = m.live
+            finished = m.finished
+            queue = scan_queue(scan)
+            commits: List[Landing] = scan_landings(scan)
+            done = commits[off:off + history_limit]
+            older.landings = len(commits) > off + history_limit
+        boxes: List[BoxRow] = self.box_rows()
+        pushed: List[BoxReport] = all_boxes(self.db)
+        mut cores: List[int] = []
+        for b in boxes:
+            cores.append(self.cores_in(b.name, pushed))
+        return Sections(page, older, open_decs(self.db), ruled_decs(self.db, history_limit, off), lanes, finished, current_plans(self.db), live_epics(self.db), queue, done, boxes, self.backups(), meta_get(self.db, "scan_at"), now_s, landq_view(scan), findings, load_samples(self.db, now_s), self.shown_reports(nightly, n), cores, self.ladder_runs_since(str(now_s - 86400)))
+
+    def handle(self, req: Request) -> Response:
+        """Route one request."""
+        route: str = req.path
+        q: int = route.find("?")
+        if q >= 0:
+            route = route[0:q]
+        query: str = req.path[q + 1:] if q >= 0 else ""
+        if req.method == "GET" and route == "/":
+            return response_html(200, overview(self.sections(page_num(form_value(query, "page")), page_num(form_value(query, "findings")), form_value(query, "nightly"), form_value(query, "n")), self.gitea, self.session_of(req).id))
+        if req.method == "GET" and route == "/bench":
+            return response_html(200, bench_page(bench_runs(self.files.bench, 10), entries(self.files.bench).unread, release_reports(self.files.reports), self.gitea, self.session_of(req).id))
+        if req.method == "GET" and route == "/nightly":
+            return self.nightly_page(form_value(query, "box"), self.session_of(req).id)
+        if req.method == "GET" and route.startswith("/nightly/report/"):
+            rest: str = route[16:]
+            slash: int = rest.find("/")
+            log: str = self.report_file(rest[0:slash], rest[slash + 1:], "log") if slash > 0 else ""
+            return self.serve_file(log, "nightly log " + rest, self.session_of(req).id)
+        if req.method == "GET" and route.startswith("/box/"):
+            return self.box_route(route[5:], query, self.session_of(req).id)
+        if req.method == "GET" and route == "/trends":
+            return self.trends(self.session_of(req).id)
+        if req.method == "GET" and route == "/ladder":
+            self.fold_stats_in()
+            context: str = form_value(query, "context")
+            mut days: int = 7
+            if form_value(query, "days") != "":
+                days = to_int(form_value(query, "days"))
+            since: str = "" if days <= 0 else now().sub(days * 86400000).isoformat()[0:10]
+            ctx: str = "lane" if context == "" else context
+            return response_html(200, ladder_page(check_times(self.db, ctx, since), ctx, days, self.session_of(req).id))
+        if req.method == "GET" and route == "/lanes.json":
+            pg: int = page_num(form_value(query, "page"))
+            lim: int = limit_num(form_value(query, "limit"), json_limit)
+            if form_value(query, "history") != "1":
+                return response_json(200, json.encode(Lanes(live_lanes(self.db), 1, False)))
+            return response_json(200, json.encode(Lanes(finished_lanes(self.db, lim, (pg - 1) * lim), pg, more_rows(self.db, "lane", "state = 'done'", pg, lim))))
+        if req.method == "GET" and route == "/decs.json":
+            pg2: int = page_num(form_value(query, "page"))
+            lim2: int = limit_num(form_value(query, "limit"), json_limit)
+            if form_value(query, "history") != "1":
+                return response_json(200, json.encode(Decs(open_decs(self.db), 1, False)))
+            return response_json(200, json.encode(Decs(ruled_decs(self.db, lim2, (pg2 - 1) * lim2), pg2, more_rows(self.db, "dec", "ruling != ''", pg2, lim2))))
+        if req.method == "GET" and route == "/queue.json":
+            return response_json(200, json.encode(Queue(open_queue(self.db))))
+        if req.method == "GET" and route == "/landings.json":
+            pg3: int = page_num(form_value(query, "page"))
+            lim3: int = limit_num(form_value(query, "limit"), json_limit)
+            return response_json(200, json.encode(Landings(landings_page(self.db, lim3, (pg3 - 1) * lim3), pg3, more_rows(self.db, "landing", "1 = 1", pg3, lim3))))
+        if is_plan_route(req.method, route):
+            return plan_route(self.db, req.method, route, form_value(query, "history") == "1", page_num(form_value(query, "page")), limit_num(form_value(query, "limit"), json_limit), bearer(req), req.body, self.stamp(), self.gitea, self.session_of(req).id)
+        if is_issue_route(req.method, route):
+            return self.issue(req, route, query)
+        if req.method == "GET" and route.startswith("/brief/"):
+            return self.serve_file(brief_file(self.files.notes, route[7:]), "brief " + route[7:], self.session_of(req).id)
+        if req.method == "GET" and route.startswith("/landq/report/"):
+            return self.serve_file(landq_report_file(self.files.notes, route[14:]), "landq report " + route[14:], self.session_of(req).id)
+        if req.method == "GET" and route.startswith("/bench/"):
+            return self.serve_file(summary_file(self.files.bench, route[7:]), "idle_bench " + route[7:], self.session_of(req).id)
+        if req.method == "GET" and route == "/signin":
+            return response_html(200, signin_page(self.session_of(req).id))
+        if req.method == "POST" and route == "/signin":
+            return self.sign_in(req)
+        if req.method == "POST" and route == "/signout":
+            return self.sign_out(req)
+        if req.method == "POST" and route == "/signout-all":
+            return self.sign_out_all(req)
+        if req.method == "POST" and route == "/lane":
+            return self.post_lane(req)
+        if req.method == "POST" and route.startswith("/lane/") and route.endswith("/remove"):
+            return self.remove_lane(req, route[6:len(route) - 7])
+        if req.method == "POST" and route == "/queue":
+            return self.post_queue(req)
+        if req.method == "POST" and route == "/landing":
+            return self.post_landing(req)
+        if req.method == "POST" and route == "/box":
+            return self.post_box(req)
+        if req.method == "GET" and route.startswith("/dec/"):
+            found: List[Dec] = find_dec(self.db, route[5:])
+            if len(found) == 0:
+                return answer(404, "no such DEC")
+            return response_json(200, json.encode(found[0]))
+        if req.method == "POST" and route == "/dec":
+            return self.post_dec(req)
+        if req.method == "POST" and route.startswith("/dec/") and route.endswith("/rule"):
+            return self.post_rule(req, route[5:len(route) - 5])
+        return answer(404, "no such route")
+
+    def session_of(self, req: Request) -> Writer:
+        """The writer the request's sign-in cookie is a live session of; id
+        "" for none (no cookie, or an unknown, forged or expired one)."""
+        return session_writer(self.db, cookie_value(req, session_cookie), self.stamp())
+
+    def sign_in(self, req: Request) -> Response:
+        """`POST /signin`: a user token (the form's `token`) opens a session
+        and sets its cookie, ending the one the browser held; any other
+        token is refused."""
+        token: str = form_value(req.body, "token").strip()
+        w: Writer = writer_for(self.db, token)
+        if w.id == "":
+            return answer(401, no_writer(token))
+        if w.role != "user":
+            return answer(403, "sign-in is for the user only")
+        old: str = cookie_value(req, session_cookie)
+        if old != "":
+            run(self.db, "DELETE FROM session WHERE id_hash = ?", [token_hash(old)])
+        sid: str = create_session(self.db, w.id, self.stamp())
+        if sid == "":
+            return answer(500, "cannot open a session")
+        mut r: Response = redirect("/")
+        response_set_header(r, "set-cookie", session_header(sid, session_days * 86400))
+        return r
+
+    def sign_out(self, req: Request) -> Response:
+        """`POST /signout`: ends the browser's session and clears its cookie;
+        only from the board's own page."""
+        if not same_origin(req):
+            return answer(403, "sign out from the board's own page")
+        sid: str = cookie_value(req, session_cookie)
+        if sid != "":
+            run(self.db, "DELETE FROM session WHERE id_hash = ?", [token_hash(sid)])
+        mut r: Response = redirect("/")
+        response_set_header(r, "set-cookie", session_header("", 0))
+        return r
+
+    def sign_out_all(self, req: Request) -> Response:
+        """`POST /signout-all`: an orchestrator ends every session."""
+        token: str = bearer(req)
+        w: Writer = writer_for(self.db, token)
+        if w.role != "orchestrator":
+            return refusal(w, token)
+        if not run(self.db, "DELETE FROM session", []):
+            return answer(500, sqlite3.errmsg(self.db))
+        return answer(200, f"sessions ended: {sqlite3.changes(self.db)}")
+
+    def issue(self, req: Request, route: str, query: str) -> Response:
+        """An issue-copy route. A write whose text holds a token is refused
+        and a read of one a 404, as a served file is."""
+        if req.method == "POST" and (holds_token(req.body, self.files.secrets) or holds_token(decoded_text(req.body), self.files.secrets)):
+            return answer(400, "the text holds a token")
+        r: Response = issue_route(self.db, req.method, route, page_num(form_value(query, "page")), limit_num(form_value(query, "limit"), json_limit), bearer(req), req.body, self.stamp(), self.gitea, self.session_of(req).id)
+        if req.method == "GET" and holds_token(text_of(r), self.files.secrets):
+            return answer(404, "no copy of that issue")
+        return r
+
+    def serve_file(self, file: str, title: str, who: str) -> Response:
+        """A guarded file (`file` "" is refused) as an escaped page, read now;
+        one holding a token is refused too, with the same 404."""
+        if file == "":
+            return answer(404, "no such file")
+        text: str = read_capped(file, file_cap)
+        if holds_token(text, self.files.secrets):
+            return answer(404, "no such file")
+        return response_html(200, text_page(title, text, who))
+
+    def post_dec(self, req: Request) -> Response:
+        """`POST /dec`: an orchestrator files a decision."""
+        token: str = bearer(req)
+        w: Writer = writer_for(self.db, token)
+        if w.id == "":
+            return answer(401, no_writer(token))
+        if w.role != "orchestrator":
+            return answer(403, "only an orchestrator files a DEC")
+        match json.decode[DecIn](req.body):
+            case json.JsonError(m, p):
+                return answer(400, f"not JSON: {m}")
+            case json.JsonPathError(m2, p2):
+                return answer(400, m2)
+            case d:
+                if not is_slug(d.id) or d.question == "":
+                    return answer(400, "an id of letters, digits, . _ - and a question are required")
+                if len(find_dec(self.db, d.id)) > 0:
+                    return answer(409, f"{d.id} exists")
+                opts: str = json.encode(Options(d.options))
+                ok: bool = run(self.db, "INSERT INTO dec(id, orchestrator, issue, question, options, recommendation, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [d.id, w.id, str(d.issue), d.question, opts, d.recommendation, self.stamp(), w.id])
+                if not ok:
+                    return answer(500, sqlite3.errmsg(self.db))
+                return answer(201, f"{d.id} filed")
+
+    def post_lane(self, req: Request) -> Response:
+        """`POST /lane`: an orchestrator reports one of its lanes."""
+        token: str = bearer(req)
+        w: Writer = writer_for(self.db, token)
+        if w.role != "orchestrator":
+            return refusal(w, token)
+        match json.decode[LaneIn](req.body):
+            case json.JsonError(m, p):
+                return answer(400, f"not JSON: {m}")
+            case json.JsonPathError(m2, p2):
+                return answer(400, m2)
+            case l:
+                if not is_slug(l.name):
+                    return answer(400, "a lane name of letters, digits, . _ - is required")
+                brief: str = or_empty(l.brief)
+                if brief != "" and not name_ok(brief, False):
+                    return answer(400, "a brief name is a-z, 0-9 and - only")
+                bx: str = or_empty(l.box)
+                if bx != "" and not boxes_ok(bx):
+                    return answer(400, "a box is box names of letters, digits, . _ - joined by commas")
+                ok: bool = run(self.db, "INSERT INTO lane(orchestrator, name, model, clone, branch, issue, state, report, brief, updated_at, written_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(orchestrator, name) DO UPDATE SET model = excluded.model, clone = excluded.clone, branch = excluded.branch, issue = excluded.issue, state = excluded.state, report = excluded.report, brief = excluded.brief, updated_at = excluded.updated_at, written_by = excluded.written_by", [w.id, l.name, l.model, l.clone, l.branch, str(l.issue), l.state, l.report, brief, self.stamp(), w.id])
+                if ok and bx != "":
+                    ok = run(self.db, "UPDATE lane SET box = ? WHERE orchestrator = ? AND name = ?", ["" if bx == "-" else bx, w.id, l.name])
+                if not ok:
+                    return answer(400, sqlite3.errmsg(self.db))
+                return answer(200, f"{w.id}/{l.name} {l.state}")
+
+    def remove_lane(self, req: Request, name: str) -> Response:
+        """`POST /lane/<name>/remove`: the lane is gone."""
+        token: str = bearer(req)
+        w: Writer = writer_for(self.db, token)
+        if w.role != "orchestrator":
+            return refusal(w, token)
+        run(self.db, "DELETE FROM lane WHERE orchestrator = ? AND name = ?", [w.id, name])
+        if sqlite3.changes(self.db) == 0:
+            return answer(404, f"no lane {w.id}/{name}")
+        return answer(200, f"{w.id}/{name} removed")
+
+    def post_queue(self, req: Request) -> Response:
+        """`POST /queue`: add an entry (`id` 0) or update one of the
+        orchestrator's own."""
+        token: str = bearer(req)
+        w: Writer = writer_for(self.db, token)
+        if w.role != "orchestrator":
+            return refusal(w, token)
+        match json.decode[QueueIn](req.body):
+            case json.JsonError(m, p):
+                return answer(400, f"not JSON: {m}")
+            case json.JsonPathError(m2, p2):
+                return answer(400, m2)
+            case e:
+                if e.id == 0:
+                    ok: bool = run(self.db, "INSERT INTO queue(orchestrator, lane, issue, commits, state, note, updated_at, written_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [w.id, e.lane, str(e.issue), e.commits, e.state, e.note, self.stamp(), w.id])
+                    if not ok:
+                        return answer(400, sqlite3.errmsg(self.db))
+                    got: List[List[str]] = rows(self.db, "SELECT last_insert_rowid()", [])
+                    return answer(201, f"queued {got[0][0]}")
+                ok2: bool = run(self.db, "UPDATE queue SET lane = ?, issue = ?, commits = ?, state = ?, note = ?, updated_at = ?, written_by = ? WHERE id = ? AND orchestrator = ?", [e.lane, str(e.issue), e.commits, e.state, e.note, self.stamp(), w.id, str(e.id), w.id])
+                if not ok2:
+                    return answer(400, sqlite3.errmsg(self.db))
+                if sqlite3.changes(self.db) == 0:
+                    return answer(404, f"no queue entry {e.id} of {w.id}")
+                return answer(200, f"entry {e.id} {e.state}")
+
+    def post_landing(self, req: Request) -> Response:
+        """`POST /landing`: a landing's result; its queue entry, if named,
+        becomes `landed` or `failed`."""
+        token: str = bearer(req)
+        w: Writer = writer_for(self.db, token)
+        if w.role != "orchestrator":
+            return refusal(w, token)
+        match json.decode[LandingIn](req.body):
+            case json.JsonError(m, p):
+                return answer(400, f"not JSON: {m}")
+            case json.JsonPathError(m2, p2):
+                return answer(400, m2)
+            case g:
+                if g.queue_id != 0 and len(rows(self.db, "SELECT id FROM queue WHERE id = ? AND orchestrator = ?", [str(g.queue_id), w.id])) == 0:
+                    return answer(404, f"no queue entry {g.queue_id} of {w.id}")
+                at: str = self.stamp()
+                ok: bool = run(self.db, "INSERT INTO landing(orchestrator, queue_id, hash, issue, ladder, review, ok, landed_at, written_by, subject) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [w.id, str(g.queue_id), g.hash, str(g.issue), g.ladder, g.review, "1" if g.ok else "0", at, w.id, or_empty(g.subject)])
+                if not ok:
+                    return answer(400, sqlite3.errmsg(self.db))
+                if g.queue_id != 0:
+                    run(self.db, "UPDATE queue SET state = ?, updated_at = ?, written_by = ? WHERE id = ? AND orchestrator = ?", ["landed" if g.ok else "failed", at, w.id, str(g.queue_id), w.id])
+                return answer(201, f"landing of {g.hash} recorded")
+
+    def post_box(self, req: Request) -> Response:
+        """`POST /box`: a box writer's own row, created or replaced; no
+        other writer may, and a box writer may write nothing else."""
+        token: str = bearer(req)
+        w: Writer = writer_for(self.db, token)
+        if w.id == "":
+            return answer(401, no_writer(token))
+        if w.role != "box":
+            return answer(403, "a box token is required")
+        match json.decode[BoxIn](req.body):
+            case json.JsonError(m, p):
+                return answer(400, f"not JSON: {m}")
+            case json.JsonPathError(m2, p2):
+                return answer(400, m2)
+            case b:
+                if b.name != w.id:
+                    return answer(403, f"{w.id} reports its own box only")
+                if b.pressure not in ["normal", "warn", "critical", "unknown"]:
+                    return answer(400, "pressure is normal, warn, critical or unknown")
+                role: str = or_empty(b.role)
+                if role != "" and role not in ["control", "work"]:
+                    return answer(400, "role is control or work")
+                bad: str = identity_error(or_empty(b.host), or_empty(b.platform))
+                if bad != "":
+                    return answer(400, bad)
+                ok: bool = run(self.db, "INSERT INTO box(id, cores, load, memfree_gb, pressure, disk_gb, ladders, slots, nightly_rc, nightly_age_s, reported_at, role, host, platform) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), 'work'), ?13, ?14) ON CONFLICT(id) DO UPDATE SET cores = excluded.cores, load = excluded.load, memfree_gb = excluded.memfree_gb, pressure = excluded.pressure, disk_gb = excluded.disk_gb, ladders = excluded.ladders, slots = excluded.slots, nightly_rc = excluded.nightly_rc, nightly_age_s = excluded.nightly_age_s, reported_at = excluded.reported_at, role = CASE WHEN ?12 = '' THEN box.role ELSE excluded.role END, host = CASE WHEN ?13 = '' THEN box.host ELSE ?13 END, platform = CASE WHEN ?14 = '' THEN box.platform ELSE ?14 END", [w.id, str(b.cores), str(b.load), str(b.memfree_gb), b.pressure, str(b.disk_gb), str(b.ladders), str(b.slots), str(b.nightly_rc), str(b.nightly_age_s), self.stamp(), role, or_empty(b.host), or_empty(b.platform)])
+                if not ok:
+                    return answer(400, sqlite3.errmsg(self.db))
+                record_load(self.db, w.id, iso_epoch(self.stamp()), b.load, b.memfree_gb)
+                return answer(200, f"{w.id} reported")
+
+    def post_rule(self, req: Request, id: str) -> Response:
+        """`POST /dec/<id>/rule`: the user's answer, from the page's form or
+        as JSON, with a bearer or form token; without one, a signed-in
+        browser's session, from the board's own page only."""
+        is_form: bool = header_get(req, "content-type").startswith("application/x-www-form-urlencoded")
+        mut token: str = bearer(req)
+        mut ruling: str = ""
+        if is_form:
+            token = form_value(req.body, "token").strip()
+            ruling = form_value(req.body, "answer").strip()
+        else:
+            match json.decode[RulingIn](req.body):
+                case json.JsonError(m, p):
+                    return answer(400, f"not JSON: {m}")
+                case json.JsonPathError(m2, p2):
+                    return answer(400, m2)
+                case r:
+                    ruling = r.ruling.strip()
+        mut w: Writer = writer_for(self.db, token)
+        if token == "":
+            s: Writer = self.session_of(req)
+            if s.id != "":
+                if not same_origin(req):
+                    return answer(403, "a signed-in ruling comes from the board's own page")
+                w = s
+        if w.id == "":
+            return answer(401, no_writer(token))
+        if w.role != "user":
+            return answer(403, "only the user rules")
+        if ruling == "":
+            return answer(400, "an empty ruling")
+        found: List[Dec] = find_dec(self.db, id)
+        if len(found) == 0:
+            return answer(404, "no such DEC")
+        if found[0].ruling != "":
+            return answer(409, f"{id} is ruled already")
+        ok: bool = run(self.db, "UPDATE dec SET ruling = ?, ruled_at = ?, ruled_by = ? WHERE id = ? AND ruling = ''", [ruling, self.stamp(), w.id, id])
+        if not ok:
+            return answer(500, sqlite3.errmsg(self.db))
+        if is_form:
+            return redirect("/")
+        return answer(200, f"{id} ruled")
+
+
+# --- the command line ---------------------------------------------------------
+
+task flag(argv: List[str], name: str) -> str:
+    """The value after `name` in `argv`, or ""."""
+    for i in range(len(argv) - 1):
+        if argv[i] == name:
+            return argv[i + 1]
+    return ""
+
+
+task has_flag(argv: List[str], name: str) -> bool:
+    """Whether `name` is in `argv`."""
+    for a in argv:
+        if a == name:
+            return True
+    return False
+
+
+const busy_ms: int = 5000
+
+
+task wait_when_busy(db: sqlite3.Db) -> bool:
+    """Makes `db` wait up to `busy_ms` on another connection's lock."""
+    return len(rows(db, "PRAGMA busy_timeout = " + str(busy_ms), [])) == 1
+
+
+task open_db(path: str) -> sqlite3.Db:
+    """The board's database at `path`, its schema made; None on failure."""
+    db: sqlite3.Db = sqlite3.connect(path)
+    if db == None:
+        print(f"loopboard: cannot open {path}")
+        return None
+    if not wait_when_busy(db):
+        print("loopboard: busy_timeout:", sqlite3.errmsg(db))
+        sqlite3.close(db)
+        return None
+    if not create_schema(db):
+        print("loopboard: schema:", sqlite3.errmsg(db))
+        sqlite3.close(db)
+        return None
+    moved: Adopted = adopt_plans(db, "", "migration", now().isoformat())
+    if not moved.ok:
+        print("loopboard: migration failed (plan rows keep no epic):", sqlite3.errmsg(db))
+    if moved.slices > 0:
+        print(f"loopboard: {moved.slices} plan rows are now slices of epics ({moved.epics} new board epics, one per lane); nothing was dropped")
+    return db
+
+
+task serve_board(argv: List[str]) -> int:
+    """`serve`: listen until killed."""
+    mut port: int = -1
+    match int(flag(argv, "--port")):
+        case ValueError(m, c):
+            port = -1
+        case p:
+            port = p
+    dbpath: str = flag(argv, "--db")
+    if port < 1 or port > 65535 or dbpath == "":
+        print("usage: loopboard serve --port N --db PATH [--stats TSV] [--nightly LOG] [--gitea URL] [--notes DIR] [--bench DIR] [--reports DIR] [--secrets DIR] [--proc DIR] [--lock FILE] [--backup-status TSV] [--scratch DIR] [--probe SCRIPT] [--main DIR] [--scan SCRIPT [--scan-period S]] [--landq DIR] [--token-stats TSV] [--bind-all]")
+        return 2
+    db: sqlite3.Db = open_db(dbpath)
+    if db == None:
+        return 1
+    host: str = "" if has_flag(argv, "--bind-all") else "127.0.0.1"
+    ready: Chan[int] = Chan(1)
+    mut rc: int = 0
+    gitea_base: str = flag(argv, "--gitea") if has_flag(argv, "--gitea") else default_gitea
+    files: Files = Files(flag(argv, "--notes"), flag(argv, "--bench"), flag(argv, "--reports"), flag(argv, "--secrets"), flag(argv, "--token-stats"))
+    proc: str = flag(argv, "--proc") if has_flag(argv, "--proc") else "/proc"
+    box: BoxFiles = BoxFiles(proc, flag(argv, "--lock"), flag(argv, "--backup-status"), flag(argv, "--scratch"), flag(argv, "--probe"), flag(argv, "--main"))
+    board: Board = Board(db, "", flag(argv, "--stats"), flag(argv, "--nightly"), Fixture("", "", ""), gitea_base, files, box)
+    with Domain() as d:
+        if box.probe != "":
+            spawn box_prober(dbpath, box) inside d
+        if has_flag(argv, "--scan"):
+            period: int = to_int(flag(argv, "--scan-period"))
+            spawn scan_prober(dbpath, flag(argv, "--scan"), box.main, files.notes, flag(argv, "--landq"), period if period > 0 else scan_period_s) inside d
+        match serve_ready(port, board, ready, host=host):
+            case IoError(path, code):
+                print(f"loopboard: cannot listen on {port} ({code})")
+                rc = 1
+            case n:
+                rc = 0
+        d.cancel()
+    sqlite3.close(db)
+    return rc
+
+
+task backup_board(argv: List[str]) -> int:
+    """`backup`: a consistent snapshot of `--db` into the new file `--out`."""
+    src: str = flag(argv, "--db")
+    out: str = flag(argv, "--out")
+    if src == "" or out == "":
+        print("usage: loopboard backup --db PATH --out PATH")
+        return 2
+    if not path.is_file(path.make(src)):
+        print(f"loopboard: no database at {src}")
+        return 1
+    if path.exists(path.make(out)):
+        print(f"loopboard: {out} exists; a snapshot goes to a new file")
+        return 1
+    db: sqlite3.Db = sqlite3.connect(src)
+    if db == None:
+        print(f"loopboard: cannot open {src}")
+        return 1
+    mut rc: int = 0
+    if not wait_when_busy(db) or not run(db, "VACUUM INTO ?", [out]):
+        print("loopboard: backup:", sqlite3.errmsg(db))
+        rc = 1
+    sqlite3.close(db)
+    return rc
+
+
+task main(argv: List[str]) -> int:
+    """`serve`, `add-writer` or `backup`; the self-test is
+    loopboard_selftest.velo."""
+    if len(argv) == 0:
+        print("usage: loopboard serve|add-writer|backup ...")
+        return 2
+    if argv[0] == "serve":
+        return serve_board(argv)
+    if argv[0] == "add-writer":
+        role: str = flag(argv, "--role")
+        id: str = flag(argv, "--id")
+        hash: str = flag(argv, "--hash")
+        if not is_slug(id) or len(hash) != 40 or role not in ["orchestrator", "user", "box"]:
+            print("usage: loopboard add-writer --db PATH --id ID --role orchestrator|user|box --hash SHA1")
+            return 2
+        db: sqlite3.Db = open_db(flag(argv, "--db"))
+        if db == None:
+            return 1
+        ok: bool = add_writer(db, id, role, hash, now().isoformat())
+        sqlite3.close(db)
+        return 0 if ok else 1
+    if argv[0] == "backup":
+        return backup_board(argv)
+    print("usage: loopboard serve|add-writer|backup ...")
+    return 2

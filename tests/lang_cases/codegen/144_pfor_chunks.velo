@@ -1,0 +1,249 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# a CHUNKED `parallel for` (gitea #1733, docs/parallel-for.md §13): a range
+# longer than the task registry, uneven and N-D chunks, the count evaluated
+# once (#1741), a fault in a chunk, and a channel capture that keeps one child
+# per iteration. tests/unit/test_lang_codegen_pfor_chunks.c pins every stdout
+# ABSOLUTELY, and the desugar's shape (the bound on the children).
+
+# @case pfor_chunked_large_range
+"""100,000 iterations, more than the task registry holds: the loop runs as at
+most 256 chunk children, each capture (an Array, a scalar, a struct) reaching
+every iteration."""
+struct Scale:
+    """a captured struct, copied in"""
+    k: int
+
+task main() -> int:
+    """sum = 2 * 450000 + 3 * 100000"""
+    n: int = 100000
+    mut inp: Array[I64] = Array[I64](n)
+    for k in range(n):
+        inp[k] = k % 10
+    off: int = 3
+    sc: Scale = Scale(k=2)
+    out: Array[I64] = parallel for i in range(n):
+        inp[i] * sc.k + off
+    mut s: int = 0
+    for k in range(n):
+        s = s + out[k]
+    print(s)
+    print(out[0])
+    print(out[n - 1])
+    return 0
+
+# @case pfor_chunked_shapes
+"""Just past the bound (257 iterations: chunks of 2 and a short last one), an
+N-D result over 300 rows, and the loop's count evaluated ONCE in both forms
+(chunked, and one child per iteration under a channel capture)."""
+task count_of(n: int) -> int:
+    """the count, announced so each evaluation is seen"""
+    print("count")
+    return n
+
+task main() -> int:
+    """the WRONG-slot counts are 0; each loop's count prints once"""
+    a: Array[I64] = parallel for i in range(257):
+        i * i
+    mut bad: int = 0
+    for k in range(257):
+        if a[k] != k * k:
+            bad = bad + 1
+    print(bad)
+    t: Tensor[I64, [300, 2]] = parallel for i in range(300):
+        mut row: Tensor[I64, [2]] = Tensor[I64, [2]]()
+        row[0] = i
+        row[1] = 0 - i
+        row
+    mut bad_rows: int = 0
+    for k in range(300):
+        if t[k, 0] != k or t[k, 1] != 0 - k:
+            bad_rows = bad_rows + 1
+    print(bad_rows)
+    print(len(t))
+    big: Array[I64] = parallel for i in range(count_of(1000)):
+        i
+    sink: Chan[int] = Chan(32)
+    per: Array[I64] = parallel for i in range(count_of(20)):
+        send(sink, i)
+        i
+    return int(big[999] + per[19]) - 1018
+
+# @case fault_pfor_chunked_body_propagates
+"""a faulting iteration inside a chunk faults the binding, as one child per
+iteration did"""
+task main() -> int:
+    """slot 77777 divides by zero"""
+    out: Array[I64] = parallel for i in range(100000):
+        100 // (77777 - i)
+    return out[0]
+
+# @case pfor_chan_capture_one_child_each
+"""A channel capture keeps one child per ITERATION, even past the chunk bound:
+iteration 2k receives what iteration 2k + 1 sends, so two iterations of one
+chunk, run in order, would wait on each other forever."""
+task main() -> int:
+    """150 receivers, each getting one odd index"""
+    c: Chan[int] = Chan(16)
+    out: Array[I64] = parallel for i in range(300):
+        mut r = 0
+        if i % 2 == 0:
+            r = recv(c)
+        else:
+            send(c, i)
+        r
+    mut total: int = 0
+    for k in range(300):
+        total = total + int(out[k])
+    print(total)
+    return 0
+
+# @case pfor_chunked_parking_body
+"""A chunked loop (300 iterations, chunks of 2) whose body calls a PARKING task
+that writes a struct the body owns (gitea #1745): the iteration runs inline in
+the chunk driver's loop, so the loop lowers natively and each iteration writes
+its own slot."""
+struct Acc:
+    """written by the parking callee"""
+    n: int
+
+task bump(mut a: Acc, k: int) -> int:
+    """parks, then writes the borrowed struct"""
+    time.sleep(1ms)
+    a.n = a.n + k
+    return a.n
+
+task main() -> int:
+    """the sum over i of (i + 3): 44850 + 900"""
+    out: Array[I64] = parallel for i in range(300):
+        mut a: Acc = Acc(i)
+        for r in range(3):
+            bump(a, 1)
+        a.n
+    mut s: int = 0
+    for q in range(300):
+        s = s + out[q]
+    print(s)
+    print(out[299])
+    return 0
+import time
+# @case pfor_error_in_slot
+"""`fail` and `!` are refused in a parallel for body (gitea #1744); the
+error is matched in the body into the slot's value and failed after the
+loop, the same chunked (1000 iterations) and not (10)."""
+error struct Bad:
+    """b"""
+    n: int
+
+task chk(i: int) -> int ! Bad:
+    """Fail on every multiple of 7 past 0."""
+    if i > 0 and i % 7 == 0:
+        fail Bad(i)
+    return i * 2
+
+task fill(n: int) -> int ! Bad:
+    """The sum, or the first failing iteration's error."""
+    out: Array[I64] = parallel for i in range(n):
+        mut s: int = 0
+        match chk(i):
+            case Bad(k):
+                s = 0 - k
+            case v:
+                s = v
+        s
+    mut t: int = 0
+    for k in range(n):
+        if out[k] < 0:
+            fail Bad(0 - out[k])
+        t += out[k]
+    return t
+
+task main() -> int:
+    """Both forms, clean and failing."""
+    for n in [5, 10, 1000]:
+        match fill(n):
+            case Bad(k):
+                print(n, "bad", k)
+            case v:
+                print(n, "ok", v)
+    return 0
+
+# @case fault_pfor_per_iteration_past_registry
+"""A loop that keeps one child per iteration (a channel capture) over more
+iterations than the task registry holds faults before it spawns anything,
+naming the bound and the fix; the count is known only at run time."""
+task run(n: int) -> int:
+    """n receivers and senders, one task each"""
+    c: Chan[int] = Chan(16)
+    out: Array[I64] = parallel for i in range(n):
+        mut r = 0
+        if i % 2 == 0:
+            r = recv(c)
+        else:
+            send(c, i)
+        r
+    return int(out[0])
+
+task main() -> int:
+    """a small loop runs; the large one faults"""
+    print(run(4))
+    return run(70000)
+
+# @case fault_plain_call_parking_long
+"""A fault message past a child's carried bound, raised in a task a plain call
+reaches that can suspend (native runs it as a child future), is cut at that
+bound with the ellipsis on both backends."""
+task park(n: int) -> int:
+    """a callee that parks, then faults with a long message"""
+    c: Chan[int] = Chan(4)
+    send(c, 1)
+    x = recv(c)
+    if n > 0:
+        fault("w00 w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39")
+    return x
+
+task main() -> int:
+    """a plain call of it"""
+    print(park(0))
+    return park(1)
+
+# @case fault_plain_call_plain_long
+"""The same message from a callee that cannot suspend stays whole: native
+calls it as a C function, so nothing carries it."""
+task plain(n: int) -> int:
+    """a callee that only faults"""
+    if n > 0:
+        fault("w00 w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39")
+    return 1
+
+task main() -> int:
+    """a plain call of it"""
+    print(plain(0))
+    return plain(1)
+
+# @case fault_plain_call_parking_fixed_long
+"""A FIXED fault wording that outgrows a child's carried bound (a long method
+name baked in) raised in a parking callee is cut the same on both backends."""
+struct NN:
+    """nn"""
+    v: int
+
+    def a_really_long_method_name_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx(self) -> int:
+        """m"""
+        return 1
+
+task park(n: int) -> int:
+    """parks, then calls a method on None"""
+    c: Chan[int] = Chan(4)
+    send(c, 1)
+    x = recv(c)
+    p: NN = None
+    if n > 0:
+        x = p.a_really_long_method_name_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx()
+    return x
+
+task main() -> int:
+    """a plain call of it"""
+    print(park(0))
+    return park(1)

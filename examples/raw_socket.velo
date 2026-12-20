@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: 0BSD
+# Raw-stream sockets (gitea #55 slice S1): sock_read/sock_write speak PLAIN
+# bytes over a TCP connection -- no length prefix, unlike sock_send/sock_recv's
+# framed protocol (see tcp_echo.velo). That matters for talking to a real
+# peer that was never taught Velo's framing, like an HTTP client: the first
+# four bytes of an HTTP request line, "GET ", are exactly what the framed
+# reader would misread as a huge length. sock_read(s, max) parks on the fd
+# just like sock_recv (accept/sock_recv/sock_read all cooperate on one
+# engine), but returns `str ! IoError` -- a genuine read/write failure is a
+# CHECKED value here, unlike sock_recv/sock_send/accept's fault-only
+# contract, because sock_read/sock_write are meant to survive talking to an
+# untrusted or flaky raw peer. An empty string is a CLEAN peer close, not an
+# error. `max` is the caller's own bound (no VELO_IPC_FRAME_MAX ceiling), so
+# a message longer than one read must be accumulated in a loop -- see
+# docs/http-server-design.md for the epic this slice enables.
+# Run it:  velo examples/raw_socket.velo   ->  prints the raw reply, then 1
+"""A raw-stream TCP round trip: sock_write/sock_read talk a GET-prefixed,
+unframed message that a length-prefixed reader would misread."""
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """Listen, signal readiness, accept one client, read its raw request,
+    write a raw reply."""
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!  # parks until a client connects
+    reqr = sock_read(c, 256)  # parks until bytes arrive; raw, no framing
+    mut ok: bool = False
+    match reqr:
+        case IoError(path, code):
+            close(c)
+            close(s)
+            return 0
+        case req:
+            ok = req == "GET / HTTP/1.1\r\n"
+    wr = sock_write(c, "HTTP/1.1 200 OK\r\n\r\nhello raw socket\n")
+    close(c)
+    close(s)
+    match wr:
+        case IoError(path, code):
+            return 0
+        case n:
+            if ok:
+                return 1
+            return 0
+
+task client(ready: Chan[int]) -> int ! IoError:
+    """Connect, write a raw GET-shaped request, read and print the reply.
+    Waits on `ready` rather than guessing a `sleep` duration -- see
+    tcp_echo.velo's client for why."""
+    port: int = recv(ready)
+    c: Socket = connect("127.0.0.1", port) !
+    wr = sock_write(c, "GET / HTTP/1.1\r\n")
+    mut wrote: int = 0
+    match wr:
+        case IoError(path, code):
+            close(c)
+            return 0
+        case n:
+            wrote = n
+    reply = sock_read(c, 256)
+    close(c)
+    match reply:
+        case IoError(path, code):
+            return 0
+        case body:
+            print(body)
+            if wrote == 16:
+                return 1
+            return 0
+
+task main() -> int:
+    """Spawn the server and client; succeed only if both sides agree."""
+    ready: Chan[int] = Chan()
+    mut server_ok: bool = False
+    mut client_ok: bool = False
+    with Domain() as d:
+        srv = spawn server(ready) inside d
+        cli = spawn client(ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                client_ok = False
+            case v:
+                client_ok = v == 1
+        rs = await srv
+        match rs:
+            case IoError(q, code):
+                server_ok = False
+            case v:
+                server_ok = v == 1
+    if server_ok and client_ok:
+        return 1
+    return 0

@@ -1,0 +1,2031 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `xml` standard-library module: read an XML 1.0 document (with
+# Namespaces 1.0, in UTF-8) into a tree, query it, build one and render it,
+# or stream one out. docs/xml-design.md is the design; this file holds its
+# X0-X4 slices (the tree, the pull `XmlReader` and `parse` on it, the
+# queries, the path accessors, the builder and `render`, the `XmlWriter`).
+#
+# Ordinary velo source, embedded into the binary at build time (see
+# cmake/embed_velo.cmake). The tree is a static sum, the shape json's `Json`
+# and html's `Html` prove (a recursive `List[<sum>]` field), so it lowers
+# natively and boxes nothing; the same source runs on the VM.
+#
+# SECURITY BY CONSTRUCTION (docs/xml-design.md section 5):
+# - no DTD processing at all: a doctype with only a name and an external id
+#   is skipped unread, one with an internal subset is an XmlError, so no
+#   external entity is ever fetched (XXE) and no entity ever expands
+#   (billion laughs, quadratic blowup);
+# - only the five predefined entities and character references decode;
+# - nesting deeper than `max_depth` and a token longer than 16 MiB are an
+#   XmlError, not a deep recursion or a huge allocation;
+# - duplicate attributes are checked through a Set past 16 attributes, and
+#   prefixes resolve through a Dict of stacks, so neither a crowd of
+#   attributes nor of namespace declarations costs quadratic time.
+# Malformed input is always an XmlError, never a fault: the text is data.
+"""XML: parse a document into an `Xml` tree and query it, read it as a
+stream of events, build one and render it, or write one as a stream.
+
+@author Velo"""
+
+import fs
+from _xmlname import XML_NS as _XML_NS, XMLNS_NS as _XMLNS_NS
+from _xmlname import is_space as _is_space, name_start_byte as _name_start_byte
+from _xmlname import name_byte as _name_byte
+from _xmlname import ncname_start_ok as _ncname_start_ok
+from _xmlname import wide_name_ok as _wide_name_ok, char_ok as _char_ok
+from _xmlname import digit as _digit, entity as _entity, lines as _lines
+from _xmlname import attr_space as _attr_space, misuse as _misuse
+from _xmlname import qname_ok as _qname_ok, qname_prefix as _prefix
+from _xmlname import decl_problem as _decl_problem, local_name as _local
+from _xmlname import check_binding as _check_binding, same_local as _same_local
+from _xmlname import comment_problem as _comment_problem
+from _xmlname import pi_problem as _pi_problem
+from _xmlname import attr_name as _attr_name, element_name as _element_name
+from _xmlout import Serializer as _Out, put as _put
+
+
+# One node of an XML tree: an element, character data, a comment or a
+# processing instruction.
+type Xml = Element | Text | Comment | Pi
+
+
+struct Attr:
+    """One attribute: its name as written (`xml:lang`, `xmlns:p`), the
+    namespace URI its prefix is bound to ("" for an unprefixed attribute),
+    and its value with references decoded and whitespace normalized."""
+    name: str
+    ns: str
+    value: str
+
+
+struct Text:
+    """Character data, references decoded and line ends normalized to LF;
+    `cdata` when it came from a `<![CDATA[...]]>` section."""
+    v: str
+    cdata: bool = False
+
+
+struct Comment:
+    """A comment's text, between `<!--` and `-->`."""
+    v: str
+
+
+struct Pi:
+    """A processing instruction `<?target data?>`."""
+    target: str
+    data: str
+
+
+@derive[iter]
+struct Element:
+    """An element: its name as written (`Cube`, `gesmes:Envelope`), the
+    namespace URI the name resolves to ("" for none), its attributes in
+    document order (namespace declarations included) and its children.
+
+    The queries take a NAME: a local name (`entry`) matches in any
+    namespace; `{uri}entry` only in namespace `uri`, and `{}entry` only in
+    no namespace. Namespace declarations are not attributes to `attribute`
+    unless named by their namespace, `{http://www.w3.org/2000/xmlns/}p`.
+
+    `for el in e` visits `e` and every element below it, in document order
+    (`@derive[iter]`)."""
+    name: str
+    ns: str
+    attrs: List[Attr]
+    children: List[Xml]
+
+    def elements(self) -> List[Element]:
+        """The child elements themselves (not copies), in document order
+        (text, comments and processing instructions left out)."""
+        mut out: List[Element] = []
+        for c in self.children:
+            match c:
+                case Element as el:
+                    out.append(el)
+                case _:
+                    pass
+        return out
+
+    def find(self, name: str) -> Element | None:
+        """The first child element `name` matches (the child itself), or
+        None."""
+        q: _Query = _query(name)
+        for c in self.children:
+            match c:
+                case Element as el:
+                    if _matches(q, el.name, el.ns):
+                        return el
+                case _:
+                    pass
+        return None
+
+    def find_all(self, name: str) -> List[Element]:
+        """Every child element `name` matches (the children themselves), in
+        document order."""
+        q: _Query = _query(name)
+        mut out: List[Element] = []
+        for c in self.children:
+            match c:
+                case Element as el:
+                    if _matches(q, el.name, el.ns):
+                        out.append(el)
+                case _:
+                    pass
+        return out
+
+    def attribute(self, name: str) -> str | None:
+        """The value of the first attribute `name` matches, or None. A
+        local name in any namespace skips namespace declarations."""
+        q: _Query = _query(name)
+        for a in self.attrs:
+            if a.ns == _XMLNS_NS and not q.pinned:
+                continue
+            if _matches(q, a.name, a.ns):
+                return a.value
+        return None
+
+    def text_content(self) -> str:
+        """All the text below this element, CDATA included, joined in
+        document order."""
+        mut parts: List[str] = []
+        _gather_text(self, parts)
+        return "".join(parts)
+
+    def attr(mut self, name: str, value: str) -> Element:
+        """Add attribute `name="value"`; the value is escaped when rendered.
+        A namespaced attribute takes its namespace in Clark notation before
+        its prefixed name, `{http://www.w3.org/1999/xlink}xlink:href`
+        (render declares the prefix where no declaration in scope binds
+        it); `xml:lang` and the other `xml:` names need none. FAULTS on a
+        name that is not a qualified name, an unprefixed name with a
+        namespace (an unprefixed attribute is in none) or a prefixed one
+        without, and an `xmlns` declaration (use `declare`). A duplicate
+        (the same namespace and local name) is not checked here, so
+        adding attributes stays linear: `render` FAULTS on it."""
+        a: Attr = _attr_name(name)
+        self.attrs.append(Attr(a.name, a.ns, value))
+        return self
+
+    def declare(mut self, prefix: str, uri: str) -> Element:
+        """Declare namespace `prefix` bound to `uri` on this element
+        (`xmlns:prefix="uri"`; prefix "" the default namespace, `xmlns`,
+        where `uri` "" means none). Render writes the declarations a tree
+        needs by itself; `declare` puts one where the document should
+        have it (on the root, so the children need none). FAULTS on a
+        prefix that is not an NCName, a binding Namespaces 1.0 forbids
+        (`xmlns`, the `xml` prefix to another URI, a prefix to ""), and a
+        second declaration of the same prefix."""
+        if prefix != "" and (not _qname_ok(prefix) or ":" in prefix):
+            _misuse(f"invalid namespace prefix '{prefix}'")
+        why: str = _decl_problem(prefix, uri)
+        if why != "":
+            _misuse(why)
+        name: str = "xmlns" if prefix == "" else "xmlns:" + prefix
+        for a in self.attrs:
+            if a.name == name:
+                _misuse(f"duplicate attribute '{name}'")
+        self.attrs.append(Attr(name, _XMLNS_NS, uri))
+        return self
+
+    def text(mut self, s: str) -> Element:
+        """Append `s` as a text child, escaped when rendered."""
+        mut t: Xml = Text(s, False)
+        self.children.append(t)
+        return self
+
+    def add(mut self, mut child: Xml) -> Element:
+        """Append `child` (an element, text, comment or processing
+        instruction); the element adopts it."""
+        self.children.append(child)
+        return self
+
+    def extend(mut self, mut children: List[Xml]) -> Element:
+        """Append every node of `children`, in order, as `add` does."""
+        for c in children:
+            self.children.append(c)
+        return self
+
+
+const _MAX_TOKEN: int = 16777216
+const _DECLARATION: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+
+
+error struct XmlError:
+    """A document `parse` refuses: not well-formed, not namespace
+    well-formed, refused by policy (an internal DTD subset, an entity other
+    than the five predefined ones, an encoding other than UTF-8), or past
+    a limit. `pos` is the 0-based byte offset into the parsed text where the
+    problem was found; `line` and `col` are the same place 1-based (`col`
+    counts bytes), computed only when failing."""
+    msg: str
+    pos: int
+    line: int
+    col: int
+
+
+struct _Query:
+    """A query name split: its local part, and with `pinned` the one
+    namespace it accepts."""
+    local: str
+    ns: str
+    pinned: bool
+
+
+task _query(name: str) -> _Query:
+    """`name` read as a query: `local`, `{uri}local` or `{}local`."""
+    if name.startswith("{"):
+        close: int = name.find("}")
+        if close > 0:
+            return _Query(name[close + 1:len(name)], name[1:close], True)
+    return _Query(name, "", False)
+
+
+task _matches(q: _Query, name: str, ns: str) -> bool:
+    """Whether a node named `name` in namespace `ns` answers query `q`."""
+    if q.pinned and q.ns != ns:
+        return False
+    return _local(name) == q.local
+
+
+task _gather_text(e: Element, mut parts: List[str]) -> None:
+    """Append the text below `e` to `parts`, in document order."""
+    for c in e.children:
+        match c:
+            case Text(v, _):
+                parts.append(v)
+            case Element as el:
+                _gather_text(el, parts)
+            case _:
+                pass
+    return None
+
+
+struct StartElement:
+    """An element's start tag: its name as written, the namespace URI the
+    name resolves to, its attributes in document order (namespace
+    declarations included, every one resolved), and whether it was written
+    empty (`<a/>`). An `EndElement` follows every start, an empty one's
+    too."""
+    name: str
+    ns: str
+    attrs: List[Attr]
+    empty: bool
+
+
+struct EndElement:
+    """The end of element `name`, in namespace `ns`."""
+    name: str
+    ns: str
+
+
+struct NeedInput:
+    """A `feed_reader`'s input ends inside a token: `feed` it the next chunk
+    (or `finish` it) and call `next` again."""
+
+
+struct EndOfInput:
+    """The document ended, well-formed; `next` answers this from now on."""
+
+
+# What `XmlReader.next` reads: the tree's own `Text`, `Comment` and `Pi`
+# between the starts and ends of elements; comments and processing
+# instructions outside the root element too, whitespace there not.
+type Event = StartElement | EndElement | Text | Comment | Pi | NeedInput | EndOfInput
+
+
+# The token `XmlReader._step` found. Its value is made only when asked for
+# (`_start_tag`, `_text_value`, ...), straight into the asker's tree or
+# Event: a str stored into a reader field is one more copy per token, and
+# keeps a caller's loop over `next` from rewinding.
+const _K_NEED: int = 0
+const _K_START: int = 1
+const _K_END: int = 2
+const _K_TEXT: int = 3
+const _K_COMMENT: int = 4
+const _K_PI: int = 5
+const _K_EOF: int = 6
+
+# What a fed token's search for its end looks for (`_ends`,
+# `_markup_end`): the key `_scan_kind` keeps.
+const _S_COMMENT: int = 1
+const _S_PI: int = 2
+const _S_CDATA: int = 3
+const _S_END_TAG: int = 4
+const _S_TEXT: int = 5
+const _S_DECL: int = 6
+const _S_TAG: int = 7
+const _S_DOCTYPE: int = 8
+
+# Where the reader is in the document.
+const _P_START: int = 0
+const _P_PROLOG: int = 1
+const _P_ROOT: int = 2
+const _P_EPILOG: int = 3
+const _P_DONE: int = 4
+const _P_FAILED: int = 5
+
+# The problem `XmlReader._check` found in the text, waiting in `_bad` (a
+# code, not its message: a str stored into a reader field by `feed` keeps
+# the caller's loop from rewinding).
+const _B_UTF16: int = 1
+const _B_UTF8: int = 2
+const _B_CHAR: int = 3
+
+
+task _bad_text(bad: int) -> str:
+    """The message for `_B_*` code `bad`."""
+    if bad == _B_UTF16:
+        return "UTF-16 is not supported (UTF-8 only)"
+    if bad == _B_UTF8:
+        return "invalid UTF-8"
+    return "a character XML forbids"
+
+
+struct XmlReader:
+    """A pull reader: `next` answers the document's next `Event`, one token
+    at a time, and `parse` is this reader driven to the end. Made by
+    `reader` (over a whole text) or `feed_reader` (over chunks fed one at
+    a time); it checks every rule `parse` checks. An XmlError is final:
+    `next` answers it again from then on."""
+    # The buffer `_s` holds the text from the first token not yet read
+    # (`_pos`) to the end of what was fed; `_base` is the document offset of
+    # its first byte, `_line_n` the line ends before it and `_line0` where
+    # the line holding it starts, so an error's position counts from the
+    # document's start. `_checked` is how far the buffer's UTF-8 and
+    # characters are checked; a problem found there waits in `_bad` (its
+    # `_B_*`) and `_bad_at` (-1 for none) until `_step` reaches it.
+    #
+    # `_o` is render's table of the names met (`_Out`): the namespace
+    # bindings in scope as indexes, and the stamps a crowd of attributes is
+    # checked by; the reader stores no str per token, so a caller's loop
+    # over `next` and `feed` rewinds. The table keeps each distinct element
+    # name, prefix, namespace URI and crowd key (`uri}local`) for the
+    # reader's life: its memory grows with a document's distinct names, not
+    # with its length. `_marks` stacks, per open element, how
+    # many bindings were in scope before it. An `_events` reader (`next`'s)
+    # keeps the open elements' names and namespaces in `_open` and
+    # `_open_ns` as indexes into the table (`_t_name` and `_t_ns` the ones
+    # an end tag closed); `parse`'s keeps the names' offsets in `_open_at`
+    # and `_open_len` (its whole text stays in the buffer). `_t_lo` and
+    # `_t_hi` (`_t_tlo` and `_t_thi` for a target) bound the token `_step`
+    # found. `_at` is a start tag's scratch: the offsets of its attributes;
+    # `_run` holds the character data `parse` read since its last node, which
+    # it joins into one `Text` (a dropped comment does not split them).
+    # `_scan*` is where a fed token's search for its end stopped (its
+    # start, its `_S_*` kind, the offset, and `_markup_end`'s quote and last
+    # byte), so waiting on a long token searches each byte once, not once
+    # per chunk.
+    _s: str
+    _n: int
+    _pos: int
+    _base: int
+    _line_n: int
+    _line0: int
+    _final: bool
+    _streaming: bool
+    _max_depth: int
+    _max_token: int
+    _phase: int
+    _seen_doctype: bool
+    _close: bool
+    _events: bool
+    _o: _Out
+    _open: List[int]
+    _open_ns: List[int]
+    _open_at: List[int]
+    _open_len: List[int]
+    _marks: List[int]
+    _at: List[int]
+    _run: List[str]
+    _checked: int
+    _bad: int
+    _bad_at: int
+    _failed: XmlError
+    _t_name: int
+    _t_ns: int
+    _t_empty: bool
+    _t_cdata: bool
+    _t_lo: int
+    _t_hi: int
+    _t_tlo: int
+    _t_thi: int
+    _scan_start: int
+    _scan_kind: int
+    _scan: int
+    _scan_q: int
+    _scan_last: int
+
+    def next(mut self) -> Event ! XmlError:
+        """The next event: a start or end of an element, text, a comment,
+        a processing instruction, `EndOfInput` once the document has
+        ended, or (a `feed_reader` only) `NeedInput` when what was fed
+        ends inside a token. `XmlError` on the documents `parse` refuses,
+        at the same place when a document has one problem; with several, a
+        `feed_reader` may fail at an earlier one (it checks UTF-8 and
+        characters chunk by chunk, `parse` over the whole text first)."""
+        if self._phase == _P_FAILED:
+            fail self._failed
+        match self._event():
+            case XmlError(msg, pos, line, col):
+                self._failed = XmlError(msg, pos, line, col)
+                self._phase = _P_FAILED
+                fail XmlError(msg, pos, line, col)
+            case ev:
+                return ev
+
+    def _event(mut self) -> Event ! XmlError:
+        """The next token read and made into an Event."""
+        k: int = self._step()!
+        if k == _K_START:
+            mut attrs: List[Attr] = []
+            name: str = self._start_tag(attrs)!
+            return StartElement(name, self._element_ns(name), attrs,
+                                self._t_empty)
+        if k == _K_END:
+            return EndElement(self._o.names[self._t_name],
+                              self._o.names[self._t_ns])
+        if k == _K_TEXT:
+            if self._t_cdata:
+                return Text(self._cdata_value(), True)
+            return Text(self._text_value()!, False)
+        if k == _K_COMMENT:
+            return Comment(self._comment_value())
+        if k == _K_PI:
+            return Pi(self._pi_target(), self._pi_data())
+        if k == _K_NEED:
+            return NeedInput()
+        return EndOfInput()
+
+    def feed(mut self, chunk: str) -> None:
+        """Append `chunk`, the document's next bytes (a chunk may end inside
+        a token, even inside a UTF-8 character). What `next` has read
+        leaves the buffer, which holds about one chunk plus the token being
+        read. FAULTS on a reader over a whole text and after `finish`."""
+        if not self._streaming:
+            _misuse("feed on a reader over a whole text (use feed_reader)")
+        if self._final:
+            _misuse("feed after finish")
+        if self._bad_at >= 0 or self._phase == _P_FAILED:
+            return None
+        mut cut: int = self._pos
+        if cut > 0 and ord(self._s[cut - 1]) == 13:
+            cut -= 1
+        if cut > 0:
+            self._count_lines(cut)
+            self._s = self._s[cut:self._n] + chunk
+            self._base += cut
+            self._pos -= cut
+            self._checked -= cut
+            self._scan_start -= cut
+            self._scan -= cut
+        else:
+            self._s = self._s + chunk
+        self._n = len(self._s)
+        self._check(_whole(self._s, self._n))
+        return None
+
+    def finish(mut self) -> None:
+        """No more input: `next` reads what is buffered to the end of the
+        document (or an XmlError) and never answers `NeedInput` again."""
+        self._final = True
+        self._check(self._n)
+        return None
+
+    def _count_lines(mut self, cut: int) -> None:
+        """Count the line ends of the buffer's first `cut` bytes into
+        `_line_n` and `_line0` (a CRLF ends one line; `feed` never cuts
+        between a CR and the byte after it)."""
+        mut i: int = self._s.find("\n")
+        while i >= 0 and i < cut:
+            self._line_n += 1
+            self._line0 = self._base + i + 1
+            i = self._s.find("\n", i + 1)
+        i = self._s.find("\r")
+        while i >= 0 and i < cut:
+            if ord(self._s[i + 1]) != 10:
+                self._line_n += 1
+            if self._base + i + 1 > self._line0:
+                self._line0 = self._base + i + 1
+            i = self._s.find("\r", i + 1)
+        return None
+
+    def _check(mut self, hi: int) -> None:
+        """Check the buffer's bytes from `_checked` to `hi` as `parse`
+        checks a whole text, in its order: a UTF-16 byte order mark,
+        invalid UTF-8, a character XML forbids. The first problem waits in
+        `_bad` and `_bad_at`."""
+        lo: int = self._checked
+        if hi <= lo or self._bad_at >= 0:
+            return None
+        if self._base + lo == 0:
+            if hi < 2 and not self._final:
+                return None
+            if hi >= 2 and ((ord(self._s[0]) == 254 and ord(self._s[1]) == 255) or
+                            (ord(self._s[0]) == 255 and ord(self._s[1]) == 254)):
+                self._bad = _B_UTF16
+                self._bad_at = 0
+                return None
+        piece: str = self._s if lo == 0 and hi == self._n else self._s[lo:hi]
+        match piece.encode().decode():
+            case ValueError(_, code):
+                self._bad = _B_UTF8
+                self._bad_at = self._base + lo + code
+                return None
+            case _:
+                pass
+        bad: int = _check_chars(piece, 0)
+        if bad >= 0:
+            self._bad = _B_CHAR
+            self._bad_at = self._base + lo + bad
+            return None
+        self._checked = hi
+        return None
+
+    def _err(self, msg: str, at: int) -> XmlError:
+        """An XmlError `msg` at buffer byte `at`: its document offset, line
+        and column."""
+        head: str = self._s[0:at]
+        lf: int = head.count("\n")
+        cr: int = head.count("\r") - head.count("\r\n")
+        mut col: int = self._base + at - self._line0 + 1
+        nl: int = head.rfind("\n")
+        r: int = head.rfind("\r")
+        if nl >= 0 or r >= 0:
+            col = at - (nl if nl > r else r)
+        return XmlError(msg, self._base + at, self._line_n + lf + cr + 1, col)
+
+    def _too_long(self, what: str) -> str:
+        """The message for a `what` past `max_token`."""
+        if self._max_token == _MAX_TOKEN:
+            return f"{what} longer than 16 MiB"
+        return f"{what} longer than max_token ({self._max_token})"
+
+    def _need(mut self, at: int) -> int ! XmlError:
+        """`NeedInput`: the token at buffer byte `at` goes on past what was
+        fed. XmlError once it already holds more than `max_token`."""
+        self._pos = at
+        if self._n - at > self._max_token:
+            fail self._err(self._too_long("token"), at)
+        return _K_NEED
+
+    def _byte(self, i: int) -> int:
+        """The byte at `i`, or -1 past the end."""
+        if i >= self._n:
+            return -1
+        return ord(self._s[i])
+
+    def _at_word(self, i: int, word: str) -> bool:
+        """Whether the buffer holds `word` at byte `i` (compared in place: a
+        slice would be a copy kept until the parse returns)."""
+        m: int = len(word)
+        if i + m > self._n:
+            return False
+        mut k: int = 0
+        while k < m:
+            if ord(self._s[i + k]) != ord(word[k]):
+                return False
+            k += 1
+        return True
+
+    def _markup_end(mut self, i: int, kind: int) -> int:
+        """The first `>` or `[` at or past byte `i` outside a quoted
+        literal, or -1: where a start tag (`_S_TAG`) or doctype
+        (`_S_DOCTYPE`) being fed can end. In a start tag a quote opens a
+        literal only after `=`: a stray one is where the tag's reader
+        fails, so the search ends there too. Resumes where the last
+        search of the same token stopped."""
+        mut q: int = 0
+        mut last: int = 0
+        mut j: int = i
+        if self._scan_start == i and self._scan_kind == kind:
+            j = self._scan
+            q = self._scan_q
+            last = self._scan_last
+        while j < self._n:
+            o: int = ord(self._s[j])
+            if q != 0:
+                if o == q:
+                    q = 0
+                    last = o
+            elif o == 34 or o == 39:
+                if kind == _S_TAG and last != 61:
+                    return j
+                q = o
+            elif o == 62 or o == 91:
+                return j
+            elif not _is_space(o):
+                last = o
+            j += 1
+        self._scan_start = i
+        self._scan_kind = kind
+        self._scan = j
+        self._scan_q = q
+        self._scan_last = last
+        return -1
+
+    def _ends(mut self, word: str, start: int, kind: int) -> int:
+        """`find(word, start)` for a fed token of kind `kind` (`_S_*`),
+        resuming where the last search of the same token stopped."""
+        mut lo: int = start
+        if self._scan_start == start and self._scan_kind == kind:
+            lo = self._scan - len(word) + 1
+            if lo < start:
+                lo = start
+        at: int = self._s.find(word, lo)
+        self._scan_start = start
+        self._scan_kind = kind
+        self._scan = self._n if at < 0 else at
+        return at
+
+    def _skip_ws(mut self) -> int:
+        """Move the cursor past whitespace; answers how many bytes."""
+        start: int = self._pos
+        while self._pos < self._n and _is_space(ord(self._s[self._pos])):
+            self._pos += 1
+        return self._pos - start
+
+    def _name(mut self, what: str) -> str ! XmlError:
+        """The Name at the cursor, the cursor moved past it."""
+        start: int = self._pos
+        if not _name_start_byte(self._byte(start)):
+            fail self._err(f"expected {what}", start)
+        mut wide: bool = self._byte(start) >= 128
+        self._pos += 1
+        while self._pos < self._n:
+            o: int = ord(self._s[self._pos])
+            if not _name_byte(o):
+                break
+            if o >= 128:
+                wide = True
+            self._pos += 1
+        name: str = self._s[start:self._pos]
+        if self._pos - start > self._max_token:
+            fail self._err(self._too_long("name"), start)
+        if wide and not _wide_name_ok(name):
+            fail self._err(f"invalid name '{name}'", start)
+        return name
+
+    def _decode(self, raw: str, at: int, attr: bool) -> str ! XmlError:
+        """`raw`, found at byte `at`, with its line ends normalized (in an
+        attribute value: its literal whitespace as spaces) and its
+        references decoded. A reference other than the five predefined
+        entities and a character reference to a Char is refused."""
+        if len(raw) > self._max_token:
+            fail self._err(self._too_long("token"), at)
+        mut amp: int = raw.find("&")
+        if amp < 0:
+            if attr:
+                return _attr_space(raw)
+            return _lines(raw)
+        mut parts: List[str] = []
+        mut start: int = 0
+        while amp >= 0:
+            piece: str = raw[start:amp]
+            parts.append(_attr_space(piece) if attr else _lines(piece))
+            semi: int = raw.find(";", amp + 1)
+            if semi < 0:
+                fail self._err("unterminated reference", at + amp)
+            body: str = raw[amp + 1:semi]
+            if body.startswith("#"):
+                mut base: int = 10
+                mut j: int = 1
+                if body.startswith("#x"):
+                    base = 16
+                    j = 2
+                if j == len(body):
+                    fail self._err("empty character reference", at + amp)
+                mut cp: int = 0
+                while j < len(body):
+                    d: int = _digit(ord(body[j]), base)
+                    if d < 0:
+                        fail self._err(f"invalid character reference '&{body};'",
+                                       at + amp)
+                    if cp <= 1114111:
+                        cp = cp * base + d
+                    j += 1
+                if not _char_ok(cp):
+                    fail self._err(f"reference to a character XML forbids '&{body};'",
+                                   at + amp)
+                parts.append(str(char(cp)))
+            else:
+                text: str = _entity(body)
+                if text == "":
+                    if body == "":
+                        fail self._err("empty reference", at + amp)
+                    fail self._err(f"undeclared entity '&{body};'", at + amp)
+                parts.append(text)
+            start = semi + 1
+            amp = raw.find("&", start)
+        tail: str = raw[start:len(raw)]
+        parts.append(_attr_space(tail) if attr else _lines(tail))
+        return "".join(parts)
+
+    def _resolve(self, name: str, at: int, attr: bool) -> str ! XmlError:
+        """The namespace URI qualified name `name` (at byte `at`) resolves
+        to: its prefix's innermost binding; an unprefixed element's the
+        default namespace, an unprefixed attribute's none."""
+        colon: int = name.find(":")
+        if colon < 0:
+            if attr:
+                return ""
+            return self._o._bound("")
+        if (colon == 0 or colon == len(name) - 1 or
+                name.find(":", colon + 1) >= 0):
+            fail self._err(f"invalid qualified name '{name}'", at)
+        if not _ncname_start_ok(name[colon + 1:len(name)]):
+            fail self._err(f"invalid qualified name '{name}'", at)
+        prefix: str = name[0:colon]
+        if prefix == "xml":
+            return _XML_NS
+        b: int = self._o._binding(prefix)
+        if b >= 0:
+            return self._o.names[self._o.uris[b]]
+        fail self._err(f"undeclared namespace prefix '{prefix}'", at)
+
+    def _declare(mut self, a: Attr, at: int) -> bool ! XmlError:
+        """Push the binding attribute `a` (at byte `at`) makes when it is a
+        namespace declaration (`xmlns`, `xmlns:p`), into the table's
+        bindings; answers whether it was one."""
+        mut prefix: str = ""
+        if a.name == "xmlns":
+            prefix = ""
+        elif a.name.startswith("xmlns:"):
+            prefix = a.name[6:len(a.name)]
+            if (prefix == "" or prefix.find(":") >= 0 or
+                    not _ncname_start_ok(prefix)):
+                fail self._err(f"invalid qualified name '{a.name}'", at)
+        else:
+            return False
+        why: str = _decl_problem(prefix, a.value)
+        if why != "":
+            fail self._err(why, at)
+        self._o._push(prefix, a.value, len(self._marks) + 1)
+        return True
+
+    def _attrs(mut self, tag: str, mut attrs: List[Attr]) -> bool ! XmlError:
+        """Read the attributes of start tag `tag` into `attrs` (their
+        namespaces not yet resolved) and their offsets into `_at`, the
+        cursor moved past its `>` or `/>`; answers whether the tag was
+        empty (`/>`)."""
+        self._at.clear()
+        while True:
+            ws: int = self._skip_ws()
+            o: int = self._byte(self._pos)
+            if o < 0:
+                fail self._err(f"unterminated <{tag}> tag", self._pos)
+            if o == 62:
+                self._pos += 1
+                return False
+            if o == 47:
+                if self._byte(self._pos + 1) != 62:
+                    fail self._err(f"expected '>' after '/' in <{tag}>",
+                                   self._pos + 1)
+                self._pos += 2
+                return True
+            if ws == 0:
+                fail self._err(f"expected whitespace before an attribute in <{tag}>",
+                               self._pos)
+            at: int = self._pos
+            name: str = self._name("an attribute name")!
+            self._skip_ws()
+            if self._byte(self._pos) != 61:
+                fail self._err(f"expected '=' after attribute '{name}'",
+                               self._pos)
+            self._pos += 1
+            self._skip_ws()
+            q: int = self._byte(self._pos)
+            if q != 34 and q != 39:
+                fail self._err(f"attribute '{name}' value is not quoted",
+                               self._pos)
+            close: int = self._s.find("\"" if q == 34 else "'", self._pos + 1)
+            if close < 0:
+                fail self._err("unterminated attribute value", self._pos)
+            v0: int = self._pos + 1
+            if close - v0 > self._max_token:
+                fail self._err(self._too_long("token"), v0)
+            src: str = self._s[v0:close]
+            lt: int = src.find("<")
+            if lt >= 0:
+                fail self._err(f"'<' in attribute '{name}' value", v0 + lt)
+            value: str = self._decode(src, v0, True)!
+            attrs.append(Attr(name, "", value))
+            self._at.append(at)
+            self._pos = close + 1
+
+    def _comment_ends(mut self, at: int) -> bool:
+        """Whether the comment at byte `at` ends in the buffer (its `--`
+        and the byte after it are there)."""
+        end: int = self._ends("--", at + 4, _S_COMMENT)
+        return end >= 0 and end + 2 < self._n
+
+    def _comment(mut self) -> None ! XmlError:
+        """Find the comment at the cursor (`<!--`), the cursor moved past
+        it."""
+        at: int = self._pos
+        end: int = self._s.find("--", at + 4)
+        if end < 0:
+            fail self._err("unterminated comment", at)
+        if self._byte(end + 2) != 62:
+            fail self._err("'--' inside a comment", end)
+        if end - at - 4 > self._max_token:
+            fail self._err(self._too_long("token"), at)
+        self._pos = end + 3
+        self._t_lo = at + 4
+        self._t_hi = end
+        return None
+
+    def _pi(mut self) -> None ! XmlError:
+        """Find the processing instruction at the cursor (`<?`), the cursor
+        moved past it. Its target is a Name
+        without a colon and not `xml` in any case (the declaration is read
+        apart, at byte 0 only)."""
+        at: int = self._pos
+        self._pos += 2
+        target: str = self._name("a processing instruction target")!
+        if target == "xml":
+            fail self._err("an XML declaration only at the start of the document",
+                           at)
+        if target.lower() == "xml":
+            fail self._err(f"processing instruction target '{target}' is reserved",
+                           at + 2)
+        if target.find(":") >= 0:
+            fail self._err(f"processing instruction target '{target}' has a colon",
+                           at + 2)
+        end: int = self._s.find("?>", self._pos)
+        if end < 0:
+            fail self._err("unterminated processing instruction", at)
+        if end - self._pos > self._max_token:
+            fail self._err(self._too_long("token"), at)
+        if end > self._pos and self._skip_ws() == 0:
+            fail self._err("expected whitespace after the target", self._pos)
+        self._t_tlo = at + 2
+        self._t_thi = at + 2 + len(target)
+        self._t_lo = self._pos
+        self._t_hi = end
+        self._pos = end + 2
+        return None
+
+    def _cdata(mut self) -> None ! XmlError:
+        """Find the CDATA section at the cursor, the cursor moved past
+        it."""
+        at: int = self._pos
+        end: int = self._s.find("]]>", at + 9)
+        if end < 0:
+            fail self._err("unterminated CDATA section", at)
+        if end - at - 9 > self._max_token:
+            fail self._err(self._too_long("token"), at)
+        self._pos = end + 3
+        self._t_lo = at + 9
+        self._t_hi = end
+        self._t_cdata = True
+        return None
+
+    def _literal(mut self, what: str) -> str ! XmlError:
+        """A quoted literal at the cursor (either quote), the cursor moved
+        past it; whatever it holds, `[` and `>` included."""
+        q: int = self._byte(self._pos)
+        if q != 34 and q != 39:
+            fail self._err(f"expected a quoted {what}", self._pos)
+        close: int = self._s.find("\"" if q == 34 else "'", self._pos + 1)
+        if close < 0:
+            fail self._err(f"unterminated {what}", self._pos)
+        v: str = self._s[self._pos + 1:close]
+        self._pos = close + 1
+        return v
+
+    def _doctype(mut self) -> None ! XmlError:
+        """Skip the doctype at the cursor, TOKENIZED (never searched for `[`
+        or `>`): its name, an optional external id, then `>`. An internal
+        subset is refused before anything in it is read."""
+        at: int = self._pos
+        self._pos += 9
+        if self._skip_ws() == 0:
+            fail self._err("expected whitespace after <!DOCTYPE", self._pos)
+        _ = self._name("the doctype name")!
+        ws: int = self._skip_ws()
+        if ws > 0 and self._at_word(self._pos, "SYSTEM"):
+            self._pos += 6
+            if self._skip_ws() == 0:
+                fail self._err("expected whitespace after SYSTEM", self._pos)
+            _ = self._literal("system literal")!
+        elif ws > 0 and self._at_word(self._pos, "PUBLIC"):
+            self._pos += 6
+            if self._skip_ws() == 0:
+                fail self._err("expected whitespace after PUBLIC", self._pos)
+            _ = self._literal("public id")!
+            if self._skip_ws() == 0:
+                fail self._err("expected whitespace after the public id",
+                               self._pos)
+            _ = self._literal("system literal")!
+        self._skip_ws()
+        o: int = self._byte(self._pos)
+        if o == 91:
+            fail self._err("a DTD internal subset is not processed", self._pos)
+        if o != 62:
+            fail self._err("malformed doctype", at)
+        self._pos += 1
+        return None
+
+    def _decl_attr(mut self, name: str) -> str ! XmlError:
+        """`name="value"` in the XML declaration, after whitespace; "" when
+        the next pseudo-attribute is not `name`."""
+        save: int = self._pos
+        if self._skip_ws() == 0 or not self._at_word(self._pos, name):
+            self._pos = save
+            return ""
+        self._pos += len(name)
+        self._skip_ws()
+        if self._byte(self._pos) != 61:
+            fail self._err(f"expected '=' after {name}", self._pos)
+        self._pos += 1
+        self._skip_ws()
+        return self._literal(name)!
+
+    def _xml_decl(mut self) -> None ! XmlError:
+        """The XML declaration at the cursor: version 1.0, encoding UTF-8
+        if given, standalone yes or no (and then ignored)."""
+        at: int = self._pos
+        self._pos += 5
+        version: str = self._decl_attr("version")!
+        if version == "":
+            fail self._err("the XML declaration has no version", self._pos)
+        if version != "1.0":
+            fail self._err(f"XML version '{version}' is not supported", at)
+        enc: str = self._decl_attr("encoding")!
+        if enc != "" and enc.lower() != "utf-8":
+            fail self._err(f"encoding '{enc}' is not supported (UTF-8 only)",
+                           at)
+        sa: str = self._decl_attr("standalone")!
+        if sa != "" and sa != "yes" and sa != "no":
+            fail self._err(f"invalid standalone value '{sa}'", at)
+        self._skip_ws()
+        if not self._at_word(self._pos, "?>"):
+            fail self._err("malformed XML declaration", self._pos)
+        self._pos += 2
+        return None
+
+    def _step(mut self) -> int ! XmlError:
+        """Find the next token and check it: answers its kind (`_K_*`),
+        its bounds in the `_t_*` fields (a start tag is read by
+        `_start_tag`). The one tokenizer `next` and `parse` share. A token
+        that may go on past what was fed
+        is not read: `_K_NEED`, the cursor left at its start."""
+        if self._bad_at >= 0:
+            fail self._err(_bad_text(self._bad), self._bad_at - self._base)
+        if self._phase == _P_ROOT:
+            return self._content()
+        if self._phase == _P_START:
+            if self._max_depth < 0:
+                fail XmlError(f"max_depth must not be negative ({self._max_depth})",
+                              0, 1, 1)
+            if self._max_token < 1:
+                fail XmlError(f"max_token must be positive ({self._max_token})",
+                              0, 1, 1)
+            if not self._final and self._n < 9:
+                return self._need(0)
+            mut start: int = 0
+            if self._s.startswith("﻿"):
+                start = 3
+            if self._at_word(start, "<?xml") and _is_space(self._byte(start + 5)):
+                if not self._final and self._ends("?>", start, _S_DECL) < 0:
+                    return self._need(0)
+                self._pos = start
+                self._xml_decl()!
+            else:
+                self._pos = start
+            self._phase = _P_PROLOG
+        if self._phase == _P_PROLOG:
+            return self._prolog()
+        if self._phase == _P_EPILOG:
+            return self._epilog()
+        return _K_EOF
+
+    def _misc(mut self) -> int ! XmlError:
+        """A comment or processing instruction outside the root element
+        (`_K_COMMENT`, `_K_PI`), `_K_NEED`, or -1 when the cursor (past
+        whitespace) is at neither."""
+        self._skip_ws()
+        p: int = self._pos
+        if not self._final and self._n - p < 9:
+            return self._need(p)
+        if self._at_word(p, "<!--"):
+            if not self._final and not self._comment_ends(p):
+                return self._need(p)
+            self._comment()!
+            return _K_COMMENT
+        if self._at_word(p, "<?"):
+            if not self._final and self._ends("?>", p + 2, _S_PI) < 0:
+                return self._need(p)
+            self._pi()!
+            return _K_PI
+        return -1
+
+    def _prolog(mut self) -> int ! XmlError:
+        """The next token before the root element: a comment, a processing
+        instruction, the root's start tag; one doctype is skipped."""
+        while True:
+            k: int = self._misc()!
+            if k >= 0:
+                return k
+            if not self._at_word(self._pos, "<!DOCTYPE"):
+                break
+            if self._seen_doctype:
+                fail self._err("a doctype only once, before the root element",
+                               self._pos)
+            if (not self._final and
+                    self._markup_end(self._pos + 9, _S_DOCTYPE) < 0):
+                return self._need(self._pos)
+            self._doctype()!
+            self._seen_doctype = True
+        if self._pos >= self._n:
+            fail self._err("no root element", self._pos)
+        if (self._byte(self._pos) != 60 or
+                not _name_start_byte(self._byte(self._pos + 1))):
+            fail self._err("content outside the root element", self._pos)
+        found: int = self._start_found(self._pos)!
+        if found == _K_START:
+            self._phase = _P_ROOT
+        return found
+
+    def _epilog(mut self) -> int ! XmlError:
+        """The next token after the root element: a comment, a processing
+        instruction, or the end of the document."""
+        k: int = self._misc()!
+        if k >= 0:
+            return k
+        p: int = self._pos
+        if self._at_word(p, "<!DOCTYPE"):
+            fail self._err("a doctype only once, before the root element", p)
+        if p < self._n:
+            if self._byte(p) == 60 and _name_start_byte(self._byte(p + 1)):
+                fail self._err("a second root element", p)
+            fail self._err("content after the root element", p)
+        self._phase = _P_DONE
+        return _K_EOF
+
+    def _start_found(mut self, at: int) -> int ! XmlError:
+        """`_K_START` for the start tag at byte `at`, the cursor left on its
+        `<` for `_start_tag`; `_K_NEED` while it may go on past what was
+        fed."""
+        if not self._final and self._markup_end(at + 1, _S_TAG) < 0:
+            return self._need(at)
+        self._pos = at
+        return _K_START
+
+    def _open_name(self) -> str:
+        """The name of the innermost open element."""
+        top: int = len(self._marks) - 1
+        if self._events:
+            return self._o.names[self._open[top]]
+        at: int = self._open_at[top]
+        return self._s[at:at + self._open_len[top]]
+
+    def _same_bytes(self, i: int, j: int, m: int) -> bool:
+        """Whether the `m` bytes at `i` are the `m` bytes at `j`."""
+        if i + m > self._n:
+            return False
+        mut k: int = 0
+        while k < m:
+            if ord(self._s[i + k]) != ord(self._s[j + k]):
+                return False
+            k += 1
+        return True
+
+    def _content(mut self) -> int ! XmlError:
+        """The next token inside the root element."""
+        if self._close:
+            self._close = False
+            return self._end()
+        p: int = self._pos
+        mut lt: int = 0
+        if self._byte(p) == 60:
+            lt = p
+        elif self._final:
+            lt = self._s.find("<", p)
+        else:
+            lt = self._ends("<", p, _S_TEXT)
+        if lt < 0:
+            if self._final:
+                fail self._err(f"unclosed <{self._open_name()}>", self._n)
+            return self._need(p)
+        if lt > p:
+            self._t_lo = p
+            self._t_hi = lt
+            self._t_cdata = False
+            self._pos = lt
+            return _K_TEXT
+        if not self._final and self._n - lt < 9:
+            return self._need(lt)
+        nxt: int = self._byte(lt + 1)
+        if nxt == 47:
+            if not self._final and self._ends(">", lt, _S_END_TAG) < 0:
+                return self._need(lt)
+            top: int = len(self._marks) - 1
+            self._pos = lt + 2
+            mut m: int = 0
+            mut same: bool = False
+            if self._events:
+                open_name: str = self._o.names[self._open[top]]
+                m = len(open_name)
+                same = self._at_word(self._pos, open_name)
+            else:
+                m = self._open_len[top]
+                same = self._same_bytes(self._pos, self._open_at[top], m)
+            if not same or _name_byte(self._byte(self._pos + m)):
+                end: str = self._name("an end tag name")!
+                fail self._err(f"end tag </{end}> does not match <{self._open_name()}>",
+                               lt)
+            self._pos += m
+            self._skip_ws()
+            if self._byte(self._pos) != 62:
+                fail self._err(f"expected '>' to end </{self._open_name()}>",
+                               self._pos)
+            self._pos += 1
+            return self._end()
+        if nxt == 33:
+            if self._at_word(lt, "<!--"):
+                if not self._final and not self._comment_ends(lt):
+                    return self._need(lt)
+                self._comment()!
+                return _K_COMMENT
+            if self._at_word(lt, "<![CDATA["):
+                if not self._final and self._ends("]]>", lt + 9, _S_CDATA) < 0:
+                    return self._need(lt)
+                self._cdata()!
+                return _K_TEXT
+            fail self._err("markup declaration inside an element", lt)
+        if nxt == 63:
+            if not self._final and self._ends("?>", lt + 2, _S_PI) < 0:
+                return self._need(lt)
+            self._pi()!
+            return _K_PI
+        if not self._final and self._markup_end(lt + 1, _S_TAG) < 0:
+            return self._need(lt)
+        return _K_START
+
+    def _end(mut self) -> int:
+        """Close the innermost open element (an `_events` reader's name and
+        namespace into `_t_name` and `_t_ns`), its namespace declarations
+        out of scope."""
+        if self._events:
+            self._t_name = self._open.pop()
+            self._t_ns = self._open_ns.pop()
+        else:
+            _ = self._open_at.pop()
+            _ = self._open_len.pop()
+        self._o._unbind(self._marks.pop())
+        if len(self._marks) == 0:
+            self._phase = _P_EPILOG
+        return _K_END
+
+    def _text_value(self) -> str ! XmlError:
+        """The character data `_step` found, references decoded; XmlError
+        on a `]]>` in it or a bad reference."""
+        raw: str = self._s[self._t_lo:self._t_hi]
+        bad: int = raw.find("]]>")
+        if bad >= 0:
+            fail self._err("']]>' in text", self._t_lo + bad)
+        return self._decode(raw, self._t_lo, False)
+
+    def _cdata_value(self) -> str:
+        """The CDATA section `_step` found."""
+        return _lines(self._s[self._t_lo:self._t_hi])
+
+    def _comment_value(self) -> str:
+        """The comment `_step` found."""
+        return _lines(self._s[self._t_lo:self._t_hi])
+
+    def _pi_target(self) -> str:
+        """The target of the processing instruction `_step` found."""
+        return self._s[self._t_tlo:self._t_thi]
+
+    def _pi_data(self) -> str:
+        """The data of the processing instruction `_step` found."""
+        return _lines(self._s[self._t_lo:self._t_hi])
+
+    def _element_ns(self, name: str) -> str:
+        """The namespace element `name`, whose start tag was just read,
+        resolves to (`_resolve` already checked that it does)."""
+        colon: int = name.find(":")
+        mut prefix: str = ""
+        if colon >= 0:
+            prefix = name[0:colon]
+            if prefix == "xml":
+                return _XML_NS
+        return self._o._bound(prefix)
+
+    def _start_tag(mut self, mut attrs: List[Attr]) -> str ! XmlError:
+        """Read the start tag `_step` found: answers its name, its
+        attributes (resolved) into `attrs`, whether it is empty into
+        `_t_empty`; its namespace declarations come into scope."""
+        start: int = self._pos
+        if len(self._marks) + 1 > self._max_depth:
+            fail self._err(f"nested deeper than max_depth ({self._max_depth})",
+                           start)
+        self._pos += 1
+        name: str = self._name("an element name")!
+        empty: bool = self._attrs(name, attrs)!
+        mark: int = len(self._o.decls)
+        count: int = len(attrs)
+        mut i: int = 0
+        while i < count:
+            _ = self._declare(attrs[i], self._at[i])!
+            i += 1
+        ns: str = self._resolve(name, start + 1, False)!
+        if count > 16:
+            self._o.serial += 1
+        i = 0
+        while i < count:
+            an: str = attrs[i].name
+            mut ans: str = _XMLNS_NS
+            if an != "xmlns" and not an.startswith("xmlns:"):
+                ans = self._resolve(an, self._at[i], True)!
+            mut dup: bool = False
+            if count > 16:
+                key: int = self._o._id(ans + "}" + _local(an))
+                dup = self._o.stamp[key] == self._o.serial
+                self._o.stamp[key] = self._o.serial
+            else:
+                mut j: int = 0
+                while j < i:
+                    if attrs[j].ns == ans and _same_local(attrs[j].name, an):
+                        dup = True
+                    j += 1
+            if dup:
+                fail self._err(f"duplicate attribute '{an}'", self._at[i])
+            attrs[i].ns = ans
+            i += 1
+        if self._events:
+            self._open.append(self._o._id(name))
+            self._open_ns.append(self._o._id(ns))
+        else:
+            self._open_at.append(start + 1)
+            self._open_len.append(len(name))
+        self._marks.append(mark)
+        self._t_empty = empty
+        self._close = empty
+        return name
+
+
+    def _build(mut self, comments: bool,
+               ignore_space: bool) -> Element ! XmlError:
+        """`parse`'s tree: the element whose start tag `_step` just found,
+        with its children, read up to and past its end (inside the root,
+        `_step` is `_content`)."""
+        mut attrs: List[Attr] = []
+        name: str = self._start_tag(attrs)!
+        ns: str = self._element_ns(name)
+        mut kids: List[Xml] = []
+        while True:
+            k: int = self._content()!
+            if k == _K_TEXT:
+                if self._t_cdata:
+                    _flush(self._run, kids, ignore_space)
+                    mut t: Xml = Text(self._cdata_value(), True)
+                    kids.append(t)
+                else:
+                    self._run.append(self._text_value()!)
+            elif k == _K_START:
+                _flush(self._run, kids, ignore_space)
+                mut child: Xml = self._build(comments, ignore_space)!
+                kids.append(child)
+            elif k == _K_END:
+                _flush(self._run, kids, ignore_space)
+                return Element(name, ns, attrs, kids)
+            elif k == _K_COMMENT:
+                if comments:
+                    _flush(self._run, kids, ignore_space)
+                    mut c: Xml = Comment(self._comment_value())
+                    kids.append(c)
+            elif k == _K_PI:
+                _flush(self._run, kids, ignore_space)
+                mut pi: Xml = Pi(self._pi_target(), self._pi_data())
+                kids.append(pi)
+            else:
+                _misuse(f"parse read token kind {k} inside an element")
+
+
+task _flush(mut run: List[str], mut kids: List[Xml],
+            ignore_space: bool) -> None:
+    """Close `run`, the character data `parse` read since the last node,
+    into a `Text` child (unless it is whitespace only and the parse drops
+    such runs)."""
+    if len(run) == 0:
+        return None
+    v: str = "".join(run) if len(run) > 1 else run[0]
+    run.clear()
+    if ignore_space and v.strip() == "":
+        return None
+    mut t: Xml = Text(v)
+    kids.append(t)
+    return None
+
+
+task _whole(s: str, n: int) -> int:
+    """How much of `s[0:n]` ends on a whole UTF-8 character: `n`, or the
+    offset of a last character the bytes cut short."""
+    mut k: int = 1
+    while k <= 3 and k <= n:
+        o: int = ord(s[n - k])
+        if o < 128:
+            return n
+        if o >= 192:
+            mut want: int = 4
+            if o < 224:
+                want = 2
+            elif o < 240:
+                want = 3
+            if want > k:
+                return n - k
+            return n
+        k += 1
+    return n
+
+
+task _check_chars(text: str, lo: int) -> int:
+    """The offset of the first character XML 1.0 forbids in `text` (a C0
+    control but tab, LF and CR; U+FFFE; U+FFFF) at or past `lo`, or -1.
+    `text` is valid UTF-8."""
+    mut first: int = -1
+    for cp in [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20,
+               21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 65534, 65535]:
+        at: int = text.find(str(char(cp)), lo)
+        if at >= 0 and (first < 0 or at < first):
+            first = at
+    return first
+
+
+task _new_reader(text: str, streaming: bool, events: bool, max_depth: int,
+                 max_token: int) -> XmlReader:
+    """A reader at the start of `text`, final unless `streaming`; its
+    `_check` is still to run."""
+    return XmlReader(text, len(text), 0, 0, 0, 0, not streaming, streaming,
+                     max_depth, max_token, _P_START, False, False, events,
+                     _Out(0, max_depth, [], {}, [], [], 0, [], [], [], [], []),
+                     [], [], [], [], [], [], [], 0, 0, -1,
+                     XmlError("", 0, 0, 0), 0, 0, False, False, 0, 0, 0, 0,
+                     -1, 0, 0, 0, 0)
+
+
+task reader(text: str, *, max_depth: int = 256) -> XmlReader:
+    """A pull reader over the whole document `text`: `next` answers its
+    events one at a time, never `NeedInput`, and an `XmlError` where
+    `parse` would refuse the document (16 MiB the token bound)."""
+    mut r: XmlReader = _new_reader(text, False, True, max_depth, _MAX_TOKEN)
+    r._check(r._n)
+    return r
+
+
+task feed_reader(*, max_depth: int = 256,
+                 max_token: int = 16777216) -> XmlReader:
+    """A pull reader over a document fed in chunks: `feed` each chunk as it
+    arrives (from a `File`'s `read`, a response body, a channel), call
+    `next` until it answers `NeedInput`, and `finish` after the last
+    chunk. A token (a name, an attribute value, a stretch of text, a
+    comment, a processing instruction, a CDATA section, a whole start tag)
+    still going on past `max_token` bytes is an `XmlError`, never an
+    unbounded buffer."""
+    return _new_reader("", True, True, max_depth, max_token)
+
+
+task parse(text: str, *, max_depth: int = 256, comments: bool = True,
+           ignore_space: bool = False) -> Element ! XmlError:
+    """`text` read as an XML 1.0 document with namespaces: its root element,
+    with character references and the five predefined entities decoded,
+    line ends normalized, namespaces resolved (the prefixes kept as
+    written) and every run of character data kept, whitespace included
+    (`ignore_space=True` drops whitespace-only runs). Comments are kept
+    as nodes unless `comments=False`; processing instructions inside the
+    root are kept, and everything outside the root is dropped. `parse` is
+    `reader(text)` read to the end into a tree.
+
+    `XmlError` on a document that is not well-formed or not namespace
+    well-formed, on any other entity, on a DTD internal subset (a doctype
+    with only an external id is skipped unread; nothing is ever fetched),
+    on an encoding other than UTF-8 (a UTF-8 byte order mark is skipped),
+    on invalid UTF-8 or a character XML forbids, on nesting deeper than
+    `max_depth`, on a token (a name, a value, a stretch of text between
+    markup) longer than 16 MiB, and on a duplicate attribute. The parse
+    recurses per element and native code's own limit is the thread's C
+    stack, so a much higher `max_depth` can end a native program with
+    `call depth exceeded` where the VM still parses."""
+    mut r: XmlReader = _new_reader(text, False, False, max_depth, _MAX_TOKEN)
+    r._check(r._n)
+    mut k: int = r._step()!
+    while k != _K_START:
+        k = r._step()!
+    root: Element = r._build(comments, ignore_space)!
+    while k != _K_EOF:
+        k = r._step()!
+    return root
+
+
+error struct XmlPathError:
+    """A document that is not the shape a path accessor asked for: an
+    element or attribute missing, an index past the matches, or text that
+    does not read as the type asked for. `path` is the path up to the step
+    that failed and `msg` says what went wrong there, the path included
+    ("no element Cube at Cube/Cube[2]", "expected float, got 'n/a' at
+    Cube/Cube/Cube[4]/@rate")."""
+    msg: str
+    path: str
+
+
+struct _Step:
+    """One step of a path: the name as written and the query it makes
+    (`*` any element), its 0-based index (-1: the first match), whether it
+    names an attribute, and the byte offset just past it."""
+    name: str
+    q: _Query
+    any: bool
+    index: int
+    attr: bool
+    end: int
+
+
+task _path_fault(path: str, at: int, why: str):
+    """FAULTS: `path` is not an xml path."""
+    fault(f"xml: malformed path '{path}' at byte offset {at}: {why}")
+
+
+task _index(path: str, lo: int, hi: int) -> int:
+    """The index spelled by path[lo:hi], which must be all digits and fit an
+    int."""
+    if hi <= lo or hi - lo > 18:
+        _path_fault(path, lo, "an index is 1 to 18 digits")
+    mut v: int = 0
+    mut i: int = lo
+    while i < hi:
+        o: int = ord(path[i])
+        if o < 48 or o > 57:
+            _path_fault(path, i, "an index is 1 to 18 digits")
+        v = v * 10 + (o - 48)
+        i += 1
+    return v
+
+
+task _steps(path: str) -> List[_Step]:
+    """`path` split into its steps (none for ""); FAULTS when it is not a
+    path: an empty step, an unclosed `{uri}` or `[index]`, a name holding
+    `{`, `}`, `]`, `@` or a prefix's `:` (no step could match it), `*`
+    after a `{uri}`, an attribute step that is not the last or has `*` or
+    an index."""
+    mut out: List[_Step] = []
+    n: int = len(path)
+    mut i: int = 0
+    while i < n:
+        attr: bool = path[i] == "@"
+        if attr:
+            i += 1
+        lo: int = i
+        if i < n and path[i] == "{":
+            close: int = path.find("}", i)
+            if close < 0:
+                _path_fault(path, i, "an unclosed {uri}")
+            i = close + 1
+        local: int = i
+        while i < n and path[i] != "/" and path[i] != "[":
+            c: str = path[i]
+            if c == "{" or c == "}" or c == "]" or c == "@":
+                _path_fault(path, i, f"'{c}' in a name")
+            if c == ":":
+                _path_fault(path, i,
+                            "a prefix in a name: write {uri}name or the local name")
+            i += 1
+        if i == local:
+            _path_fault(path, local, "an empty name")
+        name: str = path[lo:i]
+        if lo != local and path[local:i] == "*":
+            _path_fault(path, local, "'*' takes no {uri}")
+        mut index: int = -1
+        if i < n and path[i] == "[":
+            close2: int = path.find("]", i)
+            if close2 < 0:
+                _path_fault(path, i, "an unclosed [index]")
+            index = _index(path, i + 1, close2)
+            i = close2 + 1
+        any: bool = name == "*"
+        if attr and (any or index >= 0):
+            _path_fault(path, lo, "an attribute step takes no '*' or index")
+        out.append(_Step(name, _query(name), any, index, attr, i))
+        if i < n:
+            if path[i] != "/":
+                _path_fault(path, i, "expected '/' after a step")
+            if attr:
+                _path_fault(path, i, "an attribute step ends the path")
+            i += 1
+            if i >= n:
+                _path_fault(path, i - 1, "a path ends with '/'")
+    return out
+
+
+task _child(e: Element, st: _Step) -> Element | None:
+    """The child element step `st` picks under `e`: its `index`-th match,
+    the first without an index; None past the matches."""
+    mut want: int = 0
+    if st.index >= 0:
+        want = st.index
+    mut k: int = 0
+    for c in e.elements():
+        if st.any or _matches(st.q, c.name, c.ns):
+            if k == want:
+                return c
+            k += 1
+    return None
+
+
+task _walk(e: Element, path: str, steps: List[_Step],
+           upto: int) -> Element ! XmlPathError:
+    """The element the first `upto` element steps of `path` reach from
+    `e`."""
+    mut cur: Element = e
+    mut i: int = 0
+    while i < upto:
+        st: _Step = steps[i]
+        match _child(cur, st):
+            case None:
+                at: str = path[0:st.end]
+                fail XmlPathError(f"no element {st.name} at {at}", at)
+            case c:
+                cur = c
+        i += 1
+    return cur
+
+
+task _element_steps(path: str, what: str) -> List[_Step]:
+    """The steps of `path`, which must end at an element: FAULTS on an
+    attribute step (`what` names the accessor)."""
+    steps: List[_Step] = _steps(path)
+    if len(steps) > 0 and steps[len(steps) - 1].attr:
+        _path_fault(path, len(path), f"{what} reads elements, not an attribute")
+    return steps
+
+
+task get(e: Element, path: str) -> Element ! XmlPathError:
+    """The element `path` reaches from `e` (the element itself, not a
+    copy; "" is `e`). A path is
+    child steps separated by `/`: a local name (in any namespace),
+    `{uri}name` (only in that one), `{}name` (in none) or `*` (any
+    element), each taking its first match or, with a 0-based `[i]`, its
+    i-th (`Cube[0]` is the first, unlike XPath's 1-based `[1]`). Fails with
+    the path where an element is missing; FAULTS if `path` is malformed or
+    ends in an attribute step."""
+    steps: List[_Step] = _element_steps(path, "get")
+    return _walk(e, path, steps, len(steps))
+
+
+task get_all(e: Element, path: str) -> List[Element] ! XmlPathError:
+    """Every element the last step of `path` matches under the element the
+    steps before it reach (the elements themselves, see `get`); an index
+    on the last step narrows it to that one. FAULTS if `path` is empty,
+    malformed or ends in an attribute step."""
+    steps: List[_Step] = _element_steps(path, "get_all")
+    if len(steps) == 0:
+        _path_fault(path, 0, "get_all needs a step")
+    parent: Element = _walk(e, path, steps, len(steps) - 1) !
+    last: _Step = steps[len(steps) - 1]
+    if last.index >= 0:
+        one: Element = _walk(parent, path, steps[len(steps) - 1:len(steps)], 1) !
+        return [one]
+    mut out: List[Element] = []
+    for c in parent.elements():
+        if last.any or _matches(last.q, c.name, c.ns):
+            out.append(c)
+    return out
+
+
+task get_str(e: Element, path: str) -> str ! XmlPathError:
+    """The text at `path` (see `get`): a last step `@name` (`@{uri}name`)
+    reads that attribute's value, any other path the `text_content` of
+    the element it reaches. Fails with the path where an element or the
+    attribute is missing; FAULTS if `path` is malformed."""
+    steps: List[_Step] = _steps(path)
+    n: int = len(steps)
+    if n > 0 and steps[n - 1].attr:
+        holder: Element = _walk(e, path, steps, n - 1) !
+        last: _Step = steps[n - 1]
+        match holder.attribute(last.name):
+            case None:
+                fail XmlPathError(f"no attribute {last.name} at {path}", path)
+            case v:
+                return v
+    return _walk(e, path, steps, n) !.text_content()
+
+
+task _wrong(want: str, s: str, path: str) -> XmlPathError:
+    """The error a typed getter answers for text that is not a `want`; a
+    long text is cut to its first 40 bytes."""
+    mut shown: str = s
+    if len(s) > 40:
+        shown = s[0:40] + "..."
+    return XmlPathError(f"expected {want}, got '{shown}' at {path}", path)
+
+
+task get_int(e: Element, path: str) -> int ! XmlPathError:
+    """The text at `path` read as `int(s)` reads it, surrounding whitespace
+    allowed (see `get_str`)."""
+    s: str = get_str(e, path) !
+    match int(s):
+        case ValueError(_, _):
+            fail _wrong("int", s, path)
+        case v:
+            return v
+
+
+task get_float(e: Element, path: str) -> float ! XmlPathError:
+    """The text at `path` read as `float(s)` reads it, surrounding
+    whitespace allowed (see `get_str`)."""
+    s: str = get_str(e, path) !
+    match float(s):
+        case ValueError(_, _):
+            fail _wrong("float", s, path)
+        case v:
+            return v
+
+
+task get_bool(e: Element, path: str) -> bool ! XmlPathError:
+    """The text at `path` read as an XML Schema boolean: `true` or `1` is
+    True, `false` or `0` False, surrounding whitespace allowed (see
+    `get_str`)."""
+    s: str = get_str(e, path) !
+    t: str = s.strip()
+    if t == "true" or t == "1":
+        return True
+    if t == "false" or t == "0":
+        return False
+    fail _wrong("bool", s, path)
+
+
+# ---- Building and rendering (docs/xml-design.md section 4.1) ----
+#
+# Escaping is by construction: render writes every text and attribute value
+# through `_Out._put`, checks every name, comment and processing instruction
+# again (an Element built as a struct literal skips the builder's checks),
+# and writes the namespace declarations a tree needs, so its output is
+# always a namespace-well-formed document.
+
+
+task element(name: str, *, ns: str = "") -> Element:
+    """A new element `name` in namespace `ns` ("" none), with no attributes
+    and no children. A prefixed name needs its namespace (`xml:` names
+    take theirs by themselves); render declares the prefix where no
+    declaration in scope binds it. FAULTS on a name that is not a
+    qualified name, a prefixed name without a namespace, and a binding
+    Namespaces 1.0 forbids."""
+    if not _qname_ok(name):
+        _misuse(f"invalid element name '{name}'")
+    prefix: str = _prefix(name)
+    mut u: str = ns
+    if prefix == "xml" and u == "":
+        u = _XML_NS
+    if prefix != "" and u == "":
+        _misuse(f"element '{name}' has a prefix but no namespace: pass ns=")
+    _check_binding(prefix, u)
+    return Element(name, u, [], [])
+
+
+task text(s: str) -> Text:
+    """A text node; `& < >` are escaped when rendered."""
+    return Text(s, False)
+
+
+task cdata(s: str) -> Text:
+    """A text node rendered as a CDATA section (a `]]>` in it splits the
+    section in two, the standard way)."""
+    return Text(s, True)
+
+
+task comment(s: str) -> Comment:
+    """A comment node. FAULTS when `s` holds `--` or ends with `-`, which
+    no comment can carry: a comment is the program's own annotation, so
+    data goes in text instead."""
+    why: str = _comment_problem(s)
+    if why != "":
+        _misuse(why)
+    return Comment(s)
+
+
+task pi(target: str, data: str) -> Pi:
+    """A processing instruction `<?target data?>`. FAULTS on a target that
+    is not a Name without a colon, a target `xml` in any case (the
+    declaration is render's), and data holding `?>`."""
+    why: str = _pi_problem(target, data)
+    if why != "":
+        _misuse(why)
+    return Pi(target, data)
+
+
+task render(e: Element, *, indent: int = 0, declaration: bool = False,
+            max_depth: int = 256) -> str:
+    """`e` as an XML document: every text and attribute value escaped,
+    each CDATA text as a CDATA section (as escaped text when it holds a CR,
+    which no section can carry), an element without children as `<a/>`,
+    and the namespace declarations the tree needs written where no
+    declaration in scope binds a prefix to its element's or attribute's
+    namespace. `indent=n` puts each child of an element whose content is
+    elements only (whitespace-only text aside, which the layout replaces)
+    on its own line, `n` spaces deeper; mixed content, an element with
+    `xml:space="preserve"`, and everything below either are written as
+    they are, so no text changes. `declaration=True` writes
+    `<?xml version="1.0" encoding="UTF-8"?>` and a newline first. A
+    character XML cannot carry, or a byte that is not valid UTF-8, is
+    written as U+FFFD.
+
+    FAULTS on what no well-formed document holds (an invalid name, a
+    comment holding `--`, a processing instruction holding `?>`, a
+    duplicate attribute, a prefix bound to two namespaces on one element,
+    a forbidden binding), on nesting deeper than `max_depth` (the root is
+    depth 1, so 0 refuses every tree), and on a negative `indent` or
+    `max_depth`. Render recurses per element and native code's own limit
+    is the thread's C stack, so a much higher `max_depth` can end a native
+    program with `call depth exceeded` where the VM still renders."""
+    if indent < 0:
+        _misuse(f"indent must not be negative ({indent})")
+    if max_depth < 0:
+        _misuse(f"max_depth must not be negative ({max_depth})")
+    mut parts: List[str] = []
+    mut o: _Out = _Out(indent, max_depth, [], {}, [], [], 0, [], [], [], [], [])
+    if declaration:
+        parts.append(_DECLARATION)
+    o._element(parts, e.name, e.ns, e.attrs, e.children, 1, indent > 0)
+    return "".join(parts)
+
+
+# XmlWriter: a document written to a File as it is described
+# (docs/xml-design.md section 4.2), through render's serializer: the
+# same checks, escaper and namespace bindings. Each piece goes to the
+# File's own buffered `write` when its call ends, and the writer keeps no
+# str per element (an open element is the index of its name in a table of
+# the distinct names met), so a loop writing a document of any length in a
+# caller runs in memory bounded by its vocabulary.
+
+# An open element's layout in an indented XmlWriter (`_state` bits).
+const _W_LAID: int = 1
+const _W_FLAT: int = 2
+
+
+struct XmlWriter:
+    """A streaming writer made by `writer`: `start` opens an element,
+    `attr` and `declare` add to its start tag until its content begins,
+    `text` and `node` write content, `end` closes the innermost open
+    element and `close` ends the document. The output is always a
+    namespace-well-formed document: what would break that FAULTS, as the
+    builder's misuse does."""
+    # `_open` stacks the open elements as the indexes of their names in
+    # `_o.names`, `_marks` how many of `_o`'s bindings were open before
+    # each, `_state` each one's layout (`_W_LAID`: a child went on
+    # its own line; `_W_FLAT`: text or `xml:space="preserve"` in it or
+    # above it, so nothing below is laid out). `_tag` is whether a start
+    # tag is still open; an attribute key is in it when its `_o.stamp`
+    # is `_o.serial`, and `_tag_n` counts its attributes. `_top` is whether
+    # anything was written at the top level, `_root` whether the root was.
+    _f: File
+    _o: _Out
+    _open: List[int]
+    _marks: List[int]
+    _state: List[int]
+    _tag: bool
+    _tag_n: int
+    _top: bool
+    _root: bool
+    _closed: bool
+
+    def _usable(self, what: str) -> None:
+        """FAULTS when the writer was closed."""
+        if self._closed:
+            _misuse(f"{what} after close")
+        return None
+
+    def _in_tag(self, what: str) -> None:
+        """FAULTS unless a start tag is open for `what` to join."""
+        if not self._tag:
+            if len(self._open) == 0:
+                _misuse(f"{what} outside an element")
+            tag: str = self._o.names[self._open[len(self._open) - 1]]
+            _misuse(f"{what} after the content of <{tag}>")
+        return None
+
+    def _content(mut self, laid: bool) -> None:
+        """Make way for content: close a start tag still open and, with
+        `indent`, begin a new line for `laid` content (an element, comment
+        or processing instruction) where the layout allows; text makes
+        its element flat."""
+        depth: int = len(self._open)
+        if self._tag:
+            write(self._f, ">")
+            self._tag = False
+        if depth == 0:
+            if self._top and self._o.indent > 0:
+                write(self._f, "\n")
+            self._top = True
+            return None
+        st: int = self._state[depth - 1]
+        if not laid:
+            self._state[depth - 1] = st | _W_FLAT
+        elif self._o.indent > 0 and st & _W_FLAT == 0:
+            write(self._f, "\n" + " " * (depth * self._o.indent))
+            self._state[depth - 1] = st | _W_LAID
+        return None
+
+    def start(mut self, name: str) -> None:
+        """Open element `name`, a child of the innermost open element (the
+        root when none is open). A namespaced name is in Clark notation,
+        `{uri}name` or `{uri}p:name`; `xml:` names need none. The writer
+        declares the namespace where no declaration in scope binds the
+        prefix to it. FAULTS on a name `element` refuses, a second root,
+        nesting deeper than `max_depth`, and after `close`."""
+        self._usable("start")
+        e: Attr = _element_name(name)
+        depth: int = len(self._open) + 1
+        if depth == 1 and self._root:
+            _misuse(f"a second root element <{e.name}>")
+        if depth > self._o.max_depth:
+            _misuse(f"nested deeper than max_depth ({self._o.max_depth})")
+        self._content(True)
+        mut st: int = 0
+        if depth > 1 and self._state[depth - 2] & _W_FLAT != 0:
+            st = _W_FLAT
+        self._marks.append(len(self._o.decls))
+        self._o.gen.clear()
+        self._o.serial += 1
+        self._o._need(_prefix(e.name), e.ns, e.name, depth, False)
+        self._open.append(self._o._id(e.name))
+        self._state.append(st)
+        self._tag = True
+        self._tag_n = 0
+        self._root = True
+        mut parts: List[str] = ["<" + e.name]
+        self._o._gen_decls(parts)
+        write(self._f, "".join(parts))
+        return None
+
+    def declare(mut self, prefix: str, uri: str) -> None:
+        """Declare namespace `prefix` bound to `uri` on the open start tag
+        (`xmlns:prefix="uri"`; prefix "" the default namespace), before
+        its attributes, so the elements below need no declaration of
+        their own. FAULTS on what `Element.declare` refuses, a prefix the
+        element's own name binds to another namespace, and outside a start
+        tag or after an attribute."""
+        self._usable("declare")
+        self._in_tag("namespace declaration")
+        if self._tag_n > 0:
+            _misuse("namespace declaration after an attribute")
+        if prefix != "" and (not _qname_ok(prefix) or ":" in prefix):
+            _misuse(f"invalid namespace prefix '{prefix}'")
+        why: str = _decl_problem(prefix, uri)
+        if why != "":
+            _misuse(why)
+        depth: int = len(self._open)
+        tag: str = self._o.names[self._open[depth - 1]]
+        if self._o._bound_at(prefix, depth) or _prefix(tag) == prefix:
+            if self._o._bound(prefix) == uri:
+                return None
+            if prefix == "":
+                _misuse(f"the default namespace bound twice on <{tag}>")
+            _misuse(f"prefix '{prefix}' bound to two namespaces on <{tag}>")
+        self._o._push(prefix, uri, depth)
+        mut parts: List[str] = [" xmlns" if prefix == "" else
+                                " xmlns:" + prefix, "=\""]
+        _put(parts, uri, 1)
+        parts.append("\"")
+        write(self._f, "".join(parts))
+        return None
+
+    def attr(mut self, name: str, value: str) -> None:
+        """Add attribute `name="value"` to the open start tag, the value
+        escaped; a namespaced attribute takes `Element.attr`'s Clark
+        notation, and the writer declares its prefix where needed. FAULTS
+        on a name `Element.attr` refuses, a duplicate (the same namespace
+        and local name), and outside a start tag (after `text`, `node` or
+        a child)."""
+        self._usable("attr")
+        self._in_tag(f"attribute '{name}'")
+        a: Attr = _attr_name(name)
+        key: int = self._o._id(a.ns + "}" + _local(a.name))
+        if self._o.stamp[key] == self._o.serial:
+            _misuse(f"duplicate attribute '{a.name}'")
+        self._o.stamp[key] = self._o.serial
+        self._tag_n += 1
+        depth: int = len(self._open)
+        mut parts: List[str] = []
+        p: str = _prefix(a.name)
+        if p != "":
+            self._o.gen.clear()
+            tag: str = self._o.names[self._open[depth - 1]]
+            self._o._need(p, a.ns, tag, depth, True)
+            self._o._gen_decls(parts)
+        parts.append(" " + a.name + "=\"")
+        _put(parts, value, 1)
+        parts.append("\"")
+        write(self._f, "".join(parts))
+        if a.name == "xml:space" and value == "preserve":
+            self._state[depth - 1] = self._state[depth - 1] | _W_FLAT
+        return None
+
+    def text(mut self, s: str) -> None:
+        """Write `s` as text in the open element, escaped as `render`
+        escapes text. With `indent`, nothing more is laid out in that
+        element (its content is now mixed). FAULTS outside the root."""
+        self._usable("text")
+        if len(self._open) == 0:
+            _misuse("text outside the root element")
+        if s == "":
+            return None
+        self._content(False)
+        mut parts: List[str] = []
+        _put(parts, s, 0)
+        write(self._f, "".join(parts))
+        return None
+
+    def node(mut self, n: Xml) -> None:
+        """Write node `n` where `start` would put an element: a built
+        element (with everything below it, as `render` writes it, indented
+        when the layout allows), a text, comment or processing
+        instruction; a comment or processing instruction may stand before
+        or after the root. FAULTS on what `render` refuses, nesting deeper
+        than `max_depth` counted from the root, a second root, and text
+        outside the root."""
+        self._usable("node")
+        depth: int = len(self._open)
+        mut laid: bool = True
+        match n:
+            case Element(name, _, _, _):
+                if depth == 0 and self._root:
+                    _misuse(f"a second root element <{name}>")
+            case Text(_, _):
+                if depth == 0:
+                    _misuse("text outside the root element")
+                laid = False
+            case _:
+                pass
+        self._content(laid)
+        if depth == 0 and laid:
+            match n:
+                case Element(_, _, _, _):
+                    self._root = True
+                case _:
+                    pass
+        pretty: bool = (self._o.indent > 0 and
+                        (depth == 0 or self._state[depth - 1] & _W_FLAT == 0))
+        mut parts: List[str] = []
+        self._o._node(parts, n, depth + 1, pretty)
+        write(self._f, "".join(parts))
+        return None
+
+    def end(mut self) -> None:
+        """Close the innermost open element: `<a/>` when it has no
+        content. FAULTS with no element open."""
+        self._usable("end")
+        depth: int = len(self._open)
+        if depth == 0:
+            _misuse("end with no element open")
+        name: str = self._o.names[self._open.pop()]
+        st: int = self._state.pop()
+        mark: int = self._marks.pop()
+        if self._tag:
+            write(self._f, "/>")
+            self._tag = False
+        elif (self._o.indent > 0 and st & _W_FLAT == 0 and
+                st & _W_LAID != 0):
+            write(self._f, "\n" + " " * ((depth - 1) * self._o.indent) +
+                  "</" + name + ">")
+        else:
+            write(self._f, "</" + name + ">")
+        self._o._unbind(mark)
+        return None
+
+    def close(mut self) -> None ! IoError:
+        """End the document with a newline and answer a write to the File
+        that failed (a full disk: `fs.sync`'s IoError); the File stays
+        open, its bytes made durable. FAULTS with an element still open,
+        with no root element written, and when called twice."""
+        self._usable("close")
+        depth: int = len(self._open)
+        if depth > 0:
+            _misuse(f"close with <{self._o.names[self._open[depth - 1]]}> open")
+        if not self._root:
+            _misuse("close with no root element")
+        self._closed = True
+        write(self._f, "\n")
+        fs.sync(self._f) !
+        return None
+
+
+task writer(f: File, *, indent: int = 0, declaration: bool = False,
+            max_depth: int = 256) -> XmlWriter:
+    """A streaming writer of one document to `f`, which stays the
+    caller's to close: `indent` and `declaration` as `render` takes them
+    (the declaration is written at once), and `max_depth` the deepest an
+    element may sit (the root is depth 1). With `indent`, an element's
+    children go on their own lines until its first text, after which its
+    content is written as it comes. FAULTS on a negative `indent` or
+    `max_depth`."""
+    if indent < 0:
+        _misuse(f"indent must not be negative ({indent})")
+    if max_depth < 0:
+        _misuse(f"max_depth must not be negative ({max_depth})")
+    if declaration:
+        write(f, _DECLARATION)
+    mut o: _Out = _Out(indent, max_depth, [], {}, [], [], 0, [], [], [], [], [])
+    return XmlWriter(f, o, [], [], [], False, 0, False, False, False)

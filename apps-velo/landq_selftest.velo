@@ -1,0 +1,2679 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# landq's SELF-TEST (apps-velo/landq.velo is the queue), its own program so
+# the queue's emitted C does not carry it. It works in subdirectories of
+# $LANDQ_TEST_DIR, which it empties first and removes at the end, and never
+# leaves (a run without it prints
+# `selftest: skip` and exits 0), and checks the ticket store through the
+# CLI's own dispatch: numbering, idempotent resubmit, supersede by tag, the
+# refusal while a tag lands, cancel, positions and the ETA, the numbering
+# of many submits and, given the CLI's command line in $LANDQ_CLI (split on
+# spaces, so no path in it may hold one), submits of one tag racing in processes of
+# their own, which only the submit lock keeps to one queued ticket. Then
+# the daemon against a fake repository it builds (a bare origin and mirror,
+# the landing worktree, a lane clone): green, red, a conflict, empty picks,
+# an unknown and an abbreviated sha, master moving under the push, a crash
+# after the push, a twice-queued tag, the archive, the conflicts it
+# resolves at the door (today's real naming.md, NEWS.md and docs/api
+# shapes) and those it still bounces, batches and their bisection,
+# and, with $LANDQ_CLI, a daemon
+# stopped mid-ladder and resumed. A long `lease wait` keeps its resident
+# set flat (read from /proc/self/status; skipped without it). Then the
+# measurement: `capacity` over a box registry and measured rows,
+# `measure` over a ladder-stats file it writes (the trend's incremental
+# fold, growth, budget and trend flags, each once), `report`, a daemon
+# that measures, and with $LANDQ_SCAN tools/board_scan.sh's landq rows.
+# It needs git, else it says the daemon checks were skipped. It prints
+# `selftest: ok` and exits 0 only when every check holds; landq_selftest
+# and apps_velo_codegen_parity run it.
+"""landq_selftest: the merge queue's store against its own CLI."""
+
+import fs
+import subprocess
+import sys
+from landq import dispatch, parse
+from landq_daemon import binary_ns, replaced, serve, serve_as
+from landq_land import Config, beat_path, git, git_line, repo_vars, status_code
+from landq_resolve import Merged, Regen, Renumbering, keep_both, regen_label, regen_row, regen_table, renumbering
+from landq_resolve import rewrite_added, rewrite_refs, rule_of
+from landq_resolve import RowTable, directive_list, merge_rows, row_key, row_table_of, row_tables
+from landq_store import Answer, Entry, State, Ticket, archive_age_s, batch_size, fresh, int_of, iso, load, now_s, p90
+from landq_store import utc_s
+from landq_store import lock_stale_s, lock_tries, read_or_empty, set_state, submit, under_load
+from landq_lease import Box, Held, Lease, Probe, Request, Warm, after_of, can_take, estimates, fits
+from landq_lease import in_box_window, lease_main, load_requests, meets, misplaced, place, wait_polls, write_lease
+from landq_growth import iso_week, week_start
+import time
+
+task expect(what: str, got: str, want: str) -> List[str]:
+    """A failure when `got` is not `want`."""
+    if got != want:
+        return [f"{what}: got '{got}', want '{want}'"]
+    return []
+
+
+task expect_true(what: str, ok: bool) -> List[str]:
+    """A failure when `ok` does not hold."""
+    if not ok:
+        return [what]
+    return []
+
+
+task expect_code(what: str, got: int, want: int) -> List[str]:
+    """A failure when the number `got` (an exit status, a count) is not
+    `want`."""
+    if got != want:
+        return [f"{what}: got {got}, want {want}"]
+    return []
+
+
+task run(dir: str, line: str) -> Answer:
+    """One CLI line (words split on spaces) against the store `dir`."""
+    words: List[str] = line.split(" ")
+    mut argv: List[str] = [words[0], "--state", dir]
+    for w in words[1:]:
+        argv.append(w)
+    return dispatch(parse(argv))
+
+
+task said(a: Answer) -> str:
+    """An answer as `<code>: <text>`."""
+    return f"{a.code}: {a.text}"
+
+
+task remove_tree(p: str) -> None:
+    """Removes the directory `p` and everything under it (no link is
+    followed: a link is removed as a file)."""
+    match fs.list_dir(p):
+        case IoError(ep, code):
+            return None
+        case names:
+            for e in names:
+                q: str = p + "/" + e.name
+                if e.kind == fs.FileType.DIR:
+                    remove_tree(q)
+                else:
+                    match fs.remove_file(q):
+                        case IoError(ep2, code2):
+                            pass
+                        case ok:
+                            pass
+    match fs.remove_dir(p):
+        case IoError(ep, code):
+            return None
+        case ok:
+            return None
+
+
+task states(dir: str) -> str:
+    """Every ticket as `<n>:<state>`, space-separated."""
+    mut out: List[str] = []
+    for e in load(dir):
+        out.append(f"{e.ticket.number}:{e.state.state}")
+    return " ".join(out)
+
+
+task store_checks(dir: str) -> List[str]:
+    """Submit, resubmit, supersede, refusal, cancel, positions, usage."""
+    mut f: List[str] = []
+    f += expect("first", said(run(dir, "submit a1 /c/a abcdef1,1234567 1569")), "0: ticket 1 queued position 1")
+    f += expect("resubmit is a no-op", said(run(dir, "submit a1 /c/a abcdef1,1234567")),
+           "0: ticket 1 queued position 1 (already submitted as a1)")
+    f += expect("abbreviated resubmit", said(run(dir, "submit other /c/a abcdef1234,12345678")),
+           "0: ticket 1 queued position 1 (already submitted as a1)")
+    f += expect_code("a resubmit on the other tier", run(dir, "submit --tier full a1 /c/a abcdef1,1234567").code, 3)
+    f += expect("second", said(run(dir, "submit b1 /c/b 7777777")), "0: ticket 2 queued position 2")
+    f += expect("supersede", said(run(dir, "submit a1 /c/a 8888888")), "0: ticket 3 queued position 2")
+    f += expect("superseded", states(dir), "1:superseded 2:queued 3:queued")
+    s: Answer = run(dir, "status 1")
+    f += expect_true("superseded names its successor", "note by ticket 3" in s.text)
+    f += expect("status by tag is the newest", run(dir, "status a1").text.split("\n")[0], "ticket 3")
+    # The daemon's move: ticket 2 lands.
+    match set_state(dir, 2, State("landing", now_s(), "", "", 5, -1, "2", "")):
+        case IoError(ep, code):
+            f.append(f"set_state: {ep} {code}")
+        case ok:
+            pass
+    f += expect("landing tag refuses", said(run(dir, "submit b1 /c/b 9999999")),
+           "3: ticket 2 (b1) is landing; submit again after it ends")
+    f += expect("landing resubmit is a no-op", said(run(dir, "submit b1 /c/b 7777777")),
+           "0: ticket 2 landing (already submitted as b1)")
+    f += expect("queued behind a landing", said(run(dir, "submit c1 /c/c aaaaaaa")), "0: ticket 4 queued position 2")
+    f += expect("cancel a landing one", said(run(dir, "cancel 2")),
+           "3: ticket 2 is landing; only a queued ticket is cancelled")
+    f += expect("cancel", said(run(dir, "cancel a1")), "0: ticket 3 cancelled")
+    f += expect_true("moved up", "\nposition 1\n" in run(dir, "status 4").text)
+    f += expect("no ticket", said(run(dir, "status 99")), "1: landq: no ticket 99")
+    f += expect("cancel no ticket", said(run(dir, "cancel 99")), "1: landq: no ticket 99")
+    # A later submit of a cancelled ticket's tag leaves its record alone.
+    f += expect("tag after cancel", said(run(dir, "submit a1 /c/a bbbbbbb")), "0: ticket 5 queued position 2")
+    f += expect_true("cancelled stays cancelled", "\nstate cancelled\n" in run(dir, "status 3").text)
+    f += expect_code("list", len(run(dir, "list").text.split("\n")), 3)
+    f += expect_code("list --all", len(run(dir, "list --all").text.split("\n")), 5)
+    f += expect_code("bad sha", run(dir, "submit d1 /c/d XYZ").code, 2)
+    f += expect_code("bad tag", run(dir, "submit d/1 /c/d aaaaaab").code, 2)
+    f += expect_code("all-digit tag", run(dir, "submit 123 /c/d aaaaaab").code, 2)
+    f += expect_code("a value missing", run(dir, "list --tier").code, 2)
+    f += expect_code("relative clone", run(dir, "submit d1 c/d aaaaaab").code, 2)
+    f += expect_code("bad tier", run(dir, "submit --tier fast d1 /c/d aaaaaab").code, 2)
+    f += expect_code("bad option", run(dir, "list --bogus").code, 2)
+    f += expect_code("a daemon option's value missing", run(dir, "list --ladder").code, 2)
+    f += expect_code("a daemon without a worktree", run(dir, "daemon").code, 2)
+    f += expect_code("a daemon with a bad poll", run(dir, "daemon --worktree /w --poll x").code, 2)
+    match fs.make_dir(dir + "/submit.lock"):
+        case IoError(ep, code):
+            f.append("the submit lock is still held")
+        case ok:
+            pass
+    return f
+
+
+task eta_checks(dir: str) -> List[str]:
+    """The ETA: unknown before a landing, then the landed mean per batch
+    ahead."""
+    mut f: List[str] = []
+    run(dir, "submit e /c/e eeeeeee")
+    f += expect_true("eta unknown", "eta unknown" in run(dir, "status 1").text)
+    match set_state(dir, 1, State("landed", now_s(), "", "abc", 10, 600, "1", "")):
+        case IoError(ep, code):
+            f.append(f"set_state: {ep} {code}")
+        case ok:
+            pass
+    # A submit of a landed ticket's tag leaves its record alone.
+    run(dir, "submit e /c/e fffffff")
+    f += expect_true("landed stays landed", "\nstate landed\n" in run(dir, "status 1").text)
+    run(dir, "cancel e")
+    for i in range(5):
+        run(dir, f"submit e{i} /c/e {i}{i}{i}{i}{i}{i}{i}")
+    # Tickets 3..7 queued: 7 is position 5, in the second batch of three.
+    f += expect_true("eta of position 1", "eta 10 min" in run(dir, "status 3").text)
+    f += expect_true("eta of position 5", "eta 20 min" in run(dir, "status 7").text)
+    return f
+
+
+task one_submit(dir: str, i: int, ch: Chan[int]) -> None:
+    """One submit of its own tag and sha; sends its exit status."""
+    send(ch, submit(dir, Ticket(0, f"p{i}", "/c/p", f"{i + 1000000}", 0, "land", now_s())).code)
+
+
+task numbering_checks(dir: str) -> List[str]:
+    """Twelve spawned submits: twelve tickets, numbered 1..12. Nothing in a
+    submit parks, so they run one after another: this pins the numbering,
+    and only `race_checks` makes the lock contend."""
+    mut f: List[str] = []
+    ch: Chan[int] = Chan()
+    with Domain() as d:
+        for i in range(12):
+            spawn one_submit(dir, i, ch) inside d
+    for i in range(12):
+        f += expect_code("concurrent submit", recv(ch), 0)
+    entries: List[Entry] = load(dir)
+    f += expect("concurrent count", f"{len(entries)}", "12")
+    mut tags: List[str] = []
+    for i, e in enumerate(entries):
+        f += expect("concurrent numbering", f"{e.ticket.number}", f"{i + 1}")
+        if e.ticket.tag in tags:
+            f.append(f"tag {e.ticket.tag} twice")
+        tags.append(e.ticket.tag)
+    return f
+
+
+task cli_submit(cli: List[str], dir: str, i: int, ch: Chan[int]) -> None:
+    """`landq submit` of the one tag `s` in a process of its own, with
+    commits of its own or, when `i` is odd, the one shared commit; sends its
+    exit status (-1 when it did not start)."""
+    sha: str = "abcdef0" if i % 2 == 1 else f"{i + 2000000}"
+    mut argv: List[str] = []
+    for w in cli:
+        argv.append(w)
+    for w in ["submit", "--state", dir, "s", "/c/s", sha]:
+        argv.append(w)
+    match subprocess.run(argv):
+        case IoError(ep, code):
+            send(ch, -1)
+        case done:
+            send(ch, status_code(done))
+
+
+task race_checks(cli: List[str], dir: str) -> List[str]:
+    """Eight `landq submit` processes of one tag at once, half of them the
+    same commit: the submit lock leaves one queued ticket of the tag, every
+    other one superseded, and the shared commit live at most once. The
+    overlap is real but not forced, so a broken lock fails this most runs,
+    not every run (without the lock it failed every one of three)."""
+    mut f: List[str] = []
+    ch: Chan[int] = Chan()
+    with Domain() as d:
+        for i in range(8):
+            spawn cli_submit(cli, dir, i, ch) inside d
+    for i in range(8):
+        f += expect_code("raced submit", recv(ch), 0)
+    mut queued: int = 0
+    mut shared: int = 0
+    for e in load(dir):
+        if e.state.state == "queued":
+            queued += 1
+        elif e.state.state != "superseded":
+            f.append(f"ticket {e.ticket.number} is {e.state.state}")
+        if e.ticket.shas == "abcdef0" and e.state.state == "queued":
+            shared += 1
+    f += expect_code("one queued of the tag", queued, 1)
+    f += expect_true("the shared commit live at most once", shared <= 1)
+    return f
+
+task can_land() -> bool:
+    """git runs, as the daemon's commands need."""
+    match subprocess.run(["git", "--version"]):
+        case IoError(ep, code):
+            return False
+        case done:
+            return subprocess.ok(done)
+
+
+task g(dir: str, args: List[str]) -> List[str]:
+    """`git` in `dir` with a fixed identity; a failure as a one-line list."""
+    mut argv: List[str] = ["-c", "user.name=landq", "-c", "user.email=landq@invalid"]
+    for a in args:
+        argv.append(a)
+    c: subprocess.Completed = git(dir, argv)
+    if not subprocess.ok(c):
+        what: str = " ".join(args)
+        return [f"git {what} in {dir}: {c.stderr.strip()}"]
+    return []
+
+
+task put(p: str, text: str) -> List[str]:
+    """Writes the file `p`; a failure as a one-line list."""
+    match fs.write_file(p, text):
+        case IoError(ep, code):
+            return [f"write {p}: code {code}"]
+        case ok:
+            return []
+
+
+task stub_ladder(root: str) -> str:
+    """The fake repo's tools/verify.sh: it waits while `<root>/hold` exists
+    (after writing its pid to `<root>/running`), and is red when the tree
+    has a RED file, else green, as tools/verify.sh's last line says it for
+    the tier."""
+    return (f"#!/bin/sh\necho $$ > {root}/running.tmp && mv {root}/running.tmp {root}/running\n"
+            + f"while [ -f {root}/hold ]; do sleep 0.05; done\n"
+            + f"if [ -f {root}/move ]; then rm -f {root}/move; m={root}/mover\n"
+            + f"  if [ -f {root}/move2 ]; then mv {root}/move2 {root}/move; fi\n"
+            + "  git -C $m fetch -q origin && git -C $m reset -q --hard origin/master &&\n"
+            + "  git -C $m -c user.name=m -c user.email=m@invalid commit -q --allow-empty -m moved &&\n"
+            + "  git -C $m push -q origin HEAD:master; fi\n"
+            + f"echo after > {root}/after-hold\n"
+            + "echo \"ladder $*\"\n"
+            + "if [ -f RED ]; then mkdir -p build; echo red > build/verify-failed.ctest.log\n"
+            + "  echo 'verify: FAILED at rung 3 (ctest)'; exit 1; fi\n"
+            + "if [ \"$1\" = --full ]; then echo 'verify: ALL GREEN'; else echo 'verify: LAND GREEN'; fi\n")
+
+
+# The fake repo's build: it makes the binary the docgen stub needs, and
+# leaves an untracked file, as a real build may, that is never committed.
+const stub_build: str = "#!/bin/sh\nmkdir -p \"$1/src\" && printf '#!/bin/sh\\n' > \"$1/src/velo\" && chmod +x \"$1/src/velo\" && : > stray.txt\n"
+# The fake repo's docs/api generator, called as tools/check_docgen_fresh.sh
+# is (`--fix --velo <built velo>`): a page counting each header's entries,
+# the shape of docs/api/c/c-runtime.md's index that conflicts in real life.
+const stub_docgen: str = ("#!/bin/sh\n[ \"$1\" = --fix ] && [ -x \"$3\" ] || { echo 'docgen: no built velo' >&2; exit 2; }\n"
+                          + "{ echo '# The C runtime API'; echo; echo '| Header | Entries |'; echo '|---|---|'\n"
+                          + "  for h in include/velo/*.h; do echo \"| \\`velo/${h#include/velo/}\\` | $(grep -c '^velo_' \"$h\") |\"; done\n"
+                          + "} > docs/api/c/c-runtime.md\n")
+# The fake repo's REGENERATE table: today's three generated files, each
+# by a stub of its generator, a generator that outlives its clock, and a
+# malformed row that is skipped.
+const regen_tsv: str = ("# the fake table\n"
+                        + "docs/api/\t60\tsh tools/check_docgen_fresh.sh --fix --velo build/src/velo\n"
+                        + "docs/reports/ast-opaque-baseline.txt\t60\tsh tools/stub_census.sh OPAQUE docs/reports/ast-opaque-baseline.txt\n"
+                        + "tools/rewind_baseline.txt\t60\tsh tools/stub_census.sh refused tools/rewind_baseline.txt\n"
+                        + "gen/slow.txt\t2\tsleep 30\n"
+                        + "gen/bad.txt\tsoon\ttrue\n")
+
+
+task stub_census(root: str) -> str:
+    """The fake repo's census, called as `stub_census.sh <word> <out>`: its
+    baseline is `<word> <n>`, the lines of src/*.velo holding the word (a
+    refusing loop, an opaque node), the shape of the rewind census's
+    `refused` row and the ast census's `KIND count` rows. It fails while
+    `<root>/regen-fail` exists, and also changes README while
+    `<root>/regen-stray` does."""
+    return ("#!/bin/sh\n"
+            + "if [ -f " + root + "/regen-fail ]; then echo 'census: broken' >&2; exit 3; fi\n"
+            + "if [ -f " + root + "/regen-stray ]; then echo stray >> README; fi\n"
+            + "n=$(cat src/*.velo | grep -c \"$1\")\n"
+            + "printf '%s %s\\n' \"$1\" \"$n\" > \"$2\"\n")
+
+
+# naming.md's tail before today's three rows, and the rows as they landed
+# (first lines; docs/lang/naming.md R143..R147).
+const naming_base: str = ("# Naming\n\n"
+                          + "- **R143 — `debug.tasks_memory_bytes`, `velo_task_report_t.mem_bytes`, the `ps`\n"
+                          + "  MEM column (gitea #22 S4).** Enforcement: review.\n"
+                          + "- **R144 — `TaskDecl.type_params` (gitea #1329, DEC-1329-1 (a), ruled by\n"
+                          + "  the user 2026-11-27).** An R2 lowercase field name on R23's existing `TaskDecl`\n")
+const r145: str = ("- **R145 — `signals.Signal`, `catch`, `release`, `channel` (gitea #1537 S1,\n"
+                   + "  DEC-OS-2..-5, ruled by the user 2026-11-27).** `Signal` is an R2 CapWords type\n")
+const r146: str = ("- **R146 — `fs.read_file`, `fs.write_file`, `fs.append_file`, `atomic=`\n"
+                   + "  (gitea #1506 F5a).** Verb-noun, as R142's mutations are.\n")
+const r147: str = ("- **R147 — `@test` (gitea #13 S1, DEC-TEST-1 (a), ruled by the user\n"
+                   + "  2026-11-28).** An R5 lowercase decorator on a task, a `g_attrs` row.\n")
+
+
+task news_with(bullet: str) -> str:
+    """The fake NEWS.md with `bullet` prepended to its Tools section."""
+    top: str = bullet + "\n" if bullet != "" else ""
+    return "# NEWS\n\n## Unreleased\n\n### Tools\n\n" + top + "- seed bullet\n"
+
+
+task sh_ok(dir: str, argv: List[str]) -> List[str]:
+    """`argv` run in `dir`; a failure as a one-line list."""
+    match subprocess.run(argv, cwd=dir, unset_env=repo_vars()):
+        case IoError(ep, code):
+            return [f"{argv[0]} in {dir}: code {code}"]
+        case done:
+            if not subprocess.ok(done):
+                return [f"{argv[1]} in {dir}: {done.stderr.strip()}"]
+            return []
+
+
+task fake_repo(root: str) -> List[str]:
+    """A bare origin and mirror, origin with one commit (README, the stub
+    ladder), the landing worktree cloned from it (with an identity of its
+    own for its picks), a lane clone `lane` and a clone `mover` that
+    pushes behind the daemon's back."""
+    mut f: List[str] = []
+    for d in ["origin.git", "mirror.git", "seed"]:
+        match fs.make_dir(root + "/" + d, parents=True):
+            case IoError(ep, code):
+                f.append(f"make {d}: code {code}")
+            case ok:
+                pass
+    f += g(root + "/origin.git", ["init", "-q", "--bare", "-b", "master"])
+    f += g(root + "/mirror.git", ["init", "-q", "--bare", "-b", "master"])
+    f += g(root + "/seed", ["init", "-q", "-b", "master"])
+    match fs.make_dir(root + "/seed/tools"):
+        case IoError(ep, code):
+            f.append("make tools")
+        case ok:
+            pass
+    f += put(root + "/seed/tools/verify.sh", stub_ladder(root))
+    f += put(root + "/seed/README", "fake\n")
+    f += put(root + "/seed/.gitignore", "build/\n")
+    f += put(root + "/seed/tools/capped_build.sh", stub_build)
+    f += put(root + "/seed/tools/check_docgen_fresh.sh", stub_docgen)
+    f += put(root + "/seed/NEWS.md", news_with(""))
+    f += put(root + "/seed/tools/landq_regen.tsv", regen_tsv)
+    f += put(root + "/seed/tools/stub_census.sh", stub_census(root))
+    for d in ["docs/lang", "docs/api/c", "include/velo", "docs/reports", "src", "gen"]:
+        match fs.make_dir(root + "/seed/" + d, parents=True):
+            case IoError(ep, code):
+                f.append(f"make {d}: code {code}")
+            case ok:
+                pass
+    f += put(root + "/seed/docs/lang/naming.md", naming_base)
+    f += put(root + "/seed/include/velo/file.h", "velo_file_open\nvelo_file_close\n")
+    f += put(root + "/seed/docs/api/c/extra.md", "x\n")
+    f += sh_ok(root + "/seed", ["sh", "tools/check_docgen_fresh.sh", "--fix", "--velo", "/bin/sh"])
+    f += put(root + "/seed/src/seed.velo", "a refused loop\nan OPAQUE node\n")
+    f += put(root + "/seed/gen/slow.txt", "slow\n")
+    f += put(root + "/seed/gen/other.txt", "other\n")
+    f += sh_ok(root + "/seed", ["sh", "tools/stub_census.sh", "refused", "tools/rewind_baseline.txt"])
+    f += sh_ok(root + "/seed", ["sh", "tools/stub_census.sh", "OPAQUE", "docs/reports/ast-opaque-baseline.txt"])
+    f += g(root + "/seed", ["add", "-A"])
+    f += g(root + "/seed", ["commit", "-q", "-m", "seed"])
+    f += g(root + "/seed", ["push", "-q", root + "/origin.git", "master"])
+    f += g(root, ["clone", "-q", root + "/origin.git", "wt"])
+    f += g(root + "/wt", ["config", "user.name", "landq"])
+    f += g(root + "/wt", ["config", "user.email", "landq@invalid"])
+    # The main repo's hook, which a landing worktree shares: it must never
+    # run (it would build and test unbounded inside a git call).
+    match fs.make_dir(root + "/hooks"):
+        case IoError(ep, code):
+            f.append("make hooks")
+        case ok:
+            pass
+    f += put(root + "/hooks/pre-commit", f"#!/bin/sh\n: > {root}/hook-ran\nexit 1\n")
+    f += sh_ok(root, ["chmod", "+x", root + "/hooks/pre-commit"])
+    f += g(root + "/wt", ["config", "core.hooksPath", root + "/hooks"])
+    f += put(root + "/wt/.git/landq-worktree", "")
+    f += g(root, ["clone", "-q", root + "/origin.git", "lane"])
+    f += g(root, ["clone", "-q", root + "/origin.git", "mover"])
+    return f
+
+
+task lane_commit(root: str, branch: str, name: str, text: str) -> str:
+    """Commits `name` with `text` in the lane clone on `branch`, made from
+    origin's master; the commit, "" on failure."""
+    lane: str = root + "/lane"
+    g(lane, ["fetch", "-q", "origin"])
+    g(lane, ["checkout", "-q", "-B", branch, "origin/master"])
+    put(lane + "/" + name, text)
+    g(lane, ["add", "-A"])
+    g(lane, ["commit", "-q", "-m", "add " + name])
+    return git_line(lane, ["rev-parse", "HEAD"])
+
+
+task lane_edit(root: str, branch: str, start: str, edits: List[str]) -> str:
+    """Commits in the lane clone, on `branch` made from `start`, the files
+    `edits` names with their texts (pairs: path, text); the commit, ""
+    on failure. Commits made from one start conflict as lanes' do."""
+    lane: str = root + "/lane"
+    g(lane, ["fetch", "-q", "origin"])
+    g(lane, ["checkout", "-q", "-B", branch, start])
+    mut i: int = 0
+    while i + 1 < len(edits):
+        parts: List[str] = edits[i].split("/")
+        if len(parts) > 1:
+            match fs.make_dir(lane + "/" + "/".join(parts[0:len(parts) - 1]), parents=True):
+                case IoError(ep, code):
+                    pass
+                case ok:
+                    pass
+        put(lane + "/" + edits[i], edits[i + 1])
+        i += 2
+    g(lane, ["add", "-A"])
+    g(lane, ["commit", "-q", "-m", "edit " + branch])
+    return git_line(lane, ["rev-parse", "HEAD"])
+
+
+task exists(p: str) -> bool:
+    """The file `p` exists."""
+    match fs.stat(p):
+        case IoError(ep, code):
+            return False
+        case st:
+            return True
+
+
+task master_of(root: str) -> str:
+    """Origin's master commit."""
+    return git_line(root + "/origin.git", ["rev-parse", "master"])
+
+
+task shown(root: str, path: str) -> str:
+    """`path` on origin's master, "" without it."""
+    return git(root + "/origin.git", ["show", "master:" + path]).stdout
+
+
+task text_checks() -> List[str]:
+    """The resolvers' text half on today's real shapes: an append conflict
+    kept both ways, an edit refused, a conflict without diff3's base
+    refused, and the naming renumbering with its reference rewrite."""
+    conflict: str = ("head\n<<<<<<< HEAD\n" + r145 + "||||||| parent\n=======\n" + r146
+                     + ">>>>>>> b (fs)\ntail\n")
+    mut f: List[str] = expect("ours then theirs", keep_both(conflict, False).text, "head\n" + r145 + r146 + "tail\n")
+    f += expect("theirs above ours", keep_both(conflict, True).text, "head\n" + r146 + r145 + "tail\n")
+    edit: str = "<<<<<<< HEAD\n- a, A\n||||||| parent\n- a\n=======\n- a, B\n>>>>>>> b\n"
+    f += expect("an edit is refused", keep_both(edit, True).why, "an edit, not an append")
+    f += expect("no base section is refused", keep_both("<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n", True).why,
+                "a conflict without its base")
+    f += expect("an unterminated hunk is refused", keep_both("<<<<<<< HEAD\nx\n", True).why, "an unterminated conflict")
+    f += expect("no markers is refused", keep_both("plain\n", True).why, "no conflict markers")
+    f += expect_code("a row's number", rule_of(r145), 145)
+    f += expect_code("the R21 dash form", rule_of("- **R21 - `@macro`"), 21)
+    f += expect_code("not a row", rule_of("  R146's shape"), -1)
+    # Today's appends: distinct numbers, nothing moves.
+    f += expect_code("no collision moves nothing", len(renumbering(naming_base + r145, naming_base + r145 + r146).old), 0)
+    # The same number taken twice: the incoming rows move past the largest.
+    mine: str = "- **R145 — `x.mine`, after R144 and R145's sibling.\n- **R146 — `x.too`, beside R145.\n"
+    r: Renumbering = renumbering(naming_base + r145, naming_base + r145 + mine)
+    f += expect("renumbered from the largest", f"{r.old} {r.new}", "[145, 146] [146, 147]")
+    f += expect("the incoming rows rewritten", rewrite_added(naming_base + r145, naming_base + r145 + mine, r),
+                naming_base + r145 + "- **R146 — `x.mine`, after R144 and R146's sibling.\n- **R147 — `x.too`, beside R146.\n")
+    f += expect("refs inside words and numbers stay", rewrite_refs("R145 PR145 R1450 xR145 (R146)", r),
+                "R146 PR145 R1450 xR145 (R147)")
+    o: Config = parse(["daemon", "--build", "make it", "--regen", "cage it"]).daemon
+    f += expect("--build and --regen", " ".join(o.build) + "|" + " ".join(o.regen) + "|" + str(len(o.build)),
+                "make it|cage it|2")
+    f += expect("the default runner", " ".join(parse(["daemon"]).daemon.regen), "sh tools/landq_regen.sh")
+    rows: List[Regen] = regen_table(regen_tsv + "\n# a comment\nx\t0\ttrue\ny\t5\nz\t5\t \n\t5\ttrue\n")
+    f += expect("the table's rows, the malformed skipped", paths_of(rows),
+                "docs/api/,docs/reports/ast-opaque-baseline.txt,tools/rewind_baseline.txt,gen/slow.txt")
+    f += expect_code("a row's seconds", rows[3].secs, 2)
+    f += expect("a row's command", rows[2].command, "sh tools/stub_census.sh refused tools/rewind_baseline.txt")
+    f += expect_code("a file under a tree row", regen_row(rows, "docs/api/c/c-runtime.md"), 0)
+    f += expect_code("a file row", regen_row(rows, "tools/rewind_baseline.txt"), 2)
+    f += expect_code("the tree itself is not under it", regen_row(rows, "docs/api"), -1)
+    f += expect_code("a neighbour of a file row", regen_row(rows, "tools/rewind_baseline.txt.bak"), -1)
+    f += expect_code("a malformed row's path", regen_row(rows, "gen/bad.txt"), -1)
+    f += expect("a label", regen_label(rows[0]) + " " + regen_label(rows[2]), "docs/api tools/rewind_baseline.txt")
+    twice: str = naming_base + "- **R144 — a duplicate the base already has\n"
+    f += expect_code("a base's own duplicate, edited beside a new row, moves nothing",
+                     len(renumbering(twice, twice.replace("a duplicate the base", "an edited duplicate the base") + r145).old), 0)
+    edited: str = "- **R144 — `TaskDecl.type_params`, edited\n"
+    f += expect_code("an edited row keeps its number",
+                     len(renumbering(naming_base, naming_base.replace("- **R144 — `TaskDecl.type_params` (gitea #1329, DEC-1329-1 (a), ruled by\n", edited)).old), 0)
+    both: str = naming_base.replace("- **R144 — `TaskDecl.type_params` (gitea #1329, DEC-1329-1 (a), ruled by\n", edited)
+    r2: Renumbering = renumbering(naming_base + r145, both + r145 + mine)
+    f += expect("an edited row stays beside a collision", f"{r2.old} {r2.new}", "[145, 146] [146, 147]")
+    return f
+
+
+task resolve_checks(root: str) -> List[str]:
+    """Conflicts the daemon resolves at the door (docs section 5), from
+    today's real ones: naming.md's R145/R146 and R146/R147 appends (with
+    NEWS.md beside them), a row number taken twice, docs/api/c's
+    c-runtime.md index, and the conflicts it must still bounce."""
+    mut f: List[str] = fake_repo(root)
+    if len(f) > 0:
+        return f
+    cfg: Config = cfg_of(root)
+    naming: str = "docs/lang/naming.md"
+    b0: str = master_of(root)
+    a: str = lane_edit(root, "n1", b0, [naming, naming_base + r145, "NEWS.md", news_with("- A: signals")])
+    b: str = lane_edit(root, "n2", b0, [naming, naming_base + r146, "NEWS.md", news_with("- B: whole files")])
+    c: str = lane_edit(root, "n3", b0, [naming, naming_base + r147])
+    submit_of(root, "a", a)
+    submit_of(root, "b", b)
+    submit_of(root, "c", c)
+    f += expect_code("append conflicts serve", serve(cfg), 0)
+    f += expect("R145 lands", state_of_ticket(root, 1).state, "landed")
+    f += expect("R146 lands over R145", state_of_ticket(root, 2).state + " " + state_of_ticket(root, 2).note,
+                "landed resolved NEWS.md keep-both; resolved docs/lang/naming.md keep-both")
+    f += expect("R147 lands over R146", state_of_ticket(root, 3).note, "resolved docs/lang/naming.md keep-both")
+    f += expect("the rows in order", shown(root, naming), naming_base + r145 + r146 + r147)
+    f += expect("NEWS keeps both, theirs above", shown(root, "NEWS.md"),
+                "# NEWS\n\n## Unreleased\n\n### Tools\n\n- B: whole files\n- A: signals\n- seed bullet\n")
+    # Two lanes take R148 from one master: the second's rows move on, and
+    # so do its references, in naming.md and its other files; the first's
+    # stay.
+    b1: str = master_of(root)
+    rows: str = naming_base + r145 + r146 + r147
+    d: str = lane_edit(root, "n4", b1, [naming, rows + "- **R148 — `d.thing`, after R147.\n",
+                                        "notes/d.md", "D follows R148.\n"])
+    e: str = lane_edit(root, "n5", b1, [naming, rows + "- **R148 — `e.thing`.\n  See R148's sibling R147.\n"
+                                        + "- **R149 — `e.other`, after R148.\n",
+                                        "notes/e.md", "E follows R148 and R149, not R1480 or PR148.\n"])
+    submit_of(root, "d", d)
+    submit_of(root, "e", e)
+    serve(cfg)
+    f += expect("a colliding row lands renumbered", state_of_ticket(root, 5).state + " " + state_of_ticket(root, 5).note,
+                "landed resolved docs/lang/naming.md keep-both; renumbered R148->R149, R149->R150 in 2 files")
+    f += expect("the moved rows and their references", shown(root, naming),
+                rows + "- **R148 — `d.thing`, after R147.\n- **R149 — `e.thing`.\n  See R149's sibling R147.\n"
+                + "- **R150 — `e.other`, after R149.\n")
+    f += expect("the ticket's other file follows", shown(root, "notes/e.md"), "E follows R149 and R150, not R1480 or PR148.\n")
+    f += expect("the first lane's file stays", shown(root, "notes/d.md"), "D follows R148.\n")
+    f += expect_true("the renumbering is in the ticket's commit",
+                     git(root + "/origin.git", ["log", "-1", "--format=%s", "master"]).stdout.strip() == "edit n5")
+    # Two lanes add entries to one header: the generated index's count
+    # line conflicts (2 -> 3 against 2 -> 4); the page is regenerated after
+    # a build, to neither side's count.
+    b2: str = master_of(root)
+    page: str = "docs/api/c/c-runtime.md"
+    idx: str = shown(root, page)
+    h: str = "include/velo/file.h"
+    fh: str = lane_edit(root, "n6", b2, [h, "velo_file_read\nvelo_file_open\nvelo_file_close\n",
+                                         page, idx.replace("| 2 |", "| 3 |")])
+    gh: str = lane_edit(root, "n7", b2, [h, "velo_file_open\nvelo_file_close\nvelo_file_write\nvelo_file_append\n",
+                                         page, idx.replace("| 2 |", "| 4 |")])
+    submit_of(root, "f", fh)
+    submit_of(root, "g", gh)
+    serve(cfg)
+    f += expect_true("a generated page regenerates", (state_of_ticket(root, 7).state + " " + state_of_ticket(root, 7).note)
+                     .startswith("landed resolved docs/api/c/c-runtime.md master's side; regenerated docs/api in "))
+    f += expect_true("the regeneration's time is noted", " s" in state_of_ticket(root, 7).note)
+    f += expect_true("a build's stray file is not committed", not origin_has(root, "stray.txt"))
+    f += expect("the index counts both", shown(root, page), idx.replace("| 2 |", "| 5 |"))
+    f += expect_true("the regeneration ran after a build", not ("docgen: no built velo" in read_or_empty(root + "/state/logs/7/verify.log")))
+    # A page master removed and the ticket changed is removed again (and
+    # the rest of the pick lands); a pick that is nothing more is empty.
+    b4: str = master_of(root)
+    p1: str = lane_edit(root, "n12", b4, ["docs/api/c/extra.md", ""])
+    g(root + "/lane", ["rm", "-q", "docs/api/c/extra.md"])
+    g(root + "/lane", ["commit", "-q", "--amend", "-m", "edit n12"])
+    p1 = git_line(root + "/lane", ["rev-parse", "HEAD"])
+    p2: str = lane_edit(root, "n13", b4, ["docs/api/c/extra.md", "y\n", "p2.txt", "p2\n"])
+    p3: str = lane_edit(root, "n14", b4, ["docs/api/c/extra.md", "z\n"])
+    submit_of(root, "p1", p1)
+    submit_of(root, "p2", p2)
+    submit_of(root, "p3", p3)
+    serve(cfg)
+    f += expect("a removed page", state_of_ticket(root, 8).state, "landed")
+    f += expect("stays removed", state_of_ticket(root, 9).state + " " + shown(root, "docs/api/c/extra.md") + shown(root, "p2.txt"),
+                "landed p2\n")
+    f += expect("resolved to nothing is empty", state_of_ticket(root, 10).state + " " + state_of_ticket(root, 10).note.split(";")[0],
+                "bounced empty: every commit already on master")
+    # Both lanes open the same heading: it is kept once.
+    b5: str = master_of(root)
+    nw: str = shown(root, "NEWS.md")
+    q1: str = lane_edit(root, "n15", b5, ["NEWS.md", nw.replace("## Unreleased\n", "## 0.2\n\n- one\n\n## Unreleased\n")])
+    q2: str = lane_edit(root, "n16", b5, ["NEWS.md", nw.replace("## Unreleased\n", "## 0.2\n\n- two\n\n## Unreleased\n")])
+    submit_of(root, "q1", q1)
+    submit_of(root, "q2", q2)
+    serve(cfg)
+    f += expect("a shared heading once", shown(root, "NEWS.md"), nw.replace("## Unreleased\n", "## 0.2\n\n- two\n- one\n\n## Unreleased\n"))
+    # A regeneration that fails bounces the ticket.
+    b6: str = master_of(root)
+    idx2: str = shown(root, page)
+    hf: str = shown(root, h)
+    r1: str = lane_edit(root, "n17", b6, [h, "velo_x\n" + hf, page, idx2.replace("| 5 |", "| 6 |")])
+    r2: str = lane_edit(root, "n18", b6, [h, hf + "velo_y\nvelo_z\n", page, idx2.replace("| 5 |", "| 7 |")])
+    submit_of(root, "r1", r1)
+    submit_of(root, "r2", r2)
+    serve(Config(cfg.state, cfg.worktree, cfg.remote, cfg.mirror, cfg.ladder, 4, 1, True, "test", cfg.build, ["false"], "", ""))
+    f += expect_true("a failed regeneration bounces",
+                     state_of_ticket(root, 14).note.startswith("conflict docs/api (its regeneration failed: exit 1);"))
+    f += expect_true("the hook never ran", not exists(root + "/hook-ran"))
+    # A conflict in a file no resolver knows bounces the pick, even beside
+    # one it resolves; so does an edit of an append file.
+    b3: str = master_of(root)
+    news: str = shown(root, "NEWS.md")
+    hh: str = lane_edit(root, "n8", b3, ["NEWS.md", news.replace("### Tools\n\n", "### Tools\n\n- H\n"), "README", "h\n"])
+    ii: str = lane_edit(root, "n9", b3, ["NEWS.md", news.replace("### Tools\n\n", "### Tools\n\n- I\n"), "README", "i\n"])
+    jj: str = lane_edit(root, "n10", b3, ["NEWS.md", news.replace("# NEWS\n", "# NEWS, J\n")])
+    kk: str = lane_edit(root, "n11", b3, ["NEWS.md", news.replace("# NEWS\n", "# NEWS, K\n")])
+    submit_of(root, "h", hh)
+    submit_of(root, "i", ii)
+    submit_of(root, "j", jj)
+    submit_of(root, "k", kk)
+    serve(cfg)
+    f += expect("an unknown file bounces", state_of_ticket(root, 16).state + " " + state_of_ticket(root, 16).note,
+                "bounced conflict README")
+    f += expect_true("its NEWS stays out", not ("- I" in shown(root, "NEWS.md")))
+    f += expect("an edit bounces", state_of_ticket(root, 18).note, "conflict NEWS.md (an edit, not an append)")
+    # The same in naming.md (DEC-LANDQ-7 (a)): both sides edit one row.
+    b7: str = master_of(root)
+    nm: str = shown(root, naming)
+    e1: str = lane_edit(root, "n21", b7, [naming, nm.replace("`d.thing`, after R147.", "`d.thing`, after R147, one.")])
+    e2: str = lane_edit(root, "n22", b7, [naming, nm.replace("`d.thing`, after R147.", "`d.thing`, after R147, two.")])
+    submit_of(root, "e1", e1)
+    submit_of(root, "e2", e2)
+    serve(cfg)
+    f += expect("a naming edit bounces", state_of_ticket(root, 20).state + " " + state_of_ticket(root, 20).note,
+                "bounced conflict docs/lang/naming.md (an edit, not an append)")
+    f += expect_true("the first edit lands", "after R147, one." in shown(root, naming))
+    f += expect_true("the queue goes on", state_of_ticket(root, 17).state == "landed" and "- H" in shown(root, "NEWS.md"))
+    # Master removed NEWS.md and the ticket appends to it: no base to show.
+    b8: str = master_of(root)
+    x1: str = lane_edit(root, "n19", b8, ["NEWS.md", ""])
+    g(root + "/lane", ["rm", "-q", "NEWS.md"])
+    g(root + "/lane", ["commit", "-q", "--amend", "-m", "edit n19"])
+    x1 = git_line(root + "/lane", ["rev-parse", "HEAD"])
+    x2: str = lane_edit(root, "n20", b8, ["NEWS.md", shown(root, "NEWS.md") + "- X\n"])
+    submit_of(root, "x1", x1)
+    submit_of(root, "x2", x2)
+    serve(cfg)
+    f += expect("a modify/delete bounces", state_of_ticket(root, 22).note, "conflict NEWS.md (git cannot show its base)")
+    # The rulings files (naming-rulings*.md) resolve and renumber like
+    # naming.md, counted with it as one list of rows.
+    rulings: str = "docs/lang/naming-rulings-2.md"
+    head: str = "# Rulings\n\n- **R300 — `a.thing`, the first ruling here.\n"
+    submit_of(root, "r0", lane_edit(root, "n23", master_of(root), [rulings, head]))
+    b9: str = master_of(root)
+    p1: str = lane_edit(root, "n24", b9, [rulings, head + "- **R301 — `p.one`, after R300.\n", "notes/p.md", "P follows R301.\n"])
+    p2: str = lane_edit(root, "n25", b9, [rulings, head + "- **R301 — `q.two`.\n", "notes/q.md", "Q: R301 and R300.\n"])
+    p3: str = lane_edit(root, "n26", b9, [naming, shown(root, naming) + "- **R301 — `r.three`, in naming.md.\n"])
+    submit_of(root, "p1", p1)
+    submit_of(root, "p2", p2)
+    submit_of(root, "p3", p3)
+    serve(cfg)
+    f += expect("a rulings file takes the first append", state_of_ticket(root, 24).state, "landed")
+    f += expect("a rulings append resolves and its row moves on", state_of_ticket(root, 25).state + " " + state_of_ticket(root, 25).note,
+                "landed resolved docs/lang/naming-rulings-2.md keep-both; renumbered R301->R302 in 2 files")
+    f += expect("both rulings rows stay", shown(root, rulings), head + "- **R301 — `p.one`, after R300.\n- **R302 — `q.two`.\n")
+    f += expect("the ticket's reference follows", shown(root, "notes/q.md"), "Q: R302 and R300.\n")
+    f += expect("a naming.md row colliding with a rulings row moves past the largest of ALL files",
+                state_of_ticket(root, 26).state + " " + state_of_ticket(root, 26).note,
+                "landed renumbered R301->R303 in 1 file")
+    f += expect_true("it landed as R303", "- **R303 — `r.three`, in naming.md." in shown(root, naming))
+    return f
+
+
+# Rows of tools/ladder_paths.tsv's shape, as today's bounced tickets had
+# them (2026-12-11: 758, 741 and 753 widened nightly-image and nightly-zlib
+# side by side; 464 added nightly-autograd above a widened nightly-codegen).
+const row_img: str = "nightly-image\t^test_lang_codegen_image$\tsrc/velo/lang/stdlib/image.velo\t-"
+const row_img2: str = "nightly-image\t^(test_lang_codegen_image|test_imagecore)$\tsrc/velo/lang/stdlib/image.velo\t-"
+const row_img3: str = "nightly-image\t^test_lang_codegen_image$\tsrc/velo/lang/stdlib/image.velo src/velo/lib/imagecore.c\t-"
+const row_zl: str = "nightly-zlib\t^test_lang_codegen_zlib$\tsrc/velo/lang/stdlib/zlib.velo\t-"
+const row_zl2: str = "nightly-zlib\t^test_lang_codegen_zlib$\tsrc/velo/lang/stdlib/zlib.velo src/velo/lang/stdlib/gzip.velo\t-"
+const row_cg: str = "nightly-codegen\t^test_lang_codegen_copy$\ttools/codegen_parity.cflags\t-"
+const row_cg2: str = "nightly-codegen\t^test_lang_codegen_copy$\ttools/codegen_parity.cflags tests/test_cflags.h\t-"
+const row_ag: str = "nightly-autograd\t^test_lang_codegen_autograd_rows$\tsrc/velo/lang/stdlib/autograd.velo\t-"
+const row_pq: str = "nightly-pq\t^system_pq_wire$\tsrc/velo/lang/stdlib/pq.velo\t-"
+const row_pq2: str = "nightly-pq\t^system_pq_wire$\tsrc/velo/lang/stdlib/pq.velo tests/system/systest/pq_wire.py\t-"
+const row_ide: str = "nightly-ide\t^ide_tests$\tapps-velo/ide*.velo\t-"
+
+
+task lines_of(rows: List[str]) -> str:
+    """`rows`, each ended by a newline."""
+    mut out: str = ""
+    for r in rows:
+        out += r + "\n"
+    return out
+
+
+task cf(base: List[str], ours: List[str], theirs: List[str]) -> str:
+    """One diff3 conflict hunk, between a head and a tail line, as git
+    writes it with `--conflict=diff3`."""
+    return ("head\n<<<<<<< HEAD\n" + lines_of(ours) + "||||||| parent\n" + lines_of(base) + "=======\n"
+            + lines_of(theirs) + ">>>>>>> ticket\ntail\n")
+
+
+task rows_of(m: Merged) -> str:
+    """The merged text, or `refused: <why>`."""
+    return m.text if m.why == "" else "refused: " + m.why
+
+
+task rows_text_checks() -> List[str]:
+    """The row merge (docs section 5) on today's real shapes and on the
+    shapes that must still bounce: a row both sides change, however
+    disguised; a key held twice; a whitespace or CR change."""
+    nk: List[str] = []
+    pins: List[str] = ["pin", "base", "smoke", "mac"]
+    mut f: List[str] = expect("two inserts at one place, ours first", rows_of(merge_rows(cf([], [row_pq], [row_ide]), nk)),
+                              lines_of(["head", row_pq, row_ide, "tail"]))
+    f += expect("adjacent rows each side edited (758)", rows_of(merge_rows(cf([row_img, row_zl], [row_img, row_zl2], [row_img2, row_zl]), nk)),
+                lines_of(["head", row_img2, row_zl2, "tail"]))
+    f += expect("an insert above a row the other side edited (464)", rows_of(merge_rows(cf([row_cg], [row_cg2], [row_ag, row_cg]), nk)),
+                lines_of(["head", row_ag, row_cg2, "tail"]))
+    c1: List[str] = ["# The zlib module (gitea #2091 Z1): its parity cases,", "# woken by the module (`nightly-zlib`)."]
+    d1: List[str] = ["# The zlib and gzip modules (gitea #2091 Z1, Z2): their", "# parity cases, woken by the modules",
+                     "# (`nightly-zlib`)."]
+    f += expect("a name added above a comment the other side reworded (731)",
+                rows_of(merge_rows(cf(c1, d1, ["test_imagecore"] + c1), pins)), lines_of(["head", "test_imagecore"] + d1 + ["tail"]))
+    f += expect("two blocks of pins and names", rows_of(merge_rows(cf([], ["# pin: a", "a"], ["# pin: b", "b"]), pins)),
+                lines_of(["head", "# pin: a", "a", "# pin: b", "b", "tail"]))
+    f += expect("a row one side removed, an insert the other made", rows_of(merge_rows(cf([row_img, row_zl], [row_zl], [row_img, row_pq, row_zl]), nk)),
+                lines_of(["head", row_pq, row_zl, "tail"]))
+    f += expect("a row one side moved, untouched by the other", rows_of(merge_rows(cf([row_img, row_zl, row_cg], [row_zl, row_cg, row_img],
+                                                                                       [row_img, row_zl, row_ag, row_cg]), nk)),
+                lines_of(["head", row_zl, row_ag, row_cg, row_img, "tail"]))
+    # A base row both sides change bounces, whatever each change looks like.
+    both: str = "refused: a row both sides changed: nightly-image"
+    f += expect("one row edited both ways", rows_of(merge_rows(cf([row_img], [row_img2], [row_img3]), nk)), both)
+    f += expect("one row edited and removed", rows_of(merge_rows(cf([row_img, row_zl], [row_img2, row_zl], [row_zl]), nk)), both)
+    f += expect("one row renamed and edited", rows_of(merge_rows(cf([row_img], [row_img.replace("nightly-image", "nightly-picture")], [row_img2]), nk)), both)
+    f += expect("one row moved and edited", rows_of(merge_rows(cf([row_img, row_zl], [row_zl, row_img], [row_img2, row_zl]), nk)), both)
+    f += expect("one row edited and given a CR", rows_of(merge_rows(cf([row_img], [row_img2], [row_img + "\r"]), nk)), both)
+    f += expect("one row edited and given a trailing space", rows_of(merge_rows(cf([row_img], [row_img2], [row_img + " "]), nk)), both)
+    f += expect("a comment reworded both ways", rows_of(merge_rows(cf(["# a"], ["# b"], ["# c"]), nk)),
+                "refused: a row both sides changed: # a")
+    f += expect("one row removed both ways",rows_of(merge_rows(cf([row_img, row_zl], [row_zl], [row_zl, row_img]), nk)), both)
+    # A key held twice bounces: the same row added on both sides (decided:
+    # never deduplicated, the two lanes own one case), an edit disguised as
+    # an insert beside the row it edits, a key the file already has.
+    f += expect("one key added with two values", rows_of(merge_rows(cf([], [row_pq], [row_pq2]), nk)), "refused: row nightly-pq twice")
+    f += expect("one row added identically on both sides", rows_of(merge_rows(cf([], [row_ide, row_pq], [row_pq]), nk)),
+                "refused: row nightly-pq twice")
+    f += expect("an edit disguised as an insert beside its row", rows_of(merge_rows(cf([row_img], [row_img2], [row_img, row_img3]), nk)),
+                "refused: row nightly-image twice")
+    f += expect("an insert of a key the file has outside the hunk", rows_of(merge_rows(row_zl + "\n" + cf([], [row_pq], [row_zl2]), nk)),
+                "refused: row nightly-zlib twice")
+    f += expect("a key that differs by a CR", rows_of(merge_rows(cf([], [row_pq], [row_pq + "\r"]), nk)), "refused: row nightly-pq twice")
+    f += expect("a name that differs by a space", rows_of(merge_rows(cf([], ["a"], ["a "]), pins)), "refused: row a twice")
+    f += expect("a pin taken twice", rows_of(merge_rows(cf([], ["# pin: a"], ["# pin: a  (again)"]), pins)), "refused: row # pin: a twice")
+    f += expect("a pin with a TAB is the same pin", rows_of(merge_rows(cf([], ["# pin: a"], ["# pin:\ta"]), pins)),
+                "refused: row # pin: a twice")
+    # tools/file_size_allow.txt's rows, keyed by their first word (464:
+    # one lane raised http.velo's ceiling, the other added autograd.velo).
+    http: str = "src/velo/lang/stdlib/http.velo 4692 split pending"
+    http2: str = "src/velo/lang/stdlib/http.velo 4797 split pending; the max_open guard"
+    grad: str = "src/velo/lang/stdlib/autograd.velo 3041 the @grad macro"
+    f += expect("a space-separated row added beside an edit (464)", rows_of(merge_rows(cf([http], [http2], [http, grad]), nk)),
+                lines_of(["head", http2, grad, "tail"]))
+    f += expect("a space-separated key twice", rows_of(merge_rows(cf([http], [http2], [http, http.replace("4692", "4700")]), nk)),
+                "refused: row src/velo/lang/stdlib/http.velo twice")
+    f += expect("a pin and its name are two keys", rows_of(merge_rows(cf([], ["# pin: a"], ["a"]), pins)),
+                lines_of(["head", "# pin: a", "a", "tail"]))
+    f += expect("prose is no row", rows_of(merge_rows(cf([], ["# a note", ""], ["# a note", ""]), pins)),
+                lines_of(["head", "# a note", "", "# a note", "", "tail"]))
+    f += expect("a directive the table does not key is prose", rows_of(merge_rows(cf([], ["# pin: a"], ["# pin: a"]), nk)),
+                lines_of(["head", "# pin: a", "# pin: a", "tail"]))
+    f += expect("no base section is refused", rows_of(merge_rows("<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n", nk)),
+                "refused: a conflict without its base")
+    f += expect("an unterminated hunk is refused", rows_of(merge_rows("<<<<<<< HEAD\nx\n", nk)), "refused: an unterminated conflict")
+    f += expect("no markers is refused", rows_of(merge_rows("plain\n", nk)), "refused: no conflict markers")
+    tables: List[RowTable] = row_tables("# a comment\ntools/a.tsv\t-\ntools/b.txt\tpin,base\nbad\nc\t\n")
+    f += expect_code("the table's good rows", len(tables), 2)
+    f += expect("a row's directives", tables[1].directives + "|" + tables[0].directives, "pin,base|")
+    f += expect("the directives as a list", "/".join(directive_list("pin,,base,")) + "|" + str(len(directive_list(""))), "pin/base|0")
+    f += expect("a blank line changed both ways is named", rows_of(merge_rows(cf([""], ["x"], ["y"]), nk)),
+                "refused: a row both sides changed: a blank line")
+    # A key both sides wrote where git merged cleanly, with an unrelated
+    # hunk beside it (the adversarial review's 6a and 6R), bounces too.
+    f += expect("a key twice outside every hunk", rows_of(merge_rows(row_cg + "\n" + cf([row_img], [row_img2], [row_img]) + row_cg2 + "\n", nk)),
+                "refused: row nightly-codegen twice")
+    f += expect("a row of theirs that reads as an end marker", rows_of(merge_rows(cf([], ["a"], [">>>>>>>\tX"]), nk)),
+                "refused: a line that reads as a conflict marker")
+    f += expect("a row of ours that reads as a marker", rows_of(merge_rows(cf([], ["<<<<<<<\tX"], ["b"]), nk)),
+                "refused: a line that reads as a conflict marker")
+    f += expect("an indented comment is prose", rows_of(merge_rows(cf([], ["  # x"], ["  # x"]), nk)),
+                lines_of(["head", "  # x", "  # x", "tail"]))
+    f += expect_code("a table row is found", row_table_of(tables, "tools/b.txt"), 1)
+    f += expect_code("a malformed row names nothing", row_table_of(tables, "bad"), -1)
+    return f
+
+
+# The fake repo's row tables: a table of ladder_paths rows and a nightly
+# list, with tools/other.tsv the same shape but in no row of the table.
+const rows_tsv: str = "# the fake row tables\ntools/ladder_paths.tsv\t-\ntools/nightly_set.txt\tpin,base,smoke,mac\n"
+const nightly_seed: str = "# The nightly set.\n# pin: seed_case\nseed_case\n"
+
+
+task rows_checks(root: str) -> List[str]:
+    """Row-table conflicts through the daemon (docs section 5): inserts on
+    both sides land, as do edits of neighbouring rows; a row both change,
+    a key twice, a file not in the table and a file beside the table
+    bounce, the table is read as master has it, and with the table empty
+    the merge that landed bounces (the resolver's teeth)."""
+    mut f: List[str] = fake_repo(root)
+    if len(f) > 0:
+        return f
+    cfg: Config = cfg_of(root)
+    lp: str = "tools/ladder_paths.tsv"
+    ns: str = "tools/nightly_set.txt"
+    other: str = "tools/other.tsv"
+    seed: str = lines_of(["# rows", row_img, row_zl])
+    submit_of(root, "seed", lane_edit(root, "w0", master_of(root), ["tools/landq_rows.tsv", rows_tsv, lp, seed, ns, nightly_seed,
+                                                                      other, seed]))
+    serve(cfg)
+    f += expect("the tables land", state_of_ticket(root, 1).state, "landed")
+    # Two lanes each add a wake row and a nightly block at the tail (595).
+    b0: str = master_of(root)
+    a: str = lane_edit(root, "w1", b0, [lp, seed + row_pq + "\n", ns, nightly_seed + "# pq\n# pin: system_pq_wire\nsystem_pq_wire\n"])
+    b: str = lane_edit(root, "w2", b0, [lp, seed + row_ide + "\n", ns, nightly_seed + "# the IDE\n# pin: ide_tests\nide_tests\n"])
+    submit_of(root, "a", a)
+    submit_of(root, "b", b)
+    serve(cfg)
+    f += expect("the second insert merges", state_of_ticket(root, 3).state + " " + state_of_ticket(root, 3).note,
+                "landed resolved tools/ladder_paths.tsv row-merge; resolved tools/nightly_set.txt row-merge")
+    f += expect("both rows, master's first", shown(root, lp), seed + row_pq + "\n" + row_ide + "\n")
+    f += expect("both blocks whole", shown(root, ns), nightly_seed + "# pq\n# pin: system_pq_wire\nsystem_pq_wire\n"
+                + "# the IDE\n# pin: ide_tests\nide_tests\n")
+    # Neighbouring rows each lane widened (758).
+    b1: str = master_of(root)
+    t1: str = shown(root, lp)
+    c: str = lane_edit(root, "w3", b1, [lp, t1.replace(row_zl, row_zl2)])
+    d: str = lane_edit(root, "w4", b1, [lp, t1.replace(row_img, row_img2)])
+    submit_of(root, "c", c)
+    submit_of(root, "d", d)
+    serve(cfg)
+    f += expect("neighbouring edits merge", state_of_ticket(root, 5).state + " " + state_of_ticket(root, 5).note,
+                "landed resolved tools/ladder_paths.tsv row-merge")
+    f += expect("both edits stand", shown(root, lp), t1.replace(row_zl, row_zl2).replace(row_img, row_img2))
+    # One row edited by both lanes, and one key added twice, bounce.
+    b2: str = master_of(root)
+    t2: str = shown(root, lp)
+    e1: str = lane_edit(root, "w5", b2, [lp, t2.replace(row_img2, row_img3)])
+    e2: str = lane_edit(root, "w6", b2, [lp, t2.replace(row_img2, row_img)])
+    submit_of(root, "e1", e1)
+    submit_of(root, "e2", e2)
+    serve(cfg)
+    f += expect("one row edited twice bounces", state_of_ticket(root, 7).state + " " + state_of_ticket(root, 7).note,
+                "bounced conflict tools/ladder_paths.tsv (a row both sides changed: nightly-image)")
+    b3: str = master_of(root)
+    t3: str = shown(root, lp)
+    k1: str = lane_edit(root, "w7", b3, [lp, t3 + row_cg + "\n"])
+    k2: str = lane_edit(root, "w8", b3, [lp, t3 + row_cg2 + "\n"])
+    submit_of(root, "k1", k1)
+    submit_of(root, "k2", k2)
+    serve(cfg)
+    f += expect("one key twice bounces", state_of_ticket(root, 9).state + " " + state_of_ticket(root, 9).note,
+                "bounced conflict tools/ladder_paths.tsv (row nightly-codegen twice)")
+    # A file in no row of the table, and one beside a table, still bounce;
+    # so does a row the ticket's own table adds.
+    b4: str = master_of(root)
+    t4: str = shown(root, lp)
+    o1: str = lane_edit(root, "w9", b4, [other, seed + row_pq + "\n", lp, t4 + row_ag + "\n"])
+    o2: str = lane_edit(root, "w10", b4, [other, seed + row_ide + "\n", "tools/landq_rows.tsv", rows_tsv + other + "\t-\n"])
+    submit_of(root, "o1", o1)
+    submit_of(root, "o2", o2)
+    serve(cfg)
+    f += expect("a file the table does not name bounces, even when the ticket names it",
+                state_of_ticket(root, 11).state + " " + state_of_ticket(root, 11).note, "bounced conflict tools/other.tsv")
+    b5: str = master_of(root)
+    t5: str = shown(root, lp)
+    r1: str = lane_edit(root, "w11", b5, [lp, t5 + "nightly-r1\t^r1$\t-\t-\n", "README", "one\n"])
+    r2: str = lane_edit(root, "w12", b5, [lp, t5 + "nightly-r2\t^r2$\t-\t-\n", "README", "two\n"])
+    submit_of(root, "r1", r1)
+    submit_of(root, "r2", r2)
+    serve(cfg)
+    f += expect("a file beside a table bounces", state_of_ticket(root, 13).state + " " + state_of_ticket(root, 13).note,
+                "bounced conflict README")
+    # Teeth: with the table emptied on master, the merge that landed above
+    # bounces as it did before the resolver.
+    submit_of(root, "off", lane_edit(root, "w13", master_of(root), ["tools/landq_rows.tsv", "# empty\n"]))
+    serve(cfg)
+    b6: str = master_of(root)
+    t6: str = shown(root, lp)
+    n1: str = lane_edit(root, "w14", b6, [lp, t6 + "nightly-n1\t^n1$\t-\t-\n"])
+    n2: str = lane_edit(root, "w15", b6, [lp, t6 + "nightly-n2\t^n2$\t-\t-\n"])
+    submit_of(root, "n1", n1)
+    submit_of(root, "n2", n2)
+    serve(cfg)
+    f += expect("without the table an insert conflict bounces", state_of_ticket(root, 16).state + " " + state_of_ticket(root, 16).note,
+                "bounced conflict tools/ladder_paths.tsv")
+    return f
+
+
+task drop(p: str) -> None:
+    """Removes the file `p`, best effort."""
+    match fs.remove_file(p):
+        case IoError(ep, code):
+            pass
+        case ok:
+            pass
+    return None
+
+
+task paths_of(rows: List[Regen]) -> str:
+    """The rows' paths, comma-separated."""
+    mut out: List[str] = []
+    for r in rows:
+        out.append(r.path)
+    return ",".join(out)
+
+
+task regen_checks(root: str) -> List[str]:
+    """The REGENERATE class (docs section 5) on the real shapes of 2026-12-02,
+    through the real runner: two tickets that each add refusals conflict on
+    the rewind baseline (ticket 286), one conflicts on both census
+    baselines (ticket 302); a conflict beside a source file still bounces,
+    as does a generator that fails, outlives its clock or changes a file
+    outside its row, and a row only the ticket's own table has."""
+    mut f: List[str] = fake_repo(root)
+    if len(f) > 0:
+        return f
+    cfg: Config = cfg_of(root)
+    rewind: str = "tools/rewind_baseline.txt"
+    ast: str = "docs/reports/ast-opaque-baseline.txt"
+    b0: str = master_of(root)
+    a: str = lane_edit(root, "g1", b0, ["src/a.velo", "a refused loop\n", rewind, "refused 2\n"])
+    b: str = lane_edit(root, "g2", b0, ["src/b.velo", "a refused loop\nanother refused loop\n", rewind, "refused 3\n"])
+    submit_of(root, "a", a)
+    submit_of(root, "b", b)
+    f += expect_code("baseline conflicts serve", serve(cfg), 0)
+    f += expect("the first lands", state_of_ticket(root, 1).state + " " + state_of_ticket(root, 1).note, "landed ")
+    f += expect_true("the second lands regenerated", (state_of_ticket(root, 2).state + " " + state_of_ticket(root, 2).note)
+                     .startswith("landed resolved tools/rewind_baseline.txt master's side; regenerated tools/rewind_baseline.txt in "))
+    f += expect("the baseline counts both", shown(root, rewind), "refused 4\n")
+    f += expect("in the ticket's own commit", git(root + "/origin.git", ["show", "--format=%s", "--name-only", "master"]).stdout,
+                "edit g2\n\nsrc/b.velo\n" + rewind + "\n")
+    # One ticket conflicts on both baselines; they regenerate in the
+    # table's order.
+    b1: str = master_of(root)
+    c: str = lane_edit(root, "g3", b1, ["src/c.velo", "an OPAQUE node\na refused loop\n", rewind, "refused 5\n",
+                                        ast, "OPAQUE 2\n"])
+    d: str = lane_edit(root, "g4", b1, ["src/d.velo", "a refused loop\na refused loop\nan OPAQUE node\nan OPAQUE node\n",
+                                        rewind, "refused 6\n", ast, "OPAQUE 3\n"])
+    submit_of(root, "c", c)
+    submit_of(root, "d", d)
+    serve(cfg)
+    f += expect_true("both baselines regenerate, in the table's order",
+                     state_of_ticket(root, 4).note.startswith(
+                         "resolved " + ast + " master's side; resolved " + rewind + " master's side; regenerated " + ast + " in "))
+    f += expect_true("the rewind row after the ast row", (" s; regenerated " + rewind + " in ") in state_of_ticket(root, 4).note)
+    f += expect("the opaque count of both", shown(root, ast), "OPAQUE 4\n")
+    f += expect("the refused count of both", shown(root, rewind), "refused 7\n")
+    # A conflict in a source file beside a baseline bounces.
+    b2: str = master_of(root)
+    m1: str = lane_edit(root, "g6", b2, ["src/m1.velo", "a refused loop\n", rewind, "refused 8\n", "README", "m1\n"])
+    m2: str = lane_edit(root, "g7", b2, ["src/m2.velo", "a refused loop\na refused loop\n", rewind, "refused 9\n",
+                                         "README", "m2\n"])
+    submit_of(root, "m1", m1)
+    submit_of(root, "m2", m2)
+    serve(cfg)
+    f += expect("a source file beside a baseline bounces", state_of_ticket(root, 6).state + " " + state_of_ticket(root, 6).note,
+                "bounced conflict README")
+    f += expect("the first one's baseline stays", shown(root, rewind), "refused 8\n")
+    # A generator that fails bounces, its output in the ticket's log.
+    b3: str = master_of(root)
+    put(root + "/regen-fail", "")
+    p1: str = lane_edit(root, "g8", b3, ["src/p1.velo", "a refused loop\n", rewind, "refused 9\n"])
+    p2: str = lane_edit(root, "g9", b3, ["src/p2.velo", "a refused loop\na refused loop\n", rewind, "refused 10\n"])
+    submit_of(root, "p1", p1)
+    submit_of(root, "p2", p2)
+    serve(cfg)
+    drop(root + "/regen-fail")
+    f += expect_true("a failed generator bounces", (state_of_ticket(root, 8).state + " " + state_of_ticket(root, 8).note)
+                     .startswith("bounced conflict " + rewind + " (its regeneration failed: exit 3);"))
+    f += expect_true("with its log", "census: broken" in read_or_empty(root + "/state/logs/8/verify.log"))
+    f += expect("nothing of it lands", shown(root, rewind), "refused 9\n")
+    # A generator that changes a tracked file outside its row bounces.
+    b4: str = master_of(root)
+    put(root + "/regen-stray", "")
+    s1: str = lane_edit(root, "g10", b4, ["src/s1.velo", "a refused loop\n", rewind, "refused 10\n"])
+    s2: str = lane_edit(root, "g11", b4, ["src/s2.velo", "a refused loop\na refused loop\n", rewind, "refused 11\n"])
+    submit_of(root, "s1", s1)
+    submit_of(root, "s2", s2)
+    serve(cfg)
+    drop(root + "/regen-stray")
+    f += expect_true("a generator writing outside its row bounces",
+                     state_of_ticket(root, 10).note.startswith("conflict " + rewind + " (its regeneration changed README);"))
+    f += expect("README untouched", shown(root, "README"), "m1\n")
+    # A generator that outlives its row's clock bounces.
+    b5: str = master_of(root)
+    t1: str = lane_edit(root, "g12", b5, ["gen/slow.txt", "one\n", "t1.txt", "t1\n"])
+    t2: str = lane_edit(root, "g13", b5, ["gen/slow.txt", "two\n", "t2.txt", "t2\n"])
+    submit_of(root, "t1", t1)
+    submit_of(root, "t2", t2)
+    serve(cfg)
+    f += expect_true("a generator out of time bounces",
+                     state_of_ticket(root, 12).note.startswith("conflict gen/slow.txt (its regeneration ran out of time);"))
+    # The table is master's: a row the ticket adds does not resolve its own
+    # conflict.
+    b6: str = master_of(root)
+    o1: str = lane_edit(root, "g14", b6, ["gen/other.txt", "one\n"])
+    o2: str = lane_edit(root, "g15", b6, ["gen/other.txt", "two\n",
+                                          "tools/landq_regen.tsv", regen_tsv + "gen/other.txt\t60\ttrue\n"])
+    submit_of(root, "o1", o1)
+    submit_of(root, "o2", o2)
+    serve(cfg)
+    f += expect("a ticket's own row does not resolve it", state_of_ticket(root, 14).note, "conflict gen/other.txt")
+    f += expect_true("the hook never ran", not exists(root + "/hook-ran"))
+    return f
+
+
+task real_table_checks(repo: str) -> List[str]:
+    """The real tools/landq_regen.tsv: every row parses, owns a file the
+    repository has, and names a generator script that exists and takes each
+    flag and variable the row passes; the files of the real conflicts of
+    2026-12-02 are owned, a source file and the append files are not. The real generators
+    are not run here: each sweeps the whole corpus (20-55 s) and rewrites a
+    tracked file, which a ctest run never does."""
+    text: str = read_or_empty(repo + "/tools/landq_regen.tsv")
+    rows: List[Regen] = regen_table(text)
+    mut lines: int = 0
+    for line in text.split("\n"):
+        if line.strip() != "" and not line.startswith("#"):
+            lines += 1
+    mut f: List[str] = expect_code("every real row parses", len(rows), lines)
+    f += expect_true("the real table has rows", len(rows) >= 3)
+    for path in ["tools/rewind_baseline.txt", "docs/reports/ast-opaque-baseline.txt", "docs/api/c/c-runtime.md"]:
+        f += expect_true("a real row owns " + path, regen_row(rows, path) >= 0)
+    for path in ["NEWS.md", "docs/lang/naming.md", "src/velo/lang/typecheck.c", "tools/landq_regen.tsv"]:
+        f += expect_code("no real row owns " + path, regen_row(rows, path), -1)
+    for r in rows:
+        f += expect_true("the real repository has " + r.path, exists(repo + "/" + r.path))
+        mut script: str = ""
+        for word in r.command.split(" "):
+            if word.startswith("tools/") and word.endswith(".sh"):
+                script = read_or_empty(repo + "/" + word)
+        f += expect_true("the generator of " + r.path + " exists", script != "")
+        for word in r.command.split(" "):
+            name: str = word.split("=")[0]
+            if word.startswith("--"):
+                f += expect_true(r.path + "'s generator takes " + word, word in script)
+            elif name != word and name != "" and name.upper() == name:
+                f += expect_true(r.path + "'s generator reads " + name, name in script)
+    # The real row tables: every row parses and names a file the
+    # repository has; the census stays out (its counts line is an edit).
+    rtext: str = read_or_empty(repo + "/tools/landq_rows.tsv")
+    tables: List[RowTable] = row_tables(rtext)
+    mut rlines: int = 0
+    for line in rtext.split("\n"):
+        if line.strip() != "" and not line.startswith("#"):
+            rlines += 1
+    f += expect_code("every real row table parses", len(tables), rlines)
+    for path in ["tools/ladder_paths.tsv", "tools/nightly_set.txt", "tools/file_size_allow.txt"]:
+        f += expect_true("a real row table is " + path, row_table_of(tables, path) >= 0)
+    for path in ["docs/dos-census.md", "NEWS.md", "tools/landq_regen.tsv"]:
+        f += expect_code("no real row table is " + path, row_table_of(tables, path), -1)
+    for t in tables:
+        f += expect_true("the real repository has " + t.path, exists(repo + "/" + t.path))
+        # A key held twice today would bounce every conflict in the file.
+        mut seen: Set[str] = set()
+        for line in read_or_empty(repo + "/" + t.path).split("\n"):
+            key: str = row_key(line, directive_list(t.directives))
+            if key != "":
+                f += expect_true(t.path + " holds " + key + " once", not (key in seen))
+                seen.add(key)
+    return f
+
+
+task repo_root() -> str:
+    """The real repository: $LANDQ_REPO, else the one $LANDQ_SCAN's script
+    is in, "" when neither is set."""
+    repo: str = sys.getenv("LANDQ_REPO")
+    if repo != "":
+        return repo
+    scan: str = sys.getenv("LANDQ_SCAN")
+    if scan.endswith("/tools/board_scan.sh"):
+        return scan[:len(scan) - len("/tools/board_scan.sh")]
+    return ""
+
+
+task cfg_of(root: str) -> Config:
+    """The daemon's settings over the fake repo, served until the queue
+    empties; the regeneration runs through the real repository's runner
+    (tools/landq_regen.sh: the memory cage and the clock)."""
+    return Config(root + "/state", root + "/wt", "origin", root + "/mirror.git",
+                  ["sh", "tools/verify.sh"], 4, 1, True, "test",
+                  ["sh", "tools/capped_build.sh", "build"],
+                  ["sh", repo_root() + "/tools/landq_regen.sh"], "", "")
+
+
+task submit_of(root: str, tag: str, shas: str) -> Answer:
+    """A submit from the fake lane."""
+    return submit(root + "/state", Ticket(0, tag, root + "/lane", shas, 0, "land", now_s()))
+
+
+task state_of_ticket(root: str, n: int) -> State:
+    """Ticket `n`'s state."""
+    for e in load(root + "/state"):
+        if e.ticket.number == n:
+            return e.state
+    return State("none", 0, "", "", -1, -1, "", "")
+
+
+task origin_has(root: str, name: str) -> bool:
+    """Origin's master holds the file `name`."""
+    return subprocess.ok(git(root + "/origin.git", ["cat-file", "-e", "master:" + name]))
+
+
+task daemon_checks(root: str) -> List[str]:
+    """Green, red, a conflict, an empty pick, a sha no branch holds."""
+    mut f: List[str] = fake_repo(root)
+    if len(f) > 0:
+        return f
+    cfg: Config = cfg_of(root)
+    f += expect_code("an unmarked worktree is refused",
+                     serve(Config(cfg.state, root + "/lane", "origin", "", cfg.ladder, 4, 1, True, "test",
+                                  cfg.build, cfg.regen, "", "")), 2)
+    f += expect_code("an unknown remote is refused",
+                     serve(Config(cfg.state, cfg.worktree, "nosuch", "", cfg.ladder, 4, 1, True, "test",
+                                  cfg.build, cfg.regen, "", "")), 2)
+    a: str = lane_commit(root, "b1", "a.txt", "a\n")
+    submit_of(root, "green", a[0:7])
+    f += expect_code("green serve", serve(cfg), 0)
+    f += expect("an abbreviated sha resolved", state_of_ticket(root, 1).shas, a)
+    f += expect("green landed", state_of_ticket(root, 1).state, "landed")
+    f += expect_true("green pushed", origin_has(root, "a.txt"))
+    f += expect_true("green measured", state_of_ticket(root, 1).land_s >= 0)
+    f += expect("the mirror follows", git_line(root + "/mirror.git", ["rev-parse", "master"]),
+                git_line(root + "/origin.git", ["rev-parse", "master"]))
+    f += expect_true("the ladder ran the land tier", "ladder --land" in read_or_empty(root + "/state/logs/1/verify.log"))
+    r: str = lane_commit(root, "b2", "RED", "red\n")
+    submit_of(root, "red", r)
+    match fs.make_dir(root + "/wt/build"):
+        case IoError(ep, code):
+            f.append("make wt/build")
+        case ok:
+            pass
+    f += put(root + "/wt/build/verify-failed.stale", "an earlier ladder's\n")
+    serve(cfg)
+    s: State = state_of_ticket(root, 2)
+    f += expect("red bounced", s.state, "bounced")
+    f += expect_true("red says red", s.note.startswith("red:"))
+    f += expect_true("red not pushed", not origin_has(root, "RED"))
+    f += expect_true("red log kept", "verify: FAILED" in read_or_empty(root + "/state/logs/2/verify.log"))
+    f += expect("red failure files kept", read_or_empty(root + "/state/logs/2/verify-failed.ctest.log"), "red\n")
+    f += expect("an earlier ladder's failure files are not", read_or_empty(root + "/state/logs/2/verify-failed.stale"), "")
+    # Two lanes edit the same line: the second conflicts.
+    c1: str = lane_commit(root, "b3", "README", "one\n")
+    c2: str = lane_commit(root, "b4", "README", "two\n")
+    submit_of(root, "c1", c1)
+    submit_of(root, "c2", c2)
+    serve(cfg)
+    f += expect("first of two lands", state_of_ticket(root, 3).state, "landed")
+    f += expect("conflict bounces", state_of_ticket(root, 4).state, "bounced")
+    f += expect("conflict names the file", state_of_ticket(root, 4).note, "conflict README")
+    # The same change again: an empty pick is noted, never silent.
+    submit_of(root, "dup", a)
+    serve(cfg)
+    f += expect("all-empty bounces", state_of_ticket(root, 5).note.split(";")[0], "empty: every commit already on master")
+    submit_of(root, "ghost", "1234567890abcdef1234567890abcdef12345678")
+    serve(cfg)
+    f += expect_true("unknown sha bounces at fetch", state_of_ticket(root, 6).note.startswith("fetch:"))
+    tsv: str = read_or_empty(root + "/state/measure.tsv")
+    f += expect_code("measure rows", len(tsv.rstrip("\n").split("\n")), 7)
+    f += expect_code("a measure row's fields", len(tsv.split("\n")[0].split("\t")), 16)
+    f += expect("a measure row's job and result", cell(tsv, 0, 1) + " " + cell(tsv, 0, 15), "land-1 landed")
+    # Master moves while the ladder runs: the push is refused, the ticket
+    # goes back to the queue once and lands on the new master.
+    mv: str = lane_commit(root, "b5", "m.txt", "m\n")
+    submit_of(root, "move", mv)
+    f += put(root + "/move", "")
+    serve(cfg)
+    f += expect("moved master lands on retry", state_of_ticket(root, 7).state, "landed")
+    f += expect_true("moved master pushed", origin_has(root, "m.txt"))
+    # Master moves under both tries: the second bounces.
+    mv2: str = lane_commit(root, "b9", "m2.txt", "m2\n")
+    submit_of(root, "move2", mv2)
+    f += put(root + "/move", "")
+    f += put(root + "/move2", "")
+    serve(cfg)
+    f += expect("moved twice bounces", state_of_ticket(root, 8).note, "push refused: master moved")
+    f += expect_true("moved twice not pushed", not origin_has(root, "m2.txt"))
+    f += expect("a retry is measured", cell(read_or_empty(root + "/state/measure.tsv"), 7, 15), "retry")
+    # A crash after the push: the batch file says pushing with a head that
+    # is an ancestor of the remote's master (another push came on top), so
+    # the restart marks it landed and lands nothing twice.
+    pc: str = lane_commit(root, "b6", "p.txt", "p\n")
+    submit_of(root, "pushed", pc)
+    f += g(root + "/lane", ["push", "-q", "origin", "HEAD:master"])
+    head: str = git_line(root + "/lane", ["rev-parse", "HEAD"])
+    f += lane_commit_on_top(root)
+    _ = set_state(root + "/state", 9, State("landing", now_s(), "", "", 3, -1, "9", ""))
+    f += put(root + "/state/batch", f"tickets 9\nphase pushing\nbase -\nhead {head}\nstarted_s {now_s()}\n")
+    serve(cfg)
+    f += expect("crash after the push resumes landed", state_of_ticket(root, 9).state, "landed")
+    f += expect_true("the batch file is gone", read_or_empty(root + "/state/batch") == "")
+    # A submit that died between its claim and its supersede leaves two
+    # queued tickets of one tag: the daemon lands only the newer.
+    x: str = lane_commit(root, "b7", "x.txt", "x\n")
+    y: str = lane_commit(root, "b8", "y.txt", "y\n")
+    submit_of(root, "twin", x)
+    submit_of(root, "twin", y)
+    _ = set_state(root + "/state", 10, State("queued", now_s(), "", "", -1, -1, "", ""))
+    serve(cfg)
+    f += expect("the older twin is superseded", state_of_ticket(root, 10).note, "by ticket 11")
+    f += expect("the newer twin lands", state_of_ticket(root, 11).state, "landed")
+    f += expect_true("the older twin's commit stays out", not origin_has(root, "x.txt"))
+    # An old terminal ticket moves to the archive; its number is never
+    # claimed again.
+    old: State = state_of_ticket(root, 11)
+    _ = set_state(root + "/state", 11, State(old.state, now_s() - archive_age_s - 60, old.note, old.result,
+                                             old.wait_s, old.land_s, old.batch, old.shas))
+    serve(cfg)
+    f += expect("archived", state_of_ticket(root, 11).state, "none")
+    f += expect_true("the archive holds it", "state landed" in read_or_empty(root + "/state/archive/11/state"))
+    f += expect("the high-water mark", read_or_empty(root + "/state/next"), "11\n")
+    q: str = lane_commit(root, "b10", "q.txt", "q\n")
+    f += expect("a number past the archive", said(submit_of(root, "after", f"{a},{q}")), "0: ticket 12 queued position 1")
+    # A crash mid-pick of several commits leaves a sequencer a hard reset
+    # keeps, which an empty pick's `--skip` would go on with; the next
+    # landing quits it first.
+    _ = g(root + "/wt", ["cherry-pick", c2, c1])
+    serve(cfg)
+    f += expect("a landing after a dead pick", state_of_ticket(root, 12).state, "landed")
+    f += expect_true("its empty pick noted", state_of_ticket(root, 12).note.startswith("empty: "))
+    f += expect("the dead pick's commits stay out", git(root + "/origin.git", ["show", "master:README"]).stdout, "one\n")
+    # A daemon that died between its take and its batch file left a
+    # landing ticket and no batch: the next start queues it again (once).
+    o1: str = lane_commit(root, "b11", "o.txt", "o\n")
+    submit_of(root, "orphan", o1)
+    _ = set_state(root + "/state", 13, State("landing", now_s(), "", "", 1, -1, "13", ""))
+    serve(cfg)
+    f += expect("an orphan landing lands", state_of_ticket(root, 13).state, "landed")
+    o2: str = lane_commit(root, "b12", "o2.txt", "o2\n")
+    submit_of(root, "orphan2", o2)
+    _ = set_state(root + "/state", 14, State("landing", now_s(), "retried: a crash while landing", "", 1, -1, "14", ""))
+    serve(cfg)
+    f += expect("a second crash bounces", state_of_ticket(root, 14).state, "bounced")
+    f += expect_true("the second crash not pushed", not origin_has(root, "o2.txt"))
+    # A daemon whose binary is rebuilt while it idles stops, 75, on its next
+    # idle turn, for its service to restart it on the new rules (gitea #2007).
+    f += put(root + "/landq-bin", "old\n")
+    dcfg: Config = Config(cfg.state, cfg.worktree, cfg.remote, cfg.mirror, cfg.ladder, 4, 1, False, "test",
+                          cfg.build, cfg.regen, "", "")
+    mut code: int = -1
+    with Domain() as d:
+        rb = spawn rebuild_later(root + "/landq-bin", beat_path(dcfg)) inside d
+        sv = spawn serve_as(dcfg, root + "/landq-bin") inside d
+        select:
+            case x = await sv:
+                code = x
+                f += await rb
+            timeout 60000:
+                f.append("a rebuilt daemon did not stop within 60 s")
+        d.cancel()
+    f += expect_code("a rebuilt daemon stops for its restart", code, 75)
+    return f
+
+
+task rebuild_later(path: str, beat: str) -> List[str]:
+    """Replaces `path` by a rename, as tools/landq.sh rebuilds the daemon,
+    once the daemon watching it has taken its first turn (`beat`)."""
+    mut waited: int = 0
+    while not exists(beat) and waited < 60000:
+        time.sleep(50)
+        waited += 50
+    # A file system stamps times by its clock tick (ext4: a few ms).
+    time.sleep(50)
+    mut f: List[str] = put(path + ".new", "new\n")
+    match fs.rename(path + ".new", path):
+        case IoError(ep, code):
+            f.append(f"rename {path}: code {code}")
+        case ok:
+            pass
+    return f
+
+
+task entry_of(n: int, submitted: int, st: State) -> Entry:
+    """A store entry for `under_load`'s checks."""
+    return Entry(Ticket(n, f"t{n}", "/c", "abcdef1", 0, "land", submitted), st)
+
+
+task load_checks() -> List[str]:
+    """The batch size and the load that sizes it (docs section 9.4)."""
+    mut f: List[str] = []
+    f += expect("batch sizes", f"{batch_size(1, 3)} {batch_size(2, 3)} {batch_size(3, 3)} {batch_size(6, 3)} "
+                + f"{batch_size(9, 3)} {batch_size(9, 6)} {batch_size(20, 6)} {batch_size(0, 3)} {batch_size(4, 3)} {batch_size(2, 1)}",
+                "1 2 2 3 3 5 6 0 2 1")
+    f += expect("p90", f"{p90([])} {p90([5])} {p90([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])} {p90([10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11])}",
+                "-1 5 9 10")
+    now: int = 100000
+    quiet: List[Entry] = [entry_of(1, now - 100, State("landed", now - 10, "", "", 60, 600, "1", "")),
+                          entry_of(2, now - 50, fresh("queued", now - 50, ""))]
+    f += expect_true("a quiet queue is not under load", not under_load(quiet, now))
+    busy: List[Entry] = [entry_of(1, now - 9000, State("landed", now - 10, "", "", 60, 1500, "1,2", "")),
+                         entry_of(2, now - 9000, State("landed", now - 10, "", "", 60, 1500, "1,2", "")),
+                         entry_of(3, now - 4000, State("landed", now - 100, "", "", 60, 1500, "3", ""))]
+    f += expect_true("busier than 0.8 of the last hour is under load", under_load(busy, now))
+    f += expect_true("a batch counts once", not under_load(busy[0:2], now))
+    split: List[Entry] = [entry_of(1, now - 9000, State("landed", now - 10, "", "", 60, 1000, "1,2,3", "")),
+                          entry_of(2, now - 9000, State("bounced", now - 10, "", "", 60, 1200, "1,2,3", "")),
+                          entry_of(3, now - 9000, State("landed", now - 10, "", "", 60, 1400, "1,2,3", ""))]
+    f += expect_true("a bisected batch counts its longest once", not under_load(split, now))
+    early: List[Entry] = [entry_of(1, now - 9000, State("landed", now - 3000, "", "", 60, 3500, "1", ""))]
+    f += expect_true("a batch counts only its time in the hour", not under_load(early, now))
+    old: List[Entry] = [entry_of(1, now - 9000, State("landed", now - 7200, "", "", 60, 3000, "1", ""))]
+    f += expect_true("an older hour's work is not", not under_load(old, now))
+    waiting: List[Entry] = [entry_of(1, now - 2000, fresh("queued", now - 2000, ""))]
+    f += expect_true("a p90 wait past 30 minutes is under load", under_load(waiting, now))
+    stale: List[Entry] = [entry_of(1, now - 200000, State("landed", now - 90000, "", "", 5000, 60, "1", ""))]
+    f += expect_true("a wait older than a day is not", not under_load(stale, now))
+    return f
+
+
+task submit_tier(root: str, tag: str, shas: str, tier: str) -> Answer:
+    """A submit from the fake lane on `tier`."""
+    return submit(root + "/state", Ticket(0, tag, root + "/lane", shas, 0, tier, now_s()))
+
+
+task jobs(root: str) -> str:
+    """measure.tsv's jobs as `<tickets>:<batch size>:<result>`, space-separated."""
+    mut out: List[str] = []
+    for row in read_or_empty(root + "/state/measure.tsv").rstrip("\n").split("\n"):
+        c: List[str] = row.split("\t")
+        if len(c) == 16:
+            out.append(f"{c[6]}:{c[7]}:{c[15]}")
+    return " ".join(out)
+
+
+task batch_checks(root: str) -> List[str]:
+    """Batches (docs section 6): one ladder for several tickets, a red
+    batch bisected down to its culprit while the rest land, a `full`
+    ticket alone, a bigger batch under load, a batch resumed after a crash
+    at its push."""
+    mut f: List[str] = fake_repo(root)
+    if len(f) > 0:
+        return f
+    cfg: Config = cfg_of(root)
+    for i in [1, 2, 3, 4, 5, 6]:
+        name: str = "RED" if i == 2 else f"f{i}.txt"
+        submit_of(root, f"l{i}", lane_commit(root, f"b{i}", name, f"{i}\n"))
+    f += expect_code("a batch serve", serve(cfg), 0)
+    # Six queued: three (ceil(6/2), at most 3); red, so halves: 1 lands, 2
+    # and 3 red again, 2 bounces alone and 3 lands; then 4 and 5 together
+    # (ceil(3/2)) and 6.
+    f += expect("the jobs", jobs(root), "1,2,3:3:split 1:1:landed 2,3:2:split 2:1:bounced 3:1:landed 4,5:2:landed 6:1:landed")
+    f += expect("the culprit bounces", state_of_ticket(root, 2).state, "bounced")
+    f += expect_true("the culprit says red", state_of_ticket(root, 2).note.startswith("red:"))
+    f += expect_true("the culprit keeps its logs", "verify: FAILED" in read_or_empty(state_of_ticket(root, 2).result + "/verify.log"))
+    f += expect_true("the culprit not pushed", not origin_has(root, "RED"))
+    f += expect("the rest land", f"{state_of_ticket(root, 1).state} {state_of_ticket(root, 3).state}", "landed landed")
+    f += expect_true("the rest pushed", origin_has(root, "f1.txt") and origin_has(root, "f3.txt"))
+    f += expect("a batch shares its push", state_of_ticket(root, 4).result, state_of_ticket(root, 5).result)
+    f += expect("a batch names its tickets", state_of_ticket(root, 5).batch, "4,5")
+    f += expect("a bisected ticket names its batch", state_of_ticket(root, 3).batch, "1,2,3")
+    f += expect("the last lands on the batch", master_of(root), state_of_ticket(root, 6).result)
+    f += expect_true("the batch pushed both", origin_has(root, "f4.txt") and origin_has(root, "f5.txt"))
+    # A full ticket goes alone: the batch before it stops short of it.
+    for i in [7, 8, 9, 10]:
+        submit_tier(root, f"l{i}", lane_commit(root, f"b{i}", f"f{i}.txt", f"{i}\n"), "full" if i == 8 else "land")
+    serve(cfg)
+    f += expect("a full ticket alone", " ".join(jobs(root).split(" ")[7:]), "7:1:landed 8:1:landed 9,10:2:landed")
+    f += expect_true("the full ticket ran the full tier", "ladder --full" in read_or_empty(root + "/state/logs/8/verify.log"))
+    # Under load (the last hour 0.8 busy) eight queued take four.
+    old: State = state_of_ticket(root, 10)
+    _ = set_state(root + "/state", 10, State(old.state, now_s(), old.note, old.result, old.wait_s, 3000, old.batch, old.shas))
+    for i in [11, 12, 13, 14, 15, 16, 17, 18]:
+        submit_of(root, f"l{i}", lane_commit(root, f"b{i}", f"f{i}.txt", f"{i}\n"))
+    serve(cfg)
+    f += expect("under load", " ".join(jobs(root).split(" ")[10:]), "11,12,13,14:4:landed 15,16:2:landed 17,18:2:landed")
+    # A crash after a batch's push: every ticket of it lands on resume.
+    x: str = lane_commit(root, "b19", "f19.txt", "19\n")
+    submit_of(root, "l19", x)
+    y: str = lane_commit(root, "b20", "f20.txt", "20\n")
+    submit_of(root, "l20", y)
+    f += g(root + "/lane", ["push", "-q", "origin", "HEAD:master"])
+    for n in [19, 20]:
+        _ = set_state(root + "/state", n, State("landing", now_s(), "", "", 3, -1, "19,20", ""))
+    f += put(root + "/state/batch", f"tickets 19,20\nphase pushing\nbase -\nhead {y}\nstarted_s {now_s()}\n")
+    serve(cfg)
+    f += expect("a pushed batch resumes landed", f"{state_of_ticket(root, 19).state} {state_of_ticket(root, 20).state}",
+                "landed landed")
+    # Two lanes edit one line: in one batch the second is dropped back to
+    # the head of the queue, and bounces when tried on master alone.
+    c1: str = lane_commit(root, "b21", "README", "one\n")
+    c2: str = lane_commit(root, "b22", "README", "two\n")
+    submit_of(root, "l21", c1)
+    submit_of(root, "l22", c2)
+    submit_of(root, "l23", lane_commit(root, "b23", "f23.txt", "23\n"))
+    submit_of(root, "l24", lane_commit(root, "b24", "f24.txt", "24\n"))
+    serve(cfg)
+    f += expect("a conflict in a batch is dropped", " ".join(jobs(root).split(" ")[15:]),
+                "22:1:dropped 21:1:landed 22:1:bounced 23:1:landed 24:1:landed")
+    f += expect("then bounces on master", state_of_ticket(root, 22).note, "conflict README")
+    # A sha no branch holds, mid-batch, bounces alone; the tickets around
+    # it land together.
+    submit_of(root, "l25", lane_commit(root, "b25", "f25.txt", "25\n"))
+    submit_of(root, "l26", "1234567890abcdef1234567890abcdef12345678")
+    submit_of(root, "l27", lane_commit(root, "b27", "f27.txt", "27\n"))
+    submit_of(root, "l28", lane_commit(root, "b28", "f28.txt", "28\n"))
+    submit_of(root, "l29", lane_commit(root, "b29", "f29.txt", "29\n"))
+    submit_of(root, "l30", lane_commit(root, "b30", "f30.txt", "30\n"))
+    serve(cfg)
+    f += expect("a bad sha mid-batch", " ".join(jobs(root).split(" ")[20:22]), "26:1:bounced 25,27:2:landed")
+    # A crash while a bisection's later half waits: the batch file names
+    # only the group in flight, and every ticket left landing goes back to
+    # the queue once.
+    d1: str = lane_commit(root, "b31", "f31.txt", "31\n")
+    d2: str = lane_commit(root, "b32", "f32.txt", "32\n")
+    submit_of(root, "l31", d1)
+    submit_of(root, "l32", d2)
+    for n in [31, 32]:
+        _ = set_state(root + "/state", n, State("landing", now_s(), "", "", 3, -1, "31,32", ""))
+    f += put(root + "/state/batch", f"tickets 31\nphase verifying\nbase -\nhead {d1}\nstarted_s {now_s()}\n")
+    serve(cfg)
+    f += expect("a pending half resumes queued", " ".join(jobs(root).split(" ")[24:27]), "31:1:retry 32:1:retry 31,32:2:landed")
+    f += expect("then lands", f"{state_of_ticket(root, 31).state} {state_of_ticket(root, 32).state}", "landed landed")
+    # The same change from two lanes in one batch: the second's pick is
+    # empty on the first, not on master, so it is dropped, not bounced, and
+    # bounces only when master has it.
+    submit_of(root, "l33", lane_commit(root, "b33", "f33.txt", "33\n"))
+    submit_of(root, "l34", lane_edit(root, "b34", "origin/master", ["f33.txt", "33\n"]))
+    submit_of(root, "l35", lane_commit(root, "b35", "f35.txt", "35\n"))
+    serve(cfg)
+    f += expect("an empty pick in a batch is dropped", " ".join(jobs(root).split(" ")[27:]),
+                "34:1:dropped 33:1:landed 34:1:bounced 35:1:landed")
+    return f
+
+
+task cell(tsv: str, row: int, col: int) -> str:
+    """Field `col` of line `row` of `tsv`, "" when there is none."""
+    lines: List[str] = tsv.split("\n")
+    if row >= len(lines):
+        return ""
+    cells: List[str] = lines[row].split("\t")
+    return cells[col] if col < len(cells) else ""
+
+
+task lane_commit_on_top(root: str) -> List[str]:
+    """`mover` pushes one more commit onto origin's master."""
+    m: str = root + "/mover"
+    mut f: List[str] = g(m, ["fetch", "-q", "origin"])
+    f += g(m, ["reset", "-q", "--hard", "origin/master"])
+    f += g(m, ["commit", "-q", "--allow-empty", "-m", "on top"])
+    f += g(m, ["push", "-q", "origin", "HEAD:master"])
+    return f
+
+
+task age_file(p: str, secs: int) -> List[str]:
+    """Dates the file `p` `secs` seconds back, so an age is made, not waited
+    for. POSIX `touch -t` in UTC (no GNU `touch -d`), so it holds on macOS."""
+    t: str = iso(now_s() - secs)
+    stamp: str = t[0:4] + t[5:7] + t[8:10] + t[11:13] + t[14:16] + "." + t[17:19]
+    match subprocess.run(["env", "TZ=UTC0", "touch", "-t", stamp, p]):
+        case IoError(ep, code):
+            return [f"touch {p}: code {code}"]
+        case done:
+            if not subprocess.ok(done):
+                return [f"touch {p}: {done.stderr.strip()}"]
+            return []
+
+
+task wait_fresh(p: str, max_age_s: int, ms: int) -> bool:
+    """Waits up to `ms` for the file `p` to be at most `max_age_s` old."""
+    mut waited: int = 0
+    while waited < ms:
+        match fs.stat(p):
+            case IoError(ep, code):
+                pass
+            case st:
+                if now_s() - st.modified_ns // 1000000000 <= max_age_s:
+                    return True
+        time.sleep(50)
+        waited += 50
+    return False
+
+
+task wait_for(p: str, ms: int) -> bool:
+    """Waits up to `ms` for the file `p` to exist."""
+    mut waited: int = 0
+    while waited < ms:
+        match fs.stat(p):
+            case IoError(ep, code):
+                pass
+            case st:
+                return True
+        time.sleep(50)
+        waited += 50
+    return False
+
+
+# The crash checks' poll period: a live daemon's beat stays inside three
+# polls (90 s) through any load, and a dead one's age is made with
+# `age_file`, never waited for.
+const crash_poll_s: int = 30
+
+
+task crash_cfg(root: str) -> Config:
+    """`cfg_of` with the crash checks' poll period."""
+    c: Config = cfg_of(root)
+    return Config(c.state, c.worktree, c.remote, c.mirror, c.ladder, c.ctest_j, crash_poll_s, c.once, c.executor, c.build, c.regen, c.stats, c.reports)
+
+
+task run_daemon(cli: List[str], root: str) -> int:
+    """`landq daemon` over the fake repo in a process of its own; its exit
+    status, -1 when it did not start."""
+    mut argv: List[str] = []
+    for w in cli:
+        argv.append(w)
+    for w in ["daemon", "--state", root + "/state", "--worktree", root + "/wt", "--poll", f"{crash_poll_s}",
+              "--executor", "test", "--once"]:
+        argv.append(w)
+    match subprocess.run(argv):
+        case IoError(ep, code):
+            return -1
+        case done:
+            return status_code(done)
+
+
+task wait_gone(p: str, ms: int) -> bool:
+    """Waits up to `ms` for the file `p` to be gone."""
+    mut waited: int = 0
+    while waited < ms:
+        match fs.stat(p):
+            case IoError(ep, code):
+                return True
+            case st:
+                pass
+        time.sleep(50)
+        waited += 50
+    return False
+
+
+task crash_checks(cli: List[str], root: str) -> List[str]:
+    """A daemon stopped mid-ladder (the cancel of the Domain holding its
+    process signals it), its ladder dead a moment before it, writes no
+    verdict: it drops its lock and leaves its batch; a daemon that died
+    holding the lock leaves it to go stale; the next daemon puts the ticket
+    back in line and lands it."""
+    mut f: List[str] = fake_repo(root)
+    if len(f) > 0:
+        return f
+    a: str = lane_commit(root, "b1", "a.txt", "a\n")
+    submit_of(root, "crash", a)
+    f += put(root + "/hold", "")
+    with Domain() as d:
+        h = spawn run_daemon(cli, root) inside d
+        if not wait_for(root + "/running", 120000):
+            f.append("the daemon's ladder never started")
+        f += expect_true("the batch file names the ticket", "tickets 1" in read_or_empty(root + "/state/batch"))
+        # Its daemon beats: the beat is dated past stale, the daemon's own
+        # beat brings it fresh again, and only then a second daemon refuses.
+        f += age_file(root + "/state/daemon.lock/beat", 4 * crash_poll_s)
+        f += expect_true("the daemon beats during its ladder", wait_fresh(root + "/state/daemon.lock/beat", crash_poll_s, 120000))
+        f += expect_code("a second daemon refuses while a ladder runs", serve(crash_cfg(root)), 1)
+        # A stop signals the ladder with the daemon, and the ladder can die
+        # first (gitea #1579): here it dies a second before the daemon stops.
+        f += sh_ok(root, ["kill", "-TERM", read_or_empty(root + "/running").strip()])
+        time.sleep(1000)
+        d.cancel()
+    f += expect_true("a stopped daemon drops its lock", wait_gone(root + "/state/daemon.lock", 120000))
+    f += expect("stopped mid-ladder", state_of_ticket(root, 1).state, "landing")
+    f += expect_true("its batch stays", "phase verifying" in read_or_empty(root + "/state/batch"))
+    match fs.remove_file(root + "/hold"):
+        case IoError(ep, code):
+            f.append("remove hold")
+        case ok:
+            pass
+    time.sleep(500)
+    f += expect_true("the stopped daemon's ladder never went on", read_or_empty(root + "/after-hold") == "")
+    # A daemon killed outright leaves its lock: stale past three polls.
+    match fs.make_dir(root + "/state/daemon.lock"):
+        case IoError(ep, code):
+            f.append("make the dead daemon's lock")
+        case ok:
+            pass
+    f += put(root + "/state/daemon.lock/beat", "dead\n")
+    f += expect_code("a fresh lock refuses", serve(crash_cfg(root)), 1)
+    f += age_file(root + "/state/daemon.lock/beat", 4 * crash_poll_s)
+    f += expect_code("restarted daemon", serve(crash_cfg(root)), 0)
+    f += expect("resumed and landed", state_of_ticket(root, 1).state, "landed")
+    f += expect_true("a dead daemon's lease ends crashed", lease(root + "/state", "status 1").text.find("result crashed") >= 0)
+    f += expect_true("resumed push", origin_has(root, "a.txt"))
+    return f
+
+
+task daemon_lease_checks(dir: str) -> List[str]:
+    """The daemon landed every batch under a landing lease it released,
+    and its leases wrote no `measure.tsv` rows (docs 7.6)."""
+    mut f: List[str] = []
+    held: List[Held] = load_requests(dir)
+    f += expect_true("the daemon took leases", len(held) > 0)
+    for h in held:
+        f += expect(f"lease {h.req.number}", h.req.kind + " " + h.st.state, "landing released")
+    f += expect_true("no lease rows", read_or_empty(dir + "/measure.tsv").find("\tlease-") < 0)
+    return f
+
+
+task box_t(id: str, os: str, slots: int, limits: str, window: str, verdict_s: int) -> Box:
+    """A registry row for the placement checks: no gates, `cold_s` 900."""
+    return Box(id, os, "x86_64", -1, -1, slots, limits, -1, -1, -1, -1, 900, "gcc", "-", window, "-", "local", verdict_s)
+
+
+task req_t(n: int, kind: str, needs: str, slots: int, prefer: str, clone: str, est: str) -> Request:
+    """A request for the placement checks."""
+    return Request(n, kind, "w", needs, False, slots, prefer, "full", clone, est, "", 1, 0, False, 60, "", "h", 0)
+
+
+task granted_t(r: Request, box: str, slot: int, at: int) -> Held:
+    """`r` granted on `box` at `at`."""
+    return Held(r, Lease("granted", at, box, slot, at, False, "", "-", "-", "-", 1800))
+
+
+task lease_unit_checks() -> List[str]:
+    """Needs, windows, slots and limits, holds, gates and placement on
+    built rows (docs 7.3-7.5)."""
+    mut f: List[str] = []
+    sup: Box = box_t("super", "linux", 3, "lane:2", "-", -1)
+    f += expect_true("needs linux,box:super", meets(sup, "linux,box:super,gcc,x86_64"))
+    f += expect_true("box:other refused", not meets(sup, "linux,box:mac"))
+    f += expect_true("a missing cap refused", not meets(sup, "linux,msvc"))
+    f += expect_true("os refused", not meets(sup, "macos"))
+    wsl: Box = Box("wsl", "linux", "x86_64", -1, -1, 1, "-", -1, -1, -1, -1, 900, "gcc", "-", "-", "-", "ssh:h", -1)
+    f += expect_true("a remote linux box is not a plain linux need", not meets(wsl, "linux"))
+    f += expect_true("a need naming it meets it", meets(wsl, "linux,box:wsl"))
+    mac: Box = Box("m", "macos", "arm64", -1, -1, 1, "-", -1, -1, -1, -1, 900, "-", "-", "-", "-", "ssh:m", -1)
+    f += expect_true("a remote box of another os needs no name", meets(mac, "macos"))
+    plain: Request = req_t(1, "lane", "linux", 1, "-", "-", "")
+    named: Request = req_t(2, "lane", "linux,box:wsl", 1, "-", "-", "")
+    f += expect_true("a plain grant on the remote linux box is misplaced", misplaced([sup, wsl], granted_t(plain, "wsl", 1, 0)))
+    f += expect_true("a grant there that names it is not", not misplaced([sup, wsl], granted_t(named, "wsl", 1, 0)))
+    f += expect_true("a plain grant on super is not", not misplaced([sup, wsl], granted_t(plain, "super", 1, 0)))
+    f += expect_true("a box the registry lost is no misplacement", not misplaced([sup], granted_t(plain, "wsl", 1, 0)))
+    # 2026-11-28 is a Saturday; 21:00 UTC, 23:00 and 05:00 the next day.
+    at21: int = 1795891211 - 18 * 3600 - 40 * 60 - 11 + 21 * 3600
+    win: Box = box_t("win", "windows", 1, "-", "22:00-06:00", -1)
+    f += expect_true("outside a wrapping window", not in_box_window(win, at21))
+    f += expect_true("inside it before midnight", in_box_window(win, at21 + 7200))
+    f += expect_true("inside it after midnight", in_box_window(win, at21 + 8 * 3600))
+    f += expect_true("out again at 06:00", not in_box_window(win, at21 + 9 * 3600))
+    lane: Request = req_t(1, "lane", "windows", 1, "-", "-", "win:1800")
+    f += expect_true("fits at 21:00 with 30 min", fits(win, lane, at21))
+    f += expect_true("not at 21:45: it would run into 22:00", not fits(win, lane, at21 + 45 * 60))
+    night: Request = Request(2, "nightly", "n", "windows", False, 1, "-", "-", "-", "", "", 1, 0, True, 60, "", "h", 0)
+    f += expect_true("a nightly fits inside its window", fits(win, night, at21 + 7200))
+    mac_open: Box = box_t("mac", "macos", 1, "-", "22:00+verdict", at21 + 3 * 3600)
+    mac_shut: Box = box_t("mac", "macos", 1, "-", "22:00+verdict", at21 - 3600)
+    f += expect_true("the Mac night holds until the verdict", in_box_window(mac_shut, at21 + 4 * 3600))
+    f += expect_true("a newer verdict opens it", not in_box_window(mac_open, at21 + 4 * 3600))
+    f += expect_true("shut at the next 22:00 again", in_box_window(mac_open, at21 + 86400 + 3600 + 60))
+    p: Probe = Probe(-1.0, -1.0, -1)
+    l1: Request = req_t(1, "lane", "linux", 1, "-", "-", "")
+    l2: Request = req_t(2, "lane", "linux", 1, "-", "-", "")
+    l3: Request = req_t(3, "lane", "linux", 1, "-", "-", "")
+    two: List[Held] = [granted_t(l1, "super", 1, 100), granted_t(l2, "super", 2, 100)]
+    f += expect_true("lane:2 refuses a third lane", not can_take(sup, l3, two, p, False, 200))
+    nightly: Request = req_t(4, "nightly", "linux", 2, "-", "-", "")
+    f += expect_true("a nightly beside one lane", can_take(sup, nightly, [two[0]], p, False, 200))
+    f += expect_true("not beside two", not can_take(sup, nightly, two, p, False, 200))
+    land: Request = req_t(5, "landing", "linux,box:super", 1, "-", "-", "")
+    full: List[Held] = [two[0], granted_t(nightly, "super", 2, 100)]
+    f += expect_true("a landing takes no slot", can_take(sup, land, full, p, True, 200))
+    f += expect_true("a lane beside a landing and a nightly",
+                     can_take(sup, l3, [granted_t(land, "super", 1, 100), granted_t(nightly, "super", 2, 100)], p, False, 200))
+    f += expect_true("one landing per box", not can_take(sup, land, full + [granted_t(land, "super", 4, 100)], p, False, 200))
+    f += expect_true("a hold holds a lane", not can_take(sup, l3, [], p, True, 200))
+    gated: Box = Box("super", "linux", "x86_64", -1, -1, 3, "-", 24, 12, 15000, 4, 900, "-", "-", "-", "-", "local", -1)
+    f += expect_true("the load gate", not can_take(gated, l3, [], Probe(30.0, 40.0, 10), False, 200))
+    f += expect_true("the memory gate", not can_take(gated, l3, [], Probe(3.0, 8.0, 10), False, 200))
+    f += expect_true("the TIME_WAIT gate", not can_take(gated, l3, [], Probe(3.0, 40.0, 16000), False, 200))
+    f += expect_true("gates pass", can_take(gated, l3, [], Probe(3.0, 40.0, 10), False, 200))
+    f += expect_true("a landing ignores the gates", can_take(gated, land, [], Probe(30.0, 1.0, 99999), False, 200))
+    idle: Request = Request(6, "bench", "b", "linux", False, 1, "-", "-", "-", "", "", 3, -1, False, 60, "", "h", 0)
+    f += expect_true("idle waits for the idle load", not can_take(gated, idle, [], Probe(5.0, 40.0, 10), False, 200))
+    f += expect_true("idle runs below it", can_take(gated, idle, [], Probe(3.0, 40.0, 10), False, 200))
+    later: Request = Request(7, "lane", "l", "linux", False, 1, "-", "-", "-", "", "", 1, 500, False, 60, "", "h", 0)
+    f += expect_true("not before its start", not can_take(sup, later, [], p, False, 200))
+    ex: Request = Request(8, "bench", "x", "linux", True, 1, "-", "-", "-", "", "", 3, 0, False, 60, "", "h", 0)
+    f += expect_true("no lane beside an exclusive lease", not can_take(sup, l3, [granted_t(ex, "super", 1, 100)], p, False, 200))
+    f += expect_true("a landing still starts beside it", can_take(sup, land, [granted_t(ex, "super", 1, 100)], p, False, 200))
+    f += expect_true("more slots than the box has never fit", not fits(sup, req_t(16, "nightly", "linux", 4, "-", "-", ""), 200))
+    short: Box = box_t("win", "windows", 1, "-", "05:00-06:30", -1)
+    at04: int = at21 + 7 * 3600
+    f += expect_true("a job that would span a short window", not fits(short, req_t(17, "lane", "windows", 1, "-", "-", "win:10800"), at04))
+    f += expect_true("one that ends before it opens", fits(short, req_t(18, "lane", "windows", 1, "-", "-", "win:3000"), at04))
+    # Placement: two Linux boxes, the clone warm on b only.
+    a: Box = box_t("a", "linux", 1, "-", "-", -1)
+    b: Box = box_t("b", "linux", 1, "-", "-", -1)
+    warm: List[Warm] = [Warm("b", "/c", "-", 0)]
+    cold: Request = req_t(9, "lane", "linux", 1, "-", "/c", "a:1000,b:1000")
+    f += expect("a warm build wins", place([a, b], cold, [], warm, p, [], [], 200), "b")
+    slow: Request = req_t(10, "lane", "linux", 1, "warm:/c", "/c", "a:100,b:1050")
+    f += expect("a cold box that really finishes sooner", place([a, b], slow, [], [], p, [], [], 200), "a")
+    near: Request = req_t(11, "lane", "linux", 1, "box:b", "-", "a:1000,b:1090")
+    f += expect("a preferred box within 10%", place([a, b], near, [], [], p, [], [], 200), "b")
+    busy: List[Held] = [granted_t(req_t(12, "lane", "linux", 1, "-", "-", "a:5000"), "a", 1, 200)]
+    f += expect("a busy box's delay counts", place([a, b], req_t(13, "lane", "linux", 1, "-", "-", "a:100,b:200"), busy, [], p, [], [], 200), "b")
+    f += expect("a held box takes only a landing", place([a, b], req_t(14, "lane", "linux", 1, "-", "-", "a:100,b:900"), [], [], p, [], ["a"], 200), "b")
+    f += expect("nothing fits", place([a, b], req_t(15, "lane", "macos", 1, "-", "-", ""), [], [], p, [], [], 200), "")
+    f += expect_code("after a UTC time", after_of("2026-11-28T18:40:11Z", 0), 1795891211)
+    f += expect_code("after a leap day", after_of("2000-02-29T00:00:00Z", 0), 951782400)
+    f += expect_code("after HH:MM, later today", after_of("21:00", at21 - 3600), at21)
+    f += expect_code("after HH:MM, tomorrow", after_of("21:00", at21 + 60), at21 + 86400)
+    f += estimate_checks()
+    f += expect_code("after now / idle / junk", after_of("now", 5) + after_of("idle", 5) * 10 + after_of("soon", 5) * 100, -210)
+    return f
+
+
+task m_row(kind: str, box: str, slot_s: int, warm: str) -> str:
+    """A `measure.tsv` row of a lane lease."""
+    return f"2026-11-28T00:00:00Z\tlease-1\t{kind}\t{box}\tfull\tw\t-\t-\t-\t-\t0\t{slot_s}\t-1\t-\t-\tok\t{warm}\n"
+
+
+task estimate_checks() -> List[str]:
+    """Per-box estimates and cold costs from `measure.tsv` (docs 7.1, 7.5)."""
+    mut f: List[str] = []
+    dir: str = sys.getenv("LANDQ_TEST_DIR") + "/lease/est"
+    match fs.make_dir(dir, parents=True):
+        case IoError(ep, code):
+            return ["make the estimate store"]
+        case ok:
+            pass
+    mut rows: str = ""
+    mut i: int = 0
+    while i < 40:
+        rows += m_row("lane", "a", 9999 if i < 10 else 1000 + i, "yes")
+        i += 1
+    i = 0
+    while i < 5:
+        rows += m_row("lane", "b", 3000, "no") + m_row("lane", "b", 2000, "yes")
+        i += 1
+    # A row written before L5 has no warm column; one of another kind.
+    rows += "2026-11-28T00:00:00Z\tland-1\tlanding\ta\tland\tw\t1\t1\t-\t-\t0\t77\t-1\t-\t-\tlanded\n"
+    f += put(dir + "/measure.tsv", rows)
+    a: Box = box_t("a", "linux", 1, "-", "-", -1)
+    b: Box = box_t("b", "linux", 1, "-", "-", -1)
+    c: Box = box_t("c", "linux", 1, "-", "-", -1)
+    e: List[str] = estimates(dir, [a, b, c], "lane", "full", -1)
+    # a: the last 30 rows (1010..1039), the old 9999s out of the window;
+    # b: its warm rows only; c: none of its own, every box's.
+    f += expect("measured estimates", e[0], "a:1024,b:2000,c:1029")
+    f += expect("a cold cost from five rows of each", e[1], "b:1000")
+    f += expect("a given estimate", estimates(dir, [a, b], "lane", "full", 60)[0], "a:60,b:60")
+    f += expect("nothing measured", estimates(dir, [a], "bench", "-", -1)[0] + "|" + estimates(dir, [a], "bench", "-", -1)[1], "|")
+    f += expect("a pre-L5 row counts", estimates(dir, [a], "landing", "land", -1)[0], "a:77")
+    return f
+
+
+task lease(dir: str, line: str) -> Answer:
+    """One `landq lease` line against the store `dir`."""
+    words: List[str] = line.split(" ")
+    mut argv: List[str] = ["lease", words[0], "--state", dir]
+    for w in words[1:]:
+        argv.append(w)
+    return lease_main(argv, dir)
+
+
+task lease_state(dir: str, n: int) -> str:
+    """Request `n`'s state ("" for none)."""
+    for h in load_requests(dir):
+        if h.req.number == n:
+            return h.st.state
+    return ""
+
+
+const boxes_fixture: str = ("id\tos\tarch\tcores\tmem_g\tslots\tlimits\tload_max\tmem_min_g\ttw_max\tidle_load\tcold_s\tcaps\ttz\twindow\tverdict\treach\n"
+                            + "# the shape of production's\n"
+                            + "super\tlinux\tx86_64\t32\t64\t3\tlane:2\t-\t-\t-\t-\t900\tgcc,asan\t-\t-\t-\tlocal\n"
+                            + "mac\tmacos\tarm64\t10\t32\t1\t-\t-\t-\t-\t-\t1800\tapple-clang\t-\t22:00+verdict\t-\tssh:mac\n")
+
+
+task lease_box(dir: str, n: int) -> str:
+    """Request `n`'s box ("" for none)."""
+    for h in load_requests(dir):
+        if h.req.number == n:
+            return h.st.box
+    return ""
+
+
+task replaced_checks(dir: str) -> List[str]:
+    """The daemon notices its binary was replaced by a rename, as
+    tools/landq.sh replaces it (gitea #2007)."""
+    mut f: List[str] = []
+    match fs.make_dir(dir, parents=True):
+        case IoError(ep, code):
+            return [f"mkdir {dir}: code {code}"]
+        case ok:
+            pass
+    f += put(dir + "/landq", "old\n")
+    born: int = binary_ns(dir + "/landq")
+    f += expect_true("the binary it started from", born >= 0 and not replaced(dir + "/landq", born))
+    f += expect_true("no LANDQ_SELF: never replaced", not replaced("", born))
+    # A file system stamps times by its clock tick (ext4: a few ms).
+    time.sleep(50)
+    f += put(dir + "/landq.new", "new\n")
+    match fs.rename(dir + "/landq.new", dir + "/landq"):
+        case IoError(ep, code):
+            f.append(f"rename the binary: code {code}")
+        case ok:
+            pass
+    f += expect_true("a new binary renamed over it", replaced(dir + "/landq", born))
+    return f
+
+
+task reach_checks(dir: str) -> List[str]:
+    """A Linux box reached over ssh takes only the requests naming it (the
+    #1818 rule): a plain lane request waits for super's slot instead. A
+    landq of older rules that grants it the ssh box anyway is caught by
+    `lease run`, which releases the grant unused, three times, then exits 3
+    without running its command (gitea #2007)."""
+    mut f: List[str] = []
+    match fs.make_dir(dir, parents=True):
+        case IoError(ep, code):
+            return [f"mkdir {dir}: code {code}"]
+        case ok:
+            pass
+    f += put(dir + "/boxes.tsv", boxes_fixture.replace("\t3\tlane:2\t", "\t1\t-\t")
+             + "wsl\tlinux\tx86_64\t14\t9\t1\t-\t-\t-\t-\t-\t900\tgcc\t-\t-\t-\tssh:h\n")
+    f += expect("super takes a plain request", said(lease(dir, "request --kind lane --who a")),
+                "0: request 1 granted box super slot 1")
+    f += expect("a plain request never lands on the ssh box", said(lease(dir, "request --kind lane --who b")),
+                "0: request 2 waiting position 1")
+    f += expect("a request naming the ssh box lands there", said(lease(dir, "request --kind lane --who c --needs linux,box:wsl")),
+                "0: request 3 granted box wsl slot 1")
+    f += expect_code("super's slot frees", lease(dir, "release 1").code, 0)
+    f += expect("the plain request takes super", lease_state(dir, 2) + " " + lease_box(dir, 2), "granted super")
+    f += expect_code("the ssh box frees", lease(dir, "release 3").code, 0)
+    mut a: Answer = Answer(-1, "")
+    with Domain() as d:
+        g = spawn stale_granter(dir) inside d
+        a = lease_main(["lease", "run", "--state", dir, "--kind", "lane", "--who", "m", "--",
+                        "sh", "-c", "touch " + dir + "/ran"], dir)
+        d.cancel()
+    f += expect_code("misplaced three times exits 3", a.code, 3)
+    f += expect_true("the command never ran", not exists(dir + "/ran"))
+    mut released: int = 0
+    for h in load_requests(dir):
+        if h.req.who == "m" and h.st.result == "misplaced":
+            released += 1
+    f += expect_code("each grant released unused", released, 3)
+    return f
+
+
+task stale_granter(dir: str) -> None:
+    """A landq of older rules: grants every waiting plain request the ssh
+    box `wsl`, again and again, until it is cancelled."""
+    while True:
+        for h in load_requests(dir):
+            if h.st.state == "waiting" and h.req.needs.find("box:") < 0:
+                now: int = now_s()
+                _ = write_lease(dir, h.req.number, Lease("granted", now, "wsl", 1, now, False, "", "-", "-", "no", -1))
+        time.sleep(20)
+    return None
+
+
+task lease_cli_checks(dir: str) -> List[str]:
+    """The lease verbs against a store with a registry (docs 7.2-7.6):
+    grants, limits, a nightly holding its slots, releases and their rows,
+    refusals, expiry, abandonment, the long-job flag, `lease run`."""
+    mut f: List[str] = []
+    f += expect_code("lease usage", lease(dir, "nonsense").code, 2)
+    f += expect_code("a request needs a kind", lease(dir, "request --who x").code, 2)
+    f += expect_code("bad slots", lease(dir, "request --kind lane --who x --slots z").code, 2)
+    f += expect("an implicit registry", said(lease(dir + "/implicit", "request --kind lane --who a")),
+                "0: request 1 granted box super slot 1")
+    f += expect_true("the implicit row is written", read_or_empty(dir + "/implicit/boxes.tsv").find("\nsuper\tlinux\t") >= 0)
+    f += put(dir + "/boxes.tsv", boxes_fixture)
+    f += expect("lane 1", said(lease(dir, "request --kind lane --who l1 --clone /c1 --tier full")), "0: request 1 granted box super slot 1")
+    f += expect("lane 2", said(lease(dir, "request --kind lane --who l2")), "0: request 2 granted box super slot 2")
+    f += expect("lane 3 waits: lane:2", said(lease(dir, "request --kind lane --who l3")), "0: request 3 waiting position 1")
+    f += expect("a landing takes no slot", said(lease(dir, "request --kind landing --who land-1 --needs linux,box:super")),
+                "0: request 4 granted box super slot 3")
+    f += expect("a macos job waits for the Mac night", said(lease(dir, "request --kind proof --who p --needs macos")),
+                "0: request 5 waiting position 2")
+    f += expect("a nightly may run in it", said(lease(dir, "request --kind nightly --who n --needs macos --slots 1 --in-window")),
+                "0: request 6 granted box mac slot 1")
+    f += expect_code("no box meets the needs", lease(dir, "request --kind lane --who x --needs linux,box:nope").code, 3)
+    f += expect_code("no box has the slots", lease(dir, "request --kind nightly --who x --slots 5").code, 3)
+    f += expect_code("cancel a granted one", lease(dir, "cancel 1").code, 3)
+    f += expect_code("release a waiting one", lease(dir, "release 3").code, 3)
+    f += expect("release frees the slot", said(lease(dir, "release 1")), "0: request 1 released")
+    f += expect("the next lane", lease_state(dir, 3), "granted")
+    row: str = read_or_empty(dir + "/measure.tsv")
+    f += expect("the lease's row", cell(row, 0, 1) + " " + cell(row, 0, 2) + " " + cell(row, 0, 3) + " "
+                + cell(row, 0, 15) + " " + cell(row, 0, 16), "lease-1 lane super ok no")
+    w: str = read_or_empty(dir + "/warm.tsv")
+    f += expect("a warm build noted", cell(w, 0, 0) + " " + cell(w, 0, 1) + " " + cell(w, 0, 2), "super /c1 -")
+    f += expect_code("the daemon-less landing writes its row", lease(dir, "release 4").code, 0)
+    f += expect("its row", cell(read_or_empty(dir + "/measure.tsv"), 1, 2), "landing")
+    # A nightly of two slots beside one lane, holding the box from later lanes.
+    f += expect_code("release 2", lease(dir, "release 2").code, 0)
+    f += expect("a nightly takes two slots beside a lane", said(lease(dir, "request --kind nightly --who n2")),
+                "0: request 7 granted box super slot 2")
+    f += expect_code("release 3", lease(dir, "release 3").code, 0)
+    f += expect_code("release 7", lease(dir, "release 7").code, 0)
+    f += expect("lane a", said(lease(dir, "request --kind lane --who a")), "0: request 8 granted box super slot 1")
+    f += expect("lane b", said(lease(dir, "request --kind lane --who b")), "0: request 9 granted box super slot 2")
+    f += expect("a nightly waits for its slots", said(lease(dir, "request --kind nightly --who n3")),
+                "0: request 10 waiting position 1")
+    f += expect("a bench that fits the free slot waits behind it", said(lease(dir, "request --kind bench --who c")),
+                "0: request 11 waiting position 3")
+    f += expect_code("release a", lease(dir, "release 8").code, 0)
+    f += expect("the nightly has its slots", lease_state(dir, 10), "granted")
+    f += expect("the bench still waits", lease_state(dir, 11), "waiting")
+    f += expect_code("cancel the bench", lease(dir, "cancel 11").code, 0)
+    f += expect_code("release b", lease(dir, "release 9").code, 0)
+    f += expect_code("release the nightly", lease(dir, "release 10").code, 0)
+    f += expect_true("status", lease(dir, "status 10").text.find("result ok") >= 0)
+    f += expect_code("no such request", lease(dir, "status 99").code, 1)
+    # Heartbeats: a beat period of an hour, so no load-induced stall ends a
+    # request; "three missed" is made by dating the beat files of 12 and 13
+    # four periods back (no sleep waits for an age).
+    f += expect("an hour-beat lane", said(lease(dir, "request --kind lane --who dying --beat 3600")), "0: request 12 granted box super slot 1")
+    f += expect("an hour-beat waiter", said(lease(dir, "request --kind proof --who gone --needs macos --beat 3600")),
+                "0: request 13 waiting position 2")
+    f += expect("a long job", said(lease(dir, "request --kind lane --who slow --est 0 --beat 3600")), "0: request 14 granted box super slot 2")
+    f += expect_code("beat it", lease(dir, "beat 14").code, 0)
+    f += age_file(dir + "/requests/12/beat", 4 * 3600)
+    f += age_file(dir + "/requests/13/beat", 4 * 3600)
+    f += expect_code("a pass", lease(dir, "beat 14").code, 0)
+    # A job of estimate 0 is long once a whole second has passed (a longer
+    # stall only widens the margin).
+    time.sleep(1500)
+    f += expect_code("a pass runs on request", lease(dir, "request --kind bench --who z --after 23:59").code, 0)
+    f += expect("expired", lease_state(dir, 12), "expired")
+    f += expect("abandoned", lease_state(dir, 13), "abandoned")
+    f += expect_code("its holder must stop", lease(dir, "beat 12").code, 1)
+    f += expect("still running", lease_state(dir, 14), "granted")
+    mut flagged: bool = False
+    match fs.list_dir(dir + "/flags"):
+        case IoError(ep, code):
+            pass
+        case names:
+            for e in names:
+                if e.name.endswith("-long-job-request-14"):
+                    flagged = read_or_empty(dir + "/flags/" + e.name).find("rule long-job") >= 0
+    f += expect_true("the long-job flag", flagged)
+    f += expect_true("flagged once, in the state", lease(dir, "status 14").text.find("flagged long-job") >= 0)
+    rows: str = read_or_empty(dir + "/measure.tsv")
+    f += expect_true("an expiry's row", rows.find("lease-12\tlane\tsuper") >= 0 and rows.find("\texpired\t") >= 0)
+    f += expect_true("an abandonment's row", rows.find("lease-13\tproof\t-\t") >= 0)
+    f += expect_code("release 14", lease(dir, "release 14 --result done").code, 0)
+    # A release with the registry gone writes the implicit row of its
+    # --box, never one named `-`.
+    nr: str = dir + "/noreg"
+    f += expect_code("a lane", lease(nr, "request --kind lane --who q").code, 0)
+    match fs.remove_file(nr + "/boxes.tsv"):
+        case IoError(ep, code):
+            f.append("remove the registry")
+        case ok:
+            pass
+    f += expect_code("release it", lease(nr, "release 1").code, 0)
+    reg: str = read_or_empty(nr + "/boxes.tsv")
+    f += expect_true("the registry a release rewrote", reg.find("\n-\t") < 0 and reg.find("\nsuper\t") >= 0)
+    # A `lease run` that a signal ended marks its request; a pass releases it.
+    f += expect_code("a lane a signal ends", lease(dir, "request --kind lane --who sig").code, 0)
+    f += put(dir + "/requests/16/ended", "signal\n")
+    f += expect_code("a pass", lease(dir, "request --kind bench --who y --after 23:59").code, 0)
+    f += expect("released by its mark", lease_state(dir, 16), "released")
+    f += expect_true("with the signal result", lease(dir, "status 16").text.find("result signal") >= 0)
+    f += put(dir + "/requests/17/ended", "signal\n")
+    f += expect_code("a pass", lease(dir, "request --kind bench --who x --after 23:59").code, 0)
+    f += expect("a waiting request's mark cancels it", lease_state(dir, 17), "cancelled")
+    # An exclusive job waits for an empty box, a hold and the gates.
+    mut open_n: List[str] = []
+    for h in load_requests(dir):
+        if h.st.state == "granted":
+            open_n.append(f"{h.req.number}")
+    for k in open_n:
+        lease(dir, "release " + k)
+    match fs.make_dir(dir + "/hold", parents=True):
+        case IoError(ep, code):
+            f.append("make the hold directory")
+        case ok:
+            pass
+    f += put(dir + "/hold/super", "")
+    f += expect_code("an exclusive job", lease(dir, "request --kind bench --who ex1 --exclusive").code, 0)
+    f += expect("a hold holds it", lease_state(dir, 19), "waiting")
+    f += expect_code("cancel it", lease(dir, "cancel 19").code, 0)
+    match fs.remove_file(dir + "/hold/super"):
+        case IoError(ep, code):
+            f.append("remove the hold")
+        case ok:
+            pass
+    f += expect_code("a lane", lease(dir, "request --kind lane --who busy").code, 0)
+    f += expect("granted", lease_state(dir, 20), "granted")
+    f += expect_code("an exclusive job behind it", lease(dir, "request --kind bench --who ex --exclusive").code, 0)
+    f += expect("waits for an empty box", lease_state(dir, 21), "waiting")
+    f += expect_code("another lane", lease(dir, "request --kind lane --who more").code, 0)
+    f += expect("waits: the box is reserved", lease_state(dir, 22), "waiting")
+    f += expect_code("release busy", lease(dir, "release 20").code, 0)
+    f += expect("the empty box goes to the exclusive job", lease_state(dir, 21), "granted")
+    f += expect_code("a landing", lease(dir, "request --kind landing --who l --needs linux,box:super").code, 0)
+    f += expect("a landing still starts beside it", lease_state(dir, 23), "granted")
+    f += expect("a lane does not", lease_state(dir, 22), "waiting")
+    f += expect_code("release the exclusive job", lease(dir, "release 21").code, 0)
+    f += expect("then the lane", lease_state(dir, 22), "granted")
+    # An old ended request moves to the archive; its number is never reused.
+    f += put(dir + "/requests/17/state", "state cancelled\nat_s 1000\n")
+    f += expect_code("a pass archives", lease(dir, "request --kind bench --who y2 --after 23:59").code, 0)
+    f += expect("archived", read_or_empty(dir + "/archive/requests/17/request").split("\n")[0], "number 17")
+    f += expect("the high-water mark", read_or_empty(dir + "/requests.next").strip(), "17")
+    # `lease run`: the command's status, its environment, its row.
+    rdir: str = dir + "/run"
+    a1: Answer = lease_main(["lease", "run", "--state", rdir, "--kind", "lane", "--who", "r", "--clone", "/c9",
+                             "--", "sh", "-c", "exit 3"], rdir)
+    f += expect_code("run exits with the command's status", a1.code, 3)
+    rr: str = read_or_empty(rdir + "/measure.tsv")
+    f += expect("run's row", cell(rr, 0, 1) + " " + cell(rr, 0, 15) + " " + cell(rr, 0, 16), "lease-1 exit 3 no")
+    f += expect_true("run's ladder_s", int_of(cell(rr, 0, 12)) >= 0)
+    a2: Answer = lease_main(["lease", "run", "--state", rdir, "--kind", "lane", "--who", "r", "--clone", "/c9", "--",
+                             "sh", "-c", "test \"$LANDQ_BOX\" = super && test \"$LANDQ_REACH\" = local && test \"$LANDQ_REQUEST\" = 2"], rdir)
+    f += expect_code("run's environment", a2.code, 0)
+    rr2: str = read_or_empty(rdir + "/measure.tsv")
+    f += expect("a warm clone the second time", cell(rr2, 1, 16), "yes")
+    f += expect_code("run without a command", lease_main(["lease", "run", "--state", rdir, "--kind", "lane", "--who", "r"], rdir).code, 2)
+    # A signal no stop sends (ALRM) is the command's own death: no grace.
+    t3: int = now_s()
+    a3: Answer = lease_main(["lease", "run", "--state", rdir, "--kind", "lane", "--who", "r", "--", "sh", "-c", "kill -ALRM $$"], rdir)
+    f += expect_code("a signal's death exits as a shell says", a3.code, 142)
+    f += expect("its row", cell(read_or_empty(rdir + "/measure.tsv"), 2, 15), "signal 14")
+    f += expect_true("no stop's grace for it", now_s() - t3 < 8)
+    return f
+
+
+task run_proc(cli: List[str], dir: str, flag: str) -> int:
+    """`landq lease run` in a process of its own, its command writing its
+    pid to `flag` and the `lease run` process's to `flag.pp` (the command's
+    parent, or that parent's when the launcher forked it: same command
+    line), then sleeping; its exit status."""
+    mut argv: List[str] = []
+    for w in cli:
+        argv.append(w)
+    for w in ["lease", "run", "--state", dir, "--kind", "lane", "--who", "sig", "--", "sh", "-c",
+              f"pp=$PPID; gp=$(ps -o ppid= -p $pp | tr -d ' '); "
+              + f"[ \"$(ps -o args= -p $gp)\" = \"$(ps -o args= -p $pp)\" ] && pp=$gp; "
+              + f"echo $pp > {flag}.pp.tmp && mv {flag}.pp.tmp {flag}.pp && echo $$ > {flag}.tmp && mv {flag}.tmp {flag} && exec sleep 60"]:
+        argv.append(w)
+    match subprocess.run(argv):
+        case IoError(ep, code):
+            return -1
+        case done:
+            return status_code(done)
+
+
+task stress_lease_checks(dir: str) -> List[str]:
+    """A stress run (tools/stress_nightly.sh) takes two slots and is one
+    per box: a second waits though the box has a slot, a lane does not."""
+    mut f: List[str] = []
+    match fs.make_dir(dir, parents=True):
+        case IoError(ep, code):
+            return [f"mkdir {dir}: code {code}"]
+        case ok:
+            pass
+    f += put(dir + "/boxes.tsv", boxes_fixture.replace("\t3\tlane:2\t", "\t4\t-\t"))
+    f += expect("a stress run", said(lease(dir, "request --kind stress --who s1 --needs linux")),
+                "0: request 1 granted box super slot 1")
+    f += expect("a second waits", said(lease(dir, "request --kind stress --who s2 --needs linux")),
+                "0: request 2 waiting position 1")
+    f += expect("a lane beside it", said(lease(dir, "request --kind lane --who l --needs linux")),
+                "0: request 3 granted box super slot 2")
+    f += expect_code("release the first", lease(dir, "release 1").code, 0)
+    f += expect("then the second", lease_state(dir, 2), "granted")
+    return f
+
+
+task rss_kb() -> int:
+    """This process's resident set in KiB, -1 where `/proc` has none."""
+    for line in read_or_empty("/proc/self/status").split("\n"):
+        if line.startswith("VmRSS:"):
+            return int_of(line[6:].strip().split(" ")[0])
+    return -1
+
+
+task wait_rss_checks(dir: str) -> List[str]:
+    """A long `lease wait` stays flat (gitea #2005): 20 one-second polls,
+    each with its grant pass, over a store of 300 ended requests grow the
+    resident set by under 8 MiB (a poll that kept what it read grew it by
+    about 1.8 MiB each)."""
+    mut f: List[str] = []
+    match fs.make_dir(dir, parents=True):
+        case IoError(ep, code):
+            return [f"mkdir {dir}: code {code}"]
+        case ok:
+            pass
+    f += expect_code("an ended request", lease(dir, "request --kind lane --who w").code, 0)
+    f += expect_code("its release", lease(dir, "release 1").code, 0)
+    req: str = read_or_empty(dir + "/requests/1/request")
+    st: str = read_or_empty(dir + "/requests/1/state")
+    mut i: int = 2
+    while i <= 300:
+        match fs.make_dir(f"{dir}/requests/{i}", parents=True):
+            case IoError(ep, code):
+                return [f"mkdir request {i}: code {code}"]
+            case ok:
+                pass
+        f += put(f"{dir}/requests/{i}/request", req.replace("number 1\n", f"number {i}\n"))
+        f += put(f"{dir}/requests/{i}/state", st)
+        i += 1
+    f += expect("a request for later", said(lease(dir, "request --kind lane --who w301 --after 2099-01-01T00:00:00Z")),
+                "0: request 301 waiting position 1")
+    f += expect_code("a short wait runs out", wait_polls(dir, 301, "super", 1, 1000).code, 2)
+    before: int = rss_kb()
+    if before < 0:
+        print("selftest: the wait's memory check skipped (no /proc/self/status)")
+        return f
+    f += expect_code("a long wait runs out", wait_polls(dir, 301, "super", 20, 1000).code, 2)
+    grown: int = rss_kb() - before
+    f += expect_true(f"20 polls of a wait grew the resident set by {grown} KiB (at most 8192)", grown <= 8192)
+    return f
+
+
+task signal_checks(cli: List[str], dir: str) -> List[str]:
+    """A `lease run` stopped by a signal, its command dead a moment before
+    it, leaves its mark; the next pass releases the lease `signal`. The
+    signal goes straight to the run and the test waits for it to exit, so
+    the launcher's 2 s kill does not bound a loaded host's cleanup (the
+    run's own stop budget, about 5.5 s, still does)."""
+    mut f: List[str] = []
+    match fs.make_dir(dir, parents=True):
+        case IoError(ep, code):
+            return ["make the signal store"]
+        case ok:
+            pass
+    with Domain() as d:
+        h = spawn run_proc(cli, dir, dir + "/running") inside d
+        if not wait_for(dir + "/running", 120000):
+            f.append("the leased command never started")
+        # A stop signals the command with `lease run`, and the command can
+        # die first: here it dies a second before the stop.
+        match subprocess.run(["kill", "-TERM", read_or_empty(dir + "/running").strip()]):
+            case IoError(ep, code):
+                f.append("kill the leased command")
+            case done:
+                if not subprocess.ok(done):
+                    f.append("kill the leased command")
+        time.sleep(1000)
+        run_pid: str = read_or_empty(dir + "/running.pp").strip()
+        # A run that already ended (its grace ran out) is not signalled: its
+        # pid may be another process's by now; the mark check says so.
+        match subprocess.run(["kill", "-0", run_pid]):
+            case IoError(ep, code):
+                f.append("probe the lease run")
+            case alive:
+                if subprocess.ok(alive):
+                    match subprocess.run(["kill", "-TERM", run_pid]):
+                        case IoError(ep, code):
+                            f.append("stop the lease run")
+                        case done:
+                            if not subprocess.ok(done):
+                                f.append("stop the lease run")
+        select:
+            case x = await h:
+                pass
+            timeout 120000:
+                f.append("the stopped lease run never ended")
+        d.cancel()
+    f += expect("its mark", read_or_empty(dir + "/requests/1/ended").strip(), "signal")
+    f += expect_code("a pass", lease(dir, "request --kind bench --who x --after 23:59").code, 0)
+    f += expect("released by the mark", lease_state(dir, 1), "released")
+    f += expect_true("result signal", lease(dir, "status 1").text.find("result signal\n") >= 0
+                     or lease(dir, "status 1").text.endswith("result signal"))
+    return f
+
+
+task j_row(at: int, job: str, kind: str, who: str, wait_s: int, slot_s: int) -> str:
+    """A `measure.tsv` row on `super` that ended at `at`."""
+    return f"{iso(at)}\t{job}\t{kind}\tsuper\tfull\t{who}\t-\t-\t-\t-\t{wait_s}\t{slot_s}\t{slot_s}\t1.0\t9.0\tok\tyes\n"
+
+
+task capacity_checks(dir: str) -> List[str]:
+    """`landq capacity`: the model of the last day over the box registry,
+    the queue and the flags, and the `capacity` file the orchestrator caps
+    its lanes from (docs 9.4)."""
+    mut f: List[str] = []
+    match fs.make_dir(dir, parents=True):
+        case IoError(ep, code):
+            return ["make the capacity store"]
+        case ok:
+            pass
+    now: int = now_s()
+    f += put(dir + "/boxes.tsv", boxes_fixture.replace("\t3\tlane:2\t", "\t2\tlane:2\t"))
+    mut rows: str = j_row(now - 3 * 86400, "lease-1", "lane", "OLD", 60, 99999)
+    for k in [4, 3, 2, 1]:
+        rows += j_row(now - k * 1800, f"lease-{k + 1}", "lane", "L1", 60, 1800)
+    rows += j_row(now - 600, "land-7", "landing", "t7", 120, 600)
+    f += put(dir + "/measure.tsv", rows)
+    f += expect_code("a queued ticket", run(dir, "submit cap1 /c a1b2c3d").code, 0)
+    f += expect_code("a waiting request", lease(dir, "request --kind bench --who b --after 23:59 --beat 86400").code, 0)
+    match fs.make_dir(dir + "/flags/done", parents=True):
+        case IoError(ep, code):
+            f.append("make the flags")
+        case ok:
+            pass
+    f += put(dir + "/flags/done/20261128T000000Z-growth-y", "rule growth\nid y\nwhat acted on\n")
+    f += put(dir + "/flags/20261129T000000Z-growth-x", "rule growth\nid x\nwhat x grew\n")
+    a: Answer = run(dir, "capacity")
+    f += expect_code("capacity", a.code, 0)
+    lines: List[str] = a.text.split("\n")
+    f += expect("the box's model", lines[0], "super: slots 2, capacity 4.6 jobs/h, demand 0.2 jobs/h (landing 0.0), utilisation 5%, wait p50 60 s p90 2 min (landing 2 min/2 min, lane 60 s/60 s), sustainable lanes 2.3")
+    f += expect("a box with no rows", lines[1], "mac: slots 1, capacity - jobs/h, demand 0.0 jobs/h (landing 0.0), utilisation -, wait p50 - p90 -, sustainable lanes -")
+    f += expect_true("the total", lines[2].startswith("all: slots 3, capacity 6.9 jobs/h"))
+    f += expect("the queue", lines[3], "queue: tickets queued 1, requests waiting 1")
+    f += expect("the flag", lines[4], "flag growth x: x grew")
+    cap: str = read_or_empty(dir + "/capacity")
+    f += expect("the lane cap", field_of(cap, "sustainable_lanes"), "3.5")
+    f += expect("not over", field_of(cap, "over"), "no")
+    f += expect("utilisation to two places", field_of(cap, "utilisation"), "0.03")
+    f += expect_true("a line per box", cap.find("executor super slots 2 capacity 4.6") >= 0)
+    # A nightly waits for its `--after` by design: not the queue's wait.
+    mut night: str = rows
+    for k in range(3):
+        night += j_row(now - 300 - k, f"lease-{20 + k}", "nightly", "N", 20000, 60)
+    f += put(dir + "/measure.tsv", night)
+    f += expect_true("a deferred nightly is not over capacity", not run(dir, "capacity").text.split("\n")[0].endswith(", OVER CAPACITY"))
+    # A queue's p90 wait past 30 minutes is over capacity.
+    f += put(dir + "/measure.tsv", rows + j_row(now - 60, "lease-9", "lane", "L1", 4000, 60))
+    f += expect_true("over capacity", run(dir, "capacity").text.split("\n")[0].endswith(", OVER CAPACITY"))
+    f += expect("over in the file", field_of(read_or_empty(dir + "/capacity"), "over"), "yes")
+    # Landings alone past capacity leave no lane: 0, never unknown.
+    mut heavy: str = rows
+    for k in range(200):
+        heavy += j_row(now - 700 - k, f"land-{100 + k}", "landing", "t", 10, 3000)
+    f += put(dir + "/measure.tsv", heavy)
+    run(dir, "capacity")
+    f += expect("no lane is sustainable", field_of(read_or_empty(dir + "/capacity"), "sustainable_lanes"), "0.0")
+    f += put(dir + "/measure.tsv", rows)
+    return f
+
+
+task field_of(text: str, key: str) -> str:
+    """The value of the `key value` line `key` of `text`."""
+    for line in text.split("\n"):
+        if line.startswith(key + " "):
+            return line[len(key) + 1:]
+    return ""
+
+
+task scan_checks(script: str, dir: str) -> List[str]:
+    """tools/board_scan.sh --landq over the capacity store: a row per
+    ticket, open request, box, measured row of the last 26 hours and flag,
+    the daemon's heartbeat and the newest weekly report."""
+    mut f: List[str] = []
+    repo: str = dir + "/repo"
+    match fs.make_dir(dir + "/notes/landq-reports", parents=True):
+        case IoError(ep, code):
+            return ["make the scan's notes"]
+        case ok:
+            pass
+    f += g(dir, ["init", "-q", repo])
+    f += put(repo + "/README", "x\n")
+    f += g(repo, ["add", "README"])
+    f += g(repo, ["commit", "-q", "-m", "x"])
+    f += g(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"])
+    f += put(dir + "/notes/landq-reports/2026-W47.md", "a\n")
+    f += put(dir + "/notes/landq-reports/2026-W48.md", "b\n")
+    match fs.make_dir(dir + "/daemon.lock", parents=True):
+        case IoError(ep, code):
+            f.append("make the daemon lock")
+        case ok:
+            pass
+    beat_t0: int = now_s()
+    f += put(dir + "/daemon.lock/beat", "1\n")
+    match fs.make_dir(dir + "/trend", parents=True):
+        case IoError(ep, code):
+            f.append("make the trend")
+        case ok3:
+            pass
+    f += put(dir + "/trend/ladders.status", "land/landing: median of the last 10 4 min, budget 5 min\n")
+    # A stall of two hours (the beat dated back) ends no waiting request of
+    # a day-long beat; one of the default minute would be abandoned by the
+    # pass the next request runs.
+    f += age_file(dir + "/requests/1/beat", 7200)
+    # A released request and a directory that is no ticket print no row.
+    f += expect_code("a request to release", lease(dir, "request --kind lane --who rel").code, 0)
+    f += expect_code("released", lease(dir, "release 2").code, 0)
+    match fs.make_dir(dir + "/tickets/x", parents=True):
+        case IoError(ep, code):
+            f.append("make tickets/x")
+        case ok2:
+            pass
+    mut jobs: List[str] = []
+    for line in read_or_empty(dir + "/measure.tsv").split("\n"):
+        if line != "" and utc_s(line.split("\t")[0]) >= now_s() - 93600:
+            jobs.append("lqjob " + line.split("\t")[0])
+    match subprocess.run(["sh", script, "--main", repo, "--notes", dir + "/notes", "--landq", dir]):
+        case IoError(ep, code):
+            return f + [f"run {script}: code {code}"]
+        case done:
+            f += expect_code("the scan", status_code(done), 0)
+            mut kinds: List[str] = []
+            mut beat: int = -1
+            for line in done.stdout.split("\n"):
+                c: List[str] = line.split("\t")
+                if c[0].startswith("lq"):
+                    kinds.append(c[0] if c[0] == "lqdaemon" else c[0] + " " + (c[1] if len(c) > 1 else ""))
+                if c[0] == "lqticket":
+                    f += expect("a ticket's two files", c[2] + "|" + c[c.index("--") + 1], "number 1|state queued")
+                if c[0] == "lqdaemon" and len(c) > 1:
+                    beat = utc_s(c[1])
+            f += expect("the rows", ", ".join(kinds), "lqticket 1, lqrequest 1, lqbox super, lqbox mac, " + ", ".join(jobs)
+                        + ", lqflag 20261129T000000Z-growth-x, lqladder land/landing: median of the last 10 4 min, budget 5 min, lqdaemon, lqreport 2026-W48")
+            f += expect("no worktree: the main repo's landings", landing_subjects(done.stdout), "x")
+            f += expect_true("the heartbeat's time", beat >= beat_t0 - 1 and beat <= now_s())
+    # The landings come from landq's worktree (<landq>/wt) when it has an
+    # origin/master, which is ahead of the main repo's here.
+    wt: str = dir + "/wt"
+    f += g(dir, ["clone", "-q", repo, wt])
+    f += g(wt, ["commit", "-q", "--allow-empty", "-m", "landed by landq (gitea #1564)"])
+    f += g(wt, ["update-ref", "refs/remotes/origin/master", "HEAD"])
+    match subprocess.run(["sh", script, "--main", repo, "--notes", dir + "/notes", "--landq", dir]):
+        case IoError(ep2, code2):
+            f.append(f"run {script}: code {code2}")
+        case done2:
+            f += expect("the landings follow landq's worktree", landing_subjects(done2.stdout), "landed by landq (gitea #1564),x")
+    return f
+
+
+task landing_subjects(out: str) -> str:
+    """The subjects of a scan's landing rows, comma-joined."""
+    mut subjects: List[str] = []
+    for line in out.split("\n"):
+        c: List[str] = line.split("\t")
+        if c[0] == "landing":
+            subjects.append(c[4])
+    return ",".join(subjects)
+
+
+task s_row(at: int, commit: str, tier: str, ctx: str, check: str, secs: str, result: str) -> str:
+    """A ladder-stats row."""
+    return f"{iso(at)}\t{commit}\t{tier}\t{ctx}\t{check}\t{secs}\t{result}\n"
+
+
+task ladder_rows(at: int, commit: str, tier: str, ctx: str, wall: int) -> str:
+    """A green ladder's rungs: format at `at - wall`, its tidy at `at`."""
+    return (s_row(at - wall + 2, commit, tier, ctx, "rung:format", "2.00", "pass")
+            + s_row(at - 1, commit, tier, ctx, "rung:ctest", f"{wall - 4}.00", "pass")
+            + s_row(at, commit, tier, ctx, "rung:tidy", "0", "skip"))
+
+
+task landing_base(now: int) -> int:
+    """Where the fixture's landing ladders start: a day back, but never
+    before the Monday that opens the calendar week of `now`, which the
+    weekly report reads."""
+    return max(now - 86400, week_start(iso_week(now)))
+
+
+task landing_gap(now: int) -> int:
+    """The spacing of ten ladders (each closing 60 s apart from its twin)
+    that fits between `landing_base` and `now`, at most an hour."""
+    return max(1, min(3600, (now - landing_base(now) - 70) // 10))
+
+
+task landing_fits(now: int) -> bool:
+    """Every fixture ladder closes inside the week of `now`, at most a day back, and not after it."""
+    first: int = landing_base(now)
+    last: int = first + 9 * landing_gap(now) + 60
+    return first >= week_start(iso_week(now)) and first >= now - 86400 and last <= now
+
+
+task flag_of_id(dir: str, tail: str) -> str:
+    """The text of the waiting flag whose name ends `-<tail>`."""
+    match fs.list_dir(dir + "/flags"):
+        case IoError(ep, code):
+            return ""
+        case es:
+            for e in es:
+                if e.name.endswith("-" + tail):
+                    return read_or_empty(dir + "/flags/" + e.name)
+    return ""
+
+
+task flag_names(dir: str) -> str:
+    """The flags waiting in `dir/flags/`, their rule and id, sorted."""
+    mut out: List[str] = []
+    match fs.list_dir(dir + "/flags"):
+        case IoError(ep, code):
+            return ""
+        case es:
+            for e in es:
+                if e.kind == fs.FileType.FILE:
+                    out.append(e.name[17:])
+    out.sort()
+    return ",".join(out)
+
+
+task growth_checks(dir: str) -> List[str]:
+    """`landq measure` over a ladder-stats file (docs 9.2, 9.3): the trend
+    folds only what the file gained and whole lines; a check whose median
+    grew past +10% and +2 s is flagged once, with the commit where it
+    changed and its subject; one under either bound, or of a hand run, is
+    not; a tier's last ten ladders past its budget and its week grown 10%
+    are flagged; a rotated file is read again; the weekly report."""
+    mut f: List[str] = []
+    match fs.make_dir(dir, parents=True):
+        case IoError(ep, code):
+            return ["make the growth store"]
+        case ok:
+            pass
+    mut culprit: str = "c030000000"
+    if can_land():
+        f += g(dir, ["init", "-q", dir + "/repo"])
+        f += put(dir + "/repo/README", "x\n")
+        f += g(dir + "/repo", ["add", "README"])
+        f += g(dir + "/repo", ["commit", "-q", "-m", "tools: the culprit"])
+        culprit = git(dir + "/repo", ["rev-parse", "HEAD"]).stdout.strip()[0:10]
+    now: int = now_s()
+    t0: int = now - 6 * 86400
+    mut text: str = ""
+    for i in range(60):
+        at: int = t0 + i * 600
+        c: str = culprit if i == 30 else f"c{i:03d}000000"
+        text += s_row(at, c, "full", "lane", "t1", "10.00" if i < 30 else "15.00", "pass")
+        text += s_row(at, c, "full", "lane", "t2", "5.00", "pass")
+        text += s_row(at, c, "full", "lane", "t3", "10.00" if i < 30 else "11.50", "pass")
+        text += s_row(at, c, "full", "lane", "t4", "1.00" if i < 30 else "2.50", "pass")
+        text += s_row(at, c, "full", "hand", "t1", "10.00" if i < 30 else "90.00", "pass")
+        text += s_row(at, c, "full", "lane", "t5", "99.00", "fail")
+        # t7 steps at run 40; t8 at run 30, with one slow run at 25.
+        text += s_row(at, f"c{i:03d}000000", "full", "lane", "t7", "10.00" if i < 40 else "15.00", "pass")
+        text += s_row(at, c, "full", "lane", "t8", "13.00" if i == 25 else ("10.00" if i < 30 else "15.00"), "pass")
+    # A row whose seconds are no time is not folded (nor does it stop a fold).
+    for bad in ["nan", "inf", "1e300"]:
+        text += s_row(t0, "bad", "full", "lane", "rung:format", bad, "pass")
+        text += s_row(t0, "bad", "full", "lane", "t2", bad, "pass")
+    text += "2026-11-01T00:00:00Z\tx\tfull\tlane\tt6\t1.00\tpass\tmac\n"
+    for i in range(5):
+        text += ladder_rows(now - 10 * 86400 + i * 3600, "o", "land", "landing", 200)
+    base: int = landing_base(now)
+    gap: int = landing_gap(now)
+    for i in range(10):
+        text += ladder_rows(base + i * gap, f"l{i}", "land", "landing", 400)
+        text += ladder_rows(base + i * gap + 60, f"m{i}", "full", "lane", 1800)
+    # A red ladder never closes; a partial last line waits for its end.
+    text += s_row(now - 100, "red", "full", "lane", "rung:format", "2.00", "pass")
+    text += s_row(now - 50, "red", "full", "lane", "rung:ctest", "40.00", "fail")
+    stats: str = dir + "/stats.tsv"
+    f += put(stats, text + s_row(now - 10, "p", "full", "lane", "t2", "5.00", "pass")[0:20])
+    repo: str = dir + "/repo" if can_land() else ""
+    a: Answer = run(dir, f"measure --stats {stats} --repo {repo}" if repo != "" else f"measure --stats {stats}")
+    f += expect_code("measure", a.code, 0)
+    f += expect("the rows folded", a.text.split("\n")[0], "trend: 557 rows folded, 10 checks, 2 ladder kinds")
+    f += expect("the flags", flag_names(dir), "budget-land.landing,growth-full.lane.t1,growth-full.lane.t7,growth-full.lane.t8,trend-land.landing")
+    gf: str = ""
+    match fs.list_dir(dir + "/flags"):
+        case IoError(ep, code):
+            f.append("list the flags")
+        case es:
+            for e in es:
+                if e.name.endswith("-growth-full.lane.t1"):
+                    gf = read_or_empty(dir + "/flags/" + e.name)
+    f += expect("the growth's commit", field_of(gf, "commit"), culprit)
+    f += expect("a later step's commit", field_of(flag_of_id(dir, "growth-full.lane.t7"), "commit"), "c040000000")
+    f += expect("a slow run before the step takes no blame", field_of(flag_of_id(dir, "growth-full.lane.t8"), "commit"), culprit)
+    if repo != "":
+        f += expect("its subject", field_of(gf, "subject"), "tools: the culprit")
+    f += expect("what it says", field_of(gf, "what").split(" from ")[0], "t1 (full/lane) grew 50% (10.0 s to 15.0 s)")
+    f += expect_true("the budget's line", a.text.find("ladder land/landing: median of the last 10 7 min, budget 5 min") >= 0)
+    f += expect_true("the lane budget holds", a.text.find("ladder full/lane: median of the last 10 30 min, budget 40 min") >= 0)
+    f += expect_true("the capacity file", read_or_empty(dir + "/capacity").startswith("at "))
+    f += expect("the board's budget lines", read_or_empty(dir + "/trend/ladders.status"),
+                "land/landing: median of the last 10 7 min, budget 5 min\nfull/lane: median of the last 10 30 min, budget 40 min\n")
+    # Again: nothing new to fold, nothing flagged twice.
+    a2: Answer = run(dir, f"measure --stats {stats}")
+    f += expect("nothing new", a2.text.split("\n")[0], "trend: 0 rows folded, 10 checks, 2 ladder kinds")
+    f += expect_true("no flag twice", a2.text.find("flag ") < 0)
+    # Acted on: a done flag newer than the change point holds it back too.
+    match fs.make_dir(dir + "/flags/done", parents=True):
+        case IoError(ep, code):
+            f.append("make flags/done")
+        case ok3:
+            pass
+    match fs.list_dir(dir + "/flags"):
+        case IoError(ep, code):
+            pass
+        case es:
+            for e in es:
+                if e.kind == fs.FileType.FILE:
+                    match fs.rename(dir + "/flags/" + e.name, dir + "/flags/done/" + e.name):
+                        case IoError(ep2, code2):
+                            f.append("move a flag to done")
+                        case ok2:
+                            pass
+    # The partial line ends; the next fold reads it whole.
+    f += put(stats, text + s_row(now - 10, "p", "full", "lane", "t2", "5.00", "pass"))
+    a3: Answer = run(dir, f"measure --stats {stats}")
+    f += expect("the line's end", a3.text.split("\n")[0], "trend: 1 rows folded, 10 checks, 2 ladder kinds")
+    f += expect("acted on", flag_names(dir), "")
+    # A rotated file (a new first line) is read again from the start.
+    f += put(stats, s_row(now, "n", "full", "lane", "t9", "1.00", "pass"))
+    a4: Answer = run(dir, f"measure --stats {stats}")
+    f += expect("rotated", a4.text.split("\n")[0], "trend: 1 rows folded, 1 checks, 0 ladder kinds")
+    # The weekly report of this week, from the trend before the rotation.
+    f += put(stats, text)
+    run(dir, f"measure --stats {stats}")
+    week: str = iso_week(now)
+    r: Answer = run(dir, f"report --reports {dir}/reports --week {week}")
+    f += expect("the report's path", r.text, f"{dir}/reports/{week}.md")
+    rep: str = read_or_empty(r.text)
+    f += expect("its title", rep.split("\n")[0], f"# landq weekly capacity report {week}")
+    f += expect_true("the landing ladders over budget", rep.find("| land | landing | ") >= 0 and rep.find("7 min (over)") >= 0)
+    f += expect_true("t1 first among the growing checks", rep.find("| `t1` | full/lane | 10.0 s | 15.0 s | +5.0 s |") >= 0)
+    f += expect_true("not the hand run's", rep.find("full/hand") < 0)
+    f += expect_true("the executors", rep.find("| super |") >= 0 and rep.find("Sustainable lane count over the week") >= 0)
+    f += expect_true("the week's flags", rep.find("- growth `full.lane.t1`:") >= 0)
+    f += expect_code("a week that is none", run(dir, f"report --reports {dir}/reports --week 2026-W54").code, 2)
+    # OVER CAPACITY per executor and in total, on the queue's own waits.
+    f += put(dir + "/boxes.tsv", boxes_fixture)
+    mut over_rows: str = ""
+    for k in range(3):
+        over_rows += j_row(now - 60 - k, f"lease-{90 + k}", "lane", "L1", 4000, 60)
+        over_rows += j_row(now - 70 - k, f"lease-{95 + k}", "nightly", "N", 20000, 60)
+    f += put(dir + "/measure.tsv", over_rows)
+    oc: Answer = run(dir, f"measure --stats {stats}")
+    f += expect_true("over capacity said", oc.text.find("flag over-capacity super: OVER CAPACITY on super") >= 0)
+    f += expect("over capacity raised", flag_names(dir), "over-capacity-all,over-capacity-super")
+    f += expect("on the queue's wait", field_of(flag_of_id(dir, "over-capacity-super"), "queue_p90_s"), "4000")
+    f += expect_true("raised once", run(dir, f"measure --stats {stats}").text.find("flag over-capacity") < 0)
+    missing: Answer = run(dir, f"measure --stats {dir}/nosuch.tsv")
+    f += expect("a stats file that cannot be read", said(missing), f"1: landq: cannot read {dir}/nosuch.tsv")
+    # ISO weeks.
+    # The fixture's landing rows fit from the first minute of a week on, at any
+    # hour of any weekday and at a week or a year boundary (2026-11-30 is a
+    # Monday; 2027-01-01 is in W53).
+    for at in [1795998600, 1795995000, 1798417800, 1799019000, 1799022600, 1798761540, 1798761660]:
+        f += expect_true(f"landing rows fit at {iso(at)}", landing_fits(at))
+    f += expect("week 1", iso_week(1767225600), "2026-W01")
+    f += expect("a 53rd week", iso_week(1798934400), "2026-W53")
+    f += expect_code("its Monday", week_start("2026-W53"), 1798416000)
+    f += expect_code("no 53rd week in 2025", week_start("2025-W53"), -1)
+    return f
+
+
+task daemon_measure_checks(root: str) -> List[str]:
+    """A daemon given `--stats` and `--reports` measures when idle (the
+    trend, the capacity file) and writes last week's report once."""
+    mut f: List[str] = []
+    cfg: Config = cfg_of(root)
+    f += put(root + "/stats.tsv", s_row(now_s() - 60, "c", "land", "landing", "t1", "1.00", "pass"))
+    f += expect_code("an idle daemon that measures",
+                     serve(Config(cfg.state, cfg.worktree, cfg.remote, cfg.mirror, cfg.ladder, 4, 1, True, "test",
+                                  cfg.build, cfg.regen, root + "/stats.tsv", root + "/reports")), 0)
+    f += expect_true("its trend", read_or_empty(cfg.state + "/trend/offset").startswith("offset "))
+    f += expect_true("its capacity file", read_or_empty(cfg.state + "/capacity").startswith("at "))
+    f += expect_true("last week's report", read_or_empty(f"{root}/reports/{iso_week(now_s() - 7 * 86400)}.md").startswith("# landq weekly"))
+    # A stats file it cannot read stops no landing: it says so and lands.
+    a: str = lane_commit(root, "b-measure", "measured.txt", "m\n")
+    f += expect_code("a ticket to land", submit_of(root, "measured", a[0:7]).code, 0)
+    match fs.remove_file(cfg.state + "/capacity"):
+        case IoError(ep, code):
+            f.append("remove the capacity file")
+        case ok:
+            pass
+    f += expect_code("a daemon whose stats are gone",
+                     serve(Config(cfg.state, cfg.worktree, cfg.remote, cfg.mirror, cfg.ladder, 4, 1, True, "test",
+                                  cfg.build, cfg.regen, root + "/nosuch.tsv", "")), 0)
+    f += expect_true("landed all the same", run(cfg.state, "status measured").text.find("state landed") >= 0)
+    f += expect_true("its capacity file written all the same", read_or_empty(cfg.state + "/capacity").startswith("at "))
+    return f
+
+
+task main(argv: List[str]) -> int:
+    """Runs every check in fresh stores under $LANDQ_TEST_DIR."""
+    root: str = sys.getenv("LANDQ_TEST_DIR")
+    if root == "":
+        print("selftest: skip (LANDQ_TEST_DIR unset)")
+        return 0
+    subs: List[str] = ["store", "eta", "many", "race", "daemon", "resolve", "regen", "batch", "crash", "lease", "stress", "capacity",
+                       "growth", "waitrss", "reach", "replaced", "rows"]
+    for sub in subs:
+        remove_tree(root + "/" + sub)
+    mut failed: List[str] = store_checks(root + "/store")
+    failed += expect_true("a lock waiter outlives a stale lock", lock_tries * 50 > lock_stale_s * 1000 + 2000)
+    failed += eta_checks(root + "/eta")
+    failed += numbering_checks(root + "/many")
+    failed += text_checks()
+    failed += rows_text_checks()
+    failed += load_checks()
+    failed += lease_unit_checks()
+    failed += lease_cli_checks(root + "/lease")
+    failed += stress_lease_checks(root + "/stress")
+    failed += wait_rss_checks(root + "/waitrss")
+    failed += reach_checks(root + "/reach")
+    failed += replaced_checks(root + "/replaced")
+    failed += capacity_checks(root + "/capacity")
+    failed += growth_checks(root + "/growth")
+    repo: str = repo_root()
+    if repo != "":
+        failed += real_table_checks(repo)
+    cli: str = sys.getenv("LANDQ_CLI")
+    if cli != "":
+        failed += race_checks(cli.split(" "), root + "/race")
+    if cli != "":
+        failed += signal_checks(cli.split(" "), root + "/lease/signal")
+    if can_land():
+        failed += daemon_checks(root + "/daemon")
+        failed += daemon_measure_checks(root + "/daemon")
+        failed += daemon_lease_checks(root + "/daemon/state")
+        if repo != "":
+            failed += resolve_checks(root + "/resolve")
+            failed += regen_checks(root + "/regen")
+        else:
+            print("selftest: conflict checks skipped (no LANDQ_REPO or LANDQ_SCAN: the regeneration runner)")
+        failed += rows_checks(root + "/rows")
+        failed += batch_checks(root + "/batch")
+        scan: str = sys.getenv("LANDQ_SCAN")
+        if scan != "":
+            failed += scan_checks(scan, root + "/capacity")
+        if cli != "":
+            failed += crash_checks(cli.split(" "), root + "/crash")
+    else:
+        print("selftest: daemon checks skipped (no git, or env without -C)")
+    for sub in subs:
+        remove_tree(root + "/" + sub)
+    for x in failed:
+        print(f"FAIL {x}")
+    if len(failed) > 0:
+        print(f"selftest: {len(failed)} failed")
+        return 1
+    print("selftest: ok")
+    return 0

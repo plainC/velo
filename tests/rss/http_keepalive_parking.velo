@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# rss-cap-kb: 49152
+# rss-arms: vm native
+# rss-expect: 20000
+"""rss pin (gitea #2156): 20000 requests over ONE keep-alive connection to
+the stdlib HTTP server, each answered with a 12 KB body by a handler that may
+park (it holds a channel it sends on for one path). Natively such a call is a
+hidden spawn whose answer comes back in a region the connection task adopts
+into its region pool; the connection's request loop (in a task that borrows
+its caller's frame) rewound its arena but never that pool, so every response
+stayed until the connection closed: about 13 KB a request natively (260 MB
+here). The VM was flat."""
+
+from http import Request, Response, response, response_set_header, serve_ready
+
+
+struct Big:
+    """Answers with 12 KB of text; `/stop` also signals a channel."""
+    stop: Chan[int]
+    n: int
+
+    def handle(self, req: Request) -> Response:
+        """One route, plus a stop path that parks on a send."""
+        if req.path == "/stop":
+            send(self.stop, 1)
+        mut r: Response = response(200, "hello world " * self.n)
+        response_set_header(r, "content-type", "text/plain")
+        return r
+
+
+task client(ready: Chan[int], n: int) -> int:
+    """Sends n requests on one connection; reads each whole reply."""
+    port: int = recv(ready)
+    mut ok: int = 0
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            ok = 0
+        case c:
+            mut i: int = 0
+            while i < n:
+                _ = sock_write(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                mut got: str = ""
+                mut want: int = -1
+                mut dead: bool = False
+                while not dead and (want < 0 or len(got) < want):
+                    r = sock_read(c, 65536)
+                    match r:
+                        case IoError(p2, c2):
+                            dead = True
+                        case data:
+                            if data == "":
+                                dead = True
+                            got = got + data
+                            at: int = got.find("\r\n\r\n")
+                            if want < 0 and at >= 0:
+                                want = at + 4 + 12000
+                if dead or len(got) != want:
+                    i = n
+                else:
+                    ok += 1
+                i += 1
+            close(c)
+    return ok
+
+
+task main():
+    """One server, one client, port 0 and a ready channel."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan(1)
+    mut ok: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, Big(stop, 1000), ready, 1,
+                                max_conn_requests=0) inside d
+        cli = spawn client(ready, 20000) inside d
+        ok = await cli
+        rs = await srv
+    print(ok)

@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# CALL scopes and loop passes that mint nothing (escape_mints.c) get no mark
+# and no rewind: recursions over struct-valued fields, a pointer-chasing
+# loop, sum dispatch and literal / or / guarded-capture matches. A helper
+# that builds a str inside a match arm still gives it back when it returns,
+# however its callers are judged.
+# The `scope_rewind_` prefix runs a case under codegen_parity_asan; the
+# resident-size case does not carry it (ASan's quarantine keeps every freed
+# chunk resident). tests/unit/test_lang_codegen_long_lived.c holds the
+# absolute output and the emission pins.
+
+# @case scope_rewind_mints_nothing_dispatch
+"""Field reads and matches that mint nothing, on both backends."""
+
+struct Node:
+    left: Node
+    right: Node
+
+struct Circle:
+    r: int
+
+struct Rect:
+    w: int
+    h: int
+
+type Shape = Circle | Rect
+
+struct Inner:
+    k: int
+
+struct Named:
+    name: str
+    inner: Inner
+
+task make(depth: int) -> Node:
+    """A full tree."""
+    if depth == 0:
+        return None
+    return Node(make(depth - 1), make(depth - 1))
+
+task check(node: Node) -> int:
+    """Counts the nodes, leaves included."""
+    if node == None:
+        return 1
+    return 1 + check(node.left) + check(node.right)
+
+task leftmost(node: Node) -> int:
+    """Depth of the left spine."""
+    mut n = node
+    mut d = 0
+    while n != None:
+        n = n.left
+        d = d + 1
+    return d
+
+task area(shape: Shape) -> int:
+    """Sum dispatch."""
+    match shape:
+        case Circle(r):
+            return r * r
+        case Rect(w, h):
+            return w * h
+        case _:
+            return 0
+
+task classify(n: int) -> int:
+    """Literal, or and guarded capture."""
+    match n:
+        case 0:
+            return 1
+        case 1 | 2 | 3:
+            return 2
+        case x if x > 4:
+            return 3
+        case _:
+            return 0
+
+task named(v: Named) -> int:
+    """Captures a str field and a struct field."""
+    match v:
+        case Named(name, inner):
+            return len(name) + inner.k
+        case _:
+            return 0
+
+task main() -> int:
+    """Answer."""
+    t = make(8)
+    mut total = 0
+    mut i = 0
+    while i < 300:
+        total = total + area(Circle(i % 10)) + area(Rect(i % 5, 3))
+        total = total + classify(i % 7)
+        i = i + 1
+    v = Named("abc", Inner(4))
+    print(f"{check(t)} {leftmost(t)} {total} {named(v)}")
+    return 0
+
+# @case mints_in_arm_rss_bounded
+"""A helper that builds a 20000-byte str in a match arm rewinds at its
+return: a recursion over it, whose own rewind runs only after the nested
+calls return, would otherwise hold all 2000 strings (40 MB); the peak
+resident size grows by far less."""
+
+struct Big:
+    n: int
+
+struct Small:
+    n: int
+
+type Item = Big | Small
+
+task peak() -> int ! IoError:
+    """VmHWM, in kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith("VmHWM:"):
+            match int(line[6:len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+task width(item: Item) -> int:
+    """Builds a str in an arm, returns a word."""
+    match item:
+        case Big(n):
+            s = f"{n:>4000}{n:>4000}{n:>4000}{n:>4000}{n:>4000}"
+            return len(s)
+        case Small(n):
+            return n
+        case _:
+            return 0
+
+task walk(k: int) -> int:
+    """Recursion over the helper."""
+    if k == 0:
+        return 0
+    return width(Big(k)) + walk(k - 1)
+
+task main() -> int ! IoError:
+    """Answer."""
+    before = peak() !
+    r = walk(2000)
+    after = peak() !
+    print(f"{r} {after - before < 20000}")
+    return 0
+
+# @case scope_rewind_loop_mints_nothing
+"""Loops whose passes mint nothing, their user calls judged as a CALL scope
+judges them: a loop over a helper that gives back what it makes, and the
+loop a self tail call is rewritten to (Ackermann). Neither backend marks
+them; the helper still rewinds at its own return."""
+
+task helper(i: int) -> int:
+    """Makes a string, returns its length."""
+    s = f"h{i}"
+    return len(s)
+
+task total(n: int) -> int:
+    """Sums the helper."""
+    mut t = 0
+    mut i = 0
+    while i < n:
+        t = t + helper(i)
+        i = i + 1
+    return t
+
+task ack(m: int, n: int):
+    """Ackermann."""
+    if m == 0:
+        return n + 1
+    if n == 0:
+        return ack(m - 1, 1)
+    return ack(m - 1, ack(m, n - 1))
+
+task main() -> int:
+    """Answer."""
+    print(f"{total(1000)} {ack(2, 3)} {ack(3, 4)}")
+    return 0
+
+# @case scope_rewind_loop_word_stores
+"""Loops whose passes only store words into containers made before them:
+no loop mark and no long-lived region on either backend, in a called task
+and in main, and every value reads back."""
+
+task fill(n: int) -> int:
+    """Builds a List, a Set and a Dict of ints, sums them back."""
+    mut xs: List[int] = []
+    mut s: Set[int] = {0}
+    mut d: Dict[int, int] = {0: 0}
+    mut i = 0
+    while i < n:
+        xs.append(i * 3)
+        s.add(i % 7)
+        d[i] = i * i
+        i = i + 1
+    mut t = 0
+    for x in xs:
+        t = t + x
+    mut j = 0
+    while j < n:
+        t = t + d[j]
+        j = j + 1
+    return t + len(s) * 1000 + len(d)
+
+task main() -> int:
+    """Answer."""
+    mut acc = 0
+    mut k = 0
+    while k < 50:
+        acc = acc + fill(k)
+        k = k + 1
+    mut m: Dict[int, int] = {}
+    mut i = 0
+    while i < 3000:
+        m[i % 1500] = i
+        i = i + 1
+    print(f"{acc} {len(m)} {m[1499]} {fill(1000)}")
+    return 0
+
+# @case scope_rewind_call_result_mint
+"""Tasks and methods whose one mint is the str they return (a str index,
+bound first by a top-level LET or returned directly, or a two-operand
+concatenation) take no CALL mark and carry nothing; the caller's pass
+gives the value back. The parser shape json.velo's _peek / _advance use."""
+
+struct Cursor:
+    text: str
+    pos: int
+
+    def peek(self) -> str:
+        """The character at the cursor."""
+        return self.text[self.pos]
+
+    def advance(mut self) -> str:
+        """The character at the cursor, then a step."""
+        c: str = self.text[self.pos]
+        self.pos += 1
+        return c
+
+task both(a: str, b: str) -> str:
+    """Both."""
+    return a + b
+
+task main() -> int:
+    """Counts the o's and doubles every character."""
+    mut cur = Cursor("hello world", 0)
+    mut os = 0
+    mut total = 0
+    mut last = ""
+    while cur.pos < 11:
+        if cur.peek() == "o":
+            os += 1
+        c = cur.advance()
+        last = both(c, c)
+        total += len(last)
+    print(f"{os} {total} {last}")
+    return 0

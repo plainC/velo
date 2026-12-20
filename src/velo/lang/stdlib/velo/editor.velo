@@ -1,0 +1,794 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `velo.editor` standard-library module: velo's text editor (the shell's
+# `edit`, the IDE's editor pane), its model and its view: a text buffer as a
+# list of lines, a cursor and a viewport, the keys that change them, and a
+# frame drawn from them with `tui`. Nothing here reads a terminal, so a test
+# drives it with fixed keys on both backends
+# (tests/system/scripts/velo_editor_frames.velo); the shell's vsh_editor.velo
+# and the IDE own the terminal, and read and write the file through `load`
+# and `save`.
+#
+# A column in `Editor.col` is a BYTE index into the line, kept on a character
+# boundary; the screen column is what `tui.text_width` says of the line before
+# it, a tab counting to the next multiple of 8.
+#
+# The colouring is velo.syntax's: the buffer keeps the state each line
+# carries in (`syn_in`, found as far as `syn_known`) and the lines changed
+# since (`syn_from`..`syn_to`); `_restate` re-scans from the first changed line
+# until a line carries out the state cached for the next, and no further than
+# the screen.
+"""velo's text editor: the buffer, its keys and its frame."""
+
+import path
+import term
+import tui
+from velo.syntax import Mode, LineSpans, mode_for, modes, theme
+
+
+enum EditorMode:
+    """What the editor is doing: typing into the text, asking whether to save
+    a modified buffer on the way out, or asking for the file's name."""
+    TEXT, CONFIRM, NAME
+
+# The width a tab stops at.
+const _TAB: int = 8
+
+
+struct Editor:
+    """A buffer being edited. `lines` is never empty; `row` and `col` are the
+    cursor; `want` the screen column up/down aim for; `top` and `left` the first
+    row and screen column in view; `height` the rows of text a screen shows
+    (PgUp/PgDn move by it). `ask` is the text of a name prompt,
+    `leave` set once the editor should stop, `save` once ^S, ^O or a
+    confirmed name asked for a write, `exit_after` that the write is the way
+    out. `cut` is the cut buffer, nano's: the lines ^K cut or Alt-6 copied,
+    which ^U pastes; `cutting` that the last key was one of those two, so the
+    next one adds to the buffer instead of starting it again; `past_end`
+    that the cursor stands where nano's does after the last line is cut,
+    copied or pasted below: on the empty line past the end, so the next of
+    those keys finds nothing to take and ^U pastes below the last line.
+    `syntax` colours the lines in the styles of `colors`; `syn_in` is the
+    state each line carries in, found as far as line `syn_known` and right up
+    to line `syn_from` (the next to read); `syn_to` is the last line changed
+    since; `scanned` the lines the last `_restate` read."""
+    path: str
+    lines: List[str]
+    row: int
+    col: int
+    want: int
+    top: int
+    left: int
+    height: int
+    width: int
+    modified: bool
+    mode: EditorMode
+    ask: str
+    note: str
+    leave: bool
+    save: bool
+    exit_after: bool
+    syntax: Mode
+    colors: List[term.Style]
+    syn_in: List[int]
+    syn_known: int
+    syn_from: int
+    syn_to: int
+    scanned: int
+    cut: List[str] = []
+    cutting: bool = False
+    past_end: bool = False
+
+    def render(self, area: tui.Rect, mut buf: tui.Buffer) -> None:
+        """`draw` inside `area` of `buf` (a wide character of `buf` the
+        area's edge splits becomes a blank), which makes an Editor a
+        `tui.Widget`. The editor's own size is `resize`'s: keep it the
+        area's."""
+        if area.width <= 0 or area.height <= 0:
+            return
+        mut f: tui.Buffer = tui.buffer(area.width, area.height)
+        draw(self, f)
+        _blit(f, buf, area.x, area.y)
+
+
+task editor(path: str, lines: List[str], width: int, height: int) -> Editor:
+    """An editor on `lines` (the file's, none for an empty or new file) on a
+    screen of `width` x `height`."""
+    mut ls: List[str] = lines
+    if len(lines) == 0:
+        ls = [""]
+    m: Mode = mode_for(modes(), path)
+    rows: int = _text_rows(height)
+    known: int = min(rows, len(ls) - 1)
+    return Editor(path, ls, 0, 0, 0, 0, 0, rows, width, False, EditorMode.TEXT, "",
+                  "", False, False, False, m, theme(term.ColorLevel.BASIC),
+                  _scan_states(m, ls, known), known,
+                  known if known < len(ls) - 1 else len(ls), -1, 0)
+
+
+task _scan_states(m: Mode, lines: List[str], upto: int) -> List[int]:
+    """The state each line carries in by mode `m`, found as far as line
+    `upto`; 0 past it."""
+    mut st: List[int] = [0]
+    for i in range(1, len(lines)):
+        if i <= upto:
+            st.append(m.tokenize(lines[i - 1], st[i - 1]).state)
+        else:
+            st.append(0)
+    return st
+
+
+task set_syntax(mut ed: Editor, mut m: Mode) -> None:
+    """Colours the buffer by mode `m`, every line's state to be found again."""
+    ed.syntax = m
+    mut st: List[int] = []
+    for i in range(len(ed.lines)):
+        st.append(0)
+    ed.syn_in = st
+    ed.syn_known = 0
+    ed.syn_from = 0
+    ed.syn_to = -1
+    _restate(ed)
+
+
+task set_color_level(mut ed: Editor, level: term.ColorLevel) -> None:
+    """The terminal shows colour at `level`; at `ColorLevel.NONE` the text is
+    drawn plain."""
+    ed.colors = theme(level)
+
+
+task _changed(mut ed: Editor, lo: int, hi: int) -> None:
+    """Lines `lo`..`hi` changed: what they carry out is to be found again."""
+    ed.syn_from = min(ed.syn_from, lo)
+    ed.syn_to = max(ed.syn_to, hi)
+
+
+task _restate(mut ed: Editor) -> None:
+    """Makes `syn_in` right as far as the screen's last line: from the first
+    changed line, each line's carried-out state into the next one's, until it
+    is the one found there before and the changed lines are behind."""
+    n: int = len(ed.lines)
+    upto: int = min(ed.top + ed.height, n - 1)
+    mut i: int = ed.syn_from
+    ed.scanned = 0
+    mut same: bool = False
+    while not same and i < upto:
+        out: int = ed.syntax.tokenize(ed.lines[i], ed.syn_in[i]).state
+        ed.scanned = ed.scanned + 1
+        if i >= ed.syn_to and i < ed.syn_known and ed.syn_in[i + 1] == out:
+            same = True
+        else:
+            ed.syn_in[i + 1] = out
+            i = i + 1
+            ed.syn_known = max(ed.syn_known, i)
+    if same or i >= n - 1:
+        ed.syn_to = -1
+        ed.syn_from = ed.syn_known if ed.syn_known < n - 1 else n
+    else:
+        # Stopped at the screen with the change still carrying: the states
+        # past line `i` are from before it, and no longer found.
+        ed.syn_from = i
+        ed.syn_known = i
+
+
+task _text_rows(screen_height: int) -> int:
+    """The rows of text on a screen: all but the title, the message and the
+    key line."""
+    return max(screen_height - 3, 1)
+
+
+task resize(mut ed: Editor, width: int, height: int) -> None:
+    """The screen is now `width` x `height`."""
+    ed.width = max(width, 1)
+    ed.height = _text_rows(height)
+    _scroll(ed)
+    _restate(ed)
+
+
+task _next(s: str, i: int) -> int:
+    """The byte index after the character at `i` (`len(s)` at the end)."""
+    mut k: int = i + 1
+    while k < len(s) and (ord(s[k]) & 192) == 128:
+        k = k + 1
+    return min(k, len(s))
+
+
+task _prev(s: str, i: int) -> int:
+    """The byte index of the character before `i` (0 at the start)."""
+    mut k: int = i - 1
+    while k > 0 and (ord(s[k]) & 192) == 128:
+        k = k - 1
+    return max(k, 0)
+
+
+task _expand(line: str) -> str:
+    """`line` with each tab made the spaces to the next tab stop, in one pass
+    over the line."""
+    return _expand_at(0, line)
+
+
+task _expand_at(col: int, line: str) -> str:
+    """`_expand` of text that starts at screen column `col`."""
+    if not ("\t" in line):
+        return line
+    parts: List[str] = line.split("\t")
+    mut out: List[str] = [parts[0]]
+    mut w: int = col + tui.text_width(parts[0])
+    for i in range(1, len(parts)):
+        pad: int = _TAB - w % _TAB
+        out.append(" " * pad)
+        out.append(parts[i])
+        w = w + pad + tui.text_width(parts[i])
+    return "".join(out)
+
+
+task _screen_col(line: str, col: int) -> int:
+    """The screen column of byte `col` of `line`."""
+    return tui.text_width(_expand(line[0:col]))
+
+
+task _scroll(mut ed: Editor) -> None:
+    """Moves the viewport so the cursor is in it."""
+    if ed.row < ed.top:
+        ed.top = ed.row
+    if ed.row >= ed.top + ed.height:
+        ed.top = ed.row - ed.height + 1
+    cx: int = _screen_col(ed.lines[ed.row], ed.col)
+    # Room for the cursor's own cell.
+    if cx < ed.left:
+        ed.left = cx
+    if cx >= ed.left + ed.width:
+        ed.left = cx - ed.width + 1
+
+
+task text_of(ed: Editor) -> str:
+    """The bytes a save writes: each line and a newline, nothing for an
+    buffer of one blank line."""
+    if len(ed.lines) == 1 and ed.lines[0] == "":
+        return ""
+    return "\n".join(ed.lines) + "\n"
+
+
+enum Loaded:
+    """What `load` found: the file READ into the lines, a file that is
+    there but UNREADABLE, or none there (MISSING: a new buffer)."""
+    READ, UNREADABLE, MISSING
+
+
+task load(name: str, mut lines: List[str]) -> Loaded:
+    """Reads the file `name` into `lines`, a line each, without the
+    newlines."""
+    match open(name):
+        case IoError(where, code):
+            if path.exists(path.make(name)):
+                return Loaded.UNREADABLE
+            return Loaded.MISSING
+        case f:
+            for line in f:
+                lines.append(line)
+            close(f)
+    return Loaded.READ
+
+
+task save(name: str, text: str) -> bool:
+    """Writes `text` (text_of's) as the whole of the file `name`; False when
+    it cannot open it. A failed `write` is a runtime fault, not a value
+    this can test."""
+    match open(name, "w"):
+        case IoError(where, code):
+            return False
+        case f:
+            write(f, text)
+            close(f)
+    return True
+
+
+task _insert_text(mut ed: Editor, s: str) -> None:
+    """Types `s` (no newline) at the cursor."""
+    line: str = ed.lines[ed.row]
+    ed.lines[ed.row] = line[0:ed.col] + s + line[ed.col:len(line)]
+    _changed(ed, ed.row, ed.row)
+    ed.col = ed.col + len(s)
+    _remember(ed)
+    ed.modified = True
+
+
+task _merged(lines: List[str], at: int) -> List[str]:
+    """`lines` with line `at` + 1 appended to line `at` (a list has no delete,
+    so the join rebuilds)."""
+    mut out: List[str] = []
+    for i in range(len(lines)):
+        if i == at:
+            out.append(lines[at] + lines[at + 1])
+        elif i != at + 1:
+            out.append(lines[i])
+    return out
+
+
+task _without(xs: List[int], at: int) -> List[int]:
+    """`xs` without item `at`."""
+    mut out: List[int] = []
+    for i in range(len(xs)):
+        if i != at:
+            out.append(xs[i])
+    return out
+
+
+task _dropped(lines: List[str], at: int) -> List[str]:
+    """`lines` without line `at`."""
+    mut out: List[str] = []
+    for i in range(len(lines)):
+        if i != at:
+            out.append(lines[i])
+    return out
+
+
+task _blank(ed: Editor) -> bool:
+    """The buffer is one empty line: nano's lone empty line past the end."""
+    return len(ed.lines) == 1 and ed.lines[0] == ""
+
+
+task _cut_line(mut ed: Editor, more: bool, past: bool) -> None:
+    """^K: the cursor's line leaves the text for the cut buffer, after the
+    lines the ^K or Alt-6 just before put there (`more`); the cursor goes to
+    the start of the line that takes its place. Past the end (`past`) or in a
+    blank buffer there is nothing to cut, as in nano."""
+    if past or _blank(ed):
+        ed.note = "Nothing was cut"
+        ed.cutting = more
+        ed.past_end = past
+        return
+    if not more:
+        ed.cut = []
+    ed.cut.append(ed.lines[ed.row])
+    ed.past_end = ed.row == len(ed.lines) - 1
+    if len(ed.lines) == 1:
+        ed.lines[0] = ""
+    else:
+        # The line moving up keeps the state carried into the cut line, so
+        # the state dropped is the one carried out of it (as `_join` drops);
+        # for the last line, the one carried into it.
+        gone: int = min(ed.row + 1, len(ed.lines) - 1)
+        ed.syn_in = _without(ed.syn_in, gone)
+        ed.lines = _dropped(ed.lines, ed.row)
+        if ed.syn_known >= gone:
+            ed.syn_known = ed.syn_known - 1
+        if ed.syn_to >= gone:
+            ed.syn_to = ed.syn_to - 1
+        if ed.row >= len(ed.lines):
+            ed.row = len(ed.lines) - 1
+    _changed(ed, ed.row, ed.row)
+    ed.col = 0
+    ed.want = 0
+    ed.modified = True
+    ed.cutting = True
+
+
+task _copy_line(mut ed: Editor, more: bool, past: bool) -> None:
+    """Alt-6: the cursor's line is copied to the cut buffer (after what the
+    key just before put there, `more`) and the cursor goes down a line, past
+    the end from the last one. Past the end (`past`) or in a blank buffer
+    nothing is copied, as in nano."""
+    if past or _blank(ed):
+        ed.note = "Copied nothing"
+        ed.cutting = more
+        ed.past_end = past
+        return
+    if not more:
+        ed.cut = []
+    ed.cut.append(ed.lines[ed.row])
+    ed.past_end = ed.row + 1 == len(ed.lines)
+    if ed.row + 1 < len(ed.lines):
+        ed.row = ed.row + 1
+    ed.col = 0
+    ed.want = 0
+    ed.cutting = True
+
+
+task _uncut(mut ed: Editor, past: bool) -> None:
+    """^U: the cut buffer's lines go in at the cursor, each ending in a line
+    break, as nano pastes them. Past the end (`past`), or into a blank buffer,
+    they go in below the last line and the cursor stays past the end."""
+    if len(ed.cut) == 0:
+        ed.note = "The cut buffer is empty"
+        ed.past_end = past
+        return
+    if past or _blank(ed):
+        mut first: bool = _blank(ed)
+        ed.row = len(ed.lines) - 1
+        ed.col = len(ed.lines[ed.row])
+        for l in ed.cut:
+            if not first:
+                _split(ed)
+            first = False
+            _insert_text(ed, l)
+        ed.past_end = True
+        return
+    for l in ed.cut:
+        _insert_text(ed, l)
+        _split(ed)
+
+
+task _split(mut ed: Editor) -> None:
+    """Enter: the line breaks at the cursor."""
+    line: str = ed.lines[ed.row]
+    ed.lines[ed.row] = line[0:ed.col]
+    ed.lines.insert(ed.row + 1, line[ed.col:len(line)])
+    ed.syn_in.insert(ed.row + 1, 0)
+    if ed.syn_known > ed.row:
+        ed.syn_known = ed.syn_known + 1
+    if ed.syn_to > ed.row:
+        ed.syn_to = ed.syn_to + 1
+    _changed(ed, ed.row, ed.row + 1)
+    ed.row = ed.row + 1
+    ed.col = 0
+    ed.want = 0
+    ed.modified = True
+
+
+task _join(mut ed: Editor, at: int) -> None:
+    """Line `at` + 1 joins the end of line `at`; the cursor lands at the seam."""
+    first: str = ed.lines[at]
+    ed.lines = _merged(ed.lines, at)
+    ed.syn_in = _without(ed.syn_in, at + 1)
+    if ed.syn_known > at:
+        ed.syn_known = ed.syn_known - 1
+    if ed.syn_to > at:
+        ed.syn_to = ed.syn_to - 1
+    _changed(ed, at, at)
+    ed.row = at
+    ed.col = len(first)
+    _remember(ed)
+    ed.modified = True
+
+
+task _backspace(mut ed: Editor) -> None:
+    """Backspace: the character before the cursor, or the line joins the one above."""
+    line: str = ed.lines[ed.row]
+    if ed.col > 0:
+        p: int = _prev(line, ed.col)
+        ed.lines[ed.row] = line[0:p] + line[ed.col:len(line)]
+        _changed(ed, ed.row, ed.row)
+        ed.col = p
+        _remember(ed)
+        ed.modified = True
+    elif ed.row > 0:
+        _join(ed, ed.row - 1)
+
+
+task _delete(mut ed: Editor) -> None:
+    """Delete: the character under the cursor, or the next line joins this one."""
+    line: str = ed.lines[ed.row]
+    if ed.col < len(line):
+        ed.lines[ed.row] = line[0:ed.col] + line[_next(line, ed.col):len(line)]
+        _changed(ed, ed.row, ed.row)
+        ed.modified = True
+    elif ed.row + 1 < len(ed.lines):
+        _join(ed, ed.row)
+
+
+task _left(mut ed: Editor) -> None:
+    """Left: a character back, or the end of the line above."""
+    if ed.col > 0:
+        ed.col = _prev(ed.lines[ed.row], ed.col)
+    elif ed.row > 0:
+        ed.row = ed.row - 1
+        ed.col = len(ed.lines[ed.row])
+    _remember(ed)
+
+
+task _right(mut ed: Editor) -> None:
+    """Right: a character on, or the start of the line below."""
+    line: str = ed.lines[ed.row]
+    if ed.col < len(line):
+        ed.col = _next(line, ed.col)
+    elif ed.row + 1 < len(ed.lines):
+        ed.row = ed.row + 1
+        ed.col = 0
+    _remember(ed)
+
+
+task _remember(mut ed: Editor) -> None:
+    """The column up/down aim for is the cursor's screen column."""
+    ed.want = _screen_col(ed.lines[ed.row], ed.col)
+
+
+task _aim(line: str, want: int) -> int:
+    """The byte column in `line` whose screen column is the last one not
+    past `want`."""
+    mut col: int = 0
+    while col < len(line) and _screen_col(line, _next(line, col)) <= want:
+        col = _next(line, col)
+    return col
+
+
+task _vertical(mut ed: Editor, delta: int) -> None:
+    """Moves `delta` rows, clamped to the buffer, aiming for the column the
+    last horizontal move left."""
+    ed.row = min(max(ed.row + delta, 0), len(ed.lines) - 1)
+    ed.col = _aim(ed.lines[ed.row], ed.want)
+
+
+task _write_request(mut ed: Editor, then_exit: bool) -> None:
+    """^S or ^O (or the way out of a modified buffer): a write, after asking for a
+    name when the buffer has none."""
+    ed.exit_after = then_exit
+    if ed.path == "":
+        ed.mode = EditorMode.NAME
+        ed.ask = ""
+    else:
+        ed.save = True
+
+
+task note_saved(mut ed: Editor, ok: bool, count: int) -> None:
+    """The write `ed.save` asked for ended, `count` lines with `ok`: the
+    buffer is clean (and the editor ends if the write was the way out), else
+    the note says so."""
+    ed.save = False
+    ed.mode = EditorMode.TEXT
+    if ok:
+        ed.modified = False
+        ed.note = f"Wrote {count} lines to {ed.path}"
+        if ed.exit_after:
+            ed.leave = True
+    else:
+        ed.note = f"Cannot write {ed.path}"
+        ed.exit_after = False
+
+
+task _printable(c: char) -> bool:
+    """`c` is a character to type in: not a C0 or C1 control, not DEL."""
+    n: int = int(c)
+    return (n >= 32 and n < 127) or n >= 160
+
+
+task _text_key(mut ed: Editor, code: term.KeyCode, ctrl: bool, alt: bool) -> None:
+    """A key while typing into the text."""
+    ed.note = ""
+    page: int = max(ed.height - 1, 1)
+    more: bool = ed.cutting
+    ed.cutting = False
+    past: bool = ed.past_end
+    ed.past_end = False
+    match code:
+        case term.Char('x') if ctrl:
+            if ed.modified:
+                ed.mode = EditorMode.CONFIRM
+            else:
+                ed.leave = True
+        case term.Char('o') if ctrl:
+            _write_request(ed, False)
+        case term.Char('s') if ctrl:
+            _write_request(ed, False)
+        case term.Char('k') if ctrl:
+            _cut_line(ed, more, past)
+        case term.Char('u') if ctrl:
+            _uncut(ed, past)
+        case term.Char('6') if alt and not ctrl:
+            _copy_line(ed, more, past)
+        case term.Char('a') if ctrl:
+            ed.col = 0
+            ed.want = 0
+        case term.Char('e') if ctrl:
+            ed.col = len(ed.lines[ed.row])
+            _remember(ed)
+        case _ if ctrl or alt:
+            pass
+        case term.Special(term.SpecialKey.UP):
+            _vertical(ed, -1)
+        case term.Special(term.SpecialKey.DOWN):
+            _vertical(ed, 1)
+        case term.Special(term.SpecialKey.LEFT):
+            _left(ed)
+        case term.Special(term.SpecialKey.RIGHT):
+            _right(ed)
+        case term.Special(term.SpecialKey.HOME):
+            ed.col = 0
+            ed.want = 0
+        case term.Special(term.SpecialKey.END):
+            ed.col = len(ed.lines[ed.row])
+            _remember(ed)
+        case term.Special(term.SpecialKey.PAGE_UP):
+            _vertical(ed, -page)
+        case term.Special(term.SpecialKey.PAGE_DOWN):
+            _vertical(ed, page)
+        case term.Special(term.SpecialKey.ENTER):
+            _split(ed)
+        case term.Special(term.SpecialKey.BACKSPACE):
+            _backspace(ed)
+        case term.Special(term.SpecialKey.DELETE):
+            _delete(ed)
+        case term.Special(term.SpecialKey.TAB):
+            _insert_text(ed, "\t")
+        case term.Char(c) if _printable(c):
+            _insert_text(ed, str(c))
+        case _:
+            pass
+
+
+task _confirm_key(mut ed: Editor, code: term.KeyCode, ctrl: bool) -> None:
+    """A key at "Save modified buffer?": y writes and leaves, n leaves, Esc or
+    Ctrl-C goes back to the text."""
+    match code:
+        case term.Char('y') | term.Char('Y'):
+            ed.mode = EditorMode.TEXT
+            _write_request(ed, True)
+        case term.Char('n') | term.Char('N'):
+            ed.leave = True
+        case term.Special(term.SpecialKey.ESC):
+            ed.mode = EditorMode.TEXT
+            ed.note = "Cancelled"
+        case term.Char('c') if ctrl:
+            ed.mode = EditorMode.TEXT
+            ed.note = "Cancelled"
+        case _:
+            pass
+
+
+task _name_key(mut ed: Editor, code: term.KeyCode, ctrl: bool) -> None:
+    """A key at "File name to write": text, Backspace, Enter to write, Esc or
+    Ctrl-C to give up."""
+    match code:
+        case term.Special(term.SpecialKey.ENTER):
+            if ed.ask != "":
+                ed.path = ed.ask
+                ed.mode = EditorMode.TEXT
+                ed.save = True
+        case term.Special(term.SpecialKey.ESC):
+            _name_cancelled(ed)
+        case term.Char('c') if ctrl:
+            _name_cancelled(ed)
+        case term.Special(term.SpecialKey.BACKSPACE):
+            ed.ask = ed.ask[0:_prev(ed.ask, len(ed.ask))]
+        case term.Char(c) if not ctrl and _printable(c):
+            ed.ask = ed.ask + str(c)
+        case _:
+            pass
+
+
+task _name_cancelled(mut ed: Editor) -> None:
+    """Esc or Ctrl-C at "File name to write": back to the text, no write."""
+    ed.mode = EditorMode.TEXT
+    ed.exit_after = False
+    ed.note = "Cancelled"
+
+
+task press(mut ed: Editor, k: term.Key) -> None:
+    """One key. Afterwards the cursor is in view; `ed.save` says a write is
+    wanted, `ed.leave` that the editor is done."""
+    ctrl: bool = (k.mods & term.KeyModifier.CTRL) != term.KeyModifier.NONE
+    alt: bool = (k.mods & term.KeyModifier.ALT) != term.KeyModifier.NONE
+    mut code: term.KeyCode = k.code
+    match k.code:
+        case term.Char(c) if ctrl and c >= 'A' and c <= 'Z':
+            code = term.Char(char(int(c) + 32))
+        case _:
+            pass
+    if ed.mode == EditorMode.CONFIRM:
+        _confirm_key(ed, code, ctrl)
+    elif ed.mode == EditorMode.NAME:
+        _name_key(ed, code, ctrl)
+    else:
+        _text_key(ed, code, ctrl, alt)
+    _scroll(ed)
+    _restate(ed)
+
+
+task paste(mut ed: Editor, text: str) -> None:
+    """Pasted text: typed in, a newline in it breaking the line."""
+    if ed.mode == EditorMode.NAME:
+        ed.ask = ed.ask + text.replace("\n", "").replace("\r", "")
+    elif ed.mode == EditorMode.TEXT:
+        ed.note = ""
+        ed.cutting = False
+        ed.past_end = False
+        parts: List[str] = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for i in range(len(parts)):
+            if i > 0:
+                _split(ed)
+            _insert_text(ed, parts[i])
+        _scroll(ed)
+        _restate(ed)
+
+
+# ---- the frame -----------------------------------------------------------
+
+task _put_text(mut f: tui.Buffer, y: int, left: int, w: int, text: str,
+               st: term.Style) -> int:
+    """`text` from screen column `w` of a line scrolled `left` columns, in
+    `st`; the screen column after it."""
+    shown: str = _expand_at(w, text)
+    n: int = f.put_str(w - left, y, shown, st)
+    return w + tui.text_width(shown)
+
+
+task _put_line(mut f: tui.Buffer, y: int, ed: Editor, at: int) -> None:
+    """Line `at` on row `y`, each span in its capture's style."""
+    line: str = ed.lines[at]
+    ls: LineSpans = ed.syntax.tokenize(line, ed.syn_in[at])
+    mut w: int = 0
+    mut done: int = 0
+    for sp in ls.spans:
+        start: int = max(sp.start, done)
+        if sp.end > start:
+            if start > done:
+                w = _put_text(f, y, ed.left, w, line[done:start], ed.colors[0])
+            w = _put_text(f, y, ed.left, w, line[start:sp.end],
+                          ed.colors[int(sp.capture)])
+            done = sp.end
+    if done < len(line):
+        w = _put_text(f, y, ed.left, w, line[done:len(line)], ed.colors[0])
+
+task _bar(mut f: tui.Buffer, y: int, left: str, right: str, st: term.Style) -> None:
+    """A full row in `st`: `left` from its start, `right` against its end."""
+    w: int = f.width
+    f.fill(tui.Rect(0, y, w, 1), " ", st)
+    n1: int = f.put_str(0, y, tui.truncate(left, w), st)
+    rw: int = tui.text_width(right)
+    if rw + tui.text_width(left) + 1 < w:
+        n2: int = f.put_str(w - rw, y, right, st)
+
+
+task _prompt_text(ed: Editor) -> str:
+    """The message row: a question while one is open, else the note."""
+    if ed.mode == EditorMode.CONFIRM:
+        return "Save modified buffer?  (Y)es  (N)o  (Esc) cancel"
+    if ed.mode == EditorMode.NAME:
+        return "File name to write: " + ed.ask
+    return ed.note
+
+
+task _keys_text(ed: Editor) -> str:
+    """The key line: what the keys do in the editor's mode."""
+    if ed.mode == EditorMode.CONFIRM:
+        return "Y Yes   N No   Esc Cancel"
+    if ed.mode == EditorMode.NAME:
+        return "Enter Write   Esc Cancel"
+    return "^S Save  ^K Cut  ^U Paste  ^O Write  ^X Exit"
+
+
+task draw(ed: Editor, mut f: tui.Buffer) -> None:
+    """A frame: the title bar (file, modified flag, line and column), the
+    text with the cursor as a reversed cell, the message row and the keys."""
+    area: tui.Rect = f.area()
+    if area.height < 4 or area.width < 1:
+        return
+    rev: term.Style = term.style(mods=term.Modifier.REVERSE)
+    dim: term.Style = term.style(mods=term.Modifier.DIM)
+    bold: term.Style = term.style(mods=term.Modifier.BOLD)
+    name: str = ed.path if ed.path != "" else "(no name)"
+    flag: str = "  Modified" if ed.modified else ""
+    pos: str = f"Ln {ed.row + 1}/{len(ed.lines)} Col {_screen_col(ed.lines[ed.row], ed.col) + 1}"
+    _bar(f, 0, f" edit  {name}{flag}", pos + " ", rev)
+    rows: int = area.height - 3
+    for i in range(rows):
+        at: int = ed.top + i
+        if at < len(ed.lines):
+            _put_line(f, 1 + i, ed, at)
+    if ed.mode == EditorMode.TEXT:
+        line: str = ed.lines[ed.row]
+        cx: int = _screen_col(line, ed.col) - ed.left
+        mut under: str = " "
+        if ed.col < len(line) and line[ed.col:ed.col + 1] != "\t":
+            under = line[ed.col:_next(line, ed.col)]
+        if ed.col < len(line) and tui.text_width(under) == 0:
+            under = " "
+        cy: int = 1 + ed.row - ed.top
+        if cx >= 0 and cx < area.width and cy >= 1 and cy <= rows:
+            n4: int = f.put_str(cx, cy, under, rev)
+    n5: int = f.put_str(0, area.height - 2, tui.truncate(_prompt_text(ed), area.width), bold)
+    if ed.mode == EditorMode.NAME:
+        px: int = tui.text_width("File name to write: " + ed.ask)
+        if px < area.width:
+            n6: int = f.put_str(px, area.height - 2, " ", rev)
+    n7: int = f.put_str(0, area.height - 1, tui.truncate(_keys_text(ed), area.width), dim)
+
+
+task _blit(src: tui.Buffer, mut dst: tui.Buffer, x: int, y: int) -> None:
+    """Every cell of `src` onto `dst` with its corner at (`x`, `y`), clipped
+    to `dst`; a wide character's right half comes with its left."""
+    for r in range(src.height):
+        for c in range(src.width):
+            cell: tui.Cell = src.cell(c, r)
+            if cell.symbol != "":
+                dst.put(x + c, y + r, cell.symbol, cell.style)

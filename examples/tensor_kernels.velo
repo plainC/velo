@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: 0BSD
+# TENSOR ARITHMETIC AND KERNELS (gitea #49 T5 / #50 N3) — what a numeric
+# workload actually writes.
+#
+# Three things ship here, and they are meant to be read in this order:
+#
+#   1. ELEMENTWISE `+`, `-`, `*` on two tensors of the same type, producing a
+#      NEW tensor. Both storage classes: a float format widens to `float`, an
+#      integer one to `int`, exactly as `a[i]` already does.
+#   2. THREE NAMED KERNELS as methods on a tensor — `a.matmul(b)`, `t.relu()`
+#      and `t.sum()`. Methods rather than free functions for the same reason
+#      the views are: a method is namespaced by its receiver's type and
+#      reserves nothing, so your own `sum` keeps working.
+#   3. AUTOMATIC ELEMENTWISE FUSION, native backend only and with no surface
+#      at all. `(a * b + c).relu()` lowers to ONE loop: the two intermediate
+#      tensors are never allocated and never written. Nothing in this file
+#      asks for it.
+#
+# THE PART WORTH ARGUING ABOUT is that both backends run ONE C
+# implementation (`velo/lang/tensorkern.h`). That is what makes a kernel
+# unable to compute two different answers — but it also means the
+# codegen-parity suite cannot catch a wrong one, because it would be wrong
+# identically on both sides. So `matmul` below is computed TWICE, once by the
+# kernel and once by a triple loop written in velo, and the program checks
+# that the two agree. Two implementations, one answer.
+#
+# Run it:  velo examples/tensor_kernels.velo
+
+"""Elementwise tensor arithmetic, three kernels, and a matmul checked twice."""
+
+
+task fill(mut t: Tensor[F32, [2, 3]], base: float) -> None:
+    """Write `base + row*3 + col` into every cell."""
+    mut i: int = 0
+    while i < 2:
+        mut j: int = 0
+        while j < 3:
+            t[i, j] = base + float(i * 3 + j)
+            j = j + 1
+        i = i + 1
+
+
+task show(name: str, t: Tensor[F32, [2, 3]]) -> None:
+    """Print a 2x3 row by row."""
+    mut i: int = 0
+    while i < 2:
+        mut line: str = f"{name}[{i}]:"
+        mut j: int = 0
+        while j < 3:
+            line = line + f" {t[i, j]}"
+            j = j + 1
+        print(line)
+        i = i + 1
+
+
+task loop_matmul(a: Tensor[F32, [2, 3]], b: Tensor[F32, [3, 2]]) -> Tensor[F32, [2, 2]]:
+    """THE SECOND IMPLEMENTATION — the textbook triple loop, written in velo
+    and sharing not one line with the kernel. It exists because the kernel's C
+    runs on both backends, so agreeing with itself proves nothing about the
+    answer."""
+    mut out = Tensor[F32, [2, 2]]()
+    mut i: int = 0
+    while i < 2:
+        mut j: int = 0
+        while j < 2:
+            mut acc: float = 0.0
+            mut k: int = 0
+            while k < 3:
+                acc = acc + a[i, k] * b[k, j]
+                k = k + 1
+            out[i, j] = acc
+            j = j + 1
+        i = i + 1
+    return out
+
+
+task main() -> int:
+    """Elementwise, the kernels, the fused chain, and the double-checked
+    product."""
+    mut a = Tensor[F32, [2, 3]]()
+    mut b = Tensor[F32, [2, 3]]()
+    fill(a, 1.0)
+    fill(b, 10.0)
+    show("a", a)
+    show("b", b)
+
+    # ELEMENTWISE. Each produces a NEW tensor; nothing is written in place.
+    show("a+b", a + b)
+    show("a*b", a * b)
+    show("b-a", b - a)
+
+    # A FULL REDUCE. The accumulation order is part of the contract:
+    # row-major, position 0 first, into one binary64.
+    print(f"sum(a) = {a.sum()}")
+
+    # relu CLAMPS AT ZERO. `a - b` is -9 everywhere, so its relu is all zeros
+    # and sums to 0.
+    print(f"sum(relu(a-b)) = {(a - b).relu().sum()}")
+
+    # THE FUSED CHAIN. Natively this is one loop over one block: `a * b` and
+    # `+ b` never become tensors. There is nothing to write to ask for it, and
+    # nothing to write to turn it off — except arming the numerical guard,
+    # which makes the intermediates observable again and so takes the unfused
+    # path. Same answer either way; that is the point.
+    chain = (a * b + b).relu()
+    print(f"sum((a*b + b).relu()) = {chain.sum()}")
+
+    # THE MATMUL, TWICE.
+    mut p = Tensor[F32, [2, 3]]()
+    mut q = Tensor[F32, [3, 2]]()
+    mut i: int = 0
+    while i < 6:
+        p[i // 3, i % 3] = float(i + 1)
+        q[i // 2, i % 2] = float(i + 7)
+        i = i + 1
+    kern = p.matmul(q)
+    hand = loop_matmul(p, q)
+    print(f"matmul kernel  = {kern[0, 0]} {kern[0, 1]} {kern[1, 0]} {kern[1, 1]}")
+    print(f"matmul by loop = {hand[0, 0]} {hand[0, 1]} {hand[1, 0]} {hand[1, 1]}")
+    agree = kern - hand
+    print(f"they agree: {agree.sum() == 0.0}")
+
+    # INTEGER FORMATS TAKE THE SAME OPERATORS, with velo's own wrapping
+    # arithmetic and no numerical guard (no integer value is non-finite).
+    mut n = Array[I32, 4]()
+    mut m = Array[I32, 4]()
+    mut k: int = 0
+    while k < 4:
+        n[k] = k - 2
+        m[k] = 3
+        k = k + 1
+    prod = n * m
+    print(f"int: prod={prod[0]} {prod[3]} sum={n.sum()} relu_sum={n.relu().sum()}")
+
+    return int(kern[1, 1]) + n.sum()

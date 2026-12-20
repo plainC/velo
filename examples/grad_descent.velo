@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: 0BSD
+# GRADIENT DESCENT (gitea #49 T7-3) — the `@grad` epic's payoff demo.
+# `@grad` is the `autograd` stdlib MACRO now (gitea #50 TM-S7, DEC-TM-9 --
+# the C builtin this example originally demonstrated was retired once the
+# macro proved bit-exact parity with it, and the macro took over the name),
+# so this example needs `from autograd import grad` but is otherwise
+# UNCHANGED: same fence, same synthesized `loss_grad` contract, same
+# numbers.
+#
+# A tiny linear-regression model is fit by calling the SYNTHESIZED derivative
+# `loss_grad` from an ordinary training loop, watching the loss fall. The
+# `@grad` FENCE (T7-1..T7-3) forbids a loop, a branch, or a call to another
+# task INSIDE the differentiated body — but nothing stops an ORDINARY task
+# from calling the synthesized derivative as many times as a training loop
+# needs. The loop below lives OUTSIDE the fenced body, which is exactly what
+# a real training loop is: `loss` itself stays straight-line, three-address
+# code; `main`'s `while` is unrestricted velo.
+#
+# The differentiated loss calls `matmul_accel`, not plain `matmul`, on
+# purpose (gitea #49 T7-3, DEC-T7-4): the synthesized adjoint inherits the
+# SAME spelling the forward pass used, so opting a model into the
+# accelerated kernel opts its derivative in too, with no separate act and no
+# separate adjoint kernel to maintain.
+#
+# THE CONSTANT INPUT (gitea #114, classifier C8, DEC-TM-14): `@grad`
+# differentiates EVERY Tensor parameter now, so this example says
+# `@grad[constants=[x]]` for what it always got — the training input is not a
+# model parameter and its gradient is never wanted. Before #114 the rule
+# was positional and silent (the FIRST Tensor parameter, and only it), which
+# is why the model here has no bias: a `b` beside `w` would have compiled,
+# run, and had no gradient at all.
+#
+# THE UPDATE STEP (tensor macro epic TM-S1, gitea #50): `w = w - lr * g` used
+# to be a hand-written per-element `while` loop, because the language has no
+# tensor-scalar broadcast op and `w - lr * g` is outside the compiler's
+# closed automatic-fusion kernel set. `@elementwise` is the stdlib macro that
+# gap named DEC-50-META's escape hatch for — see `examples/
+# elementwise_kernels.velo` for its own dedicated demo — so the update step
+# below is now `@elementwise(4, w, [w, g], [wi, gi], wi - lr * gi)`, one
+# fused loop, both backends, no hand-rolled index arithmetic.
+#
+# Run it:  velo examples/grad_descent.velo
+
+"""A tiny linear-regression fit driven entirely by `@grad`'s synthesized
+derivative, run from an ordinary training loop, with its per-element update
+step written via `@elementwise` (tensor macro epic TM-S1)."""
+
+from autograd import grad
+from elementwise import elementwise
+
+
+@grad[constants=[x]]
+task loss(w: Tensor[F32, [1, 4]], x: Tensor[F32, [4, 1]], y: float) -> float:
+    """L(w) = (w @ x - y)^2 — one linear-regression example's squared error.
+    `w.matmul_accel(x)` is a [1, 1] tensor; `.sum()` reduces it to the scalar
+    prediction (a rank-2 tensor cannot be element-indexed inside a '@grad'
+    body, but a full reduction of a single-element tensor is the same
+    number). `x` is the training input, so it is marked CONSTANT
+    (`@grad[constants=[x]]`, gitea #114) and rides the forward pass
+    undifferentiated; `y` rides it exactly like any other scalar
+    parameter."""
+    pred_t = w.matmul_accel(x)
+    pred = pred_t.sum()
+    diff = pred - y
+    sq = diff * diff
+    return sq
+
+
+task main() -> int:
+    """Fit `w` so that `w @ x` approaches `y` by plain gradient descent,
+    printing the loss every 10 epochs to show it falling, then once more
+    after the last update. The exact loss VALUES are FP-path-sensitive —
+    the pure-C and BLAS-accelerated `matmul_accel` kernels round
+    differently, and 100 iterations of gradient descent compound that into
+    a real but harmless divergence in the printed digits (see
+    docs/backlog-done.md's `lang_example_grad_descent` gate-hole note). So a
+    human reading the transcript still sees the actual falling loss, but
+    what the test ladder pins is the QUALITATIVE claim gradient descent is
+    supposed to prove — strictly decreasing at every checkpoint, and
+    converged near zero at the end — which holds identically on both FP
+    paths even though the digits themselves do not."""
+    mut w = Tensor[F32, [1, 4]]()
+    w[0, 0] = 0.1
+    w[0, 1] = -0.2
+    w[0, 2] = 0.05
+    w[0, 3] = 0.3
+
+    mut x = Tensor[F32, [4, 1]]()
+    x[0, 0] = 1.0
+    x[1, 0] = 2.0
+    x[2, 0] = -1.0
+    x[3, 0] = 0.5
+
+    y: float = 3.0
+    lr: float = 0.01
+
+    mut epoch: int = 0
+    mut prev_loss: float = 1.0e30
+    mut monotonic: bool = True
+    while epoch < 100:
+        mut g = Tensor[F32, [1, 4]]()
+        cur_loss = loss_grad(w, x, y, g)
+        # Checked EVERY epoch, not just the printed ones — a strictly
+        # stronger claim than "the printed checkpoints fall" (10 of the
+        # 100 steps), at no cost the transcript's reader sees.
+        if cur_loss >= prev_loss:
+            monotonic = False
+        prev_loss = cur_loss
+        if epoch % 10 == 0:
+            print(f"epoch {epoch}: loss = {cur_loss}")
+        # w = w - lr * g -- a tensor-scalar broadcast, outside the closed
+        # auto-fusion kernel set, fused into one loop by @elementwise
+        # instead of a hand-rolled per-element `while` (tensor macro epic
+        # TM-S1). `out` (`w`) also appears among `inputs`: each element is
+        # read from both flat views before `w`'s own slot is written, so
+        # aliasing `w` on both sides is correct by construction.
+        @elementwise(4, w, [w, g], [wi, gi], wi - lr * gi)
+        epoch = epoch + 1
+
+    mut gf = Tensor[F32, [1, 4]]()
+    final_loss = loss_grad(w, x, y, gf)
+    if final_loss >= prev_loss:
+        monotonic = False
+    converged: bool = final_loss < 1.0e-8
+    print(f"final loss = {final_loss}")
+    print(f"monotonically decreasing = {monotonic}")
+    print(f"converged = {converged}")
+    return 0

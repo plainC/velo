@@ -1,0 +1,558 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+#
+# velolang.org's web server: velo's own HTTP and HTTPS server, no proxy.
+#
+#   site --root DIR [--acme DIR] [--host NAME] [--cert PEM --key PEM]
+#        [--http-port N] [--https-port N] [--access-log FILE]
+#
+# --root     the release's static files (read-only); `/` is index.html
+# --acme     the ACME webroot: GET /.well-known/acme-challenge/<token> on the
+#            plain port answers the file <DIR>/.well-known/acme-challenge/<token>
+#            (certbot --webroot -w DIR writes it there)
+# --host     the canonical name (velolang.org): www.<host> redirects to it
+# --cert/--key  the certificate chain and key; with both, the plain port only
+#            redirects to https (ACME and /healthz excepted) and the TLS port
+#            serves the site; without them the plain port serves the site
+# --access-log  append one line per request to FILE, nginx's combined format
+#            with the client address cut to its /24 or /48 and the request
+#            time in seconds last (`answer`'s time, the send not counted);
+#            SIGUSR1 reopens it (logrotate). A request the http layer refuses
+#            before the handler (a malformed one, a timeout) is not logged. A
+#            file that cannot be opened or written is said on stdout and the
+#            site serves on. sitestats.velo turns the log and its rotations
+#            into the owner's private statistics.
+#
+# The release directory never changes under a running server (a deploy is a
+# new directory and a restart), and the certificate is read once at start: a
+# renewal restarts the service (apps-velo/site/deploy/).
+# Run it under --profile=hardened (tools/site_deploy.sh bakes it in).
+"""velolang.org's static site server: HTTPS, redirects, ACME, health."""
+
+from http import Request, Response, Handler, response, response_error
+from http import header_get, url_decode, response_set_header
+from http import compress_response, serve_ready, serve_tls, truncate_ip, Text, Bytes
+from tls import TlsContext, server_context, error_string
+import datetime
+import fs
+import signals
+
+
+const max_file_bytes: int = 16777216
+# The listeners' caps. A kept-alive connection may hold each of its
+# responses until it closes, so 10 bound it to ten responses: about 120 KB
+# for 12 KB pages (the TLS listener closes after every response).
+const site_max_conn_requests: int = 10
+# 4000 open connections in all, at 30-90 KB per idle or slow one under about
+# 360 MB of the unit's MemoryMax=1G; past it a listener stops accepting and
+# new connections wait in the kernel backlog. With TLS on, :80 takes a
+# quarter (with --host it only redirects); without TLS it takes them all.
+const site_max_open: int = 4000
+const site_plain_max_open: int = site_max_open // 4
+const site_tls_max_open: int = site_max_open - site_plain_max_open
+# A silent or slow client holds a slot until one of these ends it, so they
+# are short: a request (the TLS handshake included) and each read get 10 s,
+# a kept-alive connection 5 s between requests. Writes keep the 30 s default.
+const site_read_timeout_ms: int = 10000
+const site_request_timeout_ms: int = 10000
+const site_idle_timeout_ms: int = 5000
+# The longest request line and header value an access-log line carries.
+const log_line_cap: int = 2048
+const log_field_cap: int = 512
+
+
+struct Site:
+    """One listener's settings. `root` and `acme` are absolute and resolved
+    (`acme` "" for none); `redirect` makes every page request a 301 to
+    https://`apex`; `secure` marks the TLS listener (HSTS)."""
+    root: str
+    acme: str
+    apex: str
+    redirect: bool
+    secure: bool
+
+    def handle(self, req: Request) -> Response:
+        """The whole server: see `answer`."""
+        return answer(self, req)
+
+
+struct Logged:
+    """A listener's `Site` that also sends each answer's access-log line to
+    the logger on `log`, when `on`."""
+    site: Site
+    log: Chan[str]
+    on: bool
+
+    def handle(self, req: Request) -> Response:
+        """`answer`, timed, then its line to the logger."""
+        if not self.on:
+            return answer(self.site, req)
+        start: int = datetime.monotonic_ns()
+        r: Response = answer(self.site, req)
+        took: int = datetime.monotonic_ns() - start
+        send(self.log, access_line(req, r, datetime.now(), took))
+        return r
+
+
+task flag(argv: List[str], name: str) -> str:
+    """The value after `name` in `argv`, or ""."""
+    for i in range(len(argv) - 1):
+        if argv[i] == name:
+            return argv[i + 1]
+    return ""
+
+
+task port_flag(argv: List[str], name: str, dflt: int) -> int:
+    """The port after `name`, `dflt` without one, -1 when it is no port."""
+    text: str = flag(argv, name)
+    if text == "":
+        return dflt
+    match int(text):
+        case ValueError(m, c):
+            return -1
+        case p:
+            if p < 1 or p > 65535:
+                return -1
+            return p
+    return -1
+
+
+task target_path(target: str) -> str:
+    """The path of a request target, its query dropped."""
+    parts: List[str] = target.split("?")
+    return parts[0]
+
+
+task host_of(req: Request) -> str:
+    """The request's Host, lowercased, its port dropped."""
+    host: str = header_get(req, "host").lower()
+    parts: List[str] = host.split(":")
+    return parts[0]
+
+
+task harden(mut r: Response, secure: bool):
+    """The headers every answer carries; HSTS only over TLS. `server` names
+    the software, never its version."""
+    response_set_header(r, "server", "velo")
+    response_set_header(r, "x-content-type-options", "nosniff")
+    response_set_header(r, "referrer-policy", "strict-origin-when-cross-origin")
+    response_set_header(r, "x-frame-options", "DENY")
+    response_set_header(r, "content-security-policy",
+                        "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+    if secure:
+        response_set_header(r, "strict-transport-security", "max-age=86400")
+
+
+task plain(status: int, body: str, cache: str) -> Response:
+    """A text answer with `Cache-Control: cache`."""
+    mut r: Response = response(status, body)
+    response_set_header(r, "cache-control", cache)
+    return r
+
+
+task moved(location: str) -> Response:
+    """A permanent redirect to `location`."""
+    mut r: Response = plain(301, "moved to " + location + "\n", "public, max-age=3600")
+    response_set_header(r, "location", location)
+    return r
+
+
+task safe_segment(seg: str) -> bool:
+    """Whether a decoded path segment may name a file: no dot files (so no
+    `..`), no backslash, no NUL."""
+    if seg.startswith("."):
+        return False
+    if "\\" in seg or "\x00" in seg:
+        return False
+    return True
+
+
+task safe_path(p: str) -> bool:
+    """Whether every segment of the decoded absolute path `p` is safe. The
+    one dot segment served is a leading `.well-known` (RFC 8615:
+    security.txt)."""
+    if not p.startswith("/") or p.startswith("//"):
+        return False
+    segs: List[str] = p.split("/")
+    for i in range(len(segs)):
+        seg: str = segs[i]
+        if i == 1 and seg == ".well-known" and len(segs) > 2:
+            continue
+        if seg != "" and not safe_segment(seg):
+            return False
+    return True
+
+
+task token_ok(t: str) -> bool:
+    """Whether `t` is an ACME token (base64url: letters, digits, - and _)."""
+    if t == "" or len(t) > 256:
+        return False
+    for c in t:
+        if not (c.isalnum() or c == "-" or c == "_"):
+            return False
+    return True
+
+
+task content_type(p: str) -> str:
+    """The media type for a file name's suffix."""
+    if p.endswith(".html"):
+        return "text/html; charset=utf-8"
+    if p.endswith(".css"):
+        return "text/css; charset=utf-8"
+    if p.endswith(".js") or p.endswith(".mjs"):
+        return "text/javascript; charset=utf-8"
+    if p.endswith(".svg"):
+        return "image/svg+xml"
+    if p.endswith(".png"):
+        return "image/png"
+    if p.endswith(".jpg") or p.endswith(".jpeg"):
+        return "image/jpeg"
+    if p.endswith(".webp"):
+        return "image/webp"
+    if p.endswith(".ico"):
+        return "image/x-icon"
+    if p.endswith(".json"):
+        return "application/json"
+    if p.endswith(".xml"):
+        return "application/xml"
+    if p.endswith(".wasm"):
+        return "application/wasm"
+    if p.endswith(".woff2"):
+        return "font/woff2"
+    if p.endswith(".pdf"):
+        return "application/pdf"
+    if p.endswith(".txt") or p.endswith(".md"):
+        return "text/plain; charset=utf-8"
+    if p.endswith(".velo") or p.endswith(".py"):
+        return "text/plain; charset=utf-8"
+    return "application/octet-stream"
+
+
+task within(root: str, file: str) -> bool:
+    """Whether `file` resolves (links followed) to a path under `root`."""
+    match fs.resolve(file):
+        case IoError(p, c):
+            return False
+        case real:
+            return str(real).startswith(root + "/")
+    return False
+
+
+task not_found(site: Site) -> Response:
+    """404, with the root's 404.html as its page when there is one."""
+    page: str = site.root + "/404.html"
+    match fs.read_file(page, max_file_bytes):
+        case IoError(p, c):
+            return plain(404, "not found\n", "no-cache")
+        case body:
+            mut r: Response = plain(404, body, "no-cache")
+            response_set_header(r, "content-type", "text/html; charset=utf-8")
+            return r
+    return plain(404, "not found\n", "no-cache")
+
+
+task static_file(site: Site, req: Request, target: str) -> Response:
+    """The file `target` names under `site.root`, with its media type, an
+    ETag and a Cache-Control; a directory without its slash redirects."""
+    p: str = url_decode(target)
+    if not safe_path(p):
+        return not_found(site)
+    mut rel: str = p
+    if rel.endswith("/"):
+        rel = rel + "index.html"
+    file: str = site.root + rel
+    match fs.stat(file):
+        case IoError(sp, sc):
+            return not_found(site)
+        case st:
+            if st.kind == fs.FileType.DIR:
+                return moved(target + "/" + req.path[len(target):])
+            if st.kind != fs.FileType.FILE or not within(site.root, file):
+                return not_found(site)
+            etag: str = f"W/\"{st.size}-{st.modified_ns}\""
+            cache: str = "no-cache" if rel.endswith(".html") else "public, max-age=3600"
+            if header_get(req, "if-none-match") == etag:
+                mut nm: Response = plain(304, "", cache)
+                response_set_header(nm, "etag", etag)
+                response_set_header(nm, "vary", "Accept-Encoding")
+                return nm
+            match fs.read_file(file, max_file_bytes):
+                case IoError(rp, rc):
+                    return not_found(site)
+                case body:
+                    mut r: Response = plain(200, body, cache)
+                    response_set_header(r, "content-type", content_type(rel))
+                    response_set_header(r, "etag", etag)
+                    return compress_response(req, r)
+    return not_found(site)
+
+
+task acme_file(site: Site, token: str) -> Response:
+    """The ACME HTTP-01 answer for `token`, or 404."""
+    if site.acme == "" or not token_ok(token):
+        return plain(404, "not found\n", "no-store")
+    match fs.read_file(site.acme + "/.well-known/acme-challenge/" + token, 4096):
+        case IoError(p, c):
+            return plain(404, "not found\n", "no-store")
+        case body:
+            return plain(200, body, "no-store")
+    return plain(404, "not found\n", "no-store")
+
+
+const acme_prefix: str = "/.well-known/acme-challenge/"
+
+
+task route(site: Site, req: Request) -> Response:
+    """Health, ACME, the method check, the redirects, then the files. Only
+    an origin-form target (`/` and not `//`) is served, so a redirect that
+    appends it cannot name another host."""
+    target: str = req.path
+    if not target.startswith("/") or target.startswith("//"):
+        return plain(400, "bad request target\n", "no-store")
+    p: str = target_path(target)
+    if p == "/healthz":
+        return plain(200, "ok\n", "no-store")
+    if p.startswith(acme_prefix):
+        return acme_file(site, p[len(acme_prefix):])
+    if req.method != "GET" and req.method != "HEAD":
+        mut na: Response = plain(405, "method not allowed\n", "no-store")
+        response_set_header(na, "allow", "GET, HEAD")
+        return na
+    if site.redirect:
+        return moved("https://" + site.apex + target)
+    if site.apex != "" and host_of(req) == "www." + site.apex:
+        scheme: str = "https://" if site.secure else "http://"
+        return moved(scheme + site.apex + target)
+    return static_file(site, req, p)
+
+
+task answer(site: Site, req: Request) -> Response:
+    """`route`'s answer with the common headers."""
+    mut r: Response = route(site, req)
+    harden(r, site.secure)
+    return r
+
+
+const hex_digits: str = "0123456789ABCDEF"
+const month_names: List[str] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+task log_escape(text: str, cap: int) -> str:
+    """`text` as an access log may hold it, nginx's way: a byte below 0x20 or
+    from 0x7f up, a double quote and a backslash as \\xHH, so no client can
+    end a field or a line; cut to its first `cap` bytes, "..." marking the
+    cut. "-" for an empty field."""
+    if text == "":
+        return "-"
+    data: bytes = text.encode()
+    n: int = len(data)
+    mut parts: List[str] = []
+    for i in range(min(n, cap)):
+        b: int = data[i]
+        if b < 0x20 or b >= 0x7f or b == 0x22 or b == 0x5c:
+            parts.append("\\x" + hex_digits[b // 16] + hex_digits[b % 16])
+        else:
+            parts.append(chr(b))
+    if n > cap:
+        parts.append("...")
+    return "".join(parts)
+
+
+task clf_time(t: datetime.DateTime) -> str:
+    """`t` (UTC) in the common log format's brackets' form,
+    `17/Dec/2026:18:02:03 +0000`."""
+    return f"{t.day:02}/{month_names[t.month - 1]}/{t.year}:{t.hour:02}:{t.minute:02}:{t.second:02} +0000"
+
+
+task body_bytes(req: Request, r: Response) -> int:
+    """The body bytes the answer sends: none for HEAD, and 0 for a body that
+    is streamed (the site sends none)."""
+    if req.method == "HEAD":
+        return 0
+    match r.body:
+        case Text(t):
+            return len(t)
+        case Bytes(b):
+            return len(b)
+        case _:
+            return 0
+    return 0
+
+
+task access_line(req: Request, r: Response, at: datetime.DateTime, took_ns: int) -> str:
+    """One access-log line, newline included: nginx's combined format with the
+    client cut to its /24 or /48 ("-" when it is no IP address) and the
+    request time in seconds, to the millisecond, as a last field. Every field
+    a client wrote goes through `log_escape`."""
+    client: str = truncate_ip(req.client)
+    who: str = "-" if client == "" else client
+    request: str = log_escape(req.method + " " + req.path + " " + req.version, log_line_cap)
+    referer: str = log_escape(header_get(req, "referer"), log_field_cap)
+    agent: str = log_escape(header_get(req, "user-agent"), log_field_cap)
+    ms: int = took_ns // 1000000
+    return f"{who} - - [{clf_time(at)}] \"{request}\" {r.status} {body_bytes(req, r)} \"{referer}\" \"{agent}\" {ms // 1000}.{ms % 1000:03}\n"
+
+
+task open_log(path: str) -> File ! IoError:
+    """`path` opened to append, or the failure said on stdout."""
+    match open(path, "a"):
+        case IoError(p, c):
+            print(f"site: access log {path}: cannot open ({c}); serving without it until SIGUSR1", flush=True)
+            fail IoError(p, c)
+        case f:
+            return f
+    fail IoError(path, 0)
+
+
+task reopen_on_usr1(usr1: Chan[int], lines: Chan[str]) -> int:
+    """Forwards each SIGUSR1 to the logger as the reopen marker, "" (a log
+    line is never empty)."""
+    for sig in usr1:
+        send(lines, "")
+    return 0
+
+
+task append_until_reopen(f: File, ok: bool, lines: Chan[str]) -> bool:
+    """Append each line from `lines` to `f` (drop it when not `ok`) until a
+    "" (True: reopen) or the end of `lines` (False). Its own task so that
+    each line is reclaimed after its write: the logger's reopen rebinds `f`,
+    which keeps the logger's loop from rewinding."""
+    for line in lines:
+        if line == "":
+            return True
+        if ok:
+            n: int = write(f, line)
+    return False
+
+
+task logger(path: str, lines: Chan[str]) -> int:
+    """Owns the access log: appends each line from `lines` and reopens the
+    file at each "" (`reopen_on_usr1`: logrotate moved it). While the file
+    cannot be opened the lines are dropped and the site serves on."""
+    mut ok: bool = False
+    mut f: File = stdout()
+    match open_log(path):
+        case IoError(p, c):
+            ok = False
+        case opened:
+            f = opened
+            ok = True
+    while append_until_reopen(f, ok, lines):
+        if ok:
+            # A write that failed earlier surfaces here; close_checked says
+            # it rather than faulting, so the logger lives on.
+            match fs.close_checked(f):
+                case IoError(p, c):
+                    print(f"site: access log {path}: write failed ({c})", flush=True)
+                case _:
+                    pass
+            ok = False
+        match open_log(path):
+            case IoError(p, c):
+                ok = False
+            case opened:
+                f = opened
+                ok = True
+    return 0
+
+
+task resolved_dir(name: str, dir: str) -> str:
+    """`dir` resolved, or "" (said on stdout) when it is missing or does
+    not resolve."""
+    if dir == "":
+        return ""
+    match fs.resolve(dir):
+        case IoError(p, c):
+            print(f"site: {name} {dir}: cannot resolve ({c})", flush=True)
+            return ""
+        case real:
+            return str(real)
+    return ""
+
+
+task serve_plain(port: int, site: Logged, open_cap: int, ready: Chan[int],
+                stop: Chan[int]) -> int ! IoError:
+    """`site` on the plain `port` until `stop`, at most `open_cap`
+    connections open and `site_max_conn_requests` responses a connection,
+    under the site's timeouts; the bound port is sent on `ready`."""
+    n: int = serve_ready(port, site, ready, stop=stop, max_open=open_cap,
+                         max_conn_requests=site_max_conn_requests,
+                         read_timeout=site_read_timeout_ms,
+                         request_timeout=site_request_timeout_ms,
+                         idle_timeout=site_idle_timeout_ms)!
+    return n
+
+
+task run_plain(port: int, site: Logged, open_cap: int, done: Chan[int]) -> int:
+    """Serve `site` on `port` (`serve_plain`) until cancelled; a failed
+    listen is said on stdout and sends 1 on `done`, ending the process."""
+    mut rc: int = 0
+    ready: Chan[int] = Chan(1)
+    stop: Chan[int] = Chan(1)
+    match serve_plain(port, site, open_cap, ready, stop):
+        case IoError(p, c):
+            print(f"site: cannot listen on {port} ({c})", flush=True)
+            rc = 1
+        case n:
+            rc = 0
+    send(done, rc)
+    return rc
+
+
+task run_tls(port: int, ctx: TlsContext, site: Logged, done: Chan[int]) -> int:
+    """`run_plain` over TLS: `ctx` is moved into the server."""
+    mut rc: int = 0
+    match serve_tls(port, ctx, site, max_open=site_tls_max_open,
+                    read_timeout=site_read_timeout_ms,
+                    request_timeout=site_request_timeout_ms):
+        case IoError(p, c):
+            print(f"site: cannot listen on {port} for TLS ({c})", flush=True)
+            rc = 1
+        case n:
+            rc = 0
+    send(done, rc)
+    return rc
+
+
+task main(argv: List[str]) -> int:
+    """Parse the flags, then serve the plain port and, with a certificate,
+    the TLS port until killed."""
+    # First: a SIGUSR1 from logrotate must never find the default action.
+    usr1: Chan[int] = signals.channel(signals.Signal.USR1)
+    root: str = resolved_dir("--root", flag(argv, "--root"))
+    acme_flag: str = flag(argv, "--acme")
+    acme: str = "" if acme_flag == "" else resolved_dir("--acme", acme_flag)
+    apex: str = flag(argv, "--host").lower()
+    cert: str = flag(argv, "--cert")
+    key: str = flag(argv, "--key")
+    http_port: int = port_flag(argv, "--http-port", 80)
+    https_port: int = port_flag(argv, "--https-port", 443)
+    access_log: str = flag(argv, "--access-log")
+    if root == "" or (acme_flag != "" and acme == "") or http_port < 0 or https_port < 0 or (cert == "") != (key == ""):
+        print("usage: site --root DIR [--acme DIR] [--host NAME] [--cert PEM --key PEM] [--http-port N] [--https-port N] [--access-log FILE]", flush=True)
+        return 2
+    tls_on: bool = cert != ""
+    mut ctx: TlsContext = None
+    if tls_on:
+        ctx = server_context(cert, key)
+        if ctx == None:
+            print("site: certificate:", error_string(), flush=True)
+            return 1
+    lines: Chan[str] = Chan(4096)
+    logging: bool = access_log != ""
+    plain_site: Logged = Logged(Site(root, acme, apex, tls_on and apex != "", False), lines, logging)
+    print(f"site: serving {root} on :{http_port}" + (f" and TLS :{https_port}" if tls_on else ""), flush=True)
+    done: Chan[int] = Chan(2)
+    mut rc: int = 0
+    with Domain() as d:
+        if logging:
+            _ = spawn logger(access_log, lines) inside d
+            _ = spawn reopen_on_usr1(usr1, lines) inside d
+        plain_open: int = site_plain_max_open if tls_on else site_max_open
+        _ = spawn run_plain(http_port, plain_site, plain_open, done) inside d
+        if tls_on:
+            tls_site: Logged = Logged(Site(root, acme, apex, False, True), lines, logging)
+            _ = spawn run_tls(https_port, ctx, tls_site, done) inside d
+        rc = recv(done)
+        d.cancel()
+    return rc

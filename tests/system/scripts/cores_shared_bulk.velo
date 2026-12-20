@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# --cores N (gitea #1064 L3a): A BULK OP IS ONE COMMIT, across cores. Each
+# phase races one writer's bulk ops against placed readers, which read three
+# keys of a 64-key batch inside a read-only block (one snapshot) and count the
+# snapshots that held part of a batch; a noise child's single ops on keys of
+# their own make the bulk ops lose CASes, so they also run behind the commit
+# gate:
+#   set    `s |= batch` then `s -= batch` (a transient trie), int keys;
+#   dict   `d.update(pairs)` and `d |= o` stamp a batch's values with the
+#          round: a reader sees one round's stamp across the batch;
+#   keep   `s |= wide` (128 keys) then `s &= half` (its first 64): keys 64
+#          and 127 come and go together;
+#   str    `t |= batch` then `t -= batch` on str keys (the transient trie
+#          under the collection's seed).
+# The torn total is 0. The tsan_cores rung runs this at 8 cores, VM and
+# native.
+"""Bulk ops on shared collections from placed children."""
+
+task set_writer(s: shared Set[int], rounds: int) -> int:
+    """Adds and removes 64-key batches, one commit each."""
+    for r in range(rounds):
+        b = r % 16
+        batch = {b * 64 + j for j in range(64)}
+        s |= batch
+        s -= batch
+    return 0
+
+task set_reader(s: shared Set[int], rounds: int,
+                tally: shared Dict[int, int]) -> int:
+    """Counts snapshots that held part of a batch."""
+    mut torn = 0
+    for r in range(rounds):
+        b = r % 16
+        with s.transaction():
+            lo = (b * 64) in s
+            mid = (b * 64 + 31) in s
+            hi = (b * 64 + 63) in s
+        if lo != hi or lo != mid:
+            torn += 1
+    tally[0] += torn
+    return torn
+
+task noise(s: shared Set[int], rounds: int) -> int:
+    """Single adds and removes on keys no batch holds."""
+    for r in range(rounds):
+        s.add(100000 + r % 8)
+        s.remove(100000 + r % 8)
+    return 0
+
+task dict_writer(d: shared Dict[int, int], rounds: int) -> int:
+    """Stamps a batch's 64 values with the round, one commit each."""
+    for r in range(rounds):
+        b = r % 16
+        if r % 2 == 0:
+            pairs = [(b * 64 + j, r) for j in range(64)]
+            d.update(pairs)
+        else:
+            o = {b * 64 + j: r for j in range(64)}
+            d |= o
+    return 0
+
+task dict_reader(d: shared Dict[int, int], rounds: int,
+                 tally: shared Dict[int, int]) -> int:
+    """Counts snapshots whose batch held two rounds' stamps."""
+    mut torn = 0
+    for r in range(rounds):
+        b = r % 16
+        with d.transaction():
+            lo = d.get(b * 64, -1)
+            mid = d.get(b * 64 + 31, -1)
+            hi = d.get(b * 64 + 63, -1)
+        if lo != hi or lo != mid:
+            torn += 1
+    tally[0] += torn
+    return torn
+
+task dict_noise(d: shared Dict[int, int], rounds: int) -> int:
+    """Single stores on keys no batch holds."""
+    for r in range(rounds):
+        d[100000 + r % 8] = r
+    return 0
+
+task keep_writer(s: shared Set[int], rounds: int) -> int:
+    """Grows the set to 128 keys and intersects it back to 64."""
+    wide = {j for j in range(128)}
+    half = {j for j in range(64)}
+    for r in range(rounds):
+        s |= wide
+        s &= half
+    return 0
+
+task keep_noise(s: shared Set[int], rounds: int) -> int:
+    """Single removes and re-adds of kept keys the readers never read (the
+    writer only ever adds them)."""
+    for r in range(rounds):
+        s.remove(1 + r % 8)
+        s.add(1 + r % 8)
+    return 0
+
+task keep_reader(s: shared Set[int], rounds: int,
+                 tally: shared Dict[int, int]) -> int:
+    """Keys 64 and 127 are in the set together or not at all."""
+    mut torn = 0
+    for r in range(rounds):
+        with s.transaction():
+            a = 64 in s
+            z = 127 in s
+            base = 0 in s
+        if a != z or not base:
+            torn += 1
+    tally[0] += torn
+    return torn
+
+task str_writer(t: shared Set[str], rounds: int) -> int:
+    """Adds and removes 64-key str batches, one commit each."""
+    for r in range(rounds):
+        b = r % 4
+        batch = {f"k{b}_{j}" for j in range(64)}
+        t |= batch
+        t -= batch
+    return 0
+
+task str_reader(t: shared Set[str], rounds: int,
+                tally: shared Dict[int, int]) -> int:
+    """Counts snapshots that held part of a str batch."""
+    mut torn = 0
+    for r in range(rounds):
+        b = r % 4
+        with t.transaction():
+            lo = f"k{b}_0" in t
+            hi = f"k{b}_63" in t
+        if lo != hi:
+            torn += 1
+    tally[0] += torn
+    return torn
+
+task main() -> None:
+    """Prints the torn snapshots of every phase and the final sizes."""
+    tally: shared Dict[int, int] = {}
+    tally[0] = 0
+    s: shared Set[int] = {}
+    with Domain() as g:
+        spawn set_writer(s, 400) inside g
+        spawn noise(s, 2000) inside g
+        for i in range(6):
+            spawn set_reader(s, 400, tally) inside g
+    d: shared Dict[int, int] = {}
+    with Domain() as g2:
+        spawn dict_writer(d, 400) inside g2
+        spawn dict_noise(d, 2000) inside g2
+        for i in range(6):
+            spawn dict_reader(d, 400, tally) inside g2
+    k: shared Set[int] = {}
+    first = {j for j in range(64)}
+    k |= first
+    with Domain() as g3:
+        spawn keep_writer(k, 400) inside g3
+        spawn keep_noise(k, 2000) inside g3
+        for i in range(6):
+            spawn keep_reader(k, 400, tally) inside g3
+    t: shared Set[str] = {}
+    with Domain() as g4:
+        spawn str_writer(t, 200) inside g4
+        for i in range(6):
+            spawn str_reader(t, 200, tally) inside g4
+    print(tally[0], len(s), len(d), len(k), len(t))

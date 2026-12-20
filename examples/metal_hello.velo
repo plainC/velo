@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: 0BSD
+# Metal hello world (gitea #1429): add two 1M-element float vectors ON THE
+# APPLE GPU and check every element of the result against its EXACT value.
+#
+# The kernel is Metal Shading Language source held right here, compiled at run
+# time by the Metal framework (no Xcode, no offline compiler); `gpu.metal` is
+# the explicit binding, the `gpu.cuda` twin (docs/metal-design.md, and
+# examples/cuda_hello.velo for the CUDA version of this same program).
+# a[i] = i and b[i] = 2i, so c[i] = 3i, and every 3i < 2^24 is exactly
+# representable as a float32: the check is equality, not a tolerance.
+#
+# No Metal device (Linux, wine, MSVC, a Mac without one): it prints a line and
+# exits 77, the "skipped" status. The three 4 MB buffers are shared memory
+# (Apple silicon's unified memory), all released on every path by `defer`.
+#
+# Run it:  velo examples/metal_hello.velo
+"""Metal hello world: a vector add on the GPU, checked exactly."""
+
+from gpu import metal
+from gpu.metal import MetalError
+
+const kernel_source: str = """#include <metal_stdlib>
+using namespace metal;
+
+kernel void add(device const float *a [[buffer(0)]],
+                device const float *b [[buffer(1)]],
+                device float *c [[buffer(2)]],
+                constant int &n [[buffer(3)]],
+                uint i [[thread_position_in_grid]])
+{
+    if ((int)i < n) {
+        c[i] = a[i] + b[i];
+    }
+}
+"""
+
+const n: int = 1048576
+
+task run() -> int ! MetalError:
+    """Upload, launch, download, check; the number of wrong elements."""
+    dev = metal.open_device(0) !
+    defer:
+        metal.close_device(dev)
+    k = metal.compile(dev, kernel_source, "add") !
+    defer:
+        metal.unload(k)
+    mut a = Array[F32](n)
+    mut b = Array[F32](n)
+    for i in range(n):
+        a[i] = float(i)
+        b[i] = float(2 * i)
+    da = metal.upload(dev, a) !
+    defer:
+        metal.free_buffer(da)
+    db = metal.upload(dev, b) !
+    defer:
+        metal.free_buffer(db)
+    dc = metal.alloc(dev, n) !
+    defer:
+        metal.free_buffer(dc)
+    mut args = metal.args()
+    args.buffer(da)
+    args.buffer(db)
+    args.buffer(dc)
+    args.i32(n)
+    # launch waits for the GPU; both answer `None ! MetalError`, so a bare
+    # `!` statement propagates the error and the ok path just continues.
+    metal.launch(k, (n + 255) // 256, 256, args) !
+    mut c = Array[F32](n)
+    metal.download(dc, c) !
+    mut bad: int = 0
+    for i in range(n):
+        if c[i] != float(3 * i):
+            bad += 1
+    print(f"c[0] = {c[0]}, c[1] = {c[1]}, c[{n - 1}] = {c[n - 1]}")
+    return bad
+
+task main() -> int:
+    """Skip (77) without a Metal device; otherwise 0 when every element is
+    exact."""
+    if not metal.is_available():
+        print("metal: no Metal device (macOS only); skipping")
+        return 77
+    match run():
+        case MetalError(code, source, message):
+            print(f"metal error {code} ({source}): {message}")
+            return 1
+        case bad:
+            print(f"checked {n} elements on the GPU: {bad} wrong")
+            return 0 if bad == 0 else 1

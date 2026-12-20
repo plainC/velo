@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: 0BSD
+# Cached rendering (gitea #56, docs/html-design.md section 3): keep a rendered
+# page in a `shared Dict[str, str]` so a request does no render work. There is
+# no Signal or Memo type; the cache is a shared dictionary and an owner task.
+#
+#   Render on change: an OWNER task holds the data, receives each change on a
+#   channel, re-renders the page and republishes it (`pages["/"] = ...`). A
+#   handler only reads. Suits a page read far more often than it changes.
+#   Render on request: the handler builds a key from the inputs
+#   (`/item/Tea:12`), and on a miss renders and `setdefault`s. Two handlers
+#   that miss together both render but only the first result is kept, and the
+#   render is idempotent. An unknown item is a 404 BEFORE any insert, so the
+#   key set stays bounded: a key built from raw request input would let a
+#   client fill the cache (a shared Dict never evicts).
+#
+# The item pages read the Shop's own item list, which never changes here; the
+# stock in the key is what would make a changed item a new entry.
+# Both the catalog and the item pages are `@template`s; `Shop.handle` calls one.
+# The `Shop` handler is called directly with a built `Request`, so the run
+# needs no socket; `http.serve` takes the same struct. Its two shared handles
+# cross a spawn by share, so readers on other cores see the one cache:
+#   velo examples/html_cached.velo
+#   velo --cores 4 examples/html_cached.velo     (the same output)
+"""Render a page once and serve the cached string, on change and on request."""
+
+import html
+from htmltemplate import template
+from http import Request, Response, Text, response_error, response_html
+
+
+struct Product:
+    """One thing the shop sells."""
+    name: str
+    price: float
+    stock: int
+
+
+struct Change:
+    """A stock update the owner applies; an empty name ends the owner."""
+    name: str
+    stock: int
+
+
+task card(p: Product) -> html.Element:
+    """One product as a `@template`: every hole is escaped, and a product out
+    of stock gets a class."""
+    mut state: str = "in-stock"
+    if p.stock == 0:
+        state = "sold-out"
+    return @template("<article class=\"product {}\"><h2>{}</h2><p>{} left, {}</p></article>", state, p.name, str(p.stock), f"{p.price:.2f}")
+
+
+task page(items: List[Product]) -> str:
+    """The whole catalog page: a builder shell around the template cards."""
+    mut body = html.main_().add(html.h1().text("Catalog"))
+    for p in items:
+        body.add(card(p))
+    return html.document("Catalog", body, lang="en")
+
+
+task item_body(p: Product) -> html.Element:
+    """One product's own page body, a `@template` too."""
+    return @template("<main><h1>{}</h1><p>{} left, {}</p><p><a href=\"/\">back</a></p></main>", p.name, str(p.stock), f"{p.price:.2f}")
+
+
+task item_page(p: Product) -> str:
+    """One product's own page, rendered around its body."""
+    return html.document(p.name, item_body(p), lang="en")
+
+
+task owner(changes: Chan[Change], acks: Chan[int], pages: shared Dict[str, str], first: List[Product]) -> int:
+    """Render on change: publish the page, then re-render and republish after
+    every `Change`, acknowledging each publish on `acks`. Returns how many
+    renders it did."""
+    mut items: List[Product] = first
+    mut renders: int = 1
+    pages["/"] = page(items)
+    send(acks, renders)
+    while True:
+        c: Change = recv(changes)
+        if c.name == "":
+            break
+        mut updated: List[Product] = []
+        for p in items:
+            if p.name == c.name:
+                updated.append(Product(p.name, p.price, c.stock))
+            else:
+                updated.append(p)
+        items = updated
+        pages["/"] = page(items)
+        renders += 1
+        send(acks, renders)
+    return renders
+
+
+struct Shop:
+    """`GET /` reads the page the owner publishes; `GET /item/<name>` renders
+    on request and caches under `<name>:<stock>`."""
+    pages: shared Dict[str, str]
+    cache: shared Dict[str, str]
+    items: List[Product]
+
+    def handle(self, req: Request) -> Response:
+        """Answer one request from the cache, rendering only on a miss."""
+        if req.method != "GET":
+            return response_error(405)
+        if req.path == "/":
+            return response_html(200, self.pages["/"])
+        if req.path.startswith("/item/"):
+            name: str = req.path[6:]
+            for p in self.items:
+                if p.name == name:
+                    key: str = f"/item/{p.name}:{p.stock}"
+                    if key in self.cache:
+                        return response_html(200, self.cache[key])
+                    return response_html(200, self.cache.setdefault(key, item_page(p)))
+        return response_error(404)
+
+
+task get(shop: Shop, path: str) -> Response:
+    """Build a `GET` request and hand it to the handler."""
+    return shop.handle(Request("GET", path, "HTTP/1.1", [], ""))
+
+
+task show(shop: Shop, path: str) -> int:
+    """Print the status and body the handler answers for `path`."""
+    r: Response = get(shop, path)
+    print(f"{path} {r.status}")
+    match r.body:
+        case Text(text):
+            print(text)
+    return r.status
+
+
+task reader(shop: Shop, rounds: int, out: Chan[int]) -> int:
+    """`rounds` rounds over the catalog and every item page; sends the number
+    of 200 replies on `out`."""
+    mut ok: int = 0
+    for i in range(rounds):
+        for path in ["/", "/item/Tea", "/item/Cup", "/item/Pot&Pan", "/item/Nope"]:
+            if get(shop, path).status == 200:
+                ok += 1
+    send(out, ok)
+    return ok
+
+
+task main() -> int:
+    """Render on change, then on request, then read the cache from four
+    readers at once; every figure printed is the same under any `--cores`."""
+    items: List[Product] = [Product("Tea", 3.5, 12), Product("Cup", 8.0, 0),
+                            Product("Pot&Pan", 20.0, 3)]
+    pages: shared Dict[str, str] = {}
+    cache: shared Dict[str, str] = {}
+    changes: Chan[Change] = Chan()
+    acks: Chan[int] = Chan()
+    shop = Shop(pages, cache, items)
+    mut renders: int = 0
+    mut ok: int = 0
+    with Domain() as d:
+        own = spawn owner(changes, acks, pages, items) inside d
+        print(f"published {recv(acks)}")
+        show(shop, "/")
+        send(changes, Change("Cup", 5))
+        print(f"published {recv(acks)}")
+        show(shop, "/")
+        send(changes, Change("", 0))
+        renders = await own
+    print(f"cached {len(cache)} before any item request")
+    show(shop, "/item/Tea")
+    show(shop, "/item/Tea")
+    show(shop, "/item/Nope")
+    print(f"cached {len(cache)} after the miss, the hit and the 404")
+    results: Chan[int] = Chan()
+    with Domain() as d:
+        for w in range(4):
+            spawn reader(shop, 50, results) inside d
+        for w in range(4):
+            ok += recv(results)
+    print(f"{ok} readers' answers, {len(cache)} cached")
+    print(f"owner rendered {renders} times")
+    return 0

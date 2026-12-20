@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: 0BSD
+# The `http` standard-library module's SERVER DRIVER (gitea #55, HTTP-server
+# epic S5): `http.serve(port, h, max_conns)` is one long-lived `Domain`
+# wrapping a `while` accept loop, spawning one per-connection handler task per
+# connection and calling `h.handle(req) -> Response` on it once a request has
+# been read. `h` is an `http.Handler` -- a `protocol` with one method, NOT a
+# bare function value: a `(Request) -> Response` value cannot cross the
+# per-connection `spawn` natively (no CT_FUNC crossing yet, backlog #76
+# residue), while a protocol value already has one (the same mechanism
+# `tests/lang_cases/codegen/`'s `protocol_spawn_arg_deep_copy` case
+# pins) -- see src/velo/lang/stdlib/http.velo's module docstring for the
+# whole argument, including why this differs from
+# docs/classifier-app-design.md's own hand-written `serve`/`handle` pair.
+#
+# This example answers `GET /` with `200 text/plain "hello from velo"` and
+# anything else with `404` -- and is SELF-CONTAINED: a client task under the
+# SAME Domain connects, sends one raw request, reads the raw reply, and
+# prints the status line and body, so the example runs (and lowers natively,
+# and passes codegen parity) with no external tool. `max_conns=1` bounds the
+# accept loop so the program actually terminates.
+# Run it:  velo examples/http_hello.velo
+#          -> prints "HTTP/1.1 200 OK" and "hello from velo", then 1
+"""Serve GET / with a fixed reply over TCP, and answer everything else 404."""
+
+from http import Request, Response, response, response_error, serve_ready, Handler
+
+
+struct HelloHandler:
+    """Answers `GET /` with `200 text/plain "hello from velo"`; every other
+    method or path gets `404`. Stateless -- see the module docstring's
+    "THE HANDLER SHAPE" section for why application state, when a handler
+    needs any, lives in fields like this struct would carry."""
+    def handle(self, req: Request) -> Response:
+        """The whole application: one route, one reply."""
+        if req.method == "GET" and req.path == "/":
+            return response(200, "hello from velo")
+        return response_error(404)
+
+
+task client(ready: Chan[int]) -> int:
+    """`recv`s `serve_ready`'s readiness signal -- sent the instant its
+    `listen()` returns, gitea #241 -- before its one `connect`, so this
+    no longer guesses how long the peer's `listen()` takes the way the
+    old bounded connect-retry did (`docs/loopback-tests.md`'s H2). Sends
+    one raw `GET / HTTP/1.1` request, prints the reply's status line and
+    body."""
+    port: int = recv(ready)
+    mut r: int = 0
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            r = 0
+        case c:
+            req: str = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            _ = sock_write(c, req)
+            resp = sock_read(c, 4096)
+            close(c)
+            match resp:
+                case IoError(ep2, code2):
+                    r = 0
+                case body:
+                    for line in body.split("\r\n"):
+                        if line.startswith("HTTP/") or (
+                                line != "" and not (":" in line)):
+                            print(line)
+                    r = 1
+    return r
+
+
+task main() -> int:
+    """One server (max_conns=1, so the accept loop exits after the one
+    connection this program itself makes) and one client, under a single
+    Domain -- the server's own listener closes when its accept loop exits
+    (G7), and this task returns only once both have joined.
+
+    THE DOMAIN IS FOR THE CONCURRENCY, not for a codegen fence. `serve`
+    opens a Domain of its own, and a plain `serve(port, h, 1)` from a
+    Domain-less `main` lowers natively since gitea #178 -- but this
+    program needs the server and the client to RUN AT THE SAME TIME, so
+    the two spawns and the Domain that joins them are the shape, not a
+    workaround. (The plain call no longer refuses on `h` either, since
+    gitea #467: `serve` only forwards the `Handler` into its accept loop,
+    which hands each connection its own copy -- see
+    docs/http-server-design.md section 11 for the plain-`serve` `main`.)
+
+    USES `serve_ready`, NOT `serve` (gitea #241): the client `recv`s the
+    bound port on `ready` before its one `connect`, replacing the
+    bounded connect-retry this example used to carry -- the whole reason
+    #241 exists is that `serve` itself has no hook between `listen()`
+    and the first `accept()` a caller could observe."""
+    h = HelloHandler()
+    ready: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, h, ready, 1) inside d
+        cli = spawn client(ready) inside d
+        ok = await cli
+        rs = await srv
+    return ok

@@ -1,0 +1,430 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+"""The program tools/image_fuzz_smoke.sh runs on both backends (gitea #1653,
+docs/image-design.md section 7, IM4): hostile PNGs made from valid ones by a
+seeded generator (truncations, bit flips with the chunk CRC fixed so they
+reach the decoder, IHDR extremes, an IDAT bomb, a text-chunk flood, a
+zTXt bomb), each decoded under the module's bounds; a decode that succeeds
+runs the ops and an encode round trip. Then hostile AI bundles (gitea #67,
+docs/ai-container-design.md section 5, AIC4): a valid one truncated or
+flipped, a layer flood, a nested IDAT bomb, a duplicate name, a layer
+holding a layer, each through `decode_bundle` under small bounds; one that
+decodes is encoded and decoded again. One line per case: its class, its
+outcome (an ImageError code or the image's digest), then the class counts.
+The smoke script compares the two backends' lines (parity) and holds the
+counts to a floor.
+
+`SEED` and `CASES` are the run; the smoke script rewrites the SEED line.
+"""
+import image
+import random
+import zlib
+
+const SEED: int = 1
+const CASES: int = 160
+const BUNDLE_CASES: int = 60
+
+
+task be32(v: int) -> bytes:
+    """`v` as 4 big-endian bytes."""
+    mut a = Array[U8](4)
+    a[0] = (v >> 24) & 255
+    a[1] = (v >> 16) & 255
+    a[2] = (v >> 8) & 255
+    a[3] = v & 255
+    return a.to_le_bytes()
+
+
+task chunk(kind: str, data: bytes) -> bytes:
+    """One PNG chunk: length, type, data, CRC-32 of type and data."""
+    body = kind.encode() + data
+    return be32(len(data)) + body + be32(zlib.crc32(body))
+
+
+task signature() -> bytes:
+    """PNG's 8-byte signature."""
+    mut a = Array[U8](8)
+    vals = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in range(8):
+        a[i] = vals[i]
+    return a.to_le_bytes()
+
+
+task ihdr(w: int, h: int, depth: int, ctype: int) -> bytes:
+    """An IHDR chunk, no interlace."""
+    mut a = Array[U8](5)
+    a[0] = depth
+    a[1] = ctype
+    return chunk("IHDR", be32(w) + be32(h) + a.to_le_bytes())
+
+
+task bases() -> List[bytes] ! image.ImageError:
+    """Valid PNGs of every channel model, 8 and 16 bits, with text."""
+    mut out: List[bytes] = []
+    for ch in [image.Channels.GRAY, image.Channels.GRAY_ALPHA,
+               image.Channels.RGB, image.Channels.RGBA]:
+        mut im = image.new(13, 7, channels=ch)
+        for y in range(7):
+            for x in range(13):
+                for c in range(int(ch)):
+                    im.pixels[y, x, c] = (y * 29 + x * 11 + c * 83) % 256
+        im.meta["prompt"] = "a test pattern " + "x" * (int(ch) * 400)
+        out.append(image.encode_png(im, level=int(ch) * 2)!)
+        mut w = image.new16(5, 3, channels=ch)
+        for y in range(3):
+            for x in range(5):
+                for c in range(int(ch)):
+                    w.pixels[y, x, c] = (y * 7919 + x * 4099 + c * 30011) % 65536
+        out.append(image.encode_png(w)!)
+    return out
+
+
+task chunk_bounds(p: Array[U8]) -> List[int]:
+    """The start of every chunk of PNG bytes `p` (after the signature) that
+    fits inside it and has data to damage."""
+    mut at: List[int] = []
+    mut pos = 8
+    while pos + 12 <= len(p):
+        n = (int(p[pos]) << 24) | (int(p[pos + 1]) << 16) | (int(p[pos + 2]) << 8) | int(p[pos + 3])
+        if n < 0 or pos + 12 + n > len(p):
+            break
+        if n > 0:
+            at.append(pos)
+        pos = pos + 12 + n
+    return at
+
+
+task refix_crc(mut p: Array[U8], pos: int) -> None:
+    """Recompute the CRC of the chunk at `pos` in place."""
+    n = (int(p[pos]) << 24) | (int(p[pos + 1]) << 16) | (int(p[pos + 2]) << 8) | int(p[pos + 3])
+    body = p.to_le_bytes()[pos + 4:pos + 8 + n]
+    c = zlib.crc32(body)
+    e = pos + 8 + n
+    p[e] = (c >> 24) & 255
+    p[e + 1] = (c >> 16) & 255
+    p[e + 2] = (c >> 8) & 255
+    p[e + 3] = c & 255
+
+
+task flipped(mut r: random.Random, b: bytes, fix: bool) -> bytes:
+    """`b` with 1 to 8 random bits flipped inside one chunk's data, its CRC
+    recomputed when `fix` (so the damage reaches the decoder)."""
+    mut p = Array[U8].from_le_bytes(b)
+    at = chunk_bounds(p)
+    if len(at) == 0:
+        return b
+    pos = at[r.randint(0, len(at) - 1)]
+    n = (int(p[pos]) << 24) | (int(p[pos + 1]) << 16) | (int(p[pos + 2]) << 8) | int(p[pos + 3])
+    if n == 0:
+        return b
+    for _ in range(r.randint(1, 8)):
+        i = pos + 8 + r.randint(0, n - 1)
+        p[i] = int(p[i]) ^ (1 << r.randint(0, 7))
+    if fix:
+        refix_crc(p, pos)
+    return p.to_le_bytes()
+
+
+task bomb(kb: int) -> bytes:
+    """A 64 x 64 gray PNG whose IDAT inflates to `kb` KiB of zeros, far past
+    the 4 KiB its header implies."""
+    z = zlib.compress(Array[U8](kb * 1024).to_le_bytes(), level=9)
+    return (signature() + ihdr(64, 64, 8, 0) + chunk("IDAT", z)
+            + chunk("IEND", b""))
+
+
+task flood(n: int) -> bytes:
+    """A 1 x 1 gray PNG with `n` tEXt chunks before its IDAT."""
+    mut out = signature() + ihdr(1, 1, 8, 0)
+    for i in range(n):
+        out = out + chunk("tEXt", f"k{i}".encode() + b"\x00" + b"v")
+    return out + chunk("IDAT", zlib.compress(b"\x00\x00")) + chunk("IEND", b"")
+
+
+task ztxt_bomb(kb: int) -> bytes:
+    """A 1 x 1 gray PNG whose zTXt inflates to `kb` KiB."""
+    z = zlib.compress(("a" * (kb * 1024)).encode(), level=9)
+    return (signature() + ihdr(1, 1, 8, 0)
+            + chunk("zTXt", b"k\x00\x00" + z)
+            + chunk("IDAT", zlib.compress(b"\x00\x00")) + chunk("IEND", b""))
+
+
+task extreme(mut r: random.Random) -> bytes:
+    """64 zero bytes deflated under a random hostile IHDR: a huge or zero
+    axis, a bad depth or colour type."""
+    ws = [0, 1, 65535, 16777216, 16777217, 2147483647, 4294967295]
+    w = ws[r.randint(0, len(ws) - 1)]
+    h = ws[r.randint(0, len(ws) - 1)]
+    depths = [1, 2, 3, 8, 16, 0, 255]
+    types = [0, 2, 3, 4, 6, 1, 7]
+    d = depths[r.randint(0, len(depths) - 1)]
+    t = types[r.randint(0, len(types) - 1)]
+    return (signature() + ihdr(w, h, d, t)
+            + chunk("IDAT", zlib.compress(Array[U8](64).to_le_bytes())) + chunk("IEND", b""))
+
+
+task digest8(im: image.Image) -> int:
+    """A checksum of an 8-bit image's samples."""
+    mut s = 0
+    for y in range(im.height()):
+        for x in range(im.width()):
+            for c in range(int(im.channels)):
+                s = (s * 31 + int(im.pixels[y, x, c])) % 1000000007
+    return s
+
+
+task exercise(mut r: random.Random, im: image.Image) -> str ! image.ImageError:
+    """The ops on a decoded image, then an encode round trip: a digest."""
+    w = r.randint(1, 40)
+    h = r.randint(1, 40)
+    filters = [image.Filter.NEAREST, image.Filter.BILINEAR, image.Filter.AREA]
+    z = im.resize(w, h, filter=filters[r.randint(0, 2)])
+    cw = r.randint(1, im.width())
+    ch = r.randint(1, im.height())
+    c = im.crop(r.randint(0, im.width() - cw), r.randint(0, im.height() - ch),
+                cw, ch)
+    t = c.rotate90(r.randint(-2, 5)).flip_h().flip_v()
+    models = [image.Channels.GRAY, image.Channels.GRAY_ALPHA,
+              image.Channels.RGB, image.Channels.RGBA]
+    k = t.convert(models[r.randint(0, 3)]).to_f32().to_u16().to_u8()
+    back = image.decode_png8(image.encode_png(z)!)!
+    same = digest8(back) == digest8(z)
+    return f"{digest8(z)} {digest8(k)} {same}"
+
+
+task outcome(mut r: random.Random, data: bytes) -> str:
+    """One case's outcome: `err <code>` or `ok <w>x<h>x<c> ...`."""
+    match image.decode_png8(data, max_pixels=1 << 20):
+        case image.ImageError(_, code, _):
+            return f"err {code}"
+        case im:
+            match exercise(r, im):
+                case image.ImageError(_, code, _):
+                    return f"ok {im.width()}x{im.height()} then err {code}"
+                case d:
+                    return (f"ok {im.width()}x{im.height()}x"
+                            + f"{int(im.channels)} {d}")
+    return "unreachable"
+
+
+task digest_any(img: image.AnyImage) -> int:
+    """A checksum of any image's samples, its format and space mixed in."""
+    mut s = 0
+    match img:
+        case image.Image(px, _, sp, _):
+            s = 1 + int(sp)
+            for y in range(len(px)):
+                for x in range(len(px[0])):
+                    for c in range(len(px[0, 0])):
+                        s = (s * 31 + int(px[y, x, c])) % 1000000007
+        case image.Image16(px, _, sp, _):
+            s = 7 + int(sp)
+            for y in range(len(px)):
+                for x in range(len(px[0])):
+                    for c in range(len(px[0, 0])):
+                        s = (s * 31 + int(px[y, x, c])) % 1000000007
+        case image.ImageF32(_, _, _, _):
+            s = -1
+    return s
+
+
+task meta_of(img: image.AnyImage) -> Dict[str, str]:
+    """The `meta` of any image."""
+    mut out: Dict[str, str] = {}
+    match img:
+        case image.Image(_, _, _, m):
+            out = m
+        case image.Image16(_, _, _, m):
+            out = m
+        case image.ImageF32(_, _, _, m):
+            out = m
+    return out
+
+
+task same_bundle(a: image.Bundle, b: image.Bundle) -> bool:
+    """Equal pixels, text, store, layer names and each layer's text."""
+    if (digest_bundle(a) != digest_bundle(b) or a.meta != b.meta
+            or a.provenance != b.provenance
+            or sorted(a.layers.keys()) != sorted(b.layers.keys())):
+        return False
+    for k in a.layers.keys():
+        if meta_of(a.layers[k]) != meta_of(b.layers[k]):
+            return False
+    return True
+
+
+task count_key(cls: str, o: str) -> str:
+    """The count line's key of an outcome: the class, then `err <code>` or
+    `ok`."""
+    if o.startswith("err"):
+        parts = o.split(" ")
+        return cls + " " + parts[0] + " " + parts[1]
+    return cls + " ok"
+
+
+task digest_bundle(b: image.Bundle) -> int:
+    """A checksum of a bundle: its main image and its layers by name."""
+    mut s = digest_any(b.main)
+    for k in sorted(b.layers.keys()):
+        s = (s * 131 + digest_any(b.layers[k]) + len(k)) % 1000000007
+    return s
+
+
+task layer(name: str, space: int, payload: bytes) -> bytes:
+    """A `veLY` chunk: version 1, format 1, `space`, flags 0, the name."""
+    mut h = Array[U8](4)
+    h[0] = 1
+    h[1] = 1
+    h[2] = space
+    return chunk("veLY", h.to_le_bytes() + name.encode() + b"\x00" + payload)
+
+
+task before_iend(png: bytes, chunks: bytes) -> bytes:
+    """`png` (ending in its 12-byte IEND) with `chunks` before the IEND."""
+    n = len(png) - 12
+    return png[0:n] + chunks + png[n:]
+
+
+task bundle_base() -> bytes ! image.ImageError:
+    """A valid bundle: an RGB main image, a 16-bit depth and a mask layer."""
+    mut main = image.new(13, 7)
+    mut depth = image.new16(9, 5, channels=image.Channels.GRAY,
+                            space=image.ColorSpace.DATA)
+    mut mask = image.new(13, 7, channels=image.Channels.GRAY,
+                         space=image.ColorSpace.DATA)
+    for y in range(7):
+        for x in range(13):
+            for c in range(3):
+                main.pixels[y, x, c] = (y * 29 + x * 11 + c * 83) % 256
+            mask.pixels[y, x, 0] = 255 if (x + y) % 3 == 0 else 0
+    for y in range(5):
+        for x in range(9):
+            depth.pixels[y, x, 0] = (y * 7919 + x * 4099) % 65536
+    layers: Dict[str, image.AnyImage] = {"depth": depth, "mask": mask}
+    b = image.Bundle(main, layers, {"velo:prompt": "fuzz"}, b"")
+    return image.encode_bundle(b)!
+
+
+task bundle_outcome(data: bytes) -> str:
+    """One bundle case's outcome: `err <code>` or `ok <layers> <digest>
+    <round trip equal>`."""
+    match image.decode_bundle(data, max_pixels=1 << 20,
+                              max_total_pixels=1 << 21, max_layers=16):
+        case image.ImageError(_, code, _):
+            return f"err {code}"
+        case b:
+            d = digest_bundle(b)
+            match image.encode_bundle(b):
+                case image.ImageError(_, code, _):
+                    return f"ok {len(b.layers)} then err {code}"
+                case again:
+                    match image.decode_bundle(again):
+                        case image.ImageError(_, code, _):
+                            return f"ok {len(b.layers)} then err {code}"
+                        case b2:
+                            return (f"ok {len(b.layers)} {d} "
+                                    + f"{same_bundle(b, b2)}")
+    return "unreachable"
+
+
+task bundle_cases(mut r: random.Random,
+                  mut counts: Dict[str, int]) -> None ! image.ImageError:
+    """BUNDLE_CASES hostile bundles, one line each, counted into `counts`."""
+    b = bundle_base()!
+    tiny = image.encode_png(image.new(1, 1, channels=image.Channels.GRAY))!
+    for i in range(BUNDLE_CASES):
+        kind = r.randint(0, 9)
+        mut data = b
+        mut cls = "bundle_valid"
+        if kind == 1:
+            data = b[:r.randint(0, len(b) - 1)]
+            cls = "bundle_truncated"
+        elif kind == 2:
+            data = flipped(r, b, False)
+            cls = "bundle_flip"
+        elif kind == 3 or kind == 4:
+            data = flipped(r, b, True)
+            cls = "bundle_flip_crc"
+        elif kind == 5:
+            mut more = b""
+            for j in range(r.randint(17, 40)):
+                more = more + layer(f"l{j}", 2, tiny)
+            data = before_iend(b, more)
+            cls = "bundle_flood"
+        elif kind == 6:
+            data = before_iend(b, layer("bomb", 2,
+                                        bomb(1024 * r.randint(1, 4))))
+            cls = "bundle_bomb"
+        elif kind == 7:
+            data = before_iend(b, layer("mask", 2, tiny))
+            cls = "bundle_dup"
+        elif kind == 8:
+            inner = before_iend(tiny, layer("inner", 2, tiny))
+            data = before_iend(b, layer("outer", 2, inner))
+            cls = "bundle_nested"
+        elif kind == 9:
+            data = b + b
+            cls = "bundle_trailing"
+        o = bundle_outcome(data)
+        print(CASES + i, cls, o)
+        key = count_key(cls, o)
+        counts[key] = counts.get(key, 0) + 1
+    return None
+
+
+task main() -> int:
+    """Run CASES cases from SEED and print the counts."""
+    mut r = random.seeded(SEED)
+    mut base: List[bytes] = []
+    match bases():
+        case image.ImageError(m, _, _):
+            print("base failed:", m)
+            return 1
+        case bs:
+            base = bs
+    mut counts: Dict[str, int] = {}
+    for i in range(CASES):
+        b = base[r.randint(0, len(base) - 1)]
+        kind = r.randint(0, 9)
+        mut data = b
+        mut cls = "valid"
+        if kind == 1 or kind == 2:
+            data = b[:r.randint(0, len(b) - 1)]
+            cls = "truncated"
+        elif kind == 3:
+            data = flipped(r, b, False)
+            cls = "flip"
+        elif kind == 4 or kind == 5 or kind == 6:
+            data = flipped(r, b, True)
+            cls = "flip_crc"
+        elif kind == 7:
+            data = extreme(r)
+            cls = "ihdr"
+        elif kind == 8:
+            pick = r.randint(0, 2)
+            if pick == 0:
+                data = bomb(1024 * r.randint(1, 8))
+                cls = "idat_bomb"
+            elif pick == 1:
+                data = flood(r.randint(250, 300))
+                cls = "text_flood"
+            else:
+                data = ztxt_bomb(1024 * r.randint(1, 3))
+                cls = "ztxt_bomb"
+        elif kind == 9:
+            data = b + b
+            cls = "trailing"
+        o = outcome(r, data)
+        print(i, cls, o)
+        key = count_key(cls, o)
+        counts[key] = counts.get(key, 0) + 1
+    match bundle_cases(r, counts):
+        case image.ImageError(m, _, _):
+            print("bundle base failed:", m)
+            return 1
+        case _:
+            pass
+    for k in sorted(counts.keys()):
+        print("count", k, counts[k])
+    print("fuzz done", CASES + BUNDLE_CASES)
+    return 0

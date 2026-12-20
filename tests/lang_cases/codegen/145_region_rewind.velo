@@ -1,0 +1,779 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# a parking loop's pass gives back the regions its awaited by-ref results
+# crossed in (gitea #1746, docs/scoped-pools-design.md): natively the
+# adopted-region pool rewinds with the arena, and a carried `str` that lives in
+# such a region is copied out first. tests/unit/test_lang_codegen_long_lived.c
+# pins every stdout ABSOLUTELY.
+
+# @case regions_rewind_rss_bounded
+"""30,000 passes each await a 4 KB str: the pass's region dies with it, so the
+peak resident size grows by far less than the 120 MB the regions would hold
+until the task ends."""
+import time
+task peak() -> int ! IoError:
+    """VmHWM, in kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith("VmHWM:"):
+            match int(line[6:len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+task napstr(s: str) -> str:
+    """Parks, returns a str in the region it crosses in."""
+    time.sleep(0ms)
+    return s + "z"
+
+task main() -> int ! IoError:
+    """A plain `for` that parks every pass."""
+    before = peak() !
+    mut total: int = 0
+    for i in range(30000):
+        s: str = "x" * 4096
+        u: str = napstr(s)
+        total = total + len(u)
+    after = peak() !
+    print(f"{total} {after - before < 20000}")
+    return 0
+
+# @case scope_rewind_regions_carried
+"""A str the pass's awaited region holds, carried out of a parking loop: as
+the binding, as a slice of it and as a field, over a `for` and a `while`
+with `continue` and `break` edges, and from an inner parking loop to an
+outer one. A later loop of same-size passes reuses the freed regions, so a
+value left in one reads back as the later pass's."""
+import time
+struct Box:
+    s: str
+
+task napstr(s: str) -> str:
+    """Parks, returns a str."""
+    time.sleep(0ms)
+    return s + "z"
+
+task mk(i: int) -> List[str]:
+    """Parks, returns a list of strs."""
+    time.sleep(0ms)
+    return [f"a{i}", f"b{i}"]
+
+task main() -> int:
+    """Every kept value is read after its loop."""
+    mut last: str = ""
+    mut tail: str = ""
+    mut b: Box = Box("")
+    mut total: int = 0
+    for i in range(300):
+        s: str = f"{i:>64}"
+        u: str = napstr(s)
+        last = u
+        tail = u[60:len(u)]
+        b.s = u[62:len(u)]
+        total = total + len(u)
+    mut churn: int = 0
+    for j in range(50):
+        c: str = napstr(f"{j:>64}")
+        churn = churn + len(c)
+    print(f"{total} {churn} [{last.strip()}] [{tail}] [{b.s}]")
+    mut keep: str = ""
+    for i in range(200):
+        xs: List[str] = mk(i)
+        keep = xs[1]
+    print(keep)
+    mut w: str = "none"
+    mut k: int = 0
+    while k < 500:
+        k = k + 1
+        v: str = napstr(f"v{k}")
+        if k % 3 == 0:
+            w = v
+            continue
+        if k == 400:
+            w = v
+            break
+    print(f"{k} {w}")
+    mut outer: str = ""
+    for i in range(30):
+        mut inner: str = ""
+        for j in range(20):
+            inner = napstr(f"{i}.{j}")
+        outer = inner
+    print(outer)
+    return 0
+
+# @case recv_regions_rewind_rss_bounded
+"""A recv loop whose binding is aliased (so it keeps no per-binding slot)
+receives 30,000 4 KB strs: each pass's region dies with the pass (gitea
+#1752), so the peak resident size grows by far less than the 120 MB the
+regions would hold until the task ends."""
+
+task peak() -> int ! IoError:
+    """VmHWM, in kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith("VmHWM:"):
+            match int(line[6:len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+task producer(ch: Chan[str], n: int) -> None:
+    """Sends n 4 KB strs."""
+    mut i: int = 0
+    while i < n:
+        send(ch, "x" * 4096)
+        i += 1
+
+task consumer(ch: Chan[str], n: int) -> int:
+    """The recv loop: `t` aliases the received str."""
+    mut total: int = 0
+    mut i: int = 0
+    while i < n:
+        s: str = recv(ch)
+        t: str = s
+        total += len(t)
+        i += 1
+    return total
+
+task main() -> int ! IoError:
+    """The loop runs in its own task, the peak is read around it."""
+    before = peak() !
+    ch: Chan[str] = Chan(8)
+    mut r: int = 0
+    with Domain() as g:
+        c = spawn consumer(ch, 30000) inside g
+        spawn producer(ch, 30000) inside g
+        r = await c
+    after = peak() !
+    print(f"{r} {after - before < 20000}")
+    return 0
+
+# @case scope_rewind_recv_regions_carried
+"""Strs a recv loop's pass region holds, carried out of the pass: as an
+alias of the binding, a slice of it, a struct field, a field of a received
+struct, and the binding itself read after the loop. A later recv loop of
+same-size passes reuses the freed regions, so a value left in one reads back
+as the later pass's. A received list kept past the loop is not a str: that
+loop keeps its regions."""
+
+struct Box:
+    s: str
+
+struct Msg:
+    n: int
+    s: str
+
+task strs(ch: Chan[str], base: int, n: int) -> None:
+    """Sends n padded strs."""
+    mut i: int = 0
+    while i < n:
+        send(ch, f"{base + i:>64}")
+        i += 1
+
+task msgs(ch: Chan[Msg], n: int) -> None:
+    """Sends n messages."""
+    mut i: int = 0
+    while i < n:
+        send(ch, Msg(i, f"m{i}"))
+        i += 1
+
+task lists(ch: Chan[List[int]], n: int) -> None:
+    """Sends n lists."""
+    mut i: int = 0
+    while i < n:
+        send(ch, [i, i * 2])
+        i += 1
+
+task keep_strs(ch: Chan[str], churn: Chan[str], n: int) -> str:
+    """Keeps strs from the passes of one recv loop, churns another."""
+    mut last: str = ""
+    mut tail: str = ""
+    mut b: Box = Box("")
+    mut total: int = 0
+    mut s: str = ""
+    mut i: int = 0
+    while i < n:
+        s = recv(ch)
+        t: str = s
+        last = t
+        tail = t[60:len(t)]
+        b.s = t[62:len(t)]
+        total += len(t)
+        i += 1
+    mut c: int = 0
+    mut j: int = 0
+    while j < n:
+        u: str = recv(churn)
+        w: str = u
+        c += len(w)
+        j += 1
+    return f"{total} {c} [{last.strip()}] [{tail}] [{b.s}] [{s.strip()}]"
+
+task keep_field(ch: Chan[Msg], n: int) -> str:
+    """Keeps a received struct's str field."""
+    mut name: str = ""
+    mut i: int = 0
+    while i < n:
+        m: Msg = recv(ch)
+        k: Msg = m
+        name = k.s
+        i += 1
+    return name
+
+task keep_list(ch: Chan[List[int]], n: int) -> int:
+    """Keeps a received list past its loop."""
+    mut xs: List[int] = []
+    mut i: int = 0
+    while i < n:
+        got: List[int] = recv(ch)
+        ys: List[int] = got
+        xs = ys
+        i += 1
+    return xs[0] + xs[1]
+
+task main() -> int:
+    """Every kept value is read after its loop."""
+    a: Chan[str] = Chan(4)
+    churn: Chan[str] = Chan(4)
+    m: Chan[Msg] = Chan(4)
+    l: Chan[List[int]] = Chan(4)
+    mut r1: str = ""
+    mut r2: str = ""
+    mut r3: int = 0
+    with Domain() as g:
+        k1 = spawn keep_strs(a, churn, 300) inside g
+        spawn strs(a, 0, 300) inside g
+        spawn strs(churn, 5000, 300) inside g
+        k2 = spawn keep_field(m, 200) inside g
+        spawn msgs(m, 200) inside g
+        k3 = spawn keep_list(l, 100) inside g
+        spawn lists(l, 100) inside g
+        r1 = await k1
+        r2 = await k2
+        r3 = await k3
+    print(r1)
+    print(r2)
+    print(r3)
+    return 0
+
+# @case fborrow_regions_rewind_rss_bounded
+"""A program with a frame borrower: a task whose parking loop calls no
+borrower rewinds its regions per pass, so 30,000 passes awaiting a 4 KB str
+grow the peak resident size by far less than the 120 MB the regions would
+hold until the task ends."""
+import time
+struct Log:
+    lines: List[str]
+
+task peak() -> int ! IoError:
+    """VmHWM, in kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith("VmHWM:"):
+            match int(line[6:len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+task note(mut g: Log, s: str) -> None:
+    """A frame borrower: parks, stores its argument through the borrow."""
+    time.sleep(0ms)
+    g.lines.append(s)
+
+task napstr(s: str) -> str:
+    """Parks, returns a str in the region it crosses in."""
+    time.sleep(0ms)
+    return s + "z"
+
+task main() -> int ! IoError:
+    """The borrower is called outside the loop."""
+    mut g: Log = Log([])
+    note(g, "first")
+    before = peak() !
+    mut total: int = 0
+    for i in range(30000):
+        s: str = "x" * 4096
+        u: str = napstr(s)
+        total = total + len(u)
+    after = peak() !
+    note(g, "last")
+    print(f"{total} {after - before < 20000} {len(g.lines)}")
+    return 0
+
+# @case borrower_loop_regions_rss_bounded
+"""gitea #2156 / #2153: a loop in a frame borrower (a `mut self` method) whose
+every pass awaits a parking callee's 4 KB answer. Natively the answer comes
+back in a region adopted into the pool the borrower works in, its caller's;
+the borrower's own loop now rewinds that pool with its arena, so 30,000
+passes grow the peak resident size by far less than the 120 MB the regions
+held until the caller ended."""
+import time
+
+task peak() -> int ! IoError:
+    """VmHWM, in kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith("VmHWM:"):
+            match int(line[6:len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+task napstr(s: str) -> str:
+    """Parks, returns a str in the region it crosses in."""
+    time.sleep(0ms)
+    return s + "z"
+
+struct Acc:
+    """Counts what its loop read."""
+    total: int
+    n: int
+
+    def run(mut self, passes: int) -> None:
+        """A frame borrower: each pass awaits a parking callee's answer."""
+        for i in range(passes):
+            u: str = napstr("x" * 4096)
+            self.total = self.total + len(u)
+            self.n = self.n + 1
+
+task main() -> int ! IoError:
+    """The borrower's loop runs between two peaks."""
+    mut a: Acc = Acc(0, 0)
+    before = peak() !
+    a.run(30000)
+    after = peak() !
+    print(f"{a.total} {after - before < 20000} {a.n}")
+    return 0
+
+# @case scope_rewind_fborrow_regions_kept
+"""Strs a frame borrower stores through the borrow live in regions that
+join the caller's pool: a loop that stores a minted str through a parking
+borrower (as a task or a method, directly or from an inner loop) names the
+borrower its region, which the store copies into (gitea #2104), so a
+borrower's own loop rewinds the pool it adopts into (gitea #2156); a loop
+calling a borrower that
+writes only a scalar (a task, a protocol dispatch) rewinds, as does a loop
+that calls none, carrying a str out. Later loops of same-size awaits reuse
+any region freed, so a value left in one reads back wrong."""
+import time
+struct Log:
+    lines: List[str]
+    n: int
+
+    def add(mut self, s: str) -> None:
+        """A method borrowing its receiver: stores its argument."""
+        time.sleep(0ms)
+        self.lines.append(s)
+
+task note(mut g: Log, s: str) -> None:
+    """A frame borrower: stores its argument through the borrow."""
+    time.sleep(0ms)
+    g.lines.append(s)
+
+protocol Counter:
+    def count(mut self, xs: List[str]) -> int
+
+struct Ctr:
+    n: int
+
+    def count(mut self, xs: List[str]) -> int:
+        """A borrower reached by dispatch: writes a scalar only."""
+        time.sleep(0ms)
+        self.n = self.n + len(xs)
+        return self.n
+
+task tally(mut g: Log, s: str) -> None:
+    """A frame borrower that writes a scalar only."""
+    time.sleep(0ms)
+    g.n = g.n + len(s)
+
+task napstr(s: str) -> str:
+    """Parks, returns a str."""
+    time.sleep(0ms)
+    return s + "z"
+
+task gather(mut g: Log, n: int) -> None:
+    """A borrower whose own loop stores awaited strs through the borrow."""
+    for i in range(n):
+        u: str = napstr(f"{i + 700:>64}")
+        g.lines.append(u)
+
+task churn(n: int) -> int:
+    """Same-size awaits: reuses freed regions."""
+    mut c: int = 0
+    for j in range(n):
+        w: str = napstr(f"{j + 5000:>64}")
+        c = c + len(w)
+    return c
+
+task main() -> int:
+    """Every stored value is read after the churn."""
+    mut g: Log = Log([], 0)
+    for i in range(100):
+        note(g, napstr(f"{i:>64}"))
+    for i in range(100):
+        g.add(napstr(f"{i + 200:>64}"))
+    for i in range(10):
+        for j in range(10):
+            note(g, napstr(f"{i * 10 + j + 400:>64}"))
+    gather(g, 50)
+    for i in range(100):
+        tally(g, napstr(f"{i:>64}"))
+    mut cp: Counter = Ctr(0)
+    xs: List[str] = ["a", "b"]
+    mut k: int = 0
+    for i in range(100):
+        w: str = napstr(f"{i:>64}")
+        k = cp.count(xs)
+    mut last: str = ""
+    for i in range(100):
+        last = napstr(f"{i + 900:>64}")
+    c: int = churn(300)
+    mut sum: int = 0
+    for line in g.lines:
+        sum = sum + len(line.strip())
+    print(f"{len(g.lines)} {sum} [{g.lines[99].strip()}] [{g.lines[199].strip()}] [{g.lines[299].strip()}] [{g.lines[349].strip()}] [{last.strip()}] {c} {g.n} {k}")
+    return 0
+
+# @case scope_rewind_hspawn_reply_closure
+"""A `mut self` method that only replies is a hidden spawn natively though it
+parks nowhere: its closure argument from before the loop is copied into a
+region that joins the caller's region pool, which the pass rewinds; the
+closure it forwards is copied by the send and called after the loop."""
+struct Server:
+    """Counts."""
+    n: int
+
+    def answer(mut self, inbox: Chan[int, int], req: int, g: (int) -> str, out: Chan[(int) -> str]) -> None:
+        """Replies and forwards the closure; no park."""
+        self.n += 1
+        send(out, g)
+        reply(inbox, req * 10 + self.n)
+
+task resource(inbox: Chan[int, int], out: Chan[(int) -> str], k: int) -> int:
+    """Answers k calls."""
+    base: str = "hello-" * 50
+    g: (int) -> str = lambda i: base
+    mut s: Server = Server(0)
+    mut total: int = 0
+    for i in range(k):
+        req = recv(inbox)
+        s.answer(inbox, req, g, out)
+        t: str = f"pass {i}" * 200
+        total += len(t)
+    return s.n + total
+
+task main():
+    """Client."""
+    inbox: Chan[int, int] = Chan()
+    out: Chan[(int) -> str] = Chan(64)
+    with Domain() as d:
+        f = spawn resource(inbox, out, 20) inside d
+        mut acc: int = 0
+        for i in range(20):
+            acc += ask(inbox, i)
+        print(acc)
+        print(await f)
+    mut n: int = 0
+    for i in range(20):
+        h: (int) -> str = recv(out)
+        n += len(h(i))
+    print(n)
+
+# @case scope_rewind_hspawn_dispatch_closure
+"""A protocol dispatch whose slot has a parking implementation spawns every
+implementation, the non-parking one it reaches included: that borrower's
+closure argument joins the caller's region pool, which the pass rewinds; the
+closures it forwards are called after the loop."""
+protocol Sink:
+    """Takes a value."""
+    def put(mut self, c: Chan[str], k: str, g: (int) -> str, out: Chan[(int) -> str]) -> None
+
+struct Waiter:
+    """Parks."""
+    n: int
+
+    def put(mut self, c: Chan[str], k: str, g: (int) -> str, out: Chan[(int) -> str]) -> None:
+        """Waits, then counts."""
+        x: str = recv(c)
+        self.n += len(x) + len(k)
+
+struct Quick:
+    """Does not park."""
+    n: int
+
+    def put(mut self, c: Chan[str], k: str, g: (int) -> str, out: Chan[(int) -> str]) -> None:
+        """Counts and forwards the closure."""
+        self.n += len(k)
+        send(out, g)
+
+task consumer(c: Chan[str], out: Chan[(int) -> str], k: int) -> int:
+    """k puts through a protocol."""
+    base: str = "hello-" * 50
+    g: (int) -> str = lambda i: base
+    mut s: Sink = Quick(0)
+    mut total: int = 0
+    for i in range(k):
+        s.put(c, f"v{i}", g, out)
+        t: str = f"pass {i}" * 20
+        total += len(t)
+    return total
+
+task main():
+    """Runs the consumer, then calls every forwarded closure."""
+    c: Chan[str] = Chan(4)
+    out: Chan[(int) -> str] = Chan(64)
+    with Domain() as d:
+        fut = spawn consumer(c, out, 50) inside d
+        print(await fut)
+    mut acc: int = 0
+    for i in range(50):
+        h: (int) -> str = recv(out)
+        acc += len(h(i))
+    print(acc)
+
+# @case scope_rewind_hspawn_borrowed_struct
+"""A parking borrower stores a str out of a struct argument from before the
+loop (borrowed by the hidden spawn, so no argument region) into its
+receiver's carried field: the carry copies it out before the pool rewinds."""
+struct Name:
+    """A name."""
+    v: str
+
+struct Rd:
+    """A reader."""
+    buf: str
+    pos: int
+
+    def set(mut self, n: Name, c: Chan[int]) -> None:
+        """Wait, then keep the name's text."""
+        x: int = recv(c)
+        self.buf = n.v
+        self.pos = x
+
+task consumer(c: Chan[int], k: int) -> str:
+    """k sets."""
+    nm = Name("hello-" * 50)
+    mut r = Rd("", 0)
+    mut total: int = 0
+    for i in range(k):
+        r.set(nm, c)
+        t: str = f"pass {i}"
+        total += len(r.buf) + len(t)
+    return f"{total} {r.buf[0:12]} {r.pos}"
+
+task main():
+    """A producer and the consumer."""
+    c: Chan[int] = Chan(4)
+    with Domain() as d:
+        fut = spawn consumer(c, 200) inside d
+        for i in range(200):
+            send(c, i)
+        print(await fut)
+
+# @case scope_rewind_hspawn_mut_closure
+"""A parking frame borrower whose closure parameter is `mut` still copies
+the closure at the hidden spawn: the walk binds it as minted in the pass,
+so the copy's region may join the caller's pool, once and in a rewinding
+loop. The closures it forwards are copied by the send and called after."""
+struct A:
+    """A counter."""
+    n: int
+
+task f(mut a: A, mut g: (int) -> str, c: Chan[int], out: Chan[(int) -> str]) -> int:
+    """Parks, then forwards the closure."""
+    x: int = recv(c)
+    a.n = a.n + x
+    send(out, g)
+    return x
+
+task main():
+    """Once, then in a loop."""
+    c: Chan[int] = Chan(4)
+    out: Chan[(int) -> str] = Chan(128)
+    base: str = "hello"
+    mut g: (int) -> str = lambda i: base
+    mut a = A(0)
+    send(c, 3)
+    r: int = f(a, g, c, out)
+    print(r + a.n)
+    mut total: int = 0
+    for i in range(100):
+        send(c, i)
+        total += f(a, g, c, out)
+        t: str = f"pass {i}" * 50
+        total += len(t)
+    mut n: int = 0
+    for i in range(101):
+        h: (int) -> str = recv(out)
+        n += len(h(i))
+    print(f"{total} {a.n} {n}")
+
+# @case scope_rewind_hspawn_reply_returns_param
+"""A reply-only callee (natively a hidden spawn, though it parks nowhere)
+hands back its `str` parameter, a str from before the loop: its result is
+a copy the caller adopts in the pass, so the binding kept past the loop is
+carried and the copy appended to a list from before the loop is kept
+long-lived, both read after a later loop reuses what the rewinds freed
+(gitea #2006 rule B)."""
+task ans(inbox: Chan[int, int], req: int, h: str) -> str:
+    """Replies, then h back; no park."""
+    reply(inbox, req * 2)
+    return h
+
+task resource(inbox: Chan[int, int], k: int) -> str:
+    """Answers k calls; keeps one answer past the loop and a later loop."""
+    base: str = "hello-" * 30
+    mut last: str = ""
+    mut keep: List[str] = []
+    mut i: int = 0
+    while i < k:
+        req = recv(inbox)
+        r: str = ans(inbox, req, base)
+        if i == 1:
+            last = r
+        keep.append(ans(inbox, recv(inbox), base))
+        t: str = f"pass {i}" * 30
+        i += 1
+    mut n: int = 0
+    for j in range(200):
+        s: str = f"reuse {j} " * 30
+        n += len(s)
+    mut total: int = 0
+    for s in keep:
+        total += len(s)
+    return f"{last[0:12]} {len(last)} {len(keep)} {total} {keep[3][0:6]} {n}"
+
+task main() -> int:
+    """Client."""
+    inbox: Chan[int, int] = Chan()
+    with Domain() as d:
+        f = spawn resource(inbox, 20) inside d
+        mut acc: int = 0
+        for i in range(40):
+            acc += ask(inbox, i)
+        print(acc)
+        print(await f)
+    return 0
+
+# @case scope_rewind_hspawn_nested_borrower
+"""A parking borrower calls a second borrower of the same receiver with its
+copied struct argument, inside the loop: both hidden spawns' regions join the
+caller's region pool, which the pass rewinds, and the str the inner one
+keeps in the receiver's carried field is copied out first."""
+struct Name:
+    """A name."""
+    v: str
+
+struct Rd:
+    """Two borrowers, one calling the other."""
+    buf: str
+    n: int
+
+    def fwd(mut self, nm: Name, c: Chan[int]) -> None:
+        """Wait, then keep the name's text."""
+        x: int = recv(c)
+        self.buf = nm.v + f"<{x}>"
+        self.n += x
+
+    def step(mut self, nm: Name, c: Chan[int]) -> None:
+        """Wait, then call the other borrower with the same name."""
+        x: int = recv(c)
+        self.n += x
+        self.fwd(nm, c)
+
+task consumer(c: Chan[int], k: int) -> str:
+    """k steps."""
+    nm = Name("hello-" * 50)
+    mut r = Rd("", 0)
+    mut total: int = 0
+    for i in range(k):
+        r.step(nm, c)
+        t: str = f"pass {i}" * 20
+        total += len(t) + len(r.buf)
+    return f"{total} {r.buf[0:6]} {r.buf[len(r.buf) - 5:]} {r.n}"
+
+task main() -> int:
+    """A producer and the consumer."""
+    c: Chan[int] = Chan(8)
+    with Domain() as d:
+        fut = spawn consumer(c, 100) inside d
+        for i in range(200):
+            send(c, i)
+        print(await fut)
+    return 0
+
+# @case scope_rewind_hspawn_cancel_mid_park
+"""A sibling's fault cancels the loop's parking borrower mid-park, after six
+passes: the caller's defer then reads the receiver's carried field, which
+lies where the last rewind left it."""
+struct Name:
+    """A name."""
+    v: str
+
+struct Rd:
+    """A reader."""
+    buf: str
+    pos: int
+
+    def set(mut self, n: Name, g: (int) -> str, c: Chan[int], out: Chan[(int) -> str]) -> None:
+        """Wait, keep the name's text, forward the closure."""
+        x: int = recv(c)
+        self.buf = n.v + f"<{x}>"
+        self.pos = x
+        send(out, g)
+
+task consumer(c: Chan[int], ack: Chan[int], out: Chan[(int) -> str]) -> int:
+    """Cut mid-park after six passes; its defer reads the carried field."""
+    nm = Name("hello-" * 50)
+    base: str = "<g>"
+    g: (int) -> str = lambda i: f"{base}{i}"
+    mut r = Rd("", 0)
+    defer:
+        print("kept", len(r.buf), r.buf[0:6], r.buf[len(r.buf) - 4:], r.pos)
+    mut total: int = 0
+    mut i: int = 0
+    while True:
+        r.set(nm, g, c, out)
+        t: str = f"pass {i}" * 20
+        total += len(t)
+        if i == 5:
+            send(ack, total)
+        i += 1
+    return total
+
+task killer(ack: Chan[int]) -> int:
+    """Faults once the consumer has run six passes."""
+    x: int = recv(ack)
+    xs: List[int] = [x]
+    return xs[x]
+
+task main() -> int:
+    """The consumer, the killer, six messages."""
+    c: Chan[int] = Chan(16)
+    ack: Chan[int] = Chan(1)
+    out: Chan[(int) -> str] = Chan(16)
+    with Domain() as d:
+        w = spawn consumer(c, ack, out) inside d
+        k = spawn killer(ack) inside d
+        for i in range(6):
+            send(c, i)
+    return 0

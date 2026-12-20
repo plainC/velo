@@ -1,0 +1,1755 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `image` standard-library module: rasters in memory (docs/image-design.md).
+#
+# An image is an ordinary struct over a Tensor: its pixels are a compact
+# rank-3 block in H x W x C order (numpy's, Pillow's and OpenCV's), so every
+# tensor kernel reads `img.pixels` with no copy, and a write through it is a
+# write to the image. `Image` holds 8 bits per channel, `Image16` 16 and
+# `ImageF32` floats (nominally 0..1); `AnyImage` is the one a decoder answers.
+# `channels` is the channel model (its value is the channel count), `space`
+# what the numbers mean (sRGB-encoded, linear light, or not colour at all),
+# `meta` the text a PNG carries.
+"""Images in memory: `Image` (8-bit), `Image16` and `ImageF32` over a shared
+H x W x C `Tensor`, their channel model and colour space, the sum
+`AnyImage` a decoder answers, and PNG in and out."""
+
+import fs
+
+
+enum Channels:
+    """The channel model, valued by channel count: GRAY, GRAY_ALPHA, RGB,
+    RGBA. Alpha is straight (not premultiplied)."""
+    GRAY = 1
+    GRAY_ALPHA = 2
+    RGB = 3
+    RGBA = 4
+
+
+enum ColorSpace:
+    """What a sample means: SRGB (sRGB-encoded, the default), LINEAR (linear
+    light, sRGB primaries) or DATA (not colour: a mask, depth, labels). A
+    tag only: nothing converts on its own."""
+    SRGB = 0
+    LINEAR = 1
+    DATA = 2
+
+
+enum Layout:
+    """A converted tensor's axis order: HWC as stored, or CHW as a model
+    takes it."""
+    HWC = 0
+    CHW = 1
+
+
+enum Filter:
+    """How `resize` samples: NEAREST (the pixel under each centre), BILINEAR
+    (Pillow's, antialiased on downscale) or AREA (the mean over the exact
+    span each new pixel covers)."""
+    NEAREST = 0
+    BILINEAR = 1
+    AREA = 2
+
+
+error struct ImageError:
+    """Why an image could not be read or written: `code` is one of the
+    `err_*` constants, `offset` the input byte where it was found (-1 for
+    none)."""
+    msg: str
+    code: int
+    offset: int
+
+
+# Not a PNG, or a PNG feature not supported.
+const err_format: int = 1
+# A bad CRC, bad compressed data or a bad chunk order.
+const err_corrupt: int = 2
+# The input ended inside the image.
+const err_truncated: int = 3
+# More pixels than `max_pixels`, known from the header before decoding.
+const err_too_large: int = 4
+# A file larger than `max_bytes`.
+const err_input_too_large: int = 5
+# The decode's memory budget ran out.
+const err_memory: int = 6
+# A text chunk past its bounds, or a bad keyword.
+const err_metadata: int = 7
+# A bundle holds no layer of the name asked for.
+const err_no_layer: int = 8
+
+# The default pixel bound of a decode: 128 Mpx.
+const default_max_pixels: int = 134217728
+# The default byte bound of a file read: 256 MiB.
+const default_max_bytes: int = 268435456
+# The default bound on a bundle's layers.
+const default_max_layers: int = 64
+# The default bound on a bundle's pixels, the main image's and every
+# layer's together: 256 Mpx.
+const default_max_total_pixels: int = 268435456
+
+
+struct Image:
+    """An 8-bit image: `pixels[y, x, c]` is channel `c` of the pixel at
+    column `x` of row `y`, 0..255."""
+    pixels: Tensor[U8, [_, _, _]]
+    channels: Channels
+    space: ColorSpace
+    meta: Dict[str, str]
+
+    def width(self) -> int:
+        """Pixels per row."""
+        return len(self.pixels[0])
+
+    def height(self) -> int:
+        """Rows."""
+        return len(self.pixels)
+
+    def _with(self, px: Tensor[U8, [_, _, _]]) -> Image:
+        """An Image over `px` with this one's tags and a copy of its meta."""
+        return Image(px, self.channels, self.space, self.meta.copy())
+
+    def crop(self, x: int, y: int, w: int, h: int) -> Image:
+        """A copy of the `w` x `h` pixels whose top left is column `x`, row
+        `y`; the region lies inside the image."""
+        _check_crop(self, x, y, w, h)
+        return self._with(_op8(self.pixels, _OP_CROP, x, y, w, h))
+
+    def flip_h(self) -> Image:
+        """A copy mirrored left to right."""
+        _shape_of(self, "flip_h")
+        return self._with(_op8(self.pixels, _OP_FLIP_H, 0, 0, 0, 0))
+
+    def flip_v(self) -> Image:
+        """A copy mirrored top to bottom."""
+        _shape_of(self, "flip_v")
+        return self._with(_op8(self.pixels, _OP_FLIP_V, 0, 0, 0, 0))
+
+    def rotate90(self, k: int = 1) -> Image:
+        """A copy turned `k` quarter turns anticlockwise (numpy's `rot90`; a
+        negative `k` turns clockwise): an odd `k` swaps width and height."""
+        _shape_of(self, "rotate90")
+        return self._with(_op8(self.pixels, _OP_ROTATE90, k % 4, 0, 0, 0))
+
+    def swap_rb(self) -> Image:
+        """A copy with red and blue swapped (RGB to BGR and back, for
+        OpenCV); an RGB or RGBA image."""
+        _check_rgb(self, "swap_rb")
+        return self._with(_op8(self.pixels, _OP_SWAP_RB, 0, 0, 0, 0))
+
+    def convert(self, channels: Channels) -> Image:
+        """A copy in the channel model `channels`, as `decode_png8`
+        converts: gray to colour replicates, colour to gray is BT.601 luma,
+        alpha kept, added opaque or dropped."""
+        _check_convert(self, int(channels))
+        return Image(_op8(self.pixels, _OP_CONVERT, int(channels), 0, 0, 0),
+                     channels, self.space, self.meta.copy())
+
+    def to_linear(self) -> Image:
+        """A copy decoded by the sRGB curve to linear light and tagged
+        LINEAR (alpha untouched); a LINEAR image is copied as it is, a DATA
+        one faults."""
+        if _check_space(self, ColorSpace.LINEAR, "to_linear"):
+            return self._with(self.pixels.copy())
+        return Image(_op8(self.pixels, _OP_TO_LINEAR, 0, 0, 0, 0),
+                     self.channels, ColorSpace.LINEAR, self.meta.copy())
+
+    def to_srgb(self) -> Image:
+        """A copy encoded by the sRGB curve and tagged SRGB (alpha
+        untouched); an SRGB image is copied as it is, a DATA one faults."""
+        if _check_space(self, ColorSpace.SRGB, "to_srgb"):
+            return self._with(self.pixels.copy())
+        return Image(_op8(self.pixels, _OP_TO_SRGB, 0, 0, 0, 0),
+                     self.channels, ColorSpace.SRGB, self.meta.copy())
+
+    def resize(self, w: int, h: int, *, filter: Filter = Filter.BILINEAR,
+               max_pixels: int = default_max_pixels) -> Image:
+        """A `w` x `h` copy through `filter`: BILINEAR (the default) is
+        Pillow's `resize(..., BILINEAR)`, antialiased on downscale, and AREA
+        the mean over each new pixel's span; colour with alpha is filtered
+        premultiplied, as Pillow does. More pixels than `max_pixels` (0: no
+        bound) fault."""
+        _check_resize(self, w, h, max_pixels)
+        return self._with(_op8(self.pixels, _OP_RESIZE, w, h, int(filter), 0))
+
+    def to_u8(self) -> Image:
+        """A copy: the samples are 8-bit already."""
+        _shape_of(self, "to_u8")
+        return self._with(self.pixels.copy())
+
+    def to_u16(self) -> Image16:
+        """A 16-bit copy: each sample times 257, so 255 is 65535."""
+        _shape_of(self, "to_u16")
+        return Image16(_to16_from8(self.pixels), self.channels, self.space,
+                       self.meta.copy())
+
+    def to_f32(self) -> ImageF32:
+        """A float copy: each sample over 255."""
+        _shape_of(self, "to_f32")
+        return ImageF32(_to_tensor8(self.pixels, 0, Array[F64](0)),
+                        self.channels, self.space, self.meta.copy())
+
+
+struct Image16:
+    """A 16-bit image: samples 0..65535, otherwise as `Image`."""
+    pixels: Tensor[U16, [_, _, _]]
+    channels: Channels
+    space: ColorSpace
+    meta: Dict[str, str]
+
+    def width(self) -> int:
+        """Pixels per row."""
+        return len(self.pixels[0])
+
+    def height(self) -> int:
+        """Rows."""
+        return len(self.pixels)
+
+    def _with(self, px: Tensor[U16, [_, _, _]]) -> Image16:
+        """An Image16 over `px` with this one's tags and a copy of its meta."""
+        return Image16(px, self.channels, self.space, self.meta.copy())
+
+    def crop(self, x: int, y: int, w: int, h: int) -> Image16:
+        """As `Image.crop`."""
+        _check_crop(self, x, y, w, h)
+        return self._with(_op16(self.pixels, _OP_CROP, x, y, w, h))
+
+    def flip_h(self) -> Image16:
+        """As `Image.flip_h`."""
+        _shape_of(self, "flip_h")
+        return self._with(_op16(self.pixels, _OP_FLIP_H, 0, 0, 0, 0))
+
+    def flip_v(self) -> Image16:
+        """As `Image.flip_v`."""
+        _shape_of(self, "flip_v")
+        return self._with(_op16(self.pixels, _OP_FLIP_V, 0, 0, 0, 0))
+
+    def rotate90(self, k: int = 1) -> Image16:
+        """As `Image.rotate90`."""
+        _shape_of(self, "rotate90")
+        return self._with(_op16(self.pixels, _OP_ROTATE90, k % 4, 0, 0, 0))
+
+    def swap_rb(self) -> Image16:
+        """As `Image.swap_rb`."""
+        _check_rgb(self, "swap_rb")
+        return self._with(_op16(self.pixels, _OP_SWAP_RB, 0, 0, 0, 0))
+
+    def convert(self, channels: Channels) -> Image16:
+        """As `Image.convert`."""
+        _check_convert(self, int(channels))
+        return Image16(_op16(self.pixels, _OP_CONVERT, int(channels), 0, 0, 0),
+                       channels, self.space, self.meta.copy())
+
+    def to_linear(self) -> Image16:
+        """As `Image.to_linear`."""
+        if _check_space(self, ColorSpace.LINEAR, "to_linear"):
+            return self._with(self.pixels.copy())
+        return Image16(_op16(self.pixels, _OP_TO_LINEAR, 0, 0, 0, 0),
+                       self.channels, ColorSpace.LINEAR, self.meta.copy())
+
+    def to_srgb(self) -> Image16:
+        """As `Image.to_srgb`."""
+        if _check_space(self, ColorSpace.SRGB, "to_srgb"):
+            return self._with(self.pixels.copy())
+        return Image16(_op16(self.pixels, _OP_TO_SRGB, 0, 0, 0, 0),
+                       self.channels, ColorSpace.SRGB, self.meta.copy())
+
+    def resize(self, w: int, h: int, *, filter: Filter = Filter.BILINEAR,
+               max_pixels: int = default_max_pixels) -> Image16:
+        """As `Image.resize`."""
+        _check_resize(self, w, h, max_pixels)
+        return self._with(_op16(self.pixels, _OP_RESIZE, w, h, int(filter), 0))
+
+    def to_u8(self) -> Image:
+        """An 8-bit copy: each sample `(v * 255 + 32767) / 65535`, as
+        `decode_png8` narrows."""
+        _shape_of(self, "to_u8")
+        return Image(_to8_from16(self.pixels), self.channels, self.space,
+                     self.meta.copy())
+
+    def to_u16(self) -> Image16:
+        """A copy: the samples are 16-bit already."""
+        _shape_of(self, "to_u16")
+        return self._with(self.pixels.copy())
+
+    def to_f32(self) -> ImageF32:
+        """A float copy: each sample over 65535."""
+        _shape_of(self, "to_f32")
+        return ImageF32(_to_tensor16(self.pixels, 0, Array[F64](0)),
+                        self.channels, self.space, self.meta.copy())
+
+
+struct ImageF32:
+    """A float image: samples nominally 0..1 (not enforced: a model emits
+    what it emits), otherwise as `Image`."""
+    pixels: Tensor[F32, [_, _, _]]
+    channels: Channels
+    space: ColorSpace
+    meta: Dict[str, str]
+
+    def width(self) -> int:
+        """Pixels per row."""
+        return len(self.pixels[0])
+
+    def height(self) -> int:
+        """Rows."""
+        return len(self.pixels)
+
+    def _with(self, px: Tensor[F32, [_, _, _]]) -> ImageF32:
+        """An ImageF32 over `px` with this one's tags and a copy of its
+        meta."""
+        return ImageF32(px, self.channels, self.space, self.meta.copy())
+
+    def crop(self, x: int, y: int, w: int, h: int) -> ImageF32:
+        """As `Image.crop`."""
+        _check_crop(self, x, y, w, h)
+        return self._with(_op_f32(self.pixels, _OP_CROP, x, y, w, h))
+
+    def flip_h(self) -> ImageF32:
+        """As `Image.flip_h`."""
+        _shape_of(self, "flip_h")
+        return self._with(_op_f32(self.pixels, _OP_FLIP_H, 0, 0, 0, 0))
+
+    def flip_v(self) -> ImageF32:
+        """As `Image.flip_v`."""
+        _shape_of(self, "flip_v")
+        return self._with(_op_f32(self.pixels, _OP_FLIP_V, 0, 0, 0, 0))
+
+    def rotate90(self, k: int = 1) -> ImageF32:
+        """As `Image.rotate90`."""
+        _shape_of(self, "rotate90")
+        return self._with(_op_f32(self.pixels, _OP_ROTATE90, k % 4, 0, 0, 0))
+
+    def swap_rb(self) -> ImageF32:
+        """As `Image.swap_rb`."""
+        _check_rgb(self, "swap_rb")
+        return self._with(_op_f32(self.pixels, _OP_SWAP_RB, 0, 0, 0, 0))
+
+    def convert(self, channels: Channels) -> ImageF32:
+        """As `Image.convert`."""
+        _check_convert(self, int(channels))
+        return ImageF32(_op_f32(self.pixels, _OP_CONVERT, int(channels), 0, 0,
+                                0),
+                        channels, self.space, self.meta.copy())
+
+    def to_linear(self) -> ImageF32:
+        """As `Image.to_linear`."""
+        if _check_space(self, ColorSpace.LINEAR, "to_linear"):
+            return self._with(self.pixels.copy())
+        return ImageF32(_op_f32(self.pixels, _OP_TO_LINEAR, 0, 0, 0, 0),
+                        self.channels, ColorSpace.LINEAR, self.meta.copy())
+
+    def to_srgb(self) -> ImageF32:
+        """As `Image.to_srgb`."""
+        if _check_space(self, ColorSpace.SRGB, "to_srgb"):
+            return self._with(self.pixels.copy())
+        return ImageF32(_op_f32(self.pixels, _OP_TO_SRGB, 0, 0, 0, 0),
+                        self.channels, ColorSpace.SRGB, self.meta.copy())
+
+    def resize(self, w: int, h: int, *, filter: Filter = Filter.BILINEAR,
+               max_pixels: int = default_max_pixels) -> ImageF32:
+        """As `Image.resize`."""
+        _check_resize(self, w, h, max_pixels)
+        return self._with(_op_f32(self.pixels, _OP_RESIZE, w, h, int(filter),
+                                  0))
+
+    def to_u8(self) -> Image:
+        """An 8-bit copy: each sample times 255, rounded half to even and
+        clamped to 0..255 (NaN is 0), as `from_tensor`."""
+        _shape_of(self, "to_u8")
+        return Image(_from_tensor(self.pixels, 0, Array[F64](0)),
+                     self.channels, self.space, self.meta.copy())
+
+    def to_u16(self) -> Image16:
+        """A 16-bit copy: each sample times 65535, rounded half to even and
+        clamped to 0..65535 (NaN is 0)."""
+        _shape_of(self, "to_u16")
+        return Image16(_to16_from_f32(self.pixels), self.channels, self.space,
+                       self.meta.copy())
+
+    def to_f32(self) -> ImageF32:
+        """A copy: the samples are floats already."""
+        _shape_of(self, "to_f32")
+        return self._with(self.pixels.copy())
+
+
+# An image of any sample format: what a decoder answers.
+type AnyImage = Image | Image16 | ImageF32
+
+
+task _check_size(width: int, height: int) -> None:
+    """Fault unless both extents are at least 1."""
+    if width < 1 or height < 1:
+        fault(f"image: {width} x {height}: an image is at least 1 x 1")
+
+
+task new(width: int, height: int, *, channels: Channels = Channels.RGB,
+         space: ColorSpace = ColorSpace.SRGB) -> Image:
+    """A `width` x `height` 8-bit image of zeros."""
+    _check_size(width, height)
+    return Image(Tensor[U8, [_, _, _]](height, width, int(channels)),
+                 channels, space, {})
+
+
+task new16(width: int, height: int, *, channels: Channels = Channels.RGB,
+           space: ColorSpace = ColorSpace.SRGB) -> Image16:
+    """A `width` x `height` 16-bit image of zeros."""
+    _check_size(width, height)
+    return Image16(Tensor[U16, [_, _, _]](height, width, int(channels)),
+                   channels, space, {})
+
+
+task new_f32(width: int, height: int, *, channels: Channels = Channels.RGB,
+             space: ColorSpace = ColorSpace.SRGB) -> ImageF32:
+    """A `width` x `height` float image of zeros."""
+    _check_size(width, height)
+    return ImageF32(Tensor[F32, [_, _, _]](height, width, int(channels)),
+                    channels, space, {})
+
+
+# Builtin-registry `@native` rows over velo/lang/imagelang.h: the VM calls each
+# row's C function directly and the emitted C calls the same one. Each is
+# handed only what the tasks below have checked.
+@native[module="image", name="compact8"]
+task _compact8(px: Tensor[U8, [_, _, _]]) -> bool
+
+@native[module="image", name="compact16"]
+task _compact16(px: Tensor[U16, [_, _, _]]) -> bool
+
+@native[module="image", name="compact_f32"]
+task _compact_f32(px: Tensor[F32, [_, _, _]]) -> bool
+
+@native[module="image", name="to_tensor8"]
+task _to_tensor8(px: Tensor[U8, [_, _, _]], chw: int,
+                 ms: Array[F64]) -> Tensor[F32, [_, _, _]]
+
+@native[module="image", name="to_tensor16"]
+task _to_tensor16(px: Tensor[U16, [_, _, _]], chw: int,
+                  ms: Array[F64]) -> Tensor[F32, [_, _, _]]
+
+@native[module="image", name="to_tensor_f32"]
+task _to_tensor_f32(px: Tensor[F32, [_, _, _]], chw: int,
+                    ms: Array[F64]) -> Tensor[F32, [_, _, _]]
+
+@native[module="image", name="put8"]
+task _put8(mut out: Tensor[F32, [_, _, _, _]], i: int,
+           px: Tensor[U8, [_, _, _]], chw: int, ms: Array[F64]) -> int
+
+@native[module="image", name="put16"]
+task _put16(mut out: Tensor[F32, [_, _, _, _]], i: int,
+            px: Tensor[U16, [_, _, _]], chw: int, ms: Array[F64]) -> int
+
+@native[module="image", name="put_f32"]
+task _put_f32(mut out: Tensor[F32, [_, _, _, _]], i: int,
+              px: Tensor[F32, [_, _, _]], chw: int, ms: Array[F64]) -> int
+
+@native[module="image", name="from_tensor"]
+task _from_tensor(t: Tensor[F32, [_, _, _]], chw: int,
+                  ms: Array[F64]) -> Tensor[U8, [_, _, _]]
+
+
+task _channels(c: int, what: str) -> Channels:
+    """The channel model of `c` channels; a fault for any other count."""
+    if c < 1 or c > 4:
+        fault(f"image.{what}: {c} channels: an image has 1 to 4")
+    if c == 1:
+        return Channels.GRAY
+    if c == 2:
+        return Channels.GRAY_ALPHA
+    if c == 3:
+        return Channels.RGB
+    return Channels.RGBA
+
+
+task _extents(d0: int, d1: int, d2: int, what: str) -> None:
+    """Fault unless every extent of a raster is at least 1."""
+    if d0 < 1 or d1 < 1 or d2 < 1:
+        fault(f"image.{what}: extents {d0} x {d1} x {d2}: each is at least 1")
+
+
+task _dims8(t: Tensor[U8, [_, _, _]]) -> Tuple[int, int, int]:
+    """The three extents of `t`, 0 past an empty one."""
+    if len(t) == 0 or len(t[0]) == 0:
+        return (len(t), 0, 0)
+    return (len(t), len(t[0]), len(t[0, 0]))
+
+
+task _dims16(t: Tensor[U16, [_, _, _]]) -> Tuple[int, int, int]:
+    """The three extents of `t`, 0 past an empty one."""
+    if len(t) == 0 or len(t[0]) == 0:
+        return (len(t), 0, 0)
+    return (len(t), len(t[0]), len(t[0, 0]))
+
+
+task _dims_f32(t: Tensor[F32, [_, _, _]]) -> Tuple[int, int, int]:
+    """The three extents of `t`, 0 past an empty one."""
+    if len(t) == 0 or len(t[0]) == 0:
+        return (len(t), 0, 0)
+    return (len(t), len(t[0]), len(t[0, 0]))
+
+
+task from_pixels(t: Tensor[U8, [_, _, _]], *,
+                 space: ColorSpace = ColorSpace.SRGB) -> Image:
+    """An 8-bit image over `t` (H x W x C, C of 1 to 4 picks `channels`):
+    `t` itself when it is one compact block, so a write through either is a
+    write to both; a copy of a view."""
+    h, w, c = _dims8(t)
+    _extents(h, w, c, "from_pixels")
+    ch = _channels(c, "from_pixels")
+    if _compact8(t):
+        return Image(t, ch, space, {})
+    return Image(t.copy(), ch, space, {})
+
+
+task from_pixels16(t: Tensor[U16, [_, _, _]], *,
+                   space: ColorSpace = ColorSpace.SRGB) -> Image16:
+    """A 16-bit image over `t`, as `from_pixels`."""
+    h, w, c = _dims16(t)
+    _extents(h, w, c, "from_pixels16")
+    ch = _channels(c, "from_pixels16")
+    if _compact16(t):
+        return Image16(t, ch, space, {})
+    return Image16(t.copy(), ch, space, {})
+
+
+task from_pixels_f32(t: Tensor[F32, [_, _, _]], *,
+                     space: ColorSpace = ColorSpace.SRGB) -> ImageF32:
+    """A float image over `t`, as `from_pixels`."""
+    h, w, c = _dims_f32(t)
+    _extents(h, w, c, "from_pixels_f32")
+    ch = _channels(c, "from_pixels_f32")
+    if _compact_f32(t):
+        return ImageF32(t, ch, space, {})
+    return ImageF32(t.copy(), ch, space, {})
+
+
+task _ms(mean: List[float], std: List[float], c: int, what: str,
+         divides: bool) -> Array[F64]:
+    """The C means then the C standard deviations a row takes (empty for
+    neither); each list is empty (0s, 1s) or of length C, and a standard
+    deviation the conversion divides by is not 0."""
+    if len(mean) == 0 and len(std) == 0:
+        return Array[F64](0)
+    if len(mean) != 0 and len(mean) != c:
+        fault(f"image.{what}: {len(mean)} means for {c} channels")
+    if len(std) != 0 and len(std) != c:
+        fault(f"image.{what}: {len(std)} standard deviations for {c} channels")
+    mut ms = Array[F64](2 * c)
+    for k in range(c):
+        ms[k] = mean[k] if len(mean) != 0 else 0.0
+        ms[c + k] = std[k] if len(std) != 0 else 1.0
+        if divides and ms[c + k] == 0.0:
+            fault(f"image.{what}: standard deviation {k} is 0")
+    return ms
+
+
+task _shape_of(img: AnyImage, what: str) -> Tuple[int, int, int]:
+    """The H, W, C of `img`'s pixels, held to its channel model."""
+    mut h = 0
+    mut w = 0
+    mut c = 0
+    mut ch = Channels.GRAY
+    match img:
+        case Image(px, chs, _, _):
+            h, w, c = _dims8(px)
+            ch = chs
+        case Image16(px, chs, _, _):
+            h, w, c = _dims16(px)
+            ch = chs
+        case ImageF32(px, chs, _, _):
+            h, w, c = _dims_f32(px)
+            ch = chs
+    _extents(h, w, c, what)
+    if c != int(ch):
+        fault(f"image.{what}: {c} channels in the pixels of a {ch} image")
+    return (h, w, c)
+
+
+task to_tensor(img: AnyImage, *, layout: Layout = Layout.CHW,
+               mean: List[float] = [],
+               std: List[float] = []) -> Tensor[F32, [_, _, _]]:
+    """`img` as the float tensor a model takes, in one pass: 8-bit samples
+    over 255, 16-bit over 65535, floats as they are, then `(x - mean[c]) /
+    std[c]` (each list empty or one per channel), laid out CHW (the default)
+    or HWC."""
+    _, _, c = _shape_of(img, "to_tensor")
+    ms = _ms(mean, std, c, "to_tensor", True)
+    match img:
+        case Image(px, _, _, _):
+            return _to_tensor8(px, int(layout), ms)
+        case Image16(px, _, _, _):
+            return _to_tensor16(px, int(layout), ms)
+        case ImageF32(px, _, _, _):
+            return _to_tensor_f32(px, int(layout), ms)
+    return Tensor[F32, [_, _, _]](0, 0, 0)
+
+
+task stack(imgs: List[AnyImage], *, layout: Layout = Layout.CHW,
+           mean: List[float] = [],
+           std: List[float] = []) -> Tensor[F32, [_, _, _, _]]:
+    """`to_tensor` of each image into one batch: N x C x H x W (or N x H x
+    W x C for HWC). Every image has the first one's size and channels."""
+    if len(imgs) == 0:
+        fault("image.stack: no images")
+    h, w, c = _shape_of(imgs[0], "stack")
+    for i in range(1, len(imgs)):
+        hi, wi, ci = _shape_of(imgs[i], "stack")
+        if hi != h or wi != w or ci != c:
+            fault(f"image.stack: image {i} is {wi} x {hi} x {ci}, image 0 "
+                  + f"{w} x {h} x {c}")
+    ms = _ms(mean, std, c, "stack", True)
+    chw = int(layout)
+    mut out = (Tensor[F32, [_, _, _, _]](len(imgs), c, h, w)
+               if layout == Layout.CHW
+               else Tensor[F32, [_, _, _, _]](len(imgs), h, w, c))
+    for i in range(len(imgs)):
+        mut rc = 0
+        match imgs[i]:
+            case Image(px, _, _, _):
+                rc = _put8(out, i, px, chw, ms)
+            case Image16(px, _, _, _):
+                rc = _put16(out, i, px, chw, ms)
+            case ImageF32(px, _, _, _):
+                rc = _put_f32(out, i, px, chw, ms)
+        if rc != 0:
+            fault(f"image.stack: image {i} was not written")
+    return out
+
+
+task from_tensor(t: Tensor[F32, [_, _, _]], *, layout: Layout = Layout.CHW,
+                 mean: List[float] = [], std: List[float] = [],
+                 space: ColorSpace = ColorSpace.SRGB) -> Image:
+    """`to_tensor` undone into an 8-bit image: `x * std[c] + mean[c]`, times
+    255, rounded half to even and clamped to 0..255 (NaN is 0). C (1 to 4)
+    picks `channels`."""
+    d0, d1, d2 = _dims_f32(t)
+    _extents(d0, d1, d2, "from_tensor")
+    c = d0 if layout == Layout.CHW else d2
+    ch = _channels(c, "from_tensor")
+    return Image(_from_tensor(t, int(layout), _ms(mean, std, c, "from_tensor",
+                                                  False)),
+                 ch, space, {})
+
+
+task from_batch(t: Tensor[F32, [_, _, _, _]], i: int, *,
+                layout: Layout = Layout.CHW, mean: List[float] = [],
+                std: List[float] = [],
+                space: ColorSpace = ColorSpace.SRGB) -> Image:
+    """Image `i` of a batch `stack` made, as `from_tensor`."""
+    if i < 0 or i >= len(t):
+        fault(f"image.from_batch: image {i} of a batch of {len(t)}")
+    return from_tensor(t[i], layout=layout, mean=mean, std=std, space=space)
+
+
+# ---- The ops (docs/image-design.md section 4) ---------------------------
+#
+# One row per sample format answers new pixels for every op (`_OP_*`, with
+# up to four integer arguments, velo/lang/imagelang.h), and three more change
+# the format; the methods above check every argument here first.
+@native[module="image", name="op8"]
+task _op8(px: Tensor[U8, [_, _, _]], op: int, a: int, b: int, c: int,
+          d: int) -> Tensor[U8, [_, _, _]]
+
+@native[module="image", name="op16"]
+task _op16(px: Tensor[U16, [_, _, _]], op: int, a: int, b: int, c: int,
+           d: int) -> Tensor[U16, [_, _, _]]
+
+@native[module="image", name="op_f32"]
+task _op_f32(px: Tensor[F32, [_, _, _]], op: int, a: int, b: int, c: int,
+             d: int) -> Tensor[F32, [_, _, _]]
+
+@native[module="image", name="to16_from8"]
+task _to16_from8(px: Tensor[U8, [_, _, _]]) -> Tensor[U16, [_, _, _]]
+
+@native[module="image", name="to8_from16"]
+task _to8_from16(px: Tensor[U16, [_, _, _]]) -> Tensor[U8, [_, _, _]]
+
+@native[module="image", name="to16_from_f32"]
+task _to16_from_f32(px: Tensor[F32, [_, _, _]]) -> Tensor[U16, [_, _, _]]
+
+const _OP_CROP: int = 0
+const _OP_FLIP_H: int = 1
+const _OP_FLIP_V: int = 2
+const _OP_ROTATE90: int = 3
+const _OP_SWAP_RB: int = 4
+const _OP_CONVERT: int = 5
+const _OP_TO_LINEAR: int = 6
+const _OP_TO_SRGB: int = 7
+const _OP_RESIZE: int = 8
+
+
+task _check_crop(img: AnyImage, x: int, y: int, w: int, h: int) -> None:
+    """Fault unless the `w` x `h` region at (`x`, `y`) lies inside `img`."""
+    ih, iw, _ = _shape_of(img, "crop")
+    if x < 0 or y < 0 or w < 1 or h < 1 or w > iw - x or h > ih - y:
+        fault(f"image.crop: {w} x {h} at ({x}, {y}) is not inside a "
+              + f"{iw} x {ih} image")
+
+
+task _check_rgb(img: AnyImage, what: str) -> None:
+    """Fault unless `img` is RGB or RGBA."""
+    _, _, c = _shape_of(img, what)
+    if c < 3:
+        fault(f"image.{what}: a {c}-channel image has no red and blue")
+
+
+task _check_samples(w: int, h: int, c: int, what: str) -> None:
+    """Fault unless a `w` x `h` x `c` result fits one tensor."""
+    if w > _max_samples or h > _max_samples or w * h * c > _max_samples:
+        fault(f"image.{what}: a {w} x {h} image of {c} channels is past the "
+              + f"{_max_samples} samples a tensor holds")
+
+
+task _check_convert(img: AnyImage, c: int) -> None:
+    """Fault unless `img`'s pixels hold `c` channels' worth of samples."""
+    h, w, _ = _shape_of(img, "convert")
+    _check_samples(w, h, c, "convert")
+
+
+task _check_space(img: AnyImage, want: ColorSpace, what: str) -> bool:
+    """Whether `img` is in `want` already; a fault for a DATA image."""
+    _shape_of(img, what)
+    mut space = ColorSpace.SRGB
+    match img:
+        case Image(_, _, s, _):
+            space = s
+        case Image16(_, _, s, _):
+            space = s
+        case ImageF32(_, _, s, _):
+            space = s
+    if space == ColorSpace.DATA:
+        fault(f"image.{what}: a DATA image is not colour")
+    return space == want
+
+
+task _check_resize(img: AnyImage, w: int, h: int, max_pixels: int) -> None:
+    """Fault unless `w` x `h` is at least 1 x 1, within `max_pixels` (0: no
+    bound) and within one tensor."""
+    _, _, c = _shape_of(img, "resize")
+    if w < 1 or h < 1:
+        fault(f"image.resize: {w} x {h}: an image is at least 1 x 1")
+    if max_pixels < 0:
+        fault(f"image.resize: max_pixels {max_pixels} is negative")
+    if max_pixels > 0 and w > max_pixels // h:
+        fault(f"image.resize: a {w} x {h} image is past max_pixels "
+              + f"{max_pixels}")
+    _check_samples(w, h, c, "resize")
+
+
+# ---- PNG (docs/image-design.md sections 3, 5 and 7) ----------------------
+#
+# The rows over velo/formats/png.h: the chunk walker answers a vector of
+# slots (`_I_*` below), the text chunks one string of `key NUL value NUL`
+# entries, a decode fills a tensor made here once `max_pixels` holds, and an
+# encode answers the file. Each status is 0 or an `err_*` code; a negative
+# one is a misuse this module never makes.
+@native[module="image", name="png_info"]
+task _png_info(data: bytes, mut v: Array[I64]) -> int
+
+@native[module="image", name="png_meta"]
+task _png_meta(data: bytes, cap: int, mut st: Array[I64]) -> str
+
+@native[module="image", name="png_layers"]
+task _png_layers(data: bytes, mut v: Array[I64]) -> str
+
+@native[module="image", name="png_layer_chunk"]
+task _png_layer_chunk(name: str, space: int, payload: bytes,
+                      mut st: Array[I64]) -> bytes
+
+@native[module="image", name="png_decode8"]
+task _png_decode8(data: bytes, channels: int,
+                  mut px: Tensor[U8, [_, _, _]]) -> int
+
+@native[module="image", name="png_decode16"]
+task _png_decode16(data: bytes, channels: int,
+                   mut px: Tensor[U16, [_, _, _]]) -> int
+
+@native[module="image", name="png_encode8"]
+task _png_encode8(px: Tensor[U8, [_, _, _]], space: int, level: int,
+                  meta: str, mut st: Array[I64]) -> bytes
+
+@native[module="image", name="png_encode16"]
+task _png_encode16(px: Tensor[U16, [_, _, _]], space: int, level: int,
+                   meta: str, mut st: Array[I64]) -> bytes
+
+# The slots of `_png_info`'s vector (velo/lang/imagelang.h).
+const _I_STATUS: int = 0
+const _I_OFFSET: int = 1
+const _I_WIDTH: int = 2
+const _I_HEIGHT: int = 3
+const _I_DEPTH: int = 4
+const _I_INTERLACE: int = 6
+const _I_CHANNELS: int = 7
+const _I_BITS: int = 8
+const _I_SPACE: int = 9
+const _I_NTEXT: int = 10
+const _I_NLAYERS: int = 11
+const _I_NCABX: int = 12
+const _I_CABX_OFF: int = 13
+const _I_CABX_LEN: int = 14
+const _I_LEN: int = 15
+# The decoded text a file, or a whole bundle, may hold (png.h's bound).
+const _text_total_max: int = 8388608
+# The text chunks a file, or a whole bundle, may hold.
+const _text_max: int = 256
+
+
+struct ImageInfo:
+    """What a PNG holds, read from its chunks with no pixel decoded:
+    `depth` the file's bits per sample (1, 2, 4, 8 or 16), `channels` and
+    `space` what `decode_png` answers, `meta` its text chunks."""
+    width: int
+    height: int
+    depth: int
+    channels: Channels
+    space: ColorSpace
+    interlaced: bool
+    meta: Dict[str, str]
+
+
+task _png_error(code: int, offset: int) -> ImageError:
+    """The ImageError of a row's status `code` at input byte `offset`."""
+    mut msg = "corrupt PNG data: a bad CRC, bad compressed data or a bad chunk order"
+    if code == err_format:
+        msg = "not a PNG, or a PNG feature this decoder does not support"
+    elif code == err_truncated:
+        msg = "the PNG data ends inside the image"
+    elif code == err_too_large:
+        msg = "an image axis past 16777216 pixels, or PNG data past 2 GiB"
+    elif code == err_memory:
+        msg = ("the decode's memory budget ran out: the compressed data "
+               + "inflates past what the header implies")
+    elif code == err_metadata:
+        msg = ("a text chunk past its bounds, a bad keyword, or text that is "
+               + "not UTF-8")
+    return ImageError(msg, code, offset)
+
+
+task _header(data: bytes) -> Array[I64] ! ImageError:
+    """`data`'s chunk walk: the `_I_*` slots."""
+    mut v = Array[I64](_I_LEN)
+    st = _png_info(data, v)
+    if st < 0:
+        fault("image: the PNG header row was misused")
+    if st != 0:
+        fail _png_error(st, v[_I_OFFSET])
+    return v
+
+
+task _meta(data: bytes) -> Dict[str, str] ! ImageError:
+    """The text chunks of `data` in file order, a later key replacing an
+    earlier one."""
+    meta, _ = _meta_within(data, _text_total_max)!
+    return meta
+
+
+task _blob_dict(blob: str) -> Dict[str, str]:
+    """A `key NUL value NUL` blob as a dict, a later key replacing an
+    earlier one."""
+    parts = blob.split("\x00")
+    mut meta: Dict[str, str] = {}
+    mut i = 0
+    while i + 1 < len(parts):
+        meta[parts[i]] = parts[i + 1]
+        i = i + 2
+    return meta
+
+
+task _meta_within(data: bytes,
+                  cap: int) -> Tuple[Dict[str, str], int] ! ImageError:
+    """`_meta` with the decoded values held to `cap` bytes in all, and the
+    bytes decoded (a value a later key replaces counted too)."""
+    mut st = Array[I64](3)
+    blob = _png_meta(data, cap, st)
+    if st[0] != 0:
+        fail _png_error(st[0], st[1])
+    return (_blob_dict(blob), st[2])
+
+
+task _space_of(s: int) -> ColorSpace:
+    """The ColorSpace of the walker's space slot."""
+    if s == 1:
+        return ColorSpace.LINEAR
+    return ColorSpace.SRGB
+
+
+# The most samples one tensor holds (ref-05's element cap).
+const _max_samples: int = 268435456
+
+
+task _check_pixels(v: Array[I64], c: int,
+                   max_pixels: int) -> None ! ImageError:
+    """Fail unless the header's pixel count is within `max_pixels` (0: no
+    bound) and its `c`-channel samples within what a tensor holds; a
+    negative bound faults."""
+    if max_pixels < 0:
+        fault(f"image: max_pixels {max_pixels} is negative")
+    w = v[_I_WIDTH]
+    h = v[_I_HEIGHT]
+    if max_pixels > 0 and w * h > max_pixels:
+        fail ImageError(f"a {w} x {h} image is {w * h} pixels, past "
+                        + f"max_pixels {max_pixels}", err_too_large, -1)
+    if w * h * c > _max_samples:
+        fail ImageError(f"a {w} x {h} image of {c} channels is past the "
+                        + f"{_max_samples} samples a tensor holds",
+                        err_too_large, -1)
+    return None
+
+
+task png_info(data: bytes) -> ImageInfo ! ImageError:
+    """What the PNG `data` holds (its size, depth, channels, colour space and
+    text), checked chunk by chunk with no pixel decoded."""
+    v = _header(data)!
+    return ImageInfo(v[_I_WIDTH], v[_I_HEIGHT], v[_I_DEPTH],
+                     _channels(v[_I_CHANNELS], "png_info"),
+                     _space_of(v[_I_SPACE]), v[_I_INTERLACE] == 1,
+                     _meta(data)!)
+
+
+task decode_png(data: bytes, *,
+                max_pixels: int = default_max_pixels) -> AnyImage ! ImageError:
+    """The PNG `data` as it is stored: a 16-bit file an `Image16`, any other
+    an `Image` (1, 2 and 4-bit gray scaled to 0..255, a palette expanded to
+    RGB, a `tRNS` made alpha). More pixels than `max_pixels` (0: no bound)
+    fail with err_too_large before anything is inflated."""
+    v = _header(data)!
+    _check_pixels(v, v[_I_CHANNELS], max_pixels)!
+    return _pixels(data, v, _meta(data)!, _space_of(v[_I_SPACE]))!
+
+
+task _pixels(data: bytes, v: Array[I64], meta: Dict[str, str],
+             space: ColorSpace) -> AnyImage ! ImageError:
+    """The pixels of the PNG `data`, whose header `v` passed its bounds, as
+    `decode_png` answers them, with `meta` and `space`."""
+    h = v[_I_HEIGHT]
+    w = v[_I_WIDTH]
+    c = v[_I_CHANNELS]
+    ch = _channels(c, "decode_png")
+    if v[_I_BITS] == 16:
+        mut px16 = Tensor[U16, [_, _, _]](h, w, c)
+        st16 = _png_decode16(data, 0, px16)
+        if st16 < 0:
+            fault("image: the PNG decode row was misused")
+        if st16 != 0:
+            fail _png_error(st16, -1)
+        return Image16(px16, ch, space, meta)
+    mut px = Tensor[U8, [_, _, _]](h, w, c)
+    st = _png_decode8(data, 0, px)
+    if st < 0:
+        fault("image: the PNG decode row was misused")
+    if st != 0:
+        fail _png_error(st, -1)
+    return Image(px, ch, space, meta)
+
+
+task decode_png8(data: bytes, *, channels: Channels | None = None,
+                 max_pixels: int = default_max_pixels) -> Image ! ImageError:
+    """The PNG `data` as an 8-bit `Image`: 16-bit samples rounded to 8
+    (`(v * 255 + 32767) / 65535`), and with `channels` converted (gray to
+    RGB replicates, RGB to gray is BT.601 luma `(299 R + 587 G + 114 B) /
+    1000` rounded, alpha added as 255 or dropped). Otherwise as
+    `decode_png`."""
+    v = _header(data)!
+    mut c = v[_I_CHANNELS]
+    if channels is not None:
+        c = int(channels)
+    _check_pixels(v, c, max_pixels)!
+    meta = _meta(data)!
+    mut px = Tensor[U8, [_, _, _]](v[_I_HEIGHT], v[_I_WIDTH], c)
+    st = _png_decode8(data, c, px)
+    if st < 0:
+        fault("image: the PNG decode row was misused")
+    if st != 0:
+        fail _png_error(st, -1)
+    return Image(px, _channels(c, "decode_png8"), _space_of(v[_I_SPACE]),
+                 meta)
+
+
+task _read_png(path: str, max_bytes: int) -> bytes ! ImageError | IoError:
+    """The bytes of the file `path`, at most `max_bytes` (0: no bound; past
+    it err_input_too_large); a negative bound faults."""
+    if max_bytes < 0:
+        fault(f"image: max_bytes {max_bytes} is negative")
+    match fs.read_file(path, max_bytes):
+        case IoError(m, code):
+            if fs.error_kind(IoError(m, code)) == fs.ErrorKind.TOO_LARGE:
+                fail ImageError(f"file larger than {max_bytes} bytes",
+                                err_input_too_large, -1)
+            fail IoError(m, code)
+        case text:
+            return text.encode()
+
+
+task load_png(path: str, *, max_pixels: int = default_max_pixels,
+              max_bytes: int = default_max_bytes) -> AnyImage ! ImageError | IoError:
+    """`decode_png` of the file `path`, read only up to `max_bytes` (0: no
+    bound; a larger file fails with err_input_too_large)."""
+    data = _read_png(path, max_bytes)!
+    return decode_png(data, max_pixels=max_pixels)!
+
+
+task load_png8(path: str, *, channels: Channels | None = None,
+               max_pixels: int = default_max_pixels,
+               max_bytes: int = default_max_bytes) -> Image ! ImageError | IoError:
+    """`decode_png8` of the file `path`, read as `load_png` reads it."""
+    data = _read_png(path, max_bytes)!
+    return decode_png8(data, channels=channels, max_pixels=max_pixels)!
+
+
+task _meta_blob(meta: Dict[str, str]) -> str ! ImageError:
+    """`meta` as the rows take it: `key NUL value NUL` per entry, keys
+    sorted so equal images give equal bytes. A NUL in a key or a value
+    fails: it would split the entry in two."""
+    mut parts: List[str] = []
+    for k in sorted(meta.keys()):
+        v = meta[k]
+        if "\x00" in k or "\x00" in v:
+            fail ImageError("a text entry's key or value holds a NUL",
+                            err_metadata, -1)
+        parts.append(k)
+        parts.append(v)
+    if len(parts) == 0:
+        return ""
+    return "\x00".join(parts) + "\x00"
+
+
+task encode_png(img: AnyImage, *, level: int = 6) -> bytes ! ImageError:
+    """`img` as a PNG: 8 or 16 bits as it is stored, an `sRGB` chunk for
+    SRGB, `gAMA` 1.0 for LINEAR, neither for DATA, one `iTXt` per `meta`
+    entry (keys sorted; a value over 1 KiB compressed), rows filtered by
+    the least sum of absolute differences and deflated at `level` (0..9),
+    so equal images give equal bytes. A float image, a key that is not a
+    PNG keyword (1 to 79 Latin-1 characters, no leading, trailing or double
+    space) or a value holding a NUL fails."""
+    if level < 0 or level > 9:
+        fault(f"image.encode_png: level {level}: it is 0 to 9")
+    _shape_of(img, "encode_png")
+    mut st = Array[I64](2)
+    mut out = b""
+    match img:
+        case Image(px, _, space, meta):
+            out = _png_encode8(px, int(space), level, _meta_blob(meta)!, st)
+        case Image16(px, _, space, meta):
+            out = _png_encode16(px, int(space), level, _meta_blob(meta)!,
+                                st)
+        case ImageF32(_, _, _, _):
+            fail ImageError("a float image has no PNG form: convert it to 8 "
+                            + "or 16 bits first", err_format, -1)
+    if st[0] < 0:
+        fault("image: the PNG encode row was misused")
+    if st[0] != 0:
+        fail _png_error(st[0], -1)
+    return out
+
+
+task save_png(img: AnyImage, path: str, *,
+              level: int = 6) -> None ! ImageError | IoError:
+    """`encode_png(img, level=level)` written to the file `path` (made or
+    truncated)."""
+    data = encode_png(img, level=level)!
+    f: File = open(path, "w")!
+    write(f, data)
+    fs.close_checked(f)!
+    return None
+
+
+# ---- The AI bundle (docs/ai-container-design.md) ----------------------
+
+struct Bundle:
+    """A main image, named layers and the file's text as one PNG: `main` is
+    the PNG's own image (every viewer shows it), each layer a nested PNG in
+    a private `veLY` chunk, `meta` the file's text chunks, `provenance` the
+    C2PA manifest store of a `caBX` chunk as read (empty for none; never
+    written, as a re-encode would break its hash)."""
+    main: AnyImage
+    layers: Dict[str, AnyImage]
+    meta: Dict[str, str]
+    provenance: bytes
+
+
+struct LayerInfo:
+    """A layer as `bundle_info` reads it from its nested header, no pixel
+    decoded: `format` the payload's format byte (1 a PNG; a layer of
+    another format has zero `width`, `height` and `depth`)."""
+    name: str
+    width: int
+    height: int
+    depth: int
+    channels: Channels
+    space: ColorSpace
+    format: int
+
+
+struct BundleInfo:
+    """What a bundle holds: the main image's `png_info` and its layers in
+    file order."""
+    main: ImageInfo
+    layers: List[LayerInfo]
+
+
+# The format byte of a layer whose payload is a nested PNG.
+const _LAYER_PNG: int = 1
+# The slots of one layer in `_png_layers`'s vector (velo/lang/imagelang.h).
+const _L_OFFSET: int = 0
+const _L_LENGTH: int = 1
+const _L_FORMAT: int = 2
+const _L_SPACE: int = 3
+const _L_SLOTS: int = 4
+
+
+struct _Layer:
+    """One `veLY` chunk's header: the payload's span, format and space."""
+    name: str
+    offset: int
+    length: int
+    format: int
+    space: ColorSpace
+
+
+task _space_byte(s: int) -> ColorSpace:
+    """The ColorSpace of a layer header's space byte (0..2, checked by the
+    walker)."""
+    if s == 1:
+        return ColorSpace.LINEAR
+    if s == 2:
+        return ColorSpace.DATA
+    return ColorSpace.SRGB
+
+
+task _layers(data: bytes, v: Array[I64],
+             max_layers: int) -> List[_Layer] ! ImageError:
+    """The layer headers of the PNG `data` whose header is `v`: at most
+    `max_layers` (0: no bound; a negative bound faults), names unique."""
+    if max_layers < 0:
+        fault(f"image: max_layers {max_layers} is negative")
+    nl = v[_I_NLAYERS]
+    if max_layers > 0 and nl > max_layers:
+        fail ImageError(f"a bundle of {nl} layers, past max_layers "
+                        + f"{max_layers}", err_too_large, -1)
+    if v[_I_NCABX] > 1:
+        fail ImageError("a PNG with more than one caBX manifest store",
+                        err_corrupt, -1)
+    mut lv = Array[I64](2 + nl * _L_SLOTS)
+    blob = _png_layers(data, lv)
+    if lv[0] < 0:
+        fault("image: the PNG layer row was misused")
+    if lv[0] != 0:
+        fail _png_error(lv[0], lv[1])
+    names = blob.split("\x00")
+    mut seen: Dict[str, bool] = {}
+    mut out: List[_Layer] = []
+    mut k = 0
+    while k < nl:
+        name = names[k]
+        if name in seen:
+            fail ImageError(f"two layers named '{name}'", err_corrupt, -1)
+        seen[name] = True
+        at = 2 + k * _L_SLOTS
+        out.append(_Layer(name, lv[at + _L_OFFSET], lv[at + _L_LENGTH],
+                          lv[at + _L_FORMAT], _space_byte(lv[at + _L_SPACE])))
+        k = k + 1
+    return out
+
+
+task _shifted(e: ImageError, base: int) -> ImageError:
+    """`e` with an offset it carries moved into the outer file at `base`."""
+    if e.offset < 0:
+        return e
+    return ImageError(e.msg, e.code, e.offset + base)
+
+
+task _payload(data: bytes, l: _Layer) -> bytes:
+    """The nested PNG of layer `l`."""
+    return data[l.offset:l.offset + l.length]
+
+
+task _layer_header(data: bytes, l: _Layer) -> Array[I64] ! ImageError:
+    """The header of layer `l`'s nested PNG, which may hold no layer and no
+    manifest store of its own."""
+    match _header(_payload(data, l)):
+        case ImageError(m, c, o):
+            fail _shifted(ImageError(f"layer '{l.name}': {m}", c, o),
+                          l.offset)
+        case nv:
+            if nv[_I_NLAYERS] != 0 or nv[_I_NCABX] != 0:
+                fail ImageError(f"layer '{l.name}' holds a layer or a "
+                                + "manifest store of its own", err_corrupt,
+                                l.offset)
+            return nv
+
+
+task _layer_pixels(data: bytes, l: _Layer, nv: Array[I64],
+                   cap: int) -> Tuple[AnyImage, int] ! ImageError:
+    """Layer `l` decoded (its header `nv`), its text within `cap` bytes, and
+    the text bytes it decoded."""
+    p = _payload(data, l)
+    match _meta_within(p, cap):
+        case ImageError(m, c, o):
+            fail _shifted(ImageError(f"layer '{l.name}': {m}", c, o),
+                          l.offset)
+        case got:
+            meta, used = got
+            match _pixels(p, nv, meta, l.space):
+                case ImageError(m2, c2, o2):
+                    fail _shifted(ImageError(f"layer '{l.name}': {m2}", c2,
+                                             o2), l.offset)
+                case img:
+                    return (img, used)
+
+
+task _provenance(data: bytes, v: Array[I64]) -> bytes:
+    """The `caBX` store of the PNG whose header is `v`, or empty."""
+    if v[_I_NCABX] == 0:
+        return b""
+    return data[v[_I_CABX_OFF]:v[_I_CABX_OFF] + v[_I_CABX_LEN]]
+
+
+task bundle_info(data: bytes, *,
+                 max_layers: int = default_max_layers) -> BundleInfo ! ImageError:
+    """What the bundle `data` holds, with no pixel decoded: the main image's
+    `png_info` and each layer's size, depth, channels, space and format
+    (a layer of a format this velo does not know has zero sizes). A plain
+    PNG is a bundle of no layers."""
+    v = _header(data)!
+    mut out: List[LayerInfo] = []
+    for l in _layers(data, v, max_layers)!:
+        if l.format != _LAYER_PNG:
+            out.append(LayerInfo(l.name, 0, 0, 0, Channels.GRAY, l.space,
+                                 l.format))
+            continue
+        nv = _layer_header(data, l)!
+        out.append(LayerInfo(l.name, nv[_I_WIDTH], nv[_I_HEIGHT],
+                             nv[_I_DEPTH],
+                             _channels(nv[_I_CHANNELS], "bundle_info"),
+                             l.space, l.format))
+    return BundleInfo(png_info(data)!, out)
+
+
+task decode_bundle(data: bytes, *, max_pixels: int = default_max_pixels,
+                   max_total_pixels: int = default_max_total_pixels,
+                   max_layers: int = default_max_layers) -> Bundle ! ImageError:
+    """The bundle `data`: its main image (with empty `meta`), every layer of
+    a format this velo reads (another is skipped), the file's text and its
+    `caBX` store. Each image is held to `max_pixels`, all of them together
+    to `max_total_pixels` and the layers to `max_layers` (0: no bound),
+    every header checked before a pixel is inflated; the text of the file
+    and its layers shares one budget. A plain PNG is a bundle of no
+    layers."""
+    if max_total_pixels < 0:
+        fault(f"image: max_total_pixels {max_total_pixels} is negative")
+    v = _header(data)!
+    _check_pixels(v, v[_I_CHANNELS], max_pixels)!
+    ls = _layers(data, v, max_layers)!
+    mut total = v[_I_WIDTH] * v[_I_HEIGHT]
+    mut ntext = v[_I_NTEXT]
+    mut headers: List[Array[I64]] = []
+    mut kept: List[_Layer] = []
+    for l in ls:
+        if l.format != _LAYER_PNG:
+            continue
+        nv = _layer_header(data, l)!
+        match _check_pixels(nv, nv[_I_CHANNELS], max_pixels):
+            case ImageError(m, c, o):
+                fail ImageError(f"layer '{l.name}': {m}", c, o)
+            case _:
+                pass
+        total = total + nv[_I_WIDTH] * nv[_I_HEIGHT]
+        ntext = ntext + nv[_I_NTEXT]
+        headers.append(nv)
+        kept.append(l)
+    if max_total_pixels > 0 and total > max_total_pixels:
+        fail ImageError(f"a bundle of {total} pixels, past max_total_pixels "
+                        + f"{max_total_pixels}", err_too_large, -1)
+    if ntext > _text_max:
+        fail ImageError(f"a bundle of {ntext} text chunks, past {_text_max}",
+                        err_metadata, -1)
+    meta, used = _meta_within(data, _text_total_max)!
+    mut cap = _text_total_max - used
+    main = _pixels(data, v, {}, _space_of(v[_I_SPACE]))!
+    mut layers: Dict[str, AnyImage] = {}
+    mut k = 0
+    while k < len(kept):
+        img, n = _layer_pixels(data, kept[k], headers[k], cap)!
+        cap = cap - n
+        layers[kept[k].name] = img
+        k = k + 1
+    return Bundle(main, layers, meta, _provenance(data, v))
+
+
+task decode_layer(data: bytes, name: str, *,
+                  max_pixels: int = default_max_pixels,
+                  max_layers: int = default_max_layers) -> AnyImage ! ImageError:
+    """The layer `name` of the bundle `data`, the rest skipped: err_no_layer
+    when the bundle holds none of that name, err_format when this velo does
+    not read its format; held to `max_pixels` and the bundle to
+    `max_layers` (0: no bound)."""
+    if max_pixels < 0:
+        fault(f"image: max_pixels {max_pixels} is negative")
+    v = _header(data)!
+    for l in _layers(data, v, max_layers)!:
+        if l.name != name:
+            continue
+        if l.format != _LAYER_PNG:
+            fail ImageError(f"layer '{name}' is of format {l.format}, which "
+                            + "this velo does not read", err_format, -1)
+        nv = _layer_header(data, l)!
+        match _check_pixels(nv, nv[_I_CHANNELS], max_pixels):
+            case ImageError(m, c, o):
+                fail ImageError(f"layer '{name}': {m}", c, o)
+            case _:
+                pass
+        img, _ = _layer_pixels(data, l, nv, _text_total_max)!
+        return img
+    fail ImageError(f"the bundle holds no layer named '{name}'", err_no_layer,
+                    -1)
+
+
+task load_bundle(path: str, *, max_pixels: int = default_max_pixels,
+                 max_total_pixels: int = default_max_total_pixels,
+                 max_layers: int = default_max_layers,
+                 max_bytes: int = default_max_bytes) -> Bundle ! ImageError | IoError:
+    """`decode_bundle` of the file `path`, read only up to `max_bytes` (0:
+    no bound; a larger file fails with err_input_too_large)."""
+    data = _read_png(path, max_bytes)!
+    return decode_bundle(data, max_pixels=max_pixels,
+                         max_total_pixels=max_total_pixels,
+                         max_layers=max_layers)!
+
+
+task _with_meta(img: AnyImage, meta: Dict[str, str]) -> AnyImage:
+    """`img` with `meta` as its text (the pixels shared)."""
+    mut out: AnyImage = img
+    match img:
+        case Image(px, ch, sp, _):
+            out = Image(px, ch, sp, meta)
+        case Image16(px, ch, sp, _):
+            out = Image16(px, ch, sp, meta)
+        case ImageF32(px, ch, sp, _):
+            out = ImageF32(px, ch, sp, meta)
+    return out
+
+
+task _parts(img: AnyImage) -> Tuple[ColorSpace, Dict[str, str]]:
+    """The space and the text of any image."""
+    mut sp = ColorSpace.SRGB
+    mut meta: Dict[str, str] = {}
+    match img:
+        case Image(_, _, s, m):
+            sp = s
+            meta = m
+        case Image16(_, _, s, m):
+            sp = s
+            meta = m
+        case ImageF32(_, _, s, m):
+            sp = s
+            meta = m
+    return (sp, meta)
+
+
+# The bytes of the IEND chunk `encode_png` ends every file with.
+const _iend_bytes: int = 12
+
+
+task encode_bundle(b: Bundle, *, level: int = 6) -> bytes ! ImageError:
+    """`b` as one PNG: its main image as `encode_png` writes it, the text of
+    `b.meta` and of the main image's own `meta` together (a key in both
+    with different values fails err_metadata), then one `veLY` chunk per
+    layer in name order, each a nested PNG with the layer's space in its
+    header. Equal bundles give equal bytes. `provenance` is never written
+    (a C2PA store's hash covers bytes a re-encode changes); a float image,
+    a layer name that is not a PNG keyword or what `encode_png` refuses
+    fails."""
+    _, main_meta = _parts(b.main)
+    mut meta: Dict[str, str] = {}
+    for k in main_meta.keys():
+        meta[k] = main_meta[k]
+    for k in b.meta.keys():
+        if k in meta and meta[k] != b.meta[k]:
+            fail ImageError(f"the text key '{k}' differs between the bundle "
+                            + "and its main image", err_metadata, -1)
+        meta[k] = b.meta[k]
+    mut entries = len(meta)
+    mut text = 0
+    for k in meta.keys():
+        text = text + len(meta[k].encode())
+    for name in b.layers.keys():
+        _, lm = _parts(b.layers[name])
+        entries = entries + len(lm)
+        for k in lm.keys():
+            text = text + len(lm[k].encode())
+    if entries > _text_max or text > _text_total_max:
+        fail ImageError(f"a bundle of {entries} text entries and {text} "
+                        + f"bytes, past the {_text_max} and {_text_total_max} "
+                        + "its reader allows", err_metadata, -1)
+    png = encode_png(_with_meta(b.main, meta), level=level)!
+    mut chunks = b""
+    for name in sorted(b.layers.keys()):
+        layer = b.layers[name]
+        sp, _ = _parts(layer)
+        match encode_png(layer, level=level):
+            case ImageError(m, c, o):
+                fail ImageError(f"layer '{name}': {m}", c, o)
+            case p:
+                mut st = Array[I64](2)
+                c = _png_layer_chunk(name, int(sp), p, st)
+                if st[0] < 0:
+                    fault("image: the PNG layer chunk row was misused")
+                if st[0] == err_metadata:
+                    fail ImageError(f"the layer name '{name}' is not a PNG "
+                                    + "keyword (1 to 79 Latin-1 characters, "
+                                    + "no leading, trailing or double space)",
+                                    err_metadata, -1)
+                if st[0] != 0:
+                    fail ImageError(f"layer '{name}': "
+                                    + _png_error(st[0], -1).msg, st[0], -1)
+                chunks = chunks + c
+    n = len(png) - _iend_bytes
+    if png[n:] != b"\x00\x00\x00\x00IEND\xaeB`\x82":
+        fault("image: encode_png did not end in its IEND chunk")
+    return png[0:n] + chunks + png[n:]
+
+
+task save_bundle(b: Bundle, path: str, *,
+                 level: int = 6) -> None ! ImageError | IoError:
+    """`encode_bundle(b, level=level)` written to the file `path` (made or
+    truncated)."""
+    data = encode_bundle(b, level=level)!
+    f: File = open(path, "w")!
+    write(f, data)
+    fs.close_checked(f)!
+    return None
+
+
+# ---- The `velo:` metadata keys (docs/ai-container-design.md DEC-AIC-3) --
+
+# The positive prompt.
+const key_prompt: str = "velo:prompt"
+# The negative prompt.
+const key_negative_prompt: str = "velo:negative_prompt"
+# The model (checkpoint) name.
+const key_model: str = "velo:model"
+# The SHA-256 of the model's weights, 64 hex digits (the caller's); what
+# `parse_a1111` reads there is A1111's 10-digit short hash.
+const key_model_hash: str = "velo:model_hash"
+# The seed, a decimal integer.
+const key_seed: str = "velo:seed"
+# The sampling steps, a decimal integer.
+const key_steps: str = "velo:steps"
+# The classifier-free guidance scale.
+const key_cfg_scale: str = "velo:cfg_scale"
+# The sampler's name.
+const key_sampler: str = "velo:sampler"
+# The noise schedule's name.
+const key_scheduler: str = "velo:scheduler"
+# The denoising strength (img2img), 0 to 1.
+const key_denoise: str = "velo:denoise"
+# The program that made the image.
+const key_generator: str = "velo:generator"
+
+# The prefix of an A1111 field with no `velo:` key of its own.
+const _a1111_other: str = "velo:a1111:"
+
+
+task _a1111_word(ch: str) -> bool:
+    """Is `ch` a regex word character (`\\w`: a letter, digit or `_`, any
+    character past ASCII counted as a letter)?"""
+    return ch.isalnum() or ch == "_" or ord(ch) >= 128
+
+
+task _a1111_word_at(s: str, i: int) -> bool:
+    """`_a1111_word` of the byte `s[i]` (a task of its own, so the one-byte
+    string dies here rather than living until a long scan returns)."""
+    return _a1111_word(s[i])
+
+
+task _a1111_field_at(s: str, i: int) -> bool:
+    """Is `s[i]` a byte of a field name after its first (`[\\w \\-/]`)?"""
+    ch = s[i]
+    return _a1111_word(ch) or ch == " " or ch == "-" or ch == "/"
+
+
+task _a1111_is_at(s: str, i: int, want: str) -> bool:
+    """Is the byte `s[i]` the one-byte `want`?"""
+    return s[i] == want
+
+
+task _a1111_space_at(s: str, i: int) -> bool:
+    """Is the byte `s[i]` white space?"""
+    return s[i].isspace()
+
+
+task _a1111_two_chars(s: str, start: int, end: int) -> bool:
+    """Does `s[start:end]` hold at least two characters (a byte after the
+    first that is not a UTF-8 continuation byte)?"""
+    for k in range(start + 1, end):
+        if ord(s[k]) & 0xC0 != 0x80:
+            return True
+    return False
+
+
+task _a1111_field_ok(f: str) -> bool:
+    """Is `f` a field name A1111's reader matches (`\\w[\\w \\-/]+`)?"""
+    if (len(f) == 0 or not _a1111_word_at(f, 0)
+            or not _a1111_two_chars(f, 0, len(f))):
+        return False
+    for i in range(1, len(f)):
+        if not _a1111_field_at(f, i):
+            return False
+    return True
+
+
+task _a1111_value(v: str) -> str:
+    """`v` as A1111 writes a field value: as it is, or, when it holds a
+    comma, a colon, a line break or a control character or starts with a
+    quote, as a JSON string (`json.dumps(v, ensure_ascii=False)`)."""
+    mut plain = not ("," in v or ":" in v or v.lstrip().startswith("\"")
+                     or v != v.lstrip())
+    mut parts: List[str] = []
+    mut start = 0
+    for i in range(len(v)):
+        ch = v[i]
+        o = ord(ch)
+        if ch != "\"" and ch != "\\" and o >= 32:
+            continue
+        plain = plain and o >= 32
+        parts.append(v[start:i])
+        if ch == "\"":
+            parts.append("\\\"")
+        elif ch == "\\":
+            parts.append("\\\\")
+        elif ch == "\n":
+            parts.append("\\n")
+        elif ch == "\r":
+            parts.append("\\r")
+        elif ch == "\t":
+            parts.append("\\t")
+        elif o == 8:
+            parts.append("\\b")
+        elif o == 12:
+            parts.append("\\f")
+        else:
+            parts.append(f"\\u{o:04x}")
+        start = i + 1
+    if plain:
+        return v
+    parts.append(v[start:])
+    return "\"" + "".join(parts) + "\""
+
+
+task a1111_parameters(meta: Dict[str, str]) -> str:
+    """The `velo:` keys of `meta` as AUTOMATIC1111's `parameters` text: the
+    prompt, a `Negative prompt:` line, then one line of `Field: value` items
+    (the model hash cut to A1111's 10 digits; a `velo:a1111:<field>` key
+    written back as its field when A1111 can read the name). A1111 reads
+    the last line as its fields only when it holds at least three, as its
+    own writer's always do (Steps, Sampler, CFG scale, Seed)."""
+    mut lines: List[str] = []
+    if key_prompt in meta and meta[key_prompt] != "":
+        lines.append(meta[key_prompt])
+    if key_negative_prompt in meta:
+        lines.append("Negative prompt: " + meta[key_negative_prompt])
+    mut pairs: List[str] = []
+    for fk in _a1111_fields():
+        f, k = fk
+        if k in meta:
+            mut v = meta[k]
+            if k == key_model_hash and len(v) > 10:
+                v = v[0:10]
+            pairs.append(f + ": " + _a1111_value(v))
+    for k in sorted(meta.keys()):
+        if k.startswith(_a1111_other):
+            field = k[len(_a1111_other):]
+            if _a1111_field_ok(field):
+                pairs.append(field + ": " + _a1111_value(meta[k]))
+    if len(pairs) > 0:
+        lines.append(", ".join(pairs))
+    return "\n".join(lines)
+
+
+task _a1111_fields() -> List[Tuple[str, str]]:
+    """A1111's field names in its `parameters` line beside the `velo:` key
+    each maps to, in the order `a1111_parameters` writes them."""
+    return [("Steps", key_steps), ("Sampler", key_sampler),
+            ("Schedule type", key_scheduler), ("CFG scale", key_cfg_scale),
+            ("Seed", key_seed), ("Model hash", key_model_hash),
+            ("Model", key_model), ("Denoising strength", key_denoise)]
+
+
+task _a1111_quoted_end(line: str, at: int) -> int:
+    """The index past the JSON string opening at `line[at]` (a `"`), or -1
+    when it is empty or does not close."""
+    n = len(line)
+    mut i = at + 1
+    while i < n:
+        ch = line[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return -1
+            i = i + 2
+            continue
+        if ch == "\"":
+            if i == at + 1:
+                return -1
+            return i + 1
+        i = i + 1
+    return -1
+
+
+task _a1111_items(line: str) -> List[Tuple[str, str]]:
+    """The `Field: value` items of `line` as A1111's reader finds them (the
+    regex `\\s*(\\w[\\w \\-/]+):\\s*("(?:\\\\.|[^\\\\"])+"|[^,]*)(?:,|$)`), each
+    value as written; one pass, by slices."""
+    mut out: List[Tuple[str, str]] = []
+    n = len(line)
+    mut pos = 0
+    while pos < n:
+        if not _a1111_word_at(line, pos):
+            pos = pos + 1
+            continue
+        mut j = pos + 1
+        while j < n and _a1111_field_at(line, j):
+            j = j + 1
+        if (j >= n or not _a1111_is_at(line, j, ":")
+                or not _a1111_two_chars(line, pos, j)):
+            # every start inside this run ends at the same character
+            pos = j if j > pos + 1 else pos + 1
+            continue
+        field = line[pos:j]
+        mut v = j + 1
+        while v < n and _a1111_space_at(line, v):
+            v = v + 1
+        mut end = -1
+        if v < n and _a1111_is_at(line, v, "\""):
+            q = _a1111_quoted_end(line, v)
+            if q > 0 and (q == n or _a1111_is_at(line, q, ",")):
+                end = q
+        if end < 0:
+            c = line.find(",", v)
+            end = n if c < 0 else c
+        out.append((field, line[v:end]))
+        pos = end + 1
+    return out
+
+
+task _a1111_unquote(v: str) -> str:
+    """A field value as A1111 reads it: a JSON string decoded (its escapes,
+    `\\uXXXX` and surrogate pairs included), anything else, or a string
+    that does not decode (a raw quote or control character inside, a bad
+    escape, a lone surrogate, which a str cannot hold), as it is."""
+    n = len(v)
+    if n < 2 or not v.startswith("\"") or not v.endswith("\""):
+        return v
+    mut parts: List[str] = []
+    mut start = 1
+    mut i = 1
+    while i < n - 1:
+        if not _a1111_is_at(v, i, "\\"):
+            if _a1111_is_at(v, i, "\"") or ord(v[i]) < 32:
+                return v
+            i = i + 1
+            continue
+        if i + 1 >= n - 1:
+            return v
+        parts.append(v[start:i])
+        e = v[i + 1]
+        mut skip = 2
+        if e == "n":
+            parts.append("\n")
+        elif e == "t":
+            parts.append("\t")
+        elif e == "r":
+            parts.append("\r")
+        elif e == "b":
+            parts.append("\x08")
+        elif e == "f":
+            parts.append("\x0c")
+        elif e == "\"" or e == "\\" or e == "/":
+            parts.append(e)
+        elif e == "u":
+            cp = _a1111_hex4(v, i + 2, n - 1)
+            if cp < 0:
+                return v
+            skip = 6
+            mut code = cp
+            if cp >= 0xD800 and cp <= 0xDBFF:
+                lo = -1 if v[i + 6:i + 8] != "\\u" else _a1111_hex4(v, i + 8, n - 1)
+                if lo < 0xDC00 or lo > 0xDFFF:
+                    return v
+                code = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                skip = 12
+            elif cp >= 0xDC00 and cp <= 0xDFFF:
+                return v
+            parts.append(str(char(code)))
+        else:
+            return v
+        i = i + skip
+        start = i
+    parts.append(v[start:n - 1])
+    return "".join(parts)
+
+
+task _a1111_hex4(v: str, at: int, end: int) -> int:
+    """The four hex digits of `v` at `at` (before `end`), or -1."""
+    if at + 4 > end:
+        return -1
+    mut x = 0
+    for i in range(at, at + 4):
+        ch = v[i]
+        mut d = -1
+        if ch >= "0" and ch <= "9":
+            d = ord(ch) - 48
+        elif ch >= "a" and ch <= "f":
+            d = ord(ch) - 87
+        elif ch >= "A" and ch <= "F":
+            d = ord(ch) - 55
+        if d < 0:
+            return -1
+        x = x * 16 + d
+    return x
+
+
+task parse_a1111(text: str) -> Dict[str, str]:
+    """AUTOMATIC1111's `parameters` text (what `meta["parameters"]` holds)
+    as `velo:` keys, read as A1111's own reader reads it: the last line is
+    its fields when it holds at least three `Field: value` items (a field
+    with no key of its own as `velo:a1111:<field>`, a later one replacing
+    an earlier, an empty one dropped as A1111 drops it), the lines before it the prompt and, from a line starting
+    `Negative prompt:`, the negative prompt, each line stripped. `Model
+    hash` is A1111's 10-digit short hash, not the full SHA-256."""
+    t = text.replace("\r\n", "\n").strip()
+    mut out: Dict[str, str] = {}
+    if t == "":
+        return out
+    lines = t.split("\n")
+    mut body = len(lines)
+    items = _a1111_items(lines[body - 1])
+    if len(items) >= 3:
+        body = body - 1
+        known = _a1111_fields()
+        for it in items:
+            field, raw = it
+            if raw == "":
+                continue
+            mut key = _a1111_other + field
+            for fk in known:
+                f, k = fk
+                if f == field:
+                    key = k
+            out[key] = _a1111_unquote(raw)
+    mut prompt: List[str] = []
+    mut negative: List[str] = []
+    mut in_neg = False
+    for i in range(body):
+        mut ln = lines[i].strip()
+        if ln.startswith("Negative prompt:"):
+            in_neg = True
+            ln = ln[16:].strip()
+        if in_neg:
+            negative.append(ln)
+        else:
+            prompt.append(ln)
+    p = "\n".join(prompt)
+    if p != "":
+        out[key_prompt] = p
+    if in_neg:
+        out[key_negative_prompt] = "\n".join(negative)
+    return out

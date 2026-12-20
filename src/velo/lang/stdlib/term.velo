@@ -1,0 +1,637 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `term` standard-library module: the terminal, for a CLI that wants colour
+# or a progress line and for the full-screen `tui` module above it
+# (docs/tui-design.md). HOST-symbol @extern bindings to velo/term.h, as `tls`
+# binds its own: libffi on the VM, a direct call natively.
+#
+# Every question is asked of the RUNNING TASK's stdio slot, so a `print`
+# redirected to a file or a pipe is not on a terminal. A mode `enter` sets is
+# undone however the process ends; `leave` undoes it sooner. While the
+# alternate screen is up, the runtime's diagnostics bound for that terminal
+# are held and written once it is left (docs/tui-design.md, *Restore*).
+#
+# Input parks: a thread of the runtime reads the terminal and sends one frame
+# per event on a socket, and `events` is a `sock_recv` loop on it.
+"""term: colour, size, raw mode and key events for the terminal.
+
+@author Velo"""
+
+@extern[header="velo/term.h", name="velo_term_isatty"]
+task _isatty(slot: int) -> bool
+
+@extern[header="velo/term.h", name="velo_term_color_level"]
+task _color_level(slot: int) -> int
+
+@extern[header="velo/term.h", name="velo_term_vt"]
+task _vt(slot: int) -> bool
+
+@extern[header="velo/term.h", name="velo_term_cols"]
+task _cols(slot: int) -> int
+
+@extern[header="velo/term.h", name="velo_term_rows"]
+task _rows(slot: int) -> int
+
+@extern[header="velo/term.h", name="velo_term_flush"]
+task _flush() -> None
+
+@extern[header="velo/term.h", name="velo_term_mode"]
+task _mode(flags: int) -> int
+
+@extern[header="velo/term.h", name="velo_term_modes"]
+task _modes() -> int
+
+@extern[header="velo/term.h", name="velo_term_input_open_line"]
+task _input_open(one_line: int) -> int
+
+@extern[header="velo/term.h", name="velo_term_input_slot"]
+task _input_slot() -> int
+
+@extern[header="velo/term.h", name="velo_term_input_close"]
+task _input_close() -> None
+
+@extern[header="velo/subprocess.h", name="velo_subprocess_free"]
+task _free(id: int) -> None
+
+@extern[header="velo/subprocess.h", name="velo_subprocess_code"]
+task _code(err: int) -> int
+
+enum Slot:
+    """A stdio slot of the running task."""
+    STDIN = 0
+    STDOUT
+    STDERR
+
+enum ColorLevel:
+    """How much colour a terminal shows, least first."""
+    NONE
+    BASIC
+    INDEXED
+    TRUECOLOR
+
+@flags
+enum Modifier:
+    """Text attributes, combined with `|` (`Modifier.BOLD | Modifier.UNDERLINE`)."""
+    NONE = 0
+    BOLD, DIM, ITALIC, UNDERLINE, BLINK, REVERSE, STRIKE
+
+@flags
+enum Mode:
+    """Terminal modes, combined with `|`. `FULL_SCREEN` is what a full-screen
+    program usually wants: raw input, the alternate screen, the cursor
+    hidden."""
+    NONE = 0
+    # Raw input: no echo, no line editing, Ctrl-C a key.
+    RAW
+    ALT_SCREEN
+    HIDE_CURSOR
+    # Mouse button and drag reports.
+    MOUSE
+    # Bracketed paste.
+    PASTE
+    # Focus reports.
+    FOCUS
+    FULL_SCREEN = 7
+    ALL = 63
+
+@flags
+enum KeyModifier:
+    """The modifier keys held with a key or a mouse report."""
+    NONE = 0
+    SHIFT, ALT, CTRL
+
+enum SpecialKey:
+    """A key that is not a character and not a function key."""
+    UP
+    DOWN
+    LEFT
+    RIGHT
+    HOME
+    END
+    PAGE_UP
+    PAGE_DOWN
+    INSERT
+    DELETE
+    BACKSPACE
+    ENTER
+    # Shift+Tab is TAB with KeyModifier.SHIFT.
+    TAB
+    ESC
+
+# A key's code on the wire past the Unicode range: UP is _key_base + 1, ESC
+# _key_base + 14, function key Fn _key_f1 + n - 1 (velo/term.h).
+const _key_base: int = 1114112
+const _key_f1: int = 1114144
+
+enum MouseKind:
+    """What a mouse report says happened."""
+    PRESS = 1
+    RELEASE
+    # Moved with a button held.
+    DRAG
+    # Moved with no button held.
+    MOVE
+    SCROLL_UP
+    SCROLL_DOWN
+    SCROLL_LEFT
+    SCROLL_RIGHT
+
+enum MouseButton:
+    """The button of a mouse report; NONE for a move with no button held and
+    for a scroll."""
+    NONE
+    LEFT
+    MIDDLE
+    RIGHT
+
+enum CloseReason:
+    """Why the input ended."""
+    # The terminal ended, or stop_events.
+    END
+    # A frame this module does not know.
+    BAD_FRAME
+    # No terminal to read, or another reader had it.
+    NO_TERMINAL
+
+# errno ENOTTY: no terminal to read.
+const _enotty: int = 25
+
+# ---- colour and style -----------------------------------------------------
+
+struct Default:
+    """The terminal's own colour."""
+
+struct Indexed:
+    """Palette colour `n`, 0..255: 0..15 the sixteen named colours (`red()`
+    and the rest), 16..231 a 6x6x6 cube, 232..255 a grey ramp. Drawn
+    clamped to 0..255, as `indexed(n)` builds it."""
+    n: int
+
+struct Rgb:
+    """A 24-bit colour, each channel 0..255 (drawn clamped, as `rgb()`
+    builds it)."""
+    r: int
+    g: int
+    b: int
+
+# A colour: the terminal's own, a palette entry, or 24-bit. A terminal that
+# shows fewer colours gets the nearest it has (`sgr`).
+type Color = Default | Indexed | Rgb
+
+struct Style:
+    """How text looks: a foreground and a background colour and a set of
+    attributes (`Modifier.BOLD | Modifier.UNDERLINE`)."""
+    fg: Color
+    bg: Color
+    mods: Modifier
+
+struct Size:
+    """A terminal's size in cells; 0 when it is not known."""
+    cols: int
+    rows: int
+
+task style(fg: Color = Default(), bg: Color = Default(),
+           mods: Modifier = Modifier.NONE) -> Style:
+    """A Style; with no arguments the terminal's own colours, no attributes."""
+    return Style(fg, bg, mods)
+
+task indexed(n: int) -> Indexed:
+    """Palette colour `n` (0..255; clamped)."""
+    return Indexed(_byte(n))
+
+task rgb(r: int, g: int, b: int) -> Rgb:
+    """A 24-bit colour; each channel clamped to 0..255."""
+    return Rgb(_byte(r), _byte(g), _byte(b))
+
+task black() -> Indexed:
+    """Palette colour 0."""
+    return Indexed(0)
+
+task red() -> Indexed:
+    """Palette colour 1."""
+    return Indexed(1)
+
+task green() -> Indexed:
+    """Palette colour 2."""
+    return Indexed(2)
+
+task yellow() -> Indexed:
+    """Palette colour 3."""
+    return Indexed(3)
+
+task blue() -> Indexed:
+    """Palette colour 4."""
+    return Indexed(4)
+
+task magenta() -> Indexed:
+    """Palette colour 5."""
+    return Indexed(5)
+
+task cyan() -> Indexed:
+    """Palette colour 6."""
+    return Indexed(6)
+
+task white() -> Indexed:
+    """Palette colour 7."""
+    return Indexed(7)
+
+task bright_black() -> Indexed:
+    """Palette colour 8."""
+    return Indexed(8)
+
+task bright_red() -> Indexed:
+    """Palette colour 9."""
+    return Indexed(9)
+
+task bright_green() -> Indexed:
+    """Palette colour 10."""
+    return Indexed(10)
+
+task bright_yellow() -> Indexed:
+    """Palette colour 11."""
+    return Indexed(11)
+
+task bright_blue() -> Indexed:
+    """Palette colour 12."""
+    return Indexed(12)
+
+task bright_magenta() -> Indexed:
+    """Palette colour 13."""
+    return Indexed(13)
+
+task bright_cyan() -> Indexed:
+    """Palette colour 14."""
+    return Indexed(14)
+
+task bright_white() -> Indexed:
+    """Palette colour 15."""
+    return Indexed(15)
+
+task _byte(v: int) -> int:
+    """`v` clamped to 0..255."""
+    if v < 0:
+        return 0
+    if v > 255:
+        return 255
+    return v
+
+task _cube(v: int) -> int:
+    """A channel's step on the 6x6x6 cube of the 256 palette."""
+    if v < 48:
+        return 0
+    if v < 115:
+        return 1
+    return (v - 35) // 40
+
+task rgb_to_256(c: Rgb) -> Indexed:
+    """The nearest palette colour (16..255) to `c`."""
+    if c.r == c.g and c.g == c.b:
+        if c.r < 8:
+            return Indexed(16)
+        if c.r > 248:
+            return Indexed(231)
+        step: int = (c.r - 3) // 10
+        if step > 23:
+            step = 23
+        return Indexed(232 + step)
+    return Indexed(16 + 36 * _cube(c.r) + 6 * _cube(c.g) + _cube(c.b))
+
+task _palette_rgb(n: int) -> Rgb:
+    """Palette index `n` as rgb, xterm's values."""
+    if n < 16:
+        basic: List[int] = [0, 13434880, 52480, 13487360, 238, 13435085, 52685,
+                            15066597, 8355711, 16711680, 65280, 16776960,
+                            6052095, 16711935, 65535, 16777215]
+        p: int = basic[n]
+        return Rgb((p // 65536) % 256, (p // 256) % 256, p % 256)
+    if n < 232:
+        steps: List[int] = [0, 95, 135, 175, 215, 255]
+        k: int = n - 16
+        return Rgb(steps[k // 36], steps[(k // 6) % 6], steps[k % 6])
+    v: int = 8 + 10 * (n - 232)
+    return Rgb(v, v, v)
+
+task rgb_to_16(c: Rgb) -> Indexed:
+    """The nearest of the sixteen named colours to `c`."""
+    mut best: int = 0
+    mut best_d: int = -1
+    for i in range(16):
+        p: Rgb = _palette_rgb(i)
+        dr: int = c.r - p.r
+        dg: int = c.g - p.g
+        db: int = c.b - p.b
+        d: int = dr * dr + dg * dg + db * db
+        if best_d < 0 or d < best_d:
+            best = i
+            best_d = d
+    return Indexed(best)
+
+task _color_param(c: Color, level: ColorLevel, ground: int) -> str:
+    """The SGR parameter for colour `c` at `level`; `ground` 30 for the
+    foreground, 40 for the background. "" for the default colour."""
+    mut n: int = 0
+    match c:
+        case Default():
+            return ""
+        case Rgb(r, g, b):
+            c8: Rgb = rgb(r, g, b)
+            if level == ColorLevel.TRUECOLOR:
+                return f"{ground + 8};2;{c8.r};{c8.g};{c8.b}"
+            if level == ColorLevel.INDEXED:
+                n = rgb_to_256(c8).n
+            else:
+                n = rgb_to_16(c8).n
+        case Indexed(i):
+            n = _byte(i)
+            if n >= 16 and level == ColorLevel.BASIC:
+                n = rgb_to_16(_palette_rgb(n)).n
+    if n < 8:
+        return f"{ground + n}"
+    if n < 16:
+        return f"{ground + 60 + n - 8}"
+    return f"{ground + 8};5;{n}"
+
+task sgr(st: Style, level: ColorLevel) -> str:
+    """The escape that sets `st` at colour `level`, from a reset; "" at
+    `ColorLevel.NONE` or for the plain style."""
+    if level == ColorLevel.NONE:
+        return ""
+    mut p: str = "0"
+    codes: List[int] = [1, 2, 3, 4, 5, 7, 9]
+    bits: int = int(st.mods)
+    mut bit: int = 1
+    for code in codes:
+        if (bits & bit) != 0:
+            p = p + f";{code}"
+        bit = bit * 2
+    fg: str = _color_param(st.fg, level, 30)
+    if len(fg) > 0:
+        p = p + ";" + fg
+    bg: str = _color_param(st.bg, level, 40)
+    if len(bg) > 0:
+        p = p + ";" + bg
+    if p == "0":
+        return ""
+    return "\x1b[" + p + "m"
+
+task paint_at(text: str, st: Style, level: ColorLevel) -> str:
+    """`text` in style `st` at colour `level`, reset after; `text` itself when
+    the level or the style asks for nothing."""
+    on: str = sgr(st, level)
+    if len(on) == 0:
+        return text
+    return on + text + "\x1b[0m"
+
+task paint(text: str, st: Style) -> str:
+    """`text` in style `st` for this task's stdout: plain text when that is no
+    terminal, `NO_COLOR` is set or `TERM` is dumb."""
+    return paint_at(text, st, color_level())
+
+# ---- the terminal ----------------------------------------------------------
+
+task is_tty(slot: Slot = Slot.STDOUT) -> bool:
+    """True when stdio slot `slot` of the running task is a terminal."""
+    return _isatty(int(slot))
+
+task color_level(slot: Slot = Slot.STDOUT) -> ColorLevel:
+    """How much colour this task's stdout (or stdio slot `slot`) shows:
+    `ColorLevel.NONE`, `BASIC` (16), `INDEXED` (256) or `TRUECOLOR`.
+    `NO_COLOR` set is none; `FORCE_COLOR` sets a level even off a terminal;
+    `TERM=dumb` is none."""
+    levels: List[ColorLevel] = [ColorLevel.NONE, ColorLevel.BASIC,
+                                ColorLevel.INDEXED, ColorLevel.TRUECOLOR]
+    n: int = _color_level(int(slot))
+    if n < 0 or n > 3:
+        return ColorLevel.NONE
+    return levels[n]
+
+task is_vt(slot: Slot = Slot.STDOUT) -> bool:
+    """True when stdio slot `slot`'s terminal moves its cursor at the VT
+    escapes (`ESC [ A` and the rest): a terminal whose `TERM` is not `dumb`,
+    or a Windows console that takes VT processing."""
+    return _vt(int(slot))
+
+task size() -> Size:
+    """The terminal's size behind stdout; `COLUMNS`/`LINES` when it has none;
+    0 when neither says."""
+    return Size(_cols(int(Slot.STDOUT)), _rows(int(Slot.STDOUT)))
+
+task put(s: str) -> None:
+    """Writes exactly `s` to this task's stdout and flushes it to the
+    terminal now (a `print` waits for its line's end)."""
+    write(stdout(), s)
+    _flush()
+
+task status(line: str) -> None:
+    """Replaces the current line with `line` on a terminal: a progress line.
+    Prints nothing when stdout is no terminal. It erases to the line's end
+    with `ESC [ K`, which every terminal past `TERM=dumb` reads."""
+    if is_tty():
+        put("\r" + line + "\x1b[K")
+
+task status_done() -> None:
+    """Ends a status line, keeping it, so the next output starts below."""
+    if is_tty():
+        put("\n")
+
+task progress_bar(done: int, total: int, width: int) -> str:
+    """A bar `width` cells wide inside brackets, `done` of `total` filled."""
+    mut filled: int = 0
+    if total > 0 and done > 0:
+        filled = (done * width) // total
+    if filled > width:
+        filled = width
+    mut s: str = "["
+    for i in range(width):
+        if i < filled:
+            s = s + "#"
+        else:
+            s = s + "."
+    return s + "]"
+
+task enter(modes: Mode) -> bool:
+    """Adds `modes` (`Mode.RAW | Mode.ALT_SCREEN | ...`) to those in force.
+    False, changing nothing, when one cannot be entered: raw needs a terminal
+    to read, the others a terminal on stdout."""
+    return _mode(_modes() | int(modes)) >= 0
+
+task leave(modes: Mode = Mode.ALL) -> None:
+    """Leaves `modes`, by default every mode in force."""
+    _mode(int(_mode_set(_modes()) & ~modes))
+
+task modes() -> Mode:
+    """The modes in force."""
+    return _mode_set(_modes())
+
+task _mode_set(bits: int) -> Mode:
+    """Mode bits from L0 as a Mode; a bit no member names is dropped."""
+    match Mode.of(bits & int(Mode.all())):
+        case ValueError(text, code):
+            return Mode.NONE
+        case m:
+            return m
+
+# ---- events ----------------------------------------------------------------
+
+struct Char:
+    """A character key: `Char('q')`."""
+    c: char
+
+struct Special:
+    """A key that is no character: `Special(SpecialKey.UP)`."""
+    key: SpecialKey
+
+struct FKey:
+    """Function key F`n`, 1..24."""
+    n: int
+
+# What a key is: a character, a special key, or a function key.
+type KeyCode = Char | Special | FKey
+
+struct Key:
+    """A key and the modifiers held. Ctrl+C in raw mode is
+    `Key(Char('c'), KeyModifier.CTRL)`."""
+    code: KeyCode
+    mods: KeyModifier
+
+struct Resize:
+    """The terminal's new size."""
+    cols: int
+    rows: int
+
+struct Paste:
+    """Pasted text (bracketed paste, `Mode.PASTE`); a long paste comes as
+    several."""
+    text: str
+
+struct Mouse:
+    """A mouse report (`Mode.MOUSE`): what happened, the button, the 0-based
+    cell, the modifiers held."""
+    kind: MouseKind
+    button: MouseButton
+    col: int
+    row: int
+    mods: KeyModifier
+
+struct Focus:
+    """The terminal gained or lost focus (`Mode.FOCUS`)."""
+    gained: bool
+
+struct Tick:
+    """A timer's tick, sent by the program's own ticker."""
+    n: int
+
+struct Closed:
+    """The input ended, and why."""
+    reason: CloseReason
+
+# One input event: a key, a resize, a paste, a mouse report, a focus change, a
+# timer tick, or the end of the input.
+type Event = Key | Resize | Paste | Mouse | Focus | Tick | Closed
+
+task _num(s: str) -> int:
+    """`s` as an int, 0 when it is not one."""
+    match int(s):
+        case ValueError(text, code):
+            return 0
+        case v:
+            return v
+    return 0
+
+task _key_mods(bits: int) -> KeyModifier:
+    """Modifier bits off the wire as a KeyModifier; a bit no member names is
+    dropped."""
+    match KeyModifier.of(bits & int(KeyModifier.all())):
+        case ValueError(text, code):
+            return KeyModifier.NONE
+        case m:
+            return m
+
+task parse_event(frame: str) -> Event:
+    """One frame of the input pump as an Event (docs/tui-design.md, *The wire
+    and the decoder*); "" is the end of the input."""
+    if len(frame) == 0:
+        return Closed(CloseReason.END)
+    tag: str = frame[0:1]
+    if tag == "p":
+        return Paste(frame[2:len(frame)])
+    parts: List[str] = frame.split(" ")
+    n: int = len(parts)
+    if tag == "k" and n == 3:
+        code: int = _num(parts[1])
+        mods: KeyModifier = _key_mods(_num(parts[2]))
+        specials: List[SpecialKey] = [SpecialKey.UP, SpecialKey.DOWN,
+                                      SpecialKey.LEFT, SpecialKey.RIGHT,
+                                      SpecialKey.HOME, SpecialKey.END,
+                                      SpecialKey.PAGE_UP, SpecialKey.PAGE_DOWN,
+                                      SpecialKey.INSERT, SpecialKey.DELETE,
+                                      SpecialKey.BACKSPACE, SpecialKey.ENTER,
+                                      SpecialKey.TAB, SpecialKey.ESC]
+        if code > _key_base and code <= _key_base + len(specials):
+            return Key(Special(specials[code - _key_base - 1]), mods)
+        if code >= _key_f1 and code < _key_f1 + 24:
+            return Key(FKey(code - _key_f1 + 1), mods)
+        if code >= 0 and code < _key_base and (code < 55296 or code > 57343):
+            return Key(Char(char(code)), mods)
+    if tag == "r" and n == 3:
+        return Resize(_num(parts[1]), _num(parts[2]))
+    if tag == "m" and n == 6:
+        kinds: List[MouseKind] = [MouseKind.PRESS, MouseKind.RELEASE,
+                                  MouseKind.DRAG, MouseKind.MOVE,
+                                  MouseKind.SCROLL_UP, MouseKind.SCROLL_DOWN,
+                                  MouseKind.SCROLL_LEFT, MouseKind.SCROLL_RIGHT]
+        k: int = _num(parts[1])
+        if k >= 1 and k <= len(kinds):
+            buttons: List[MouseButton] = [MouseButton.LEFT,
+                                          MouseButton.MIDDLE,
+                                          MouseButton.RIGHT]
+            bn: int = _num(parts[2])
+            mut button: MouseButton = MouseButton.NONE
+            if bn >= 0 and bn < len(buttons):
+                button = buttons[bn]
+            return Mouse(kinds[k - 1], button, _num(parts[3]),
+                         _num(parts[4]), _key_mods(_num(parts[5])))
+    if tag == "f" and n == 2:
+        return Focus(parts[1] == "1")
+    return Closed(CloseReason.BAD_FRAME)
+
+task _open_input(line: bool) -> Socket ! IoError:
+    """Starts the input pump; its Socket carries one frame per event."""
+    id: int = _input_open(1 if line else 0)
+    if id < 0:
+        fail IoError("term", _code(_enotty))
+    errdefer:
+        _free(id)
+    s: Socket = subprocess_socket(id, _input_slot()) !
+    _free(id)
+    return s
+
+task events(ch: Chan[Event], line: bool = False) -> None:
+    """Reads the terminal and sends each event to `ch`, until `stop_events`
+    or the terminal's end, then a `Closed`. Spawn it beside the program's
+    loop. Reads stdin when it is a terminal, else the controlling terminal;
+    with neither, or with another reader running, it sends
+    `Closed(CloseReason.NO_TERMINAL)` at once. Keys arrive one at a time
+    only in raw mode (`enter(Mode.RAW)`). With `line` it reads one line: it
+    ends after the first Enter, and what was typed past it stays for the
+    terminal's next reader."""
+    match _open_input(line):
+        case IoError(path, code):
+            send(ch, Closed(CloseReason.NO_TERMINAL))
+        case inp:
+            mut more: bool = True
+            while more:
+                ev: Event = parse_event(sock_recv(inp))
+                match ev:
+                    case Closed(reason):
+                        more = False
+                    case _:
+                        pass
+                send(ch, ev)
+            close(inp)
+
+task stop_events() -> None:
+    """Ends the running `events` reader, which then sends its
+    `Closed(CloseReason.END)`; with none started yet, the next one ends at
+    once."""
+    _input_close()

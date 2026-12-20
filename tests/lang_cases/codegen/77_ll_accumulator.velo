@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# MM v3 W4a (gitea #1185), a str ACCUMULATOR (`s = s + e`, `s += e`, set
+# once before every loop and otherwise only appended to): its appends build
+# in the long-lived region, so the pass rewinds. In a region root, in a
+# called task (the result is the accumulator), a parking root, every block
+# context (if, match arm, nested loop, defer, a Domain body), a chain
+# `s = s + a + b`, reads of it inside the pass (an alias, a callee, a store
+# into an outer list), a spawn and C keeping a pointer into it (the tail of
+# its long-lived buffer is closed then, so a later append never writes over
+# the byte past the value's end), and a fault. Every value is read back after
+# the loop.
+# The `scope_rewind_` prefix runs each under codegen_parity_asan;
+# tests/unit/test_lang_codegen_long_lived.c holds the absolute output and
+# tests/unit/test_lang_escape.c the verdicts.
+
+# @case scope_rewind_ll_acc_contexts
+"""m"""
+
+task width(s: str) -> int:
+    """Reads its argument."""
+    return len(s)
+
+task build(n: int) -> str:
+    """A called task's accumulator is its result."""
+    mut out: str = "<"
+    for i in range(n):
+        piece = f"{i},"
+        if i % 3 == 0:
+            out = out + piece
+        else:
+            match i % 3:
+                case 1:
+                    out += "a"
+                case _:
+                    pass
+    return out + ">"
+
+task main():
+    """A root's accumulators in every context."""
+    mut acc: str = ""
+    mut log: str = "L"
+    mut kept: List[str] = []
+    mut t = 0
+    for i in range(400):
+        s = f"r{i}"
+        if i % 50 == 0:
+            acc = acc + s + ";"
+            alias = acc
+            t = t + width(alias)
+            kept.append(acc)
+        for k in range(2):
+            if k == 1 and i % 100 == 0:
+                log += f"{i}-{k}|"
+        defer:
+            if i % 199 == 0:
+                log = log + "d"
+    mut w = 0
+    while w < 30:
+        with Domain() as d:
+            if w % 10 == 0:
+                acc += "w"
+        w = w + 1
+    print(len(acc), acc[0:12], log, t, len(kept), kept[len(kept) - 1])
+    print(build(10), len(build(3000)))
+
+# @case scope_rewind_ll_acc_parks
+"""m"""
+import time
+task main():
+    """A parking root: its accumulator outlives every park."""
+    mut acc: str = ""
+    for i in range(60):
+        time.sleep(0)
+        s = f"p{i}"
+        if i % 7 == 0:
+            acc = acc + s
+    print(acc)
+
+# @case scope_rewind_ll_acc_fault
+"""m"""
+
+task main():
+    """A fault after appends ends the task."""
+    mut acc: str = ""
+    xs: List[int] = [1, 2, 3]
+    for i in range(10):
+        acc += f"{i}"
+        print(xs[i])
+    print(acc)
+
+# @case scope_rewind_ll_acc_spawn_shares
+"""m"""
+import time
+task size(s: str) -> int:
+    """Reads the shared str after its spawner appended on."""
+    time.sleep(1ms)
+    return len(s)
+
+task main():
+    """A spawn shares the accumulator (a str spawn argument is shared): it
+    lives in the long-lived region, and appends after the spawn write past
+    its end or into a new buffer."""
+    mut buf: str = "start"
+    mut n: int = 0
+    for i in range(40):
+        with Domain() as d:
+            f = spawn size(buf) inside d
+            buf = buf + f"<{i}>"
+            n = n + await f
+    print(n, len(buf), buf[0:12])
+
+# @case scope_rewind_ll_acc_c_pointer
+"""m"""
+
+@extern[header="<string.h>", name="const char *"]
+struct CStr
+
+@extern[header="<string.h>", name="strchr", lib="c"]
+task c_strchr(s: str, c: i32) -> CStr
+
+@extern[header="<string.h>", name="strlen", lib="c"]
+task c_rest(s: CStr) -> int
+
+task main() -> int:
+    """C keeps a pointer into the accumulator between two of its loops: the
+    second loop's appends must not write over its terminator."""
+    mut s: str = "ab"
+    for i in range(3):
+        s += f"c{i}"
+    p: CStr = c_strchr(s, 99)
+    for i in range(3):
+        s += f"x{i}"
+    print(c_rest(p), s)
+    return 0
+
+# @case scope_rewind_ll_acc_c_pointer_spawn
+"""m"""
+import time
+@extern[header="<string.h>", name="const char *"]
+struct CStr
+
+@extern[header="<string.h>", name="strchr", lib="c"]
+task c_strchr(s: str, c: i32) -> CStr
+
+@extern[header="<string.h>", name="strlen", lib="c"]
+task c_rest(s: CStr) -> int
+
+task keeper(v: str, ready: Chan[int]) -> int:
+    """Take the pointer, let the parent append, read it."""
+    p: CStr = c_strchr(v, 99)
+    send(ready, 1)
+    time.sleep(1)
+    return c_rest(p)
+
+task main() -> int:
+    """An accumulator's long-lived buffer shared by spawn, appended after."""
+    mut s: str = "ab"
+    ready: Chan[int] = Chan()
+    for i in range(3):
+        s += "c"
+        if i == 1:
+            with Domain() as d:
+                h = spawn keeper(s, ready) inside d
+                g: int = recv(ready)
+                s += "xyz"
+                n: int = await h
+                print(n, g)
+    print(s)
+    return 0
+
+# @case scope_rewind_ll_acc_c_pointer_per_call
+"""m"""
+
+@extern[header="<string.h>", name="const char *"]
+struct CStr
+
+@extern[header="<string.h>", name="strchr", lib="c"]
+task c_strchr(s: str, c: i32) -> CStr
+
+@extern[header="<string.h>", name="strlen", lib="c"]
+task c_rest(s: CStr) -> int
+
+task probe(n: int) -> int:
+    """C keeps a pointer into a called task's accumulator, which lives in the
+    call's own region: the region's tail is in the arena's chain too."""
+    mut s: str = "ab"
+    for i in range(n):
+        s += "c"
+    p: CStr = c_strchr(s, 99)
+    for i in range(n):
+        s += "x"
+    return c_rest(p) * 100 + len(s)
+
+task main():
+    """Three calls."""
+    print(probe(2), probe(3), probe(4))

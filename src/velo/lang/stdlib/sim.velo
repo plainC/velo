@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `sim` standard-library module: Worlds (docs/testing-dream.md 5).
+#
+# A World is a session in SIMULATE mode: the real code runs, and every effect
+# it makes lands in the World's journal instead of the world outside. Bind one
+# the way every session is bound, `with Domain(session=w.session):`, so every
+# task spawned into the block runs in it too. A file or directory write lands
+# in the World's copy-on-write OVERLAY: the first write to a file copies it up
+# into the World's upper directory, reads see the overlay, removes and renames
+# are recorded, and `discard` throws it all away; the real files never
+# change. An effect the World cannot simulate is REFUSED: it fails with
+# IoError 1412 (`fs.ErrorKind.SIMULATED`), or for an `@extern` C call not
+# declared `contained=True` faults the caller, and the journal records it.
+# The check sits in the shared runtime call beneath both backends, so a
+# program that makes no World pays nothing.
+#
+# `@native` rows over velo/lang/simlang.h, the one C core both backends call.
+"""Worlds: run real code with its effects journaled and thrown away.
+
+@author Velo"""
+
+import fs
+import os
+
+@native[module="sim", name="world_new"]
+task _world_new() -> int
+
+@native[module="sim", name="world_session"]
+task _world_session(id: int) -> int
+
+@native[module="sim", name="world_discard"]
+task _world_discard(id: int) -> None
+
+@native[module="sim", name="effect_count"]
+task _effect_count(id: int) -> int
+
+@native[module="sim", name="effect_kind"]
+task _effect_kind(id: int, i: int) -> int
+
+@native[module="sim", name="effect_what"]
+task _effect_what(id: int, i: int) -> str
+
+@native[module="sim", name="effect_path"]
+task _effect_path(id: int, i: int) -> str
+
+@native[module="sim", name="effect_to"]
+task _effect_to(id: int, i: int) -> str
+
+@native[module="sim", name="effect_size"]
+task _effect_size(id: int, i: int) -> int
+
+# velo_world_kind_t (velo/world.h).
+const _kind_chdir: int = 0
+const _kind_refused: int = 1
+const _kind_file_write: int = 2
+const _kind_file_remove: int = 3
+const _kind_dir_make: int = 4
+const _kind_dir_remove: int = 5
+const _kind_rename: int = 6
+
+struct Chdir:
+    """The World's session moved its working directory; `path` is the
+    directory it is in now (one entry, however many moves)."""
+    path: str
+
+struct Refused:
+    """An effect the World refused: `what` is the capability it needed
+    ("fs", "proc", "net" or "extern"), `detail` the effect ("start gzip",
+    "connect example.com:80", "write out.txt", or the C symbol)."""
+    what: str
+    detail: str
+
+struct FileWrite:
+    """The World wrote the file `path` (as the program first named it): one
+    entry however many writes; `size` is its size in the World now."""
+    path: str
+    size: int
+
+struct FileRemove:
+    """The World removed the file `path`."""
+    path: str
+
+struct DirMake:
+    """The World made the directory `path`."""
+    path: str
+
+struct DirRemove:
+    """The World removed the directory `path`."""
+    path: str
+
+struct Rename:
+    """The World renamed `src` to `dst`."""
+    src: str
+    dst: str
+
+# One journal entry: a file effect the overlay holds, an effect the World
+# refused, or where its session moved.
+type Effect = FileWrite | FileRemove | DirMake | DirRemove | Rename | Chdir | Refused
+
+struct World:
+    """A session whose effects land in a journal (docs/testing-dream.md 5.1).
+    Run code in it with `with Domain(session=w.session):`. A World is a
+    reference: two values of one World share its journal. One entry per
+    kind and subject: a repeated effect updates its entry and keeps its
+    place. `discard` forgets the journal, removes the overlay and closes
+    `session`."""
+    _id: int
+    session: os.Session
+
+    def effects(self) -> List[Effect]:
+        """The journal, in the order each entry was first made."""
+        mut out: List[Effect] = []
+        n: int = _effect_count(self._id)
+        for i in range(n):
+            k: int = _effect_kind(self._id, i)
+            if k == _kind_chdir:
+                out.append(Chdir(path=_effect_path(self._id, i)))
+            elif k == _kind_refused:
+                out.append(Refused(what=_effect_what(self._id, i),
+                                   detail=_effect_path(self._id, i)))
+            elif k == _kind_file_write:
+                out.append(FileWrite(path=_effect_path(self._id, i),
+                                     size=_effect_size(self._id, i)))
+            elif k == _kind_file_remove:
+                out.append(FileRemove(path=_effect_path(self._id, i)))
+            elif k == _kind_dir_make:
+                out.append(DirMake(path=_effect_path(self._id, i)))
+            elif k == _kind_dir_remove:
+                out.append(DirRemove(path=_effect_path(self._id, i)))
+            elif k == _kind_rename:
+                out.append(Rename(src=_effect_path(self._id, i),
+                                  dst=_effect_to(self._id, i)))
+        return out
+
+    def read(self, p: str) -> str ! IoError:
+        """The content of the file `p` as the World sees it (its overlay,
+        else the real file), `p` resolved against the World's session. A
+        discarded World's session is closed: reading faults."""
+        with Domain(session=self.session) as d:
+            text: str = fs.read_file(p)!
+            return text
+        return ""
+
+    def discard(self) -> None:
+        """Forgets the journal, removes the overlay (the upper directory and
+        every copy in it) and closes `session`. A task still bound to the
+        session has every later write refused. A second discard does
+        nothing."""
+        _world_discard(self._id)
+        os.close_session(self.session)
+
+task new_world() -> World:
+    """A new World over a session in the current session's directory."""
+    id: int = _world_new()
+    if id < 0:
+        fault("sim.new_world(): out of memory")
+    sid: int = _world_session(id)
+    if sid < 0:
+        _world_discard(id)
+        fault("sim.new_world(): out of memory")
+    return World(_id=id, session=os.Session(_id=sid))

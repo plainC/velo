@@ -1,0 +1,380 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+"""toml_conformance: the toml-test suite through `toml.parse`.
+
+    velo tools/toml_conformance.velo <tests-dir> [--show]
+
+Run by tools/toml_conformance.sh, which fetches toml-test and compares
+what this prints with tools/toml_conformance.tsv (docs/settings-design.md,
+section 8, T3). Reads the suite's two file lists (`files-toml-1.0.0`,
+`files-toml-1.1.0`) under `<tests-dir>`, parses every listed `.toml`
+document and prints one TAB-separated row per document, in path order:
+
+    path  lists  verdict  json  target
+
+`lists` names the lists that hold the document (`1.0`, `1.1` or
+`1.0+1.1`). `verdict` is ACCEPT or REFUSE. `json`, for a valid document
+the parser accepted, is `match` when the tree equals the suite's JSON
+form of it (the `.json` beside it, read with `json.parse`) and the
+document survives editing (`_edits`), `differ` when the tree differs,
+`edit` when only the editing check fails; `-` otherwise. `target` judges
+the document against TOML 1.1, the version `toml.parse` reads: `ok`, `miss` (a valid document refused or
+read differently, an invalid one accepted), or `-` for an invalid
+document only the 1.0 list holds (1.1 made it valid).
+
+`--show` prints, under each `differ` row, both sides in the census's
+canonical form (`# ours:` and `# json:` lines), for a person reading why."""
+import fs
+import json
+import sys
+import toml
+
+
+task _q(s: str) -> str:
+    """`s` quoted, so a key or string reads back unambiguously."""
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+
+task _float_canon(f: float) -> str:
+    """A float's canonical text: every NaN is one NaN, as toml-test reads."""
+    if f != f:
+        return "nan"
+    return str(f)
+
+
+task _ours(v: toml.Toml) -> str:
+    """Our tree in the canonical form: `{key:value,...}` with sorted keys,
+    `[value,...]`, and `<kind>:<text>` for a scalar, where the kind is the
+    suite's type name."""
+    match v:
+        case toml.TStr(s, _, _):
+            return "string:" + _q(s)
+        case toml.TInt(n, _, _):
+            return "integer:" + str(n)
+        case toml.TFloat(f, _, _):
+            return "float:" + _float_canon(f)
+        case toml.TBool(b, _, _):
+            if b:
+                return "bool:true"
+            return "bool:false"
+        case toml.TDateTime(d, _, _):
+            if d.is_aware():
+                return "datetime:" + d.isoformat()
+            return "datetime-local:" + d.isoformat()
+        case toml.TDate(d, _, _):
+            return "date-local:" + d.isoformat()
+        case toml.TTime(t, _, _):
+            return "time-local:" + t.isoformat()
+        case toml.TArr(items, _, _):
+            mut parts: List[str] = []
+            for x in items:
+                parts.append(_ours(x))
+            return "[" + ",".join(parts) + "]"
+        case toml.TTable(entries, _, _, _, _):
+            mut keyed: List[str] = []
+            for e in entries:
+                keyed.append(_q(e.key) + ":" + _ours(e.value))
+            return "{" + ",".join(sorted(keyed)) + "}"
+    return "?"
+
+
+task _frac6(s: str) -> str:
+    """Date-time text `s` with its fraction of a second as `isoformat`
+    writes it: six digits (padded or cut), none when they are all zero."""
+    dot: int = s.find(".")
+    if dot < 0:
+        return s
+    f: str = (s[dot + 1:] + "000000")[:6]
+    if f == "000000":
+        return s[:dot]
+    return s[:dot] + "." + f
+
+
+task _dt_canon(kind: str, text: str) -> str:
+    """The suite's RFC 3339 `text` respelled as `isoformat` writes the
+    value, by string operations alone: `T` and `Z` upper case, a space
+    separator as `T`, `Z` as `+00:00`, the offset kept as written."""
+    mut s: str = text.replace("t", "T").replace("z", "Z")
+    if len(s) > 10 and s[10] == " ":
+        s = s[:10] + "T" + s[11:]
+    if kind != "datetime":
+        return _frac6(s)
+    mut off: str = ""
+    if s.endswith("Z"):
+        s = s[:len(s) - 1]
+        off = "+00:00"
+    elif len(s) >= 6:
+        off = s[len(s) - 6:]
+        s = s[:len(s) - 6]
+    return _frac6(s) + off
+
+
+task _scalar(kind: str, text: str) -> str:
+    """The suite's tagged scalar in the canonical form, its kind the
+    suite's own. A number is read with `int(s)` / `float(s)`, a date-time
+    respelled by `_dt_canon`, never through `toml.parse`, so a parser bug
+    cannot cancel out; text the conversion refuses, or an unknown kind,
+    stays as written, so the row reads `differ`."""
+    if kind == "string":
+        return "string:" + _q(text)
+    if kind == "bool":
+        return "bool:" + text
+    if kind == "integer":
+        match int(text):
+            case ValueError(_, _):
+                return "integer?" + text
+            case n:
+                return "integer:" + str(n)
+    if kind == "float":
+        mut t: str = text
+        if t.startswith("+"):
+            t = t[1:]
+        match float(t):
+            case ValueError(_, _):
+                return "float?" + text
+            case f:
+                return "float:" + _float_canon(f)
+    if kind == "datetime" or kind == "datetime-local" or kind == "date-local" or kind == "time-local":
+        return kind + ":" + _dt_canon(kind, text)
+    return kind + "?" + text
+
+
+task _theirs(v: json.Json) -> str:
+    """The suite's JSON form in the canonical form: an object with `type`
+    and `value` strings is a tagged scalar, any other object a table."""
+    match v:
+        case json.JArr(items):
+            mut parts: List[str] = []
+            for x in items:
+                parts.append(_theirs(x))
+            return "[" + ",".join(parts) + "]"
+        case json.JObj(entries):
+            if len(entries) == 2:
+                mut kind: str = ""
+                mut text: str = ""
+                mut tagged: int = 0
+                for e in entries:
+                    match e.value:
+                        case json.JStr(s):
+                            if e.key == "type":
+                                kind = s
+                                tagged += 1
+                            elif e.key == "value":
+                                text = s
+                                tagged += 1
+                        case _:
+                            pass
+                if tagged == 2:
+                    return _scalar(kind, text)
+            mut keyed: List[str] = []
+            for e in entries:
+                keyed.append(_q(e.key) + ":" + _theirs(e.value))
+            return "{" + ",".join(sorted(keyed)) + "}"
+        case _:
+            return "?json"
+    return "?"
+
+
+task _lines(path: str) -> List[str] ! IoError:
+    """The non-empty lines of the file at `path`."""
+    text: str = fs.read_file(path) !
+    mut out: List[str] = []
+    for line in text.split("\n"):
+        l: str = line.strip()
+        if l != "":
+            out.append(l)
+    return out
+
+
+task _leaves(v: toml.Toml, path: str, mut out: List[str]) -> None:
+    """The paths below `v` (spelled as `TomlDoc`'s verbs take them) of each
+    value that is not a table or an array of tables; a key holding a `"`
+    has no such spelling and is left out."""
+    match v:
+        case toml.TTable(entries, _, _, _, _):
+            for e in entries:
+                if e.key.find("\"") >= 0:
+                    continue
+                mut p: str = "\"" + e.key + "\""
+                if path != "":
+                    p = path + "." + p
+                _leaves(e.value, p, out)
+        case toml.TArr(items, _, _):
+            mut tables: bool = len(items) > 0
+            for x in items:
+                match x:
+                    case toml.TTable(_, _, _, _, _):
+                        pass
+                    case _:
+                        tables = False
+            if tables:
+                mut i: int = 0
+                for x in items:
+                    _leaves(x, f"{path}[{i}]", out)
+                    i += 1
+            else:
+                out.append(path)
+        case _:
+            if path != "":
+                out.append(path)
+
+
+task _edits(text: str, path: str, tree: toml.Toml) -> bool:
+    """Whether `toml.parse_doc` renders `text` back byte for byte, and the
+    document reads as the same tree after every value is set again in
+    place through `TomlDoc.set_value` (which writes each in its own
+    spelling), and after every value is removed and set again."""
+    match toml.parse_doc(text, file=path):
+        case toml.TomlError(_, _, _, _, _):
+            return False
+        case opened:
+            mut d: toml.TomlDoc = opened.deepcopy()
+            if toml.render(d) != text:
+                return False
+            mut paths: List[str] = []
+            _leaves(tree, "", paths)
+            for p in paths:
+                match toml.get(tree, p):
+                    case toml.TomlError(_, _, _, _, _):
+                        return False
+                    case v:
+                        match d.set_value(p, v):
+                            case toml.TomlError(_, _, _, _, _):
+                                return False
+                            case done:
+                                pass
+            if not _same(toml.render(d), tree):
+                return False
+    # Each value removed and set again: its line goes, a new one is made
+    # where an absent key goes.
+    match toml.parse_doc(text, file=path):
+        case toml.TomlError(_, _, _, _, _):
+            return False
+        case opened:
+            mut d: toml.TomlDoc = opened.deepcopy()
+            mut paths: List[str] = []
+            _leaves(tree, "", paths)
+            for p in paths:
+                match toml.get(tree, p):
+                    case toml.TomlError(_, _, _, _, _):
+                        return False
+                    case v:
+                        match d.remove(p):
+                            case toml.TomlError(_, _, _, _, _):
+                                return False
+                            case there:
+                                if not there:
+                                    return False
+                        match d.set_value(p, v):
+                            case toml.TomlError(_, _, _, _, _):
+                                return False
+                            case done:
+                                pass
+            return _same(toml.render(d), tree)
+    return False
+
+
+task _same(text: str, tree: toml.Toml) -> bool:
+    """Whether `text` parses to the same tree."""
+    match toml.parse(text):
+        case toml.TomlError(_, _, _, _, _):
+            return False
+        case again:
+            return _ours(again) == _ours(tree)
+    return False
+
+
+task _row(dir: str, path: str, lists: str, show: bool) -> int:
+    """Parse one document and print its row; 1 when a file could not be
+    read, else 0."""
+    mut text: str = ""
+    match fs.read_file(dir + "/" + path):
+        case IoError(p, code):
+            print(f"{path}\t{lists}\tUNREADABLE\t{code}\t-")
+            return 1
+        case t:
+            text = t
+    valid: bool = path.startswith("valid/")
+    mut verdict: str = "ACCEPT"
+    mut cmp: str = "-"
+    mut ours: str = ""
+    mut edits_ok: bool = True
+    match toml.parse(text, file=path):
+        case toml.TomlError(_, _, _, _, _):
+            verdict = "REFUSE"
+        case doc:
+            if valid:
+                ours = _ours(doc)
+                edits_ok = _edits(text, path, doc)
+    mut theirs: str = ""
+    if valid and verdict == "ACCEPT":
+        jpath: str = dir + "/" + path[:len(path) - 5] + ".json"
+        match fs.read_file(jpath):
+            case IoError(p, code):
+                print(f"{path}\t{lists}\tUNREADABLE\t{code}\t-")
+                return 1
+            case jt:
+                match json.parse(jt):
+                    case json.JsonError(m, pos):
+                        print(f"{path}\t{lists}\tUNREADABLE\tjson\t-")
+                        return 1
+                    case j:
+                        theirs = _theirs(j)
+        if ours != theirs:
+            cmp = "differ"
+        elif edits_ok:
+            cmp = "match"
+        else:
+            cmp = "edit"
+    mut target: str = "ok"
+    if valid:
+        if verdict != "ACCEPT" or cmp != "match":
+            target = "miss"
+    elif verdict == "ACCEPT":
+        if lists == "1.0":
+            target = "-"
+        else:
+            target = "miss"
+    print(f"{path}\t{lists}\t{verdict}\t{cmp}\t{target}")
+    if show and cmp == "differ":
+        print(f"# ours: {ours}")
+        print(f"# json: {theirs}")
+    return 0
+
+
+task main() -> int:
+    """Print the census rows; 1 if a list or a document could not be read."""
+    argv: List[str] = sys.args()
+    if len(argv) < 1 or len(argv) > 2 or (len(argv) == 2 and argv[1] != "--show"):
+        print("usage: velo tools/toml_conformance.velo <tests-dir> [--show]")
+        return 2
+    dir: str = argv[0]
+    show: bool = len(argv) == 2
+    # Each listed document: 1 for the 1.0 list, 2 for 1.1, 3 for both.
+    mut seen: Dict[str, int] = {}
+    mut bit: int = 1
+    for name in ["files-toml-1.0.0", "files-toml-1.1.0"]:
+        match _lines(dir + "/" + name):
+            case IoError(p, code):
+                print(f"# list {name}: unreadable ({code})")
+                return 1
+            case ls:
+                for l in ls:
+                    if l.endswith(".toml"):
+                        seen[l] = seen.get(l, 0) | bit
+        bit = 2
+    mut paths: List[str] = []
+    for k in seen.keys():
+        paths.append(k)
+    mut bad: int = 0
+    for path in sorted(paths):
+        m: int = seen[path]
+        mut lists: str = "1.0+1.1"
+        if m == 1:
+            lists = "1.0"
+        elif m == 2:
+            lists = "1.1"
+        bad += _row(dir, path, lists, show)
+    if bad > 0:
+        return 1
+    return 0

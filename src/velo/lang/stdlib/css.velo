@@ -1,0 +1,987 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `css` standard-library module: a stylesheet as a typed value
+# (docs/css-design.md §2.1, DEC-CSS-1) and its render to CSS text.
+#
+# SAFE BY CONSTRUCTION: nothing but a typed value reaches the text, and the
+# render walk re-checks every leaf, so a value built as a struct literal is
+# held to the same rules as one from the builder:
+# - an identifier (a keyword, a class, an id, a tag, a custom property
+#   name) is VALIDATED, never escaped: `-?[A-Za-z_][A-Za-z0-9_-]*` and not
+#   ending in `--`, so a `>` after it never spells `-->` (a custom property
+#   `--[A-Za-z0-9_-]+`), ASCII only;
+# - a string (a `Quoted` value, an attribute selector's value) refuses
+#   `" ' \ < > &`, control bytes and every byte outside printable ASCII
+#   (DEC-CSS-5), so render never writes a backslash, `</` or `<!--`;
+# - a number is finite and below 1e12 in magnitude, rendered fixed-point;
+# - a property comes from one table (`_props`), and its value must fit the
+#   row's grammar; a pseudo-class, pseudo-element or media feature from
+#   its own fixed table.
+# Anything else FAULTS: the values are the programmer's (the `html.attr`
+# stance). So a value cannot break out of its declaration and a selector
+# cannot inject a rule.
+#
+# render is minified and canonical: no whitespace but the descendant
+# combinator and the space between run items, a colour as `#rrggbb(aa)`.
+"""CSS generation: a `Stylesheet` of rules over typed property values,
+built with checks and rendered as minified CSS text.
+
+@author Velo"""
+import color
+from color import Color
+
+
+# A stylesheet item: a rule, or a media block of rules.
+type Item = Rule | Media
+
+# A property value: one typed leaf, or a space- or comma-separated run.
+type Value = Keyword | Length | Percent | Number | Color | Quoted | VarRef | Values
+
+
+enum Unit:
+    """A length unit."""
+    PX = 0
+    EM = 1
+    REM = 2
+    VH = 3
+    VW = 4
+    VMIN = 5
+    VMAX = 6
+    CH = 7
+    EX = 8
+
+
+enum Combinator:
+    """How two compound selectors relate: ` `, `>`, `+` or `~`."""
+    DESCENDANT = 0
+    CHILD = 1
+    NEXT_SIBLING = 2
+    SUBSEQUENT_SIBLING = 3
+
+
+struct Keyword:
+    """An identifier value: `bold`, `none`, `sans-serif`."""
+    name: str
+
+
+struct Length:
+    """A length: `n` in `unit`."""
+    n: float
+    unit: Unit
+
+
+struct Percent:
+    """A percentage: `n` percent."""
+    n: float
+
+
+struct Number:
+    """A plain number: `0`, `1.5`, `700`."""
+    n: float
+
+
+struct Quoted:
+    """A string value, rendered double-quoted; `text` holds no quote,
+    backslash, `< > &` or byte outside printable ASCII."""
+    text: str
+
+
+struct VarRef:
+    """A custom property reference, `var(--name)`, or `var(--name,fallback)`
+    when `fallback` is set: the value used while the property is unset."""
+    name: str
+    fallback: Value | None = None
+
+
+struct Values:
+    """A run of values, space-separated, or comma-separated when `comma`."""
+    items: List[Value]
+    comma: bool = False
+
+
+struct AttrSel:
+    """An attribute selector: `[name]` when `value` is None, else
+    `[name="value"]`."""
+    name: str
+    value: str | None = None
+
+
+struct Pseudo:
+    """A pseudo-class, `:name` or `:name(arg)`."""
+    name: str
+    arg: str = ""
+
+
+struct Compound:
+    """A compound selector: a tag (`*`, or "" for none), ids, classes,
+    attribute selectors, pseudo-classes and a pseudo-element ("" for
+    none), rendered in that order."""
+    tag: str
+    ids: List[str]
+    classes: List[str]
+    attrs: List[AttrSel]
+    pseudos: List[Pseudo]
+    element: str = ""
+
+
+struct Selector:
+    """A complex selector: compounds joined by combinators, one fewer
+    combinator than compounds."""
+    parts: List[Compound]
+    combinators: List[Combinator]
+
+
+struct Decl:
+    """One declaration, `prop:value`, with `!important` when set."""
+    prop: str
+    value: Value
+    important: bool = False
+
+
+struct Rule:
+    """A rule: a selector list and its declarations."""
+    selectors: List[Selector]
+    decls: List[Decl]
+
+
+struct MediaQuery:
+    """A media query of one feature: `(feature:value)`."""
+    feature: str
+    value: Value
+
+
+struct Media:
+    """An `@media` block: its query and the rules it holds."""
+    query: MediaQuery
+    rules: List[Rule]
+
+
+struct Stylesheet:
+    """A stylesheet: its items in order, and `text`, their canonical render
+    as `sheet` built it. `text` is trusted only from `sheet` (a struct
+    literal may set it to anything): a consumer embedding a sheet calls
+    `render`, which renders the items again, checking each, and never
+    reads `text`."""
+    items: List[Item]
+    text: str
+
+
+enum _Grammar:
+    """The value grammar of a property row."""
+    COLOR = 0
+    LENGTH = 1
+    BOX = 2
+    BORDER = 3
+    KEYWORD = 4
+    FAMILY = 5
+    NUMBER = 6
+    NUMBER_LENGTH = 7
+    DASHES = 8
+
+
+struct _Prop:
+    """A property row: its name, its grammar and the keywords a single
+    value may take on top of the grammar."""
+    name: str
+    grammar: _Grammar
+    keywords: List[str]
+
+
+struct _Buf:
+    """What a render appends to, joined once at the end."""
+    parts: List[str]
+
+
+task _border_styles() -> List[str]:
+    """The `border-style` keywords."""
+    return ["none", "hidden", "dotted", "dashed", "solid", "double",
+            "groove", "ridge", "inset", "outset"]
+
+
+task _props() -> List[_Prop]:
+    """The property table: every property a declaration may name."""
+    mut t: List[_Prop] = []
+    t.append(_Prop("color", _Grammar.COLOR, []))
+    t.append(_Prop("background", _Grammar.COLOR, []))
+    t.append(_Prop("background-color", _Grammar.COLOR, []))
+    t.append(_Prop("display", _Grammar.KEYWORD,
+                   ["block", "inline", "inline-block", "flex",
+                    "inline-flex", "grid", "inline-grid", "flow-root",
+                    "list-item", "table", "table-row", "table-cell",
+                    "contents", "none"]))
+    for side in ["", "-top", "-right", "-bottom", "-left"]:
+        if side == "":
+            t.append(_Prop("margin", _Grammar.BOX, ["auto"]))
+            t.append(_Prop("padding", _Grammar.BOX, []))
+            t.append(_Prop("border-color", _Grammar.COLOR, []))
+            t.append(_Prop("border-width", _Grammar.LENGTH,
+                           ["thin", "medium", "thick"]))
+        else:
+            t.append(_Prop("margin" + side, _Grammar.LENGTH, ["auto"]))
+            t.append(_Prop("padding" + side, _Grammar.LENGTH, []))
+            t.append(_Prop("border" + side + "-color", _Grammar.COLOR, []))
+            t.append(_Prop("border" + side + "-width", _Grammar.LENGTH,
+                           ["thin", "medium", "thick"]))
+        t.append(_Prop("border" + side, _Grammar.BORDER, []))
+        t.append(_Prop("border" + side + "-style", _Grammar.KEYWORD,
+                       _border_styles()))
+    t.append(_Prop("border-radius", _Grammar.BOX, []))
+    t.append(_Prop("border-collapse", _Grammar.KEYWORD,
+                   ["collapse", "separate"]))
+    for p in ["width", "height", "min-width", "min-height"]:
+        t.append(_Prop(p, _Grammar.LENGTH, ["auto"]))
+    for p in ["max-width", "max-height"]:
+        t.append(_Prop(p, _Grammar.LENGTH, ["none"]))
+    t.append(_Prop("font-family", _Grammar.FAMILY, []))
+    t.append(_Prop("font-size", _Grammar.LENGTH,
+                   ["xx-small", "x-small", "small", "medium", "large",
+                    "x-large", "xx-large", "smaller", "larger"]))
+    t.append(_Prop("font-weight", _Grammar.NUMBER,
+                   ["normal", "bold", "bolder", "lighter"]))
+    t.append(_Prop("font-style", _Grammar.KEYWORD,
+                   ["normal", "italic", "oblique"]))
+    t.append(_Prop("line-height", _Grammar.NUMBER_LENGTH, ["normal"]))
+    t.append(_Prop("text-align", _Grammar.KEYWORD,
+                   ["left", "right", "center", "justify", "start", "end"]))
+    t.append(_Prop("vertical-align", _Grammar.LENGTH,
+                   ["baseline", "sub", "super", "text-top", "text-bottom",
+                    "middle", "top", "bottom"]))
+    t.append(_Prop("white-space", _Grammar.KEYWORD,
+                   ["normal", "nowrap", "pre", "pre-wrap", "pre-line",
+                    "break-spaces"]))
+    t.append(_Prop("opacity", _Grammar.NUMBER, []))
+    t.append(_Prop("fill", _Grammar.COLOR, ["none"]))
+    t.append(_Prop("stroke", _Grammar.COLOR, ["none"]))
+    t.append(_Prop("stroke-width", _Grammar.NUMBER_LENGTH, []))
+    t.append(_Prop("fill-opacity", _Grammar.NUMBER, []))
+    t.append(_Prop("stroke-opacity", _Grammar.NUMBER, []))
+    t.append(_Prop("stroke-linecap", _Grammar.KEYWORD,
+                   ["butt", "round", "square"]))
+    t.append(_Prop("stroke-linejoin", _Grammar.KEYWORD,
+                   ["miter", "round", "bevel"]))
+    t.append(_Prop("stroke-dasharray", _Grammar.DASHES, ["none"]))
+    t.append(_Prop("text-anchor", _Grammar.KEYWORD,
+                   ["start", "middle", "end"]))
+    return t
+
+
+task _media_features() -> List[_Prop]:
+    """The media features a query may name."""
+    mut t: List[_Prop] = []
+    for p in ["min-width", "max-width", "min-height", "max-height"]:
+        t.append(_Prop(p, _Grammar.LENGTH, []))
+    t.append(_Prop("prefers-color-scheme", _Grammar.KEYWORD,
+                   ["light", "dark"]))
+    t.append(_Prop("prefers-reduced-motion", _Grammar.KEYWORD,
+                   ["no-preference", "reduce"]))
+    t.append(_Prop("prefers-contrast", _Grammar.KEYWORD,
+                   ["no-preference", "more", "less", "custom"]))
+    t.append(_Prop("forced-colors", _Grammar.KEYWORD, ["none", "active"]))
+    t.append(_Prop("hover", _Grammar.KEYWORD, ["none", "hover"]))
+    t.append(_Prop("orientation", _Grammar.KEYWORD,
+                   ["portrait", "landscape"]))
+    return t
+
+
+task _pseudo_classes() -> List[str]:
+    """The pseudo-classes a selector may name (`nth-child` takes an
+    argument, the others none)."""
+    return ["hover", "focus", "focus-visible", "focus-within", "active",
+            "visited", "link", "first-child", "last-child", "nth-child",
+            "disabled", "checked"]
+
+
+task _pseudo_elements() -> List[str]:
+    """The pseudo-elements a selector may name."""
+    return ["before", "after", "placeholder", "selection"]
+
+
+task _ident_end(s: str, i: int) -> int:
+    """The end of the identifier `-?[A-Za-z_][A-Za-z0-9_-]*` at `s[i]`, or
+    -1 when none starts there."""
+    n: int = len(s)
+    mut j: int = i
+    if j < n and ord(s[j]) == 45:
+        j += 1
+    if j >= n:
+        return -1
+    o: int = ord(s[j])
+    if not ((o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 95):
+        return -1
+    j += 1
+    while j < n:
+        c: int = ord(s[j])
+        if not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or
+                (c >= 48 and c <= 57) or c == 95 or c == 45):
+            return j
+        j += 1
+    return j
+
+
+task _check_ident(s: str, what: str) -> None:
+    """FAULTS naming `what` unless `s` is one whole identifier, not ending
+    in `--` (a `>` after it would spell the `-->` comment closer)."""
+    if _ident_end(s, 0) != len(s) or s.endswith("--"):
+        fault(f"css: invalid {what} '{s}'")
+
+
+task _check_custom(s: str) -> None:
+    """FAULTS unless `s` is a custom property name `--[A-Za-z0-9_-]+`."""
+    n: int = len(s)
+    mut ok: bool = n > 2 and s.startswith("--")
+    mut i: int = 2
+    while ok and i < n:
+        c: int = ord(s[i])
+        ok = ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or
+              (c >= 48 and c <= 57) or c == 95 or c == 45)
+        i += 1
+    if not ok:
+        fault(f"css: invalid custom property name '{s}'")
+
+
+task _check_string(s: str) -> None:
+    """FAULTS unless every byte of `s` is printable ASCII other than
+    `" ' \\ < > &` (DEC-CSS-5: a string never needs an escape)."""
+    for ch in s:
+        o: int = ord(ch)
+        if (o < 32 or o > 126 or o == 34 or o == 39 or o == 92 or
+                o == 60 or o == 62 or o == 38):
+            if o < 32 or o > 126:
+                fault(f"css: a string may not hold code {o}")
+            fault(f"css: a string may not hold '{ch}' (code {o})")
+
+
+task _num(n: float) -> str:
+    """`n` fixed-point: at most four decimals, rounded half away from zero,
+    trailing zeros and a leading zero dropped (`.5`), never `-0`. FAULTS
+    on NaN, an infinity or a magnitude of 1e12 or more."""
+    if n != n or n >= 1e12 or n <= -1e12:
+        fault(f"css: the number {n} is not finite or too large")
+    mut a: float = n
+    if a < 0.0:
+        a = -a
+    m: int = int(a * 10000.0 + 0.5)
+    if m == 0:
+        return "0"
+    whole: int = m // 10000
+    frac: int = m % 10000
+    mut s: str = ""
+    if whole > 0:
+        s = str(whole)
+    if frac > 0:
+        mut f: str = f"{frac:04d}"
+        while f.endswith("0"):
+            f = f[0:len(f) - 1]
+        s = s + "." + f
+    if n < 0.0:
+        return "-" + s
+    return s
+
+
+task _unit(u: Unit) -> str:
+    """The text of unit `u`."""
+    if u == Unit.PX:
+        return "px"
+    if u == Unit.EM:
+        return "em"
+    if u == Unit.REM:
+        return "rem"
+    if u == Unit.VH:
+        return "vh"
+    if u == Unit.VW:
+        return "vw"
+    if u == Unit.VMIN:
+        return "vmin"
+    if u == Unit.VMAX:
+        return "vmax"
+    if u == Unit.CH:
+        return "ch"
+    return "ex"
+
+
+task _value_text(v: Value) -> str:
+    """`v` as CSS text, every leaf checked. FAULTS on an invalid leaf."""
+    match v:
+        case Keyword(name):
+            _check_ident(name, "keyword")
+            return name
+        case Length(n, unit):
+            return _num(n) + _unit(unit)
+        case Percent(n):
+            return _num(n) + "%"
+        case Number(n):
+            return _num(n)
+        case Color(r, g, b, a):
+            return str(Color(r, g, b, a))
+        case Quoted(text):
+            _check_string(text)
+            return "\"" + text + "\""
+        case VarRef(name, fallback):
+            _check_custom(name)
+            if fallback is None:
+                return "var(" + name + ")"
+            return "var(" + name + "," + _value_text(fallback) + ")"
+        case Values(items, comma):
+            if len(items) == 0:
+                fault("css: an empty run of values")
+            mut parts: List[str] = []
+            for it in items:
+                parts.append(_value_text(it))
+            if comma:
+                return ",".join(parts)
+            return " ".join(parts)
+        case _:
+            fault("css: a value is None")
+    return ""
+
+
+task _is_keyword(v: Value, words: List[str]) -> bool:
+    """Whether `v` is a keyword in `words`."""
+    match v:
+        case Keyword(name):
+            return name in words
+        case _:
+            return False
+    return False
+
+
+task _single(g: _Grammar, words: List[str], v: Value) -> bool:
+    """Whether `v` fills one slot of grammar `g` (with `words` on top)."""
+    match v:
+        case VarRef(_, _):
+            return True
+        case Keyword(name):
+            if name in words or g == _Grammar.FAMILY:
+                return True
+            return g == _Grammar.COLOR and (name == "currentcolor" or
+                                            name == "transparent")
+        case Length(_, _):
+            return g == _Grammar.LENGTH or g == _Grammar.NUMBER_LENGTH
+        case Percent(_):
+            return g == _Grammar.LENGTH or g == _Grammar.NUMBER_LENGTH
+        case Number(n):
+            return (g == _Grammar.NUMBER or g == _Grammar.NUMBER_LENGTH or
+                    (g == _Grammar.LENGTH and n == 0.0))
+        case Color(_, _, _, _):
+            return g == _Grammar.COLOR
+        case Quoted(_):
+            return g == _Grammar.FAMILY
+        case _:
+            return False
+    return False
+
+
+task _run(v: Value) -> List[Value]:
+    """The items of a space-separated run, `[v]` for a single value, and
+    [] for a comma-separated run."""
+    match v:
+        case Values(items, comma):
+            if comma:
+                return []
+            return items
+        case _:
+            return [v]
+    return []
+
+
+task _border_fits(v: Value) -> bool:
+    """Whether `v` is a border shorthand: `none`, or a width, a style and a
+    colour, each at most once, in any order."""
+    if _is_keyword(v, ["none"]):
+        return True
+    items: List[Value] = _run(v)
+    if len(items) == 0 or len(items) > 3:
+        return False
+    mut width: bool = False
+    mut style: bool = False
+    mut paint: bool = False
+    for it in items:
+        if not width and _single(_Grammar.LENGTH, ["thin", "medium",
+                                                   "thick"], it):
+            width = True
+        elif not style and _is_keyword(it, _border_styles()):
+            style = True
+        elif not paint and _single(_Grammar.COLOR, [], it):
+            paint = True
+        else:
+            return False
+    return True
+
+
+task _fits(p: _Prop, v: Value) -> bool:
+    """Whether `v` is a value of property row `p`."""
+    if _is_keyword(v, ["inherit", "initial", "unset"]):
+        return True
+    if p.grammar == _Grammar.BOX:
+        items: List[Value] = _run(v)
+        if len(items) == 0 or len(items) > 4:
+            return False
+        for it in items:
+            if not _single(_Grammar.LENGTH, p.keywords, it):
+                return False
+        return True
+    if p.grammar == _Grammar.BORDER:
+        return _border_fits(v)
+    if p.grammar == _Grammar.DASHES:
+        match v:
+            case Values(items, _):
+                if len(items) == 0:
+                    return False
+                for it in items:
+                    if not _single(_Grammar.NUMBER_LENGTH, [], it):
+                        return False
+                return True
+            case _:
+                return _single(_Grammar.NUMBER_LENGTH, p.keywords, v)
+    if p.grammar == _Grammar.FAMILY:
+        match v:
+            case Values(items, comma):
+                if not comma:
+                    return False
+                for it in items:
+                    if not _single(_Grammar.FAMILY, [], it):
+                        return False
+                return True
+            case _:
+                return _single(_Grammar.FAMILY, [], v)
+    return _single(p.grammar, p.keywords, v)
+
+
+task _fallback_fits(p: _Prop, v: Value) -> bool:
+    """Whether the last fallback of `v`, when `v` is a `var()` chain of
+    fallbacks, is a value of property row `p`; true for any other value."""
+    mut cur: Value = v
+    mut fits: bool = True
+    while True:
+        match cur:
+            case VarRef(_, fallback):
+                if fallback is None:
+                    return fits
+                cur = fallback
+                fits = _fits(p, cur)
+            case _:
+                return fits
+    return fits
+
+
+task _find(table: List[_Prop], name: str) -> int:
+    """The index of row `name` in `table`, or -1."""
+    mut i: int = 0
+    for p in table:
+        if p.name == name:
+            return i
+        i += 1
+    return -1
+
+
+task _check_decl(d: Decl, table: List[_Prop]) -> str:
+    """`d` as CSS text, checked against property table `table`: a known
+    property (or a custom one) and a value that fits it. FAULTS
+    otherwise."""
+    text: str = _value_text(d.value)
+    if d.prop.startswith("--"):
+        _check_custom(d.prop)
+    else:
+        i: int = _find(table, d.prop)
+        if i < 0:
+            fault(f"css: unknown property '{d.prop}'")
+        if not _fits(table[i], d.value) or not _fallback_fits(table[i],
+                                                              d.value):
+            fault(f"css: '{text}' is not a value of '{d.prop}'")
+    if d.important:
+        return d.prop + ":" + text + "!important"
+    return d.prop + ":" + text
+
+
+task _nth_ok(s: str) -> bool:
+    """Whether `s` is an `an+b` argument: `odd`, `even`, or digits, `n`,
+    `+` and `-` only."""
+    if s == "odd" or s == "even":
+        return True
+    if len(s) == 0:
+        return False
+    for ch in s:
+        if not (ch.isdigit() or ch == "n" or ch == "+" or ch == "-"):
+            return False
+    return True
+
+
+task _compound_text(c: Compound) -> str:
+    """`c` as selector text, every part checked. FAULTS on an invalid
+    part."""
+    mut parts: List[str] = []
+    if c.tag != "*" and c.tag != "":
+        _check_ident(c.tag, "tag")
+    parts.append(c.tag)
+    for i in c.ids:
+        _check_ident(i, "id")
+        parts.append("#" + i)
+    for k in c.classes:
+        _check_ident(k, "class")
+        parts.append("." + k)
+    for a in c.attrs:
+        _check_ident(a.name, "attribute name")
+        v: str | None = a.value
+        if v is None:
+            parts.append("[" + a.name + "]")
+        else:
+            _check_string(v)
+            parts.append("[" + a.name + "=\"" + v + "\"]")
+    for p in c.pseudos:
+        if p.name not in _pseudo_classes():
+            fault(f"css: unknown pseudo-class ':{p.name}'")
+        if p.name == "nth-child":
+            if not _nth_ok(p.arg):
+                fault(f"css: invalid :nth-child argument '{p.arg}'")
+            parts.append(":nth-child(" + p.arg + ")")
+        else:
+            if p.arg != "":
+                fault(f"css: :{p.name} takes no argument")
+            parts.append(":" + p.name)
+    if c.element != "":
+        if c.element not in _pseudo_elements():
+            fault(f"css: unknown pseudo-element '::{c.element}'")
+        parts.append("::" + c.element)
+    s: str = "".join(parts)
+    if s == "":
+        fault("css: an empty compound selector")
+    return s
+
+
+task _selector_text(s: Selector) -> str:
+    """`s` as selector text, checked. FAULTS on an invalid part or a
+    combinator count that does not fit the compounds."""
+    n: int = len(s.parts)
+    if n == 0 or len(s.combinators) != n - 1:
+        fault("css: a selector needs one combinator fewer than compounds")
+    mut parts: List[str] = [_compound_text(s.parts[0])]
+    mut i: int = 1
+    while i < n:
+        k: Combinator = s.combinators[i - 1]
+        if k == Combinator.CHILD:
+            parts.append(">")
+        elif k == Combinator.NEXT_SIBLING:
+            parts.append("+")
+        elif k == Combinator.SUBSEQUENT_SIBLING:
+            parts.append("~")
+        else:
+            parts.append(" ")
+        parts.append(_compound_text(s.parts[i]))
+        i += 1
+    return "".join(parts)
+
+
+struct _Cursor:
+    """A selector parse: the text and the offset reached."""
+    s: str
+    i: int
+
+
+task _bad(c: _Cursor, why: str) -> None:
+    """FAULTS: selector text `c.s` is refused at offset `c.i`."""
+    fault(f"css: selector '{c.s}' at {c.i}: {why}")
+
+
+task _skip_ws(mut c: _Cursor) -> bool:
+    """Skip spaces, tabs and newlines; whether any were skipped."""
+    start: int = c.i
+    while c.i < len(c.s) and (c.s[c.i] == " " or c.s[c.i] == "\t" or
+                               c.s[c.i] == "\n"):
+        c.i += 1
+    return c.i > start
+
+
+task _take_ident(mut c: _Cursor, what: str) -> str:
+    """The identifier at the cursor, consumed. FAULTS when none is there."""
+    e: int = _ident_end(c.s, c.i)
+    if e < 0:
+        _bad(c, f"expected {what}")
+    v: str = c.s[c.i:e]
+    c.i = e
+    return v
+
+
+task _take_attr(mut c: _Cursor) -> AttrSel:
+    """An attribute selector after its `[`, through its `]`: `name`, or
+    `name=value` with the value an identifier or a quoted string."""
+    _skip_ws(c)
+    name: str = _take_ident(c, "an attribute name")
+    _skip_ws(c)
+    if c.i < len(c.s) and c.s[c.i] == "]":
+        c.i += 1
+        return AttrSel(name, None)
+    if c.i >= len(c.s) or c.s[c.i] != "=":
+        _bad(c, "expected '=' or ']'")
+    c.i += 1
+    _skip_ws(c)
+    mut val: str = ""
+    if c.i < len(c.s) and (c.s[c.i] == "\"" or c.s[c.i] == "'"):
+        q: str = c.s[c.i]
+        j: int = c.s.find(q, c.i + 1)
+        if j < 0:
+            _bad(c, "unterminated string")
+        val = c.s[c.i + 1:j]
+        _check_string(val)
+        c.i = j + 1
+    else:
+        val = _take_ident(c, "an attribute value")
+    _skip_ws(c)
+    if c.i >= len(c.s) or c.s[c.i] != "]":
+        _bad(c, "expected ']'")
+    c.i += 1
+    return AttrSel(name, val)
+
+
+task _take_compound(mut c: _Cursor) -> Compound:
+    """The compound selector at the cursor, consumed. FAULTS when none is
+    there or a part is refused."""
+    mut out: Compound = Compound("", [], [], [], [], "")
+    start: int = c.i
+    n: int = len(c.s)
+    if c.i < n and c.s[c.i] == "*":
+        out.tag = "*"
+        c.i += 1
+    elif _ident_end(c.s, c.i) > 0:
+        out.tag = _take_ident(c, "a tag")
+    while c.i < n:
+        ch: str = c.s[c.i]
+        if ch != "#" and ch != "." and ch != "[" and ch != ":":
+            break
+        if out.element != "":
+            _bad(c, "a pseudo-element ends its compound selector")
+        c.i += 1
+        if ch == "#":
+            out.ids.append(_take_ident(c, "an id"))
+        elif ch == ".":
+            out.classes.append(_take_ident(c, "a class"))
+        elif ch == "[":
+            out.attrs.append(_take_attr(c))
+        elif c.i < n and c.s[c.i] == ":":
+            c.i += 1
+            e: str = _take_ident(c, "a pseudo-element")
+            if e not in _pseudo_elements():
+                _bad(c, f"unknown pseudo-element '::{e}'")
+            out.element = e
+        else:
+            p: str = _take_ident(c, "a pseudo-class")
+            if p not in _pseudo_classes():
+                _bad(c, f"unknown pseudo-class ':{p}'")
+            if p == "nth-child":
+                if c.i >= n or c.s[c.i] != "(":
+                    _bad(c, ":nth-child needs an argument")
+                j: int = c.s.find(")", c.i)
+                if j < 0:
+                    _bad(c, "unterminated :nth-child(")
+                arg: str = c.s[c.i + 1:j].strip()
+                if not _nth_ok(arg):
+                    _bad(c, f"invalid :nth-child argument '{arg}'")
+                c.i = j + 1
+                out.pseudos.append(Pseudo(p, arg))
+            else:
+                out.pseudos.append(Pseudo(p, ""))
+    if c.i == start:
+        _bad(c, "expected a selector")
+    return out
+
+
+task _parse_selectors(text: str) -> List[Selector]:
+    """The selector list `text` (`a, b>c`), parsed. FAULTS on anything
+    outside the subset."""
+    mut c: _Cursor = _Cursor(text, 0)
+    mut out: List[Selector] = []
+    mut parts: List[Compound] = []
+    mut combs: List[Combinator] = []
+    _skip_ws(c)
+    while True:
+        parts.append(_take_compound(c))
+        ws: bool = _skip_ws(c)
+        if c.i >= len(text):
+            break
+        ch: str = text[c.i]
+        if ch == ",":
+            c.i += 1
+            _skip_ws(c)
+            out.append(Selector(parts, combs))
+            parts = []
+            combs = []
+        elif ch == ">" or ch == "+" or ch == "~":
+            c.i += 1
+            _skip_ws(c)
+            if ch == ">":
+                combs.append(Combinator.CHILD)
+            elif ch == "+":
+                combs.append(Combinator.NEXT_SIBLING)
+            else:
+                combs.append(Combinator.SUBSEQUENT_SIBLING)
+        elif ws:
+            combs.append(Combinator.DESCENDANT)
+        else:
+            _bad(c, f"unexpected '{ch}'")
+    out.append(Selector(parts, combs))
+    return out
+
+
+task _selectors_text(r: Rule) -> str:
+    """`r`'s selector list as text, checked."""
+    if len(r.selectors) == 0:
+        fault("css: a rule needs a selector")
+    mut sels: List[str] = []
+    for s in r.selectors:
+        sels.append(_selector_text(s))
+    return ",".join(sels)
+
+
+task _rule_text(r: Rule, table: List[_Prop]) -> str:
+    """`r` as CSS text, checked against property table `table`."""
+    mut decls: List[str] = []
+    for d in r.decls:
+        decls.append(_check_decl(d, table))
+    return _selectors_text(r) + "{" + ";".join(decls) + "}"
+
+
+task _query_text(q: MediaQuery) -> str:
+    """`q` as media query text, checked."""
+    table: List[_Prop] = _media_features()
+    i: int = _find(table, q.feature)
+    if i < 0:
+        fault(f"css: unknown media feature '{q.feature}'")
+    text: str = _value_text(q.value)
+    if not _single(table[i].grammar, table[i].keywords, q.value):
+        fault(f"css: '{text}' is not a value of media feature " +
+              f"'{q.feature}'")
+    return "(" + q.feature + ":" + text + ")"
+
+
+task _items_text(items: List[Item]) -> str:
+    """`items` as stylesheet text, every part checked."""
+    table: List[_Prop] = _props()
+    mut b: _Buf = _Buf([])
+    for it in items:
+        match it:
+            case Rule(selectors, decls):
+                b.parts.append(_rule_text(Rule(selectors, decls), table))
+            case Media(query, rules):
+                b.parts.append("@media " + _query_text(query) + "{")
+                for r in rules:
+                    b.parts.append(_rule_text(r, table))
+                b.parts.append("}")
+            case _:
+                fault("css: a stylesheet item is None")
+    return "".join(b.parts)
+
+
+task render(s: Stylesheet) -> str:
+    """`s` as minified, canonical CSS text, rendered from its items with
+    every selector, property and value checked (never from `s.text`).
+    FAULTS on anything the builder would refuse."""
+    return _items_text(s.items)
+
+
+task sheet(items: List[Item]) -> Stylesheet:
+    """A stylesheet of `items` in order, its canonical text rendered.
+    FAULTS on an invalid item."""
+    return Stylesheet(items, _items_text(items))
+
+
+task rule(selectors: str, decls: List[Decl]) -> Rule:
+    """A rule for the selector list `selectors` (`td, th`, `nav a`,
+    `.lc0>td:first-child`). FAULTS on a selector outside the subset (type,
+    `*`, `#id`, `.class`, `[attr]`, `[attr=value]`, the pseudo-class and
+    pseudo-element tables, the combinators ` > + ~`). Its declarations
+    are checked by `sheet` and `render`."""
+    r: Rule = Rule(_parse_selectors(selectors), decls)
+    _selectors_text(r)
+    return r
+
+
+task media(feature: str, value: Value, rules: List[Rule]) -> Media:
+    """An `@media (feature:value)` block of `rules`. FAULTS on a feature
+    outside the table (`min-width`, `max-width`, `min-height`,
+    `max-height`, `prefers-color-scheme`, `prefers-reduced-motion`,
+    `prefers-contrast`, `forced-colors`, `hover`, `orientation`) or a
+    value it does not take."""
+    m: Media = Media(MediaQuery(feature, value), rules)
+    _query_text(m.query)
+    return m
+
+
+task decl(prop: str, value: Value, *, important: bool = False) -> Decl:
+    """The declaration `prop:value`. FAULTS on a property outside the
+    table (a custom property `--name` takes any value) or a value outside
+    its grammar."""
+    d: Decl = Decl(prop, value, important)
+    _check_decl(d, _props())
+    return d
+
+
+task px(n: float) -> Length:
+    """`n` pixels."""
+    _num(n)
+    return Length(n, Unit.PX)
+
+
+task em(n: float) -> Length:
+    """`n` em."""
+    _num(n)
+    return Length(n, Unit.EM)
+
+
+task rem(n: float) -> Length:
+    """`n` rem."""
+    _num(n)
+    return Length(n, Unit.REM)
+
+
+task percent(n: float) -> Percent:
+    """`n` percent."""
+    _num(n)
+    return Percent(n)
+
+
+task number(n: float) -> Number:
+    """The plain number `n`."""
+    _num(n)
+    return Number(n)
+
+
+task ident(name: str) -> Keyword:
+    """The keyword `name`. FAULTS unless it is an identifier."""
+    _check_ident(name, "keyword")
+    return Keyword(name)
+
+
+task string(text: str) -> Quoted:
+    """The string value `text`. FAULTS on a quote, a backslash, `< > &` or
+    a byte outside printable ASCII."""
+    _check_string(text)
+    return Quoted(text)
+
+
+task var(name: str, *, fallback: Value | None = None) -> VarRef:
+    """`var(name)`, a reference to custom property `name` (`--accent`), or
+    `var(name,fallback)` with a `fallback` value. FAULTS unless `name` is
+    `--[A-Za-z0-9_-]+` or on an invalid fallback."""
+    _check_custom(name)
+    v: VarRef = VarRef(name, fallback)
+    _value_text(v)
+    return v
+
+
+task values(items: List[Value], *, comma: bool = False) -> Values:
+    """A run of `items`, space-separated (comma-separated when `comma`).
+    FAULTS on an empty run or an invalid item."""
+    v: Values = Values(items, comma)
+    _value_text(v)
+    return v
+
+
+task rgb(r: int, g: int, b: int, *, a: int = 255) -> color.Color:
+    """`color.rgb`: the colour of channels `r`, `g`, `b`, alpha `a`, each
+    0..255. FAULTS on a channel outside 0..255."""
+    return color.rgb(r, g, b, a=a)
+
+
+task hex(text: str) -> color.Color:
+    """`color.hex`: the colour `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`.
+    FAULTS on any other text."""
+    return color.hex(text)

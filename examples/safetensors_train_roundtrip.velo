@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: 0BSD
+# TRAIN, SAVE, RELOAD: a tiny MLP learns XOR, its weights go to a
+# `.safetensors` file (the format PyTorch and Hugging Face exchange models
+# in), and the reloaded weights must predict EXACTLY what the in-memory ones
+# do.
+#
+# Run it:  velo examples/safetensors_train_roundtrip.velo
+#   -> the final loss, the four predictions, and `round trip: exact`.
+# It writes `xor_mlp.safetensors` into the working directory (a relative
+# path, so it behaves the same on Windows) and removes it once the check ran.
+
+"""Train a 2 -> 8 -> 1 network on XOR with `@grad`, save its parameters with
+`safetensors.save`, load them back, and check the forward pass agrees."""
+
+import fs
+import safetensors
+from autograd import grad
+from random import seeded, Random
+
+
+@grad[constants=[x, y]]
+task loss(w1: Tensor[F32], b1: Tensor[F32], w2: Tensor[F32],
+          b2: Tensor[F32], x: Tensor[F32], y: Tensor[F32]) -> float:
+    """Mean squared error of `sigmoid(sigmoid(x @ w1 + b1) @ w2 + b2)`
+    against `y`. `@grad` synthesizes `loss_grad`, which fills the trailing
+    gradient parameters and returns the loss. A `@grad` body is straight-line
+    code, one operation per line (see `examples/grad_descent.velo`)."""
+    h0 = x.matmul(w1)
+    h1 = h0 + b1
+    h = h1.sigmoid()
+    o0 = h.matmul(w2)
+    o1 = o0 + b2
+    p = o1.sigmoid()
+    d = p - y
+    sq = d * d
+    s = sq.sum()
+    n = float(len(x))
+    result = s / n
+    return result
+
+
+task predict(w1: Tensor[F32], b1: Tensor[F32], w2: Tensor[F32],
+             b2: Tensor[F32], x: Tensor[F32]) -> Tensor[F32]:
+    """The forward pass alone: one prediction per row of `x`."""
+    h = (x.matmul(w1) + b1).sigmoid()
+    return (h.matmul(w2) + b2).sigmoid()
+
+
+task init(rows: int, cols: int, mut rng: Random) -> Tensor[F32]:
+    """A `rows` x `cols` matrix of small seeded-random weights."""
+    mut t = Tensor[F32](rows, cols)
+    for r in range(rows):
+        for c in range(cols):
+            t[r, c] = (rng.random() - 0.5) * 2.0
+    return t
+
+
+task to_flat(t: Tensor[F32], rows: int, cols: int) -> safetensors.FlatF32:
+    """A safetensors tensor holding `t`'s elements, row by row."""
+    mut data = Array[F32](rows * cols)
+    for r in range(rows):
+        for c in range(cols):
+            data[r * cols + c] = t[r, c]
+    return safetensors.FlatF32(data, [rows, cols])
+
+
+task same(a: Tensor[F32], b: Tensor[F32], n: int) -> bool:
+    """Whether the `n` predictions in `a` and `b` are equal, bit for bit."""
+    for i in range(n):
+        if a[i, 0] != b[i, 0]:
+            return False
+    return True
+
+
+task run() -> int ! safetensors.SafetensorsError | IoError:
+    """Train, save, reload and compare; fails on an I/O or format error."""
+    mut x = Tensor[F32](4, 2)
+    mut y = Tensor[F32](4, 1)
+    x[1, 1] = 1.0
+    x[2, 0] = 1.0
+    x[3, 0] = 1.0
+    x[3, 1] = 1.0
+    y[1, 0] = 1.0
+    y[2, 0] = 1.0
+
+    mut rng: Random = seeded(7)
+    mut w1 = init(2, 8, rng)
+    mut b1 = Tensor[F32](1, 8)
+    mut w2 = init(8, 1, rng)
+    mut b2 = Tensor[F32](1, 1)
+    mut g1 = Tensor[F32](2, 8)
+    mut gb1 = Tensor[F32](1, 8)
+    mut g2 = Tensor[F32](8, 1)
+    mut gb2 = Tensor[F32](1, 1)
+
+    mut final: float = 0.0
+    for _ in range(2000):
+        final = loss_grad(w1, b1, w2, b2, x, y, g1, gb1, g2, gb2)
+        w1 = w1 - 2.0 * g1
+        b1 = b1 - 2.0 * gb1
+        w2 = w2 - 2.0 * g2
+        b2 = b2 - 2.0 * gb2
+    print(f"final loss: {final:.4f}")
+
+    trained = predict(w1, b1, w2, b2, x)
+    for i in range(4):
+        print(f"xor({x[i, 0]}, {x[i, 1]}) -> {trained[i, 0]:.3f}")
+
+    path: str = "xor_mlp.safetensors"
+    mut st = safetensors.Safetensors({}, {"model": "xor-mlp"})
+    st.tensors["w1"] = to_flat(w1, 2, 8)
+    st.tensors["b1"] = to_flat(b1, 1, 8)
+    st.tensors["w2"] = to_flat(w2, 8, 1)
+    st.tensors["b2"] = to_flat(b2, 1, 1)
+    safetensors.save(path, st) !
+    back = safetensors.load(path) !
+    reloaded = predict(back.matrix("w1")!, back.matrix("b1")!,
+                       back.matrix("w2")!, back.matrix("b2")!, x)
+    fs.remove_file(path) !
+    if same(trained, reloaded, 4):
+        print("round trip: exact")
+        return 0
+    print("round trip: MISMATCH")
+    return 1
+
+
+task main() -> int:
+    """Run the demo; report a failure as a message and a status."""
+    match run():
+        case safetensors.SafetensorsError(msg, pos):
+            print(f"safetensors error: {msg}")
+            return 2
+        case IoError(path, code):
+            print(f"io error: {path} ({code})")
+            return 3
+        case rc:
+            return rc

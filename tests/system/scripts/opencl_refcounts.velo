@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+"""gitea #1731: every OpenCL object `gpu.opencl` makes is released by its
+`free_buffer` / `unload` / `close_device`. LeakSanitizer cannot see a missed
+clRelease* (its suppression hides every stack through libOpenCL), so this
+program holds one extra reference to each object (clRetain*), lets the module
+release its own, and reads the driver's reference count: it must be exactly
+the one this program holds. The printed lines are absolute
+(tests/system/scripts/opencl_gate.expected). Skips 77 with no OpenCL device;
+the device is the first argument (default 0)."""
+
+import sys
+from gpu import opencl
+from gpu.opencl import ContextHandle, KernelHandle, MemHandle
+from gpu.opencl import OpenclError, ProgramHandle, QueueHandle
+
+const kernel_source: str = """__kernel void noop(__global float *c)
+{
+    c[0] = 1.0f;
+}
+"""
+
+@extern[header="velo/opencl.h", name="clRetainContext", lib="OpenCL"]
+task _retain_context(h: ContextHandle) -> i32
+@extern[header="velo/opencl.h", name="clRetainCommandQueue", lib="OpenCL"]
+task _retain_queue(h: QueueHandle) -> i32
+@extern[header="velo/opencl.h", name="clRetainProgram", lib="OpenCL"]
+task _retain_program(h: ProgramHandle) -> i32
+@extern[header="velo/opencl.h", name="clRetainKernel", lib="OpenCL"]
+task _retain_kernel(h: KernelHandle) -> i32
+@extern[header="velo/opencl.h", name="clRetainMemObject", lib="OpenCL"]
+task _retain_mem(h: MemHandle) -> i32
+
+@extern[header="velo/opencl.h", name="clReleaseContext", lib="OpenCL"]
+task _release_context(h: ContextHandle) -> i32
+@extern[header="velo/opencl.h", name="clReleaseCommandQueue", lib="OpenCL"]
+task _release_queue(h: QueueHandle) -> i32
+@extern[header="velo/opencl.h", name="clReleaseProgram", lib="OpenCL"]
+task _release_program(h: ProgramHandle) -> i32
+@extern[header="velo/opencl.h", name="clReleaseKernel", lib="OpenCL"]
+task _release_kernel(h: KernelHandle) -> i32
+@extern[header="velo/opencl.h", name="clReleaseMemObject", lib="OpenCL"]
+task _release_mem(h: MemHandle) -> i32
+
+# The reference-count queries' names (each a cl_uint).
+const _context_refcount: int = 4224
+const _queue_refcount: int = 4242
+const _mem_refcount: int = 4357
+const _program_refcount: int = 4448
+const _kernel_refcount: int = 4498
+
+@extern[header="velo/opencl.h", name="clGetContextInfo", lib="OpenCL"]
+task _context_info(h: ContextHandle, param: u32, size: u64, value: Array[U8],
+                   ret: opencl.SizeOut) -> i32
+@extern[header="velo/opencl.h", name="clGetCommandQueueInfo", lib="OpenCL"]
+task _queue_info(h: QueueHandle, param: u32, size: u64, value: Array[U8],
+                 ret: opencl.SizeOut) -> i32
+@extern[header="velo/opencl.h", name="clGetProgramInfo", lib="OpenCL"]
+task _program_info(h: ProgramHandle, param: u32, size: u64, value: Array[U8],
+                   ret: opencl.SizeOut) -> i32
+@extern[header="velo/opencl.h", name="clGetKernelInfo", lib="OpenCL"]
+task _kernel_info(h: KernelHandle, param: u32, size: u64, value: Array[U8],
+                  ret: opencl.SizeOut) -> i32
+@extern[header="velo/opencl.h", name="clGetMemObjectInfo", lib="OpenCL"]
+task _mem_info(h: MemHandle, param: u32, size: u64, value: Array[U8],
+               ret: opencl.SizeOut) -> i32
+
+task _count(buf: Array[U8]) -> int:
+    """The little-endian cl_uint a reference-count query wrote."""
+    return (int(buf[0]) + 256 * int(buf[1]) + 65536 * int(buf[2]) +
+            16777216 * int(buf[3]))
+
+task _report(what: str, rc: int, buf: Array[U8]) -> int:
+    """Print `what`'s reference count against the one this program holds; 0
+    when equal, else 1."""
+    n = _count(buf)
+    if rc != 0 or n != 1:
+        print(f"{what}: reference count {n} (query {rc}), want 1: " +
+              "a missed release")
+        return 1
+    return 0
+
+task check(ordinal: int) -> int ! OpenclError:
+    """Make a device, kernel and buffer, retain each, let the module release
+    its own, and count the references left; the number of wrong ones. A
+    retain that fails ends the check before any release."""
+    dev = opencl.open_device(ordinal) !
+    k = opencl.compile(dev, kernel_source, "noop") !
+    b = opencl.alloc(dev, 16) !
+    if "rusticl" in dev.platform:
+        # Mesa's rusticl keeps deferred internal references past a release
+        # (a plain C program shows the same counts): nothing to read there.
+        opencl.free_buffer(b)
+        opencl.unload(k)
+        opencl.close_device(dev)
+        return -1
+    held = (int(_retain_context(dev.context)) + int(_retain_queue(dev.queue)) +
+            int(_retain_program(k.program)) + int(_retain_kernel(k.handle)) +
+            int(_retain_mem(b.handle)))
+    if held != 0:
+        print("opencl_refcounts: a clRetain failed")
+        return 1
+    opencl.free_buffer(b)
+    opencl.unload(k)
+    opencl.close_device(dev)
+    mut buf = Array[U8](8)
+    mut bad: int = 0
+    # A kernel holds its program, a buffer and a queue their context: each
+    # object is checked, then dropped, before the one it was holding.
+    mrc = int(_mem_info(b.handle, _mem_refcount, 4, buf, None))
+    bad += _report("buffer", mrc, buf)
+    _release_mem(b.handle)
+    krc = int(_kernel_info(k.handle, _kernel_refcount, 4, buf, None))
+    bad += _report("kernel", krc, buf)
+    _release_kernel(k.handle)
+    prc = int(_program_info(k.program, _program_refcount, 4, buf, None))
+    bad += _report("program", prc, buf)
+    _release_program(k.program)
+    qrc = int(_queue_info(dev.queue, _queue_refcount, 4, buf, None))
+    bad += _report("queue", qrc, buf)
+    _release_queue(dev.queue)
+    crc = int(_context_info(dev.context, _context_refcount, 4, buf, None))
+    bad += _report("context", crc, buf)
+    _release_context(dev.context)
+    return bad
+
+task main() -> int:
+    """Print `refcounts: all released`, or a line per object still held."""
+    if not opencl.is_available():
+        print("opencl: no OpenCL platform or device; skipping")
+        return 77
+    mut ordinal: int = 0
+    argv = sys.args()
+    if len(argv) > 0:
+        match int(argv[0]):
+            case ValueError(msg, _):
+                print(f"opencl_refcounts: not a device number: {msg}")
+                return 2
+            case v:
+                ordinal = v
+    match check(ordinal):
+        case OpenclError(code, _, message):
+            print(f"opencl_refcounts: {message} ({code})")
+            return 1
+        case 0:
+            print("refcounts: all released")
+            return 0
+        case -1:
+            print("refcounts: all released (not checked: rusticl's counts " +
+                  "include its own deferred references)")
+            return 0
+        case n:
+            print(f"refcounts: {n} objects not released")
+            return 1

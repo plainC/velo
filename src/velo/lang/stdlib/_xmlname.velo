@@ -1,0 +1,293 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The XML name and character rules behind the `xml` module, internal to the
+# standard library (a leading `_` on a module): the reader, the builder and
+# the writer of `xml` call them, and only they see its names
+# (docs/xml-design.md).
+"""_xmlname: the XML 1.0 / Namespaces 1.0 name and character rules (name
+characters, QName and namespace-binding checks, the predefined entities,
+line-end and attribute-value normalisation), the builder's name splitting, the
+comment and processing-instruction checks and the local-name helpers.
+
+@author Velo"""
+
+from xml import Attr
+
+
+# The namespace URI the reserved `xml` prefix is bound to.
+const XML_NS: str = "http://www.w3.org/XML/1998/namespace"
+# The namespace URI of `xmlns` declarations, which no prefix may bind.
+const XMLNS_NS: str = "http://www.w3.org/2000/xmlns/"
+
+
+task is_space(o: int) -> bool:
+    """Whether byte `o` is XML whitespace (space, tab, LF, CR)."""
+    return o == 32 or o == 10 or o == 9 or o == 13
+
+
+task name_start_byte(o: int) -> bool:
+    """Whether byte `o` may start a Name: an ASCII letter, `_`, `:` or any
+    byte of a non-ASCII character (its code point is checked apart)."""
+    return ((o >= 97 and o <= 122) or (o >= 65 and o <= 90) or o == 95 or
+            o == 58 or o >= 128)
+
+
+task name_byte(o: int) -> bool:
+    """Whether byte `o` may continue a Name."""
+    return (name_start_byte(o) or (o >= 48 and o <= 57) or o == 45 or
+            o == 46)
+
+
+task name_start_cp(cp: int) -> bool:
+    """Whether non-ASCII code point `cp` is a NameStartChar (XML 1.0 5th
+    edition, production 4)."""
+    return ((cp >= 192 and cp <= 214) or (cp >= 216 and cp <= 246) or
+            (cp >= 248 and cp <= 767) or (cp >= 880 and cp <= 893) or
+            (cp >= 895 and cp <= 8191) or (cp >= 8204 and cp <= 8205) or
+            (cp >= 8304 and cp <= 8591) or (cp >= 11264 and cp <= 12271) or
+            (cp >= 12289 and cp <= 55295) or (cp >= 63744 and cp <= 64975) or
+            (cp >= 65008 and cp <= 65533) or (cp >= 65536 and cp <= 983039))
+
+
+task name_cp(cp: int) -> bool:
+    """Whether non-ASCII code point `cp` is a NameChar (production 4a)."""
+    return (name_start_cp(cp) or cp == 183 or (cp >= 768 and cp <= 879) or
+            (cp >= 8255 and cp <= 8256))
+
+
+task ncname_start_ok(part: str) -> bool:
+    """Whether `part`, the prefix or local part of a qualified name and
+    already a run of name characters, starts as an NCName must: with a
+    name-start character, never a digit, `-`, `.` or a combining mark."""
+    o: int = ord(part[0])
+    if o >= 128:
+        return wide_name_ok(part)
+    return o != 58 and name_start_byte(o)
+
+
+task wide_name_ok(name: str) -> bool:
+    """Whether `name`, which holds a non-ASCII character, is a Name."""
+    match name.chars():
+        case ValueError(_, _):
+            return False
+        case cs:
+            mut first: bool = True
+            for c in cs:
+                cp: int = int(c)
+                if cp >= 128:
+                    if first and not name_start_cp(cp):
+                        return False
+                    if not first and not name_cp(cp):
+                        return False
+                first = False
+            return True
+
+
+task char_ok(cp: int) -> bool:
+    """Whether code point `cp` is a Char XML 1.0 allows."""
+    return (cp == 9 or cp == 10 or cp == 13 or (cp >= 32 and cp <= 55295) or
+            (cp >= 57344 and cp <= 65533) or (cp >= 65536 and cp <= 1114111))
+
+
+task digit(o: int, base: int) -> int:
+    """The value of byte `o` as a digit in `base` (10 or 16), or -1."""
+    if o >= 48 and o <= 57:
+        return o - 48
+    if base == 16:
+        if o >= 97 and o <= 102:
+            return o - 87
+        if o >= 65 and o <= 70:
+            return o - 55
+    return -1
+
+
+task entity(name: str) -> str:
+    """The text of predefined entity `name`, or "" for any other name."""
+    if name == "amp":
+        return "&"
+    if name == "lt":
+        return "<"
+    if name == "gt":
+        return ">"
+    if name == "quot":
+        return "\""
+    if name == "apos":
+        return "'"
+    return ""
+
+
+task lines(s: str) -> str:
+    """`s` with CRLF and a lone CR as LF (XML 1.0 section 2.11)."""
+    if "\r" not in s:
+        return s
+    return s.replace("\r\n", "\n").replace("\r", "\n")
+
+
+task attr_space(s: str) -> str:
+    """Attribute value `s` as written with each literal tab, LF, CR and
+    CRLF as one space (section 3.3.3, an undeclared attribute)."""
+    if "\r" not in s and "\n" not in s and "\t" not in s:
+        return s
+    return (s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+            .replace("\t", " "))
+
+
+task misuse(why: str):
+    """FAULTS: the builder or `render` was asked for what no well-formed
+    document can hold (a programmer error, never the data's)."""
+    fault(f"xml: {why}")
+
+
+task qname_ok(name: str) -> bool:
+    """Whether `name` is a qualified name (Namespaces 1.0): a Name with at
+    most one colon, neither first nor last, each part starting as an
+    NCName must."""
+    n: int = len(name)
+    if n == 0:
+        return False
+    mut colon: int = -1
+    mut wide: bool = False
+    mut i: int = 0
+    while i < n:
+        o: int = ord(name[i])
+        if not name_byte(o):
+            return False
+        if o >= 128:
+            wide = True
+        if o == 58:
+            if colon >= 0:
+                return False
+            colon = i
+        i += 1
+    if colon == n - 1 or not ncname_start_ok(name):
+        return False
+    if colon > 0 and not ncname_start_ok(name[colon + 1:n]):
+        return False
+    return not wide or wide_name_ok(name)
+
+
+task qname_prefix(name: str) -> str:
+    """The prefix of qualified name `name`, "" for none."""
+    colon: int = name.find(":")
+    if colon < 0:
+        return ""
+    return name[0:colon]
+
+
+task is_decl(name: str) -> bool:
+    """Whether attribute `name` is a namespace declaration."""
+    return name == "xmlns" or name.startswith("xmlns:")
+
+
+task decl_problem(prefix: str, uri: str) -> str:
+    """Why binding `prefix` ("" the default namespace) to `uri` is not
+    namespace well-formed, or "" when it may be bound. The one rule parse,
+    the builder and render read."""
+    if prefix == "xmlns":
+        return "the prefix 'xmlns' cannot be declared"
+    if prefix != "" and uri == "":
+        return f"prefix '{prefix}' undeclared to an empty URI"
+    if uri == XMLNS_NS:
+        return "the xmlns namespace cannot be bound"
+    if (prefix == "xml") != (uri == XML_NS):
+        return "the xml prefix and namespace bind only each other"
+    return ""
+
+
+task check_binding(prefix: str, uri: str) -> None:
+    """FAULTS unless a name with `prefix` may be in namespace `uri`."""
+    why: str = decl_problem(prefix, uri)
+    if why != "":
+        misuse(why)
+    return None
+
+
+task attr_name(name: str) -> Attr:
+    """Attribute name `name` (in Clark notation when namespaced) split
+    into an Attr's name and namespace, its value "": the rule
+    `Element.attr` and `XmlWriter.attr` FAULT by."""
+    mut qn: str = name
+    mut ns: str = ""
+    clark: bool = name.startswith("{")
+    if clark:
+        close: int = name.find("}")
+        if close < 0:
+            misuse(f"invalid attribute name '{name}'")
+        ns = name[1:close]
+        qn = name[close + 1:len(name)]
+    if not qname_ok(qn):
+        misuse(f"invalid attribute name '{name}'")
+    if is_decl(qn):
+        misuse(f"attribute '{qn}' is a namespace declaration: use declare")
+    prefix: str = qname_prefix(qn)
+    if prefix == "xml" and not clark:
+        ns = XML_NS
+    if prefix == "":
+        if ns != "":
+            misuse(f"attribute '{name}' has a namespace but no prefix")
+    else:
+        if ns == "":
+            misuse(f"attribute '{name}' has a prefix but no namespace: write {{uri}}{qn}")
+        check_binding(prefix, ns)
+    return Attr(qn, ns, "")
+
+
+task element_name(name: str) -> Attr:
+    """Element name `name` (in Clark notation when namespaced,
+    `{uri}name` or `{uri}p:name`) split into an Attr's name and
+    namespace, its value "": the rule `XmlWriter.start` FAULTS by, the
+    one `element` applies to its `ns`."""
+    mut qn: str = name
+    mut ns: str = ""
+    clark: bool = name.startswith("{")
+    if clark:
+        close: int = name.find("}")
+        if close < 0:
+            misuse(f"invalid element name '{name}'")
+        ns = name[1:close]
+        qn = name[close + 1:len(name)]
+    if not qname_ok(qn):
+        misuse(f"invalid element name '{name}'")
+    prefix: str = qname_prefix(qn)
+    if prefix == "xml" and not clark:
+        ns = XML_NS
+    if prefix != "" and ns == "":
+        misuse(f"element '{name}' has a prefix but no namespace: write {{uri}}{qn}")
+    check_binding(prefix, ns)
+    return Attr(qn, ns, "")
+
+
+task local_name(name: str) -> str:
+    """The part of qualified name `name` after its prefix."""
+    colon: int = name.find(":")
+    if colon < 0:
+        return name
+    return name[colon + 1:len(name)]
+
+
+task same_local(a: str, b: str) -> bool:
+    """Whether qualified names `a` and `b` have the same local part."""
+    if a.find(":") < 0 and b.find(":") < 0:
+        return a == b
+    return local_name(a) == local_name(b)
+
+
+task comment_problem(s: str) -> str:
+    """Why `s` cannot be a comment's text, or "" when it can."""
+    if "--" in s:
+        return "'--' in a comment"
+    if s.endswith("-"):
+        return "a comment ends with '-'"
+    return ""
+
+
+task pi_problem(target: str, data: str) -> str:
+    """Why `<?target data?>` cannot be written, or "" when it can."""
+    if not qname_ok(target) or ":" in target:
+        return f"invalid processing instruction target '{target}'"
+    if target.lower() == "xml":
+        return f"processing instruction target '{target}' is reserved"
+    if "?>" in data:
+        return "'?>' in processing instruction data"
+    return ""
+

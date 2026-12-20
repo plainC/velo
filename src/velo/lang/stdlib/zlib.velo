@@ -1,0 +1,337 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `zlib` standard-library module: DEFLATE in its zlib, gzip and raw
+# framings over the vendored zlib (docs/zlib-design.md).
+#
+# A Deflater or Inflater keeps its whole state in an Array[U8] it owns
+# (zlib's allocator bumps through it), so a stream needs no closing and goes
+# with its struct. zlib keeps pointers into that state, so a started stream
+# cannot move: a deep copy (a spawn argument, a channel send, `.deepcopy()`)
+# FAULTS at its next call. A shallow `.copy()` would share the state between
+# two structs, so both are `@nocopy`: the checker refuses it, and the
+# `.copy()` of anything holding a stream.
+"""zlib: DEFLATE compression in bounded memory: a streaming Deflater and
+Inflater, one-shots, and the CRC-32 and Adler-32 checksums.
+
+@author Velo"""
+
+# Builtin-registry `@native` rows over velo/lang/zliblang.h: the VM calls each
+# row's C function directly and the emitted C calls the same one.
+@native[module="zlib", name="state_bytes"]
+task _state_bytes(kind: int, window_bits: int, mem_level: int) -> int
+
+@native[module="zlib", name="setup_deflate"]
+task _setup_deflate(mut st: Array[U8], level: int, format: int,
+                    window_bits: int, mem_level: int) -> int
+
+@native[module="zlib", name="setup_inflate"]
+task _setup_inflate(mut st: Array[U8], format: int, window_bits: int,
+                    max_output: int, max_ratio: int, multi: int) -> int
+
+@native[module="zlib", name="deflate"]
+task _deflate(mut st: Array[U8], chunk: bytes, mode: int) -> bytes
+
+@native[module="zlib", name="inflate"]
+task _inflate(mut st: Array[U8], data: bytes, pos: int, at_end: int,
+              limit: int) -> bytes
+
+@native[module="zlib", name="info"]
+task _info(st: Array[U8], which: int) -> int
+
+@native[module="zlib", name="message"]
+task _message(st: Array[U8]) -> str
+
+@native[module="zlib", name="crc32"]
+task _crc32(data: bytes, start: int) -> int
+
+@native[module="zlib", name="adler32"]
+task _adler32(data: bytes, start: int) -> int
+
+
+enum Format:
+    """A stream's framing. AUTO decodes zlib or gzip by the header."""
+    ZLIB = 0
+    GZIP = 1
+    RAW = 2
+    AUTO = 3
+
+
+error struct ZlibError:
+    """Input zlib cannot decode: `code` is one of the `err_*` constants,
+    `offset` the compressed bytes taken before the error."""
+    msg: str
+    code: int
+    offset: int
+
+
+# `ZlibError.code`: the compressed data is not valid DEFLATE.
+const err_data: int = 1
+# `ZlibError.code`: the input ended inside a stream.
+const err_truncated: int = 2
+# `ZlibError.code`: a stream's Adler-32 or CRC-32 does not match its data.
+const err_checksum: int = 3
+# `ZlibError.code`: a zlib or gzip header is not valid.
+const err_header: int = 4
+# `ZlibError.code`: the output passed `max_output`.
+const err_too_large: int = 5
+# `ZlibError.code`: past 1 MiB, the output outgrew `max_ratio` times the input.
+const err_ratio: int = 6
+# `ZlibError.code`: bytes other than zeros follow the last gzip member.
+const err_trailing: int = 7
+
+# The compression level `deflater` and `compress` use by default.
+const default_level: int = 6
+# The most bytes one `Inflater.next` answers.
+const slice_bytes: int = 65536
+# The one-shot `decompress`'s output cap by default (64 MiB).
+const default_max_output: int = 67108864
+
+const _DEFLATE: int = 0
+const _INFLATE: int = 1
+const _I_STATUS: int = 0
+const _I_CONSUMED: int = 1
+const _I_TOTAL_IN: int = 2
+const _I_TOTAL_OUT: int = 3
+const _I_DONE: int = 4
+const _I_OFFSET: int = 5
+const _I_FULL: int = 6
+const _M_NONE: int = 0
+const _M_FLUSH: int = 1
+const _M_FINISH: int = 2
+
+
+task _misuse(msg: str):
+    """FAULTS: the program used the module wrongly."""
+    fault(f"zlib: {msg}")
+
+
+task _status(st: Array[U8]) -> int:
+    """The last step's status: 0, or an `err_*` code. FAULTS on a program
+    mistake (a copied stream, a deflater after `finish`)."""
+    rc: int = _info(st, _I_STATUS)
+    if rc < 0:
+        _misuse(_message(st))
+    return rc
+
+
+task _read(st: Array[U8], which: int) -> int:
+    """`_info`'s `which`; FAULTS on a copied stream, as every step does."""
+    _status(st)
+    return _info(st, which)
+
+
+task _check_window(window_bits: int):
+    """FAULTS unless `window_bits` is 9..15."""
+    if window_bits < 9 or window_bits > 15:
+        _misuse(f"window_bits must be 9..15, got {window_bits}")
+
+
+@nocopy
+struct Deflater:
+    """A compressor: `feed` answers what it can, `flush` and `finish` the
+    rest."""
+    _st: Array[U8]
+
+    def feed(mut self, chunk: bytes) -> bytes:
+        """Compress `chunk`; answers the compressed bytes ready so far
+        (often none: zlib keeps a block back). FAULTS after `finish`."""
+        out: bytes = _deflate(self._st, chunk, _M_NONE)
+        _status(self._st)
+        return out
+
+    def flush(mut self) -> bytes:
+        """Everything fed so far, decodable by the reader now (a sync
+        flush). FAULTS after `finish`."""
+        out: bytes = _deflate(self._st, b"", _M_FLUSH)
+        _status(self._st)
+        return out
+
+    def finish(mut self) -> bytes:
+        """The rest of the stream and its trailer. FAULTS when called
+        again, or on `feed` or `flush` after it."""
+        out: bytes = _deflate(self._st, b"", _M_FINISH)
+        _status(self._st)
+        return out
+
+    def total_in(self) -> int:
+        """Bytes fed so far."""
+        return _read(self._st, _I_TOTAL_IN)
+
+    def total_out(self) -> int:
+        """Compressed bytes answered so far."""
+        return _read(self._st, _I_TOTAL_OUT)
+
+
+@nocopy
+struct Inflater:
+    """A pull decompressor: `feed` hands it input, `next` answers at most
+    `slice_bytes` of output at a time."""
+    # `_in` holds fed input from `_pos` on; `_eof` once `finish` was called.
+    # No method stores an output, so a loop over `next` rewinds each slice.
+    _st: Array[U8]
+    _in: bytes
+    _pos: int
+    _eof: bool
+
+    def feed(mut self, chunk: bytes) -> None:
+        """Hand the inflater more input. FAULTS after `finish`."""
+        if self._eof:
+            _misuse("feed after finish")
+        if self._pos >= len(self._in):
+            self._in = chunk
+        else:
+            self._in = self._in[self._pos:] + chunk
+        self._pos = 0
+        return None
+
+    def _take(mut self, chunk: bytes, limit: int) -> bytes ! ZlibError:
+        """One step over `chunk` alone once the held input is all taken,
+        storing nothing but zlib's state (gzip's reader loop, which must
+        rewind): at most `limit` bytes out; `_taken` says how much of
+        `chunk` it took."""
+        out: bytes = _inflate(self._st, chunk, 0, 0, limit)
+        rc: int = _status(self._st)
+        if rc > 0:
+            fail ZlibError(_message(self._st), rc, _info(self._st, _I_OFFSET))
+        return out
+
+    def _taken(self) -> int:
+        """The input bytes the last step took."""
+        return _read(self._st, _I_CONSUMED)
+
+    def _held(self) -> bytes:
+        """The fed input not taken yet (a gzip magic's first byte, held
+        until its second comes)."""
+        return self._in[self._pos:]
+
+    def _drop_held(mut self) -> None:
+        """Forget the held input: its caller steps it through `_take`."""
+        self._pos = len(self._in)
+        return None
+
+    def _step(mut self, limit: int) -> bytes ! ZlibError:
+        """One step over the held input, at most `limit` bytes out (0: all
+        it can make)."""
+        out: bytes = _inflate(self._st, self._in, self._pos,
+                              1 if self._eof else 0, limit)
+        rc: int = _status(self._st)
+        self._pos = self._pos + _info(self._st, _I_CONSUMED)
+        if rc > 0:
+            fail ZlibError(_message(self._st), rc, _info(self._st, _I_OFFSET))
+        return out
+
+    def next(mut self) -> bytes ! ZlibError:
+        """At most `slice_bytes` of output; b"" when there is none now: more
+        input is needed, or the stream ended (`is_done`). An error is
+        final: a later call answers it again."""
+        return self._step(slice_bytes) !
+
+    def finish(mut self) -> None ! ZlibError:
+        """No more input comes: `err_truncated` when the stream has not
+        ended with the input fed. While fed input or made output still
+        waits for `next`, `next` answers that error once it has drained
+        them."""
+        self._eof = True
+        if (self.is_done() or self._pos < len(self._in)
+                or _info(self._st, _I_FULL) == 1):
+            return None
+        _ = self._step(slice_bytes) !
+        return None
+
+    def is_done(self) -> bool:
+        """Did the stream (its last gzip member) end?"""
+        return _read(self._st, _I_DONE) == 1
+
+    def unused(self) -> bytes:
+        """Input fed after the end of the stream (b"" before it ends): what
+        follows a zlib or raw stream, or a gzip one read with
+        `multi_member=False`."""
+        if not self.is_done():
+            return b""
+        return self._in[self._pos:]
+
+    def total_in(self) -> int:
+        """Compressed bytes taken so far."""
+        return _read(self._st, _I_TOTAL_IN)
+
+    def total_out(self) -> int:
+        """Bytes answered so far."""
+        return _read(self._st, _I_TOTAL_OUT)
+
+
+task _deflater_state(level: int, format: Format, window_bits: int,
+                     mem_level: int) -> Array[U8]:
+    """A set-up deflater state. FAULTS on a parameter out of range."""
+    if format == Format.AUTO:
+        _misuse("AUTO is a decoding format: a deflater takes ZLIB, GZIP or RAW")
+    if level < -1 or level > 9:
+        _misuse(f"level must be -1..9, got {level}")
+    _check_window(window_bits)
+    if mem_level < 1 or mem_level > 9:
+        _misuse(f"mem_level must be 1..9, got {mem_level}")
+    mut st = Array[U8](_state_bytes(_DEFLATE, window_bits, mem_level))
+    if _setup_deflate(st, level, int(format), window_bits, mem_level) < 0:
+        _misuse("the deflater could not be set up")
+    return st
+
+
+task deflater(*, level: int = default_level, format: Format = Format.ZLIB,
+              window_bits: int = 15, mem_level: int = 8) -> Deflater:
+    """A streaming compressor. `level` -1..9 (-1: zlib's default, 6),
+    `window_bits` 9..15, `mem_level` 1..9; a GZIP header carries mtime 0
+    and no name. FAULTS on a parameter out of range or AUTO."""
+    return Deflater(_deflater_state(level, format, window_bits, mem_level))
+
+
+task inflater(*, format: Format = Format.AUTO, window_bits: int = 15,
+              max_output: int = 0, max_ratio: int = 0,
+              multi_member: bool = True) -> Inflater:
+    """A streaming decompressor. `max_output` (0: none) bounds the total
+    output (`err_too_large`), `max_ratio` (0: off) the output over the input
+    once the output passes 1 MiB (`err_ratio`). `multi_member` reads
+    concatenated gzip members; zero bytes after the last are skipped, any
+    other byte is `err_trailing`. FAULTS on a parameter out of range."""
+    _check_window(window_bits)
+    if max_output < 0 or max_ratio < 0:
+        _misuse("max_output and max_ratio must not be negative")
+    mut st = Array[U8](_state_bytes(_INFLATE, window_bits, 8))
+    if _setup_inflate(st, int(format), window_bits, max_output, max_ratio,
+                      1 if multi_member else 0) < 0:
+        _misuse("the inflater could not be set up")
+    return Inflater(st, b"", 0, False)
+
+
+task compress(data: bytes, *, level: int = default_level,
+              format: Format = Format.ZLIB) -> bytes:
+    """`data` compressed as one stream. FAULTS as `deflater` does."""
+    mut st: Array[U8] = _deflater_state(level, format, 15, 8)
+    out: bytes = _deflate(st, data, _M_FINISH)
+    _status(st)
+    return out
+
+
+task decompress(data: bytes, *, format: Format = Format.AUTO,
+                max_output: int = default_max_output) -> bytes ! ZlibError:
+    """`data` decompressed: one stream (every member of a gzip one), at most
+    `max_output` bytes (0: no cap; `err_too_large` past it). Bytes after a
+    zlib or raw stream are ignored."""
+    if max_output < 0:
+        _misuse("max_output must not be negative")
+    mut st = Array[U8](_state_bytes(_INFLATE, 15, 8))
+    if _setup_inflate(st, int(format), 15, max_output, 0, 1) < 0:
+        _misuse("the inflater could not be set up")
+    out: bytes = _inflate(st, data, 0, 1, 0)
+    rc: int = _status(st)
+    if rc > 0:
+        fail ZlibError(_message(st), rc, _info(st, _I_OFFSET))
+    return out
+
+
+task crc32(data: bytes, start: int = 0) -> int:
+    """The CRC-32 of `data` (gzip's), continuing from `start`."""
+    return _crc32(data, start)
+
+
+task adler32(data: bytes, start: int = 1) -> int:
+    """The Adler-32 of `data` (zlib's), continuing from `start`."""
+    return _adler32(data, start)

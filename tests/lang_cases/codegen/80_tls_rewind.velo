@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# loops over a TLS session rewind their passes: a TIMED `read_tls` /
+# `write_tls_bytes` binds its base operands (the `timeout=` keyword past the
+# signature), and the session, an opaque `@extern` handle, is no value a
+# callee can store a pass's value into. Each loop runs hundreds of passes and
+# every byte is counted on the other side. The certificate and key arrive as
+# arguments; test_lang_codegen_bytes_async_tls.c holds the expected value and
+# test_lang_escape.c the verdicts.
+
+# @case tls_rewind_loops
+"""A client writes 300 lines through a write-all loop with a timeout; the
+server reads them through a timed read loop and answers with the count."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls
+from tls import write_tls_bytes, close_conn
+
+task write_all(c: TlsConn, data: bytes) -> bool:
+    """Every byte of data, a record at a time."""
+    mut sent: int = 0
+    while sent < len(data):
+        put = write_tls_bytes(c, data[sent:len(data)], timeout=5000ms)
+        match put:
+            case TlsError(m, d):
+                return False
+            case k:
+                sent = sent + k
+    return True
+
+task read_count(c: TlsConn, want: int) -> int:
+    """Reads until `want` bytes arrived or the peer closed."""
+    mut got: int = 0
+    while got < want:
+        chunk = read_tls(c, 512, timeout=5000ms)
+        match chunk:
+            case TlsError(m, d):
+                return got
+            case data:
+                if data == "":
+                    return got
+                got = got + len(data)
+    return got
+
+task server(cert: str, key: str, ready: Chan[int], want: int) -> int ! IoError:
+    """Accept, hand-shake, count what arrives, answer with the count."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 1
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    mut tc: TlsConn = None
+    match accept_tls(ctx, c):
+        case TlsError(m, d):
+            print("server", m)
+        case t:
+            tc = t
+    match handshake_tls(tc, timeout=5000ms):
+        case TlsError(hm, hd):
+            print("server", hm)
+        case ok:
+            pass
+    n = read_count(tc, want)
+    ok2 = write_all(tc, f"{n}\n".encode())
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return n if ok2 else 0 - 2
+
+task client(ca: str, ready: Chan[int], lines: int) -> int ! IoError:
+    """Connect, hand-shake, write `lines` lines one at a time, read the count."""
+    port: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0 - 1
+    c: Socket = connect("127.0.0.1", port) !
+    mut tc: TlsConn = None
+    match connect_tls(ctx, c, "localhost"):
+        case TlsError(m, d):
+            print("client", m)
+        case t:
+            tc = t
+    match handshake_tls(tc, timeout=5000ms):
+        case TlsError(hm, hd):
+            print("client", hm)
+        case ok:
+            pass
+    mut sent: int = 0
+    for i in range(lines):
+        line = f"line {i} of the batch, padded to make it longer\n"
+        if write_all(tc, line.encode()):
+            sent = sent + len(line)
+    mut answer: int = 0
+    match read_tls(tc, 64, timeout=5000ms):
+        case TlsError(rm, rd):
+            print("client", rm)
+        case body:
+            match int(body.strip()):
+                case ValueError(vm, vc):
+                    print("client", vm)
+                case a:
+                    answer = a
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return answer if answer == sent else 0 - 3
+
+task main() -> int:
+    """The bytes the server counted, which the client checked."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    mut total: int = 0
+    for i in range(300):
+        total = total + len(f"line {i} of the batch, padded to make it longer\n")
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(argv[0], argv[1], ready, total) inside d
+        cli = spawn client(argv[0], ready, 300) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                r = 0 - code2
+            case v2:
+                r = r + v2
+    return r

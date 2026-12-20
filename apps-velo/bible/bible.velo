@@ -1,0 +1,463 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+"""AI Bible search over HTTP: a search page, a chapter view with prev/next
+navigation and a JSON API over the exported index (apps-velo/bible/index.velo,
+search.velo). Run: velo apps-velo/bible/bible.velo <index-dir> [--port 8080]
+[--vectors <file>] [--host 127.0.0.1].
+
+Until the query encoder exists a query's vector comes from the `--vectors`
+file, one `<query text><TAB><floats separated by spaces>` line per demo query
+(a `#` line is a comment). A query with no vector there is searched by its
+words alone (alpha forced to 0) and the page says so."""
+
+import fs
+import html
+import http
+import index
+import json
+import math
+import safetensors
+import search
+from argparse import ArgError, Spec, opt_int, opt_str, parse, parser
+from http import Request, Response, serve
+from index import Index
+from safetensors import SafetensorsError
+from search import Hit, Query
+
+const KEYS_JS: str = """document.addEventListener("keydown", (e) => {
+  const rel = {ArrowDown: "next", ArrowUp: "prev", j: "next", k: "prev"}[e.key];
+  const a = rel && document.querySelector(`a[rel=${rel}]`);
+  if (a) { e.preventDefault(); location.href = a.href; }
+});"""
+
+const STYLE: str = "body{font-family:serif;max-width:46em;margin:1em auto;padding:0 1em}form>*{margin:.2em .5em .2em 0}li.hit{background:#ffd}.note{border-left:4px solid #c90;padding-left:.5em}"
+
+const MAX_QUERY_BYTES: int = 500
+
+const MAX_K: int = 100
+
+
+error struct BadParam:
+    """A query parameter that is not valid: `msg` names it and says why."""
+    msg: str
+
+
+@derive[json]
+struct ApiHit:
+    """One hit of /api/search."""
+    verse: int
+    citation: str
+    text: str
+    score: float
+    semantic: float
+    lexical: float
+
+
+@derive[json]
+struct ApiSearch:
+    """The JSON answer of /api/search: the query as searched, the `mode`
+    (`meaning` when the query had a vector, `words` when it was searched by
+    its words alone) and the hits, best first."""
+    query: str
+    mode: str
+    k: int
+    hits: List[ApiHit]
+
+
+struct Vectors:
+    """The demo queries of a vectors file: their vectors by `vector_key` and
+    their texts in file order."""
+    by_key: Dict[str, Array[F32]]
+    texts: List[str]
+
+
+struct Answer:
+    """A search as run: whether the meaning (the query's vector) took part
+    and the hits."""
+    semantic: bool
+    hits: List[Hit]
+
+
+# --- query parameters ---------------------------------------------------------
+
+task int_param(m: Dict[str, str], name: str, dflt: int, lo: int, hi: int) -> int ! BadParam:
+    """Parameter `name` as an int in lo..hi; `dflt` when absent or blank."""
+    raw = m.get(name, "").strip()
+    if raw == "":
+        return dflt
+    match int(raw):
+        case ValueError(_, _):
+            fail BadParam(f"{name} is not a whole number")
+        case x:
+            if x < lo or x > hi:
+                fail BadParam(f"{name} must be {lo} to {hi}")
+            return x
+
+
+task float_param(m: Dict[str, str], name: str, dflt: float, lo: float, hi: float) -> float ! BadParam:
+    """Parameter `name` as a float in lo..hi; `dflt` when absent or blank."""
+    raw = m.get(name, "").strip()
+    if raw == "":
+        return dflt
+    match float(raw):
+        case ValueError(_, _):
+            fail BadParam(f"{name} is not a number")
+        case x:
+            if not (x >= lo and x <= hi):
+                fail BadParam(f"{name} must be {lo} to {hi}")
+            return x
+
+
+task flag_param(m: Dict[str, str], name: str) -> bool ! BadParam:
+    """Parameter `name` as a switch: `1`, `on` or `true` is set; absent,
+    blank, `0`, `off` or `false` is not."""
+    raw = m.get(name, "").strip().lower()
+    if raw in ["1", "on", "true"]:
+        return True
+    if raw in ["", "0", "off", "false"]:
+        return False
+    fail BadParam(f"{name} must be on or off")
+
+
+task decode_query(m: Dict[str, str]) -> Query ! BadParam:
+    """The search a request's parameters ask for, every absent one at the
+    Query default; a bad one is a BadParam naming it."""
+    mut q = Query(m.get("q", "").strip())
+    if len(q.q.encode()) > MAX_QUERY_BYTES:
+        fail BadParam(f"q is longer than {MAX_QUERY_BYTES} bytes")
+    q.k = int_param(m, "k", q.k, 1, MAX_K) !
+    q.alpha = float_param(m, "alpha", q.alpha, 0.0, 1.0) !
+    q.emotion = m.get("emotion", "").strip()
+    if q.emotion != "" and search.canonical_emotion(q.emotion) == "":
+        fail BadParam("emotion is not one of the known feelings")
+    q.emotion_weight = float_param(m, "emotion_weight", q.emotion_weight, 0.0, 2.0) !
+    q.drama = float_param(m, "drama", q.drama, 0.0, 1.0) !
+    q.no_boring = flag_param(m, "no_boring") !
+    q.min_emotion = float_param(m, "min_emotion", q.min_emotion, 0.0, 1.0) !
+    q.negation_boost = float_param(m, "negation_boost", q.negation_boost, -5.0, 5.0) !
+    q.length_penalty = float_param(m, "length_penalty", q.length_penalty, 0.0, 2.0) !
+    q.testament = m.get("testament", "").strip().lower()
+    if q.testament not in ["", "ot", "nt"]:
+        fail BadParam("testament must be ot or nt")
+    q.book = m.get("book", "").strip()
+    if len(q.book) > 100:
+        fail BadParam("book is longer than 100 characters")
+    q.min_score = float_param(m, "min_score", q.min_score, -10.0, 10.0) !
+    return q
+
+
+# --- the demo vectors ---------------------------------------------------------
+
+task vector_key(text: str) -> str:
+    """The lookup key of a query: its lexical words, one space apart."""
+    return " ".join(search.lexical_words(text))
+
+
+task parse_vector(text: str, dim: int) -> Array[F32] ! index.LoadError:
+    """The `dim` floats of `text`, scaled to unit length."""
+    parts = text.split(" ")
+    if len(parts) != dim:
+        fail index.LoadError(f"a vector has {len(parts)} numbers, the index has {dim} dimensions")
+    mut v = Array[F32](dim)
+    mut norm: float = 0.0
+    for k in range(dim):
+        match float(parts[k]):
+            case ValueError(_, _):
+                fail index.LoadError(f"a vector has a non-number: {parts[k]}")
+            case x:
+                v[k] = x
+                norm += x * x
+    if not (norm > 0.0):
+        fail index.LoadError("a vector is all zeros")
+    scale = 1.0 / math.sqrt(norm)
+    for k in range(dim):
+        v[k] = v[k] * scale
+    return v
+
+
+task load_vectors(path: str, dim: int) -> Vectors ! IoError | index.LoadError:
+    """The demo queries of the vectors file at `path`; an empty path is no
+    file."""
+    mut vectors: Dict[str, Array[F32]] = {}
+    mut texts: List[str] = []
+    if path == "":
+        return Vectors(vectors, texts)
+    for line in fs.read_file(path) !.splitlines():
+        if line.strip() == "" or line.startswith("#"):
+            continue
+        (text, tab, nums) = line.partition("\t")
+        key = vector_key(text)
+        if tab == "" or key == "":
+            fail index.LoadError("a vectors line is not <query><TAB><numbers>")
+        if key in vectors:
+            fail index.LoadError(f"the query {text} has two vectors")
+        vectors[key] = parse_vector(nums.strip(), dim) !
+        texts.append(text.strip())
+    return Vectors(vectors, texts)
+
+
+# --- pages --------------------------------------------------------------------
+
+task slider(name: str, label: str, value: float, lo: float, hi: float) -> html.Element:
+    """A labelled range input."""
+    return html.label().text(label + " ").add(html.input().attr("type", "range").attr("name", name).attr("min", str(lo)).attr("max", str(hi)).attr("step", "0.05").attr("value", str(value)))
+
+
+task option(value: str, label: str, chosen: bool) -> html.Element:
+    """An <option>, selected when `chosen`."""
+    mut o = html.option().attr("value", value)
+    if chosen:
+        o.flag("selected")
+    return o.text(label)
+
+
+task controls(q: Query) -> html.Element:
+    """The search form: the query, the feeling, the sliders, the filters."""
+    mut f = html.form().attr("method", "get").attr("action", "/search")
+    f.add(html.input().attr("name", "q").attr("value", q.q).attr("size", "40").flag("autofocus"))
+    mut emo = html.select_().attr("name", "emotion")
+    emo.add(option("", "any feeling", q.emotion == ""))
+    for e in index.EMOTIONS:
+        emo.add(option(e, e, e == search.canonical_emotion(q.emotion)))
+    f.add(html.label().text("Feeling ").add(emo))
+    f.add(slider("emotion_weight", "Feeling strength", q.emotion_weight, 0.0, 2.0))
+    f.add(slider("drama", "Drama", q.drama, 0.0, 1.0))
+    f.add(slider("alpha", "Meaning vs words", q.alpha, 0.0, 1.0))
+    f.add(slider("min_emotion", "At least this emotional", q.min_emotion, 0.0, 1.0))
+    mut t = html.select_().attr("name", "testament")
+    t.add(option("", "Whole Bible", q.testament == ""))
+    t.add(option("ot", "Old Testament", q.testament == "ot"))
+    t.add(option("nt", "New Testament", q.testament == "nt"))
+    f.add(html.label().text("Part ").add(t))
+    f.add(html.input().attr("name", "book").attr("value", q.book).attr("placeholder", "Book"))
+    f.add(html.input().attr("type", "number").attr("name", "k").attr("min", "1").attr("max", str(MAX_K)).attr("value", str(q.k)))
+    mut boring = html.input().attr("type", "checkbox").attr("name", "no_boring")
+    if q.no_boring:
+        boring.flag("checked")
+    f.add(html.label().add(boring).text(" Skip plain verses"))
+    return f.add(html.button().text("Search"))
+
+
+task page(title: str, mut body: html.Element) -> str:
+    """A whole page: the style, then `body`."""
+    mut all = html.main_()
+    all.add(html.style().text(STYLE))
+    all.add(body)
+    return html.document(title, all, lang="en")
+
+
+task note(text: str) -> html.Element:
+    """A highlighted paragraph."""
+    return html.p().cls("note").text(text)
+
+
+task home_body(q: Query, demos: List[str]) -> html.Element:
+    """The form and the demo queries."""
+    mut b = html.div()
+    b.add(html.h1().text("Bible search"))
+    b.add(controls(q))
+    if len(demos) > 0:
+        mut list = html.ul()
+        for d in demos:
+            list.add(html.li().add(html.a().attr("href", "/search?q=" + http.url_encode(d)).text(d)))
+        b.add(html.p().text("Try one of these:"))
+        b.add(list)
+    return b
+
+
+task results_body(q: Query, ans: Answer) -> html.Element:
+    """The form, a note when the meaning took no part, then each hit linking
+    to its chapter view with its score breakdown behind <details>."""
+    mut b = html.div()
+    b.add(html.h1().text("Bible search"))
+    b.add(controls(q))
+    if not ans.semantic:
+        b.add(note("No meaning vector is known for this query, so it was searched by its words alone."))
+    if len(ans.hits) == 0:
+        b.add(html.p().text("Nothing found."))
+    mut list = html.ol()
+    for h in ans.hits:
+        mut detail = html.element("details")
+        detail.add(html.element("summary").text(f"{h.score * 100.0:.1f}%"))
+        if ans.semantic:
+            detail.add(html.p().text(f"meaning {h.semantic:.3f}, words {h.lexical:.3f}"))
+        else:
+            detail.add(html.p().text(f"words {h.lexical:.3f}"))
+        list.add(html.li().add(html.a().attr("href", f"/verse/{h.verse}").text(h.citation)).add(html.p().text(h.text)).add(detail))
+    b.add(list)
+    return b
+
+
+task chapter_span(ix: Index, v: int) -> Tuple[int, int]:
+    """The verses lo..hi-1 of verse v's chapter."""
+    mut lo = v
+    while lo > 0 and ix.book[lo - 1] == ix.book[v] and ix.chapter[lo - 1] == ix.chapter[v]:
+        lo -= 1
+    mut hi = v + 1
+    while hi < ix.n and ix.book[hi] == ix.book[v] and ix.chapter[hi] == ix.chapter[v]:
+        hi += 1
+    return (lo, hi)
+
+
+task verse_body(ix: Index, v: int) -> html.Element:
+    """Verse v in its chapter, with the previous and next verse linked."""
+    (lo, hi) = chapter_span(ix, v)
+    mut b = html.div()
+    b.add(html.h1().text(ix.citation(v)))
+    mut ch = html.ol().attr("start", str(ix.number[lo]))
+    for i in range(lo, hi):
+        mut li = html.li().id(str(i)).text(ix.texts[i])
+        if i == v:
+            li.cls("hit")
+        ch.add(li)
+    b.add(ch)
+    mut nav = html.nav()
+    if v > 0:
+        nav.add(html.a().attr("rel", "prev").attr("href", f"/verse/{v - 1}").text("Previous verse"))
+        nav.text(" ")
+    if v + 1 < ix.n:
+        nav.add(html.a().attr("rel", "next").attr("href", f"/verse/{v + 1}").text("Next verse"))
+        nav.text(" ")
+    nav.add(html.a().attr("href", "/").text("Search"))
+    b.add(nav)
+    b.add(html.script().raw_attr("src", "/keys.js"))
+    return b
+
+
+# --- the routes ---------------------------------------------------------------
+
+task bad_request(why: str) -> Response:
+    """400 with a one-line message."""
+    return http.response(400, "400 Bad Request: " + why)
+
+
+task static_js(body: str) -> Response:
+    """A JavaScript response."""
+    mut r = http.response(200, body)
+    http.response_set_header(r, "content-type", "text/javascript; charset=utf-8")
+    return r
+
+
+struct Bible:
+    """The routes over a loaded index and the demo vectors."""
+    ix: Index
+    vectors: Dict[str, Array[F32]]
+    demos: List[str]
+
+    def run(self, q: Query) -> Answer:
+        """Search for q: with its vector when the vectors file has one,
+        else by its words alone (alpha 0, a zero vector)."""
+        key = vector_key(q.q)
+        if key in self.vectors:
+            return Answer(True, search.search(self.ix, self.vectors[key], q))
+        mut words = q.deepcopy()
+        words.alpha = 0.0
+        mut kept: List[Hit] = []
+        for h in search.search(self.ix, Array[F32](self.ix.dim), words):
+            if h.lexical > 0.0:
+                kept.append(h)
+        return Answer(False, kept)
+
+    def search_page(self, m: Dict[str, str]) -> Response:
+        """GET /search: the results page, 400 for a bad parameter."""
+        match decode_query(m):
+            case BadParam(msg):
+                return bad_request(msg)
+            case q:
+                if q.q == "":
+                    return http.response_html(200, page("Bible search", home_body(q, self.demos)))
+                ans = self.run(q)
+                return http.response_html(200, page("Bible search: " + q.q, results_body(q, ans)))
+
+    def api_search(self, m: Dict[str, str]) -> Response:
+        """GET /api/search: the same search as JSON; q is required."""
+        match decode_query(m):
+            case BadParam(msg):
+                return bad_request(msg)
+            case q:
+                if q.q == "":
+                    return bad_request("q is required")
+                ans = self.run(q)
+                mut hits: List[ApiHit] = []
+                for h in ans.hits:
+                    hits.append(ApiHit(h.verse, h.citation, h.text, h.score, h.semantic, h.lexical))
+                mode = "meaning" if ans.semantic else "words"
+                return http.response_json(200, json.encode(ApiSearch(q.q, mode, q.k, hits)))
+
+    def verse_page(self, text: str) -> Response:
+        """GET /verse/<n>: 404 unless n is a verse of the index."""
+        match int(text):
+            case ValueError(_, _):
+                return http.response_error(404)
+            case v:
+                if v < 0 or v >= self.ix.n or text != str(v):
+                    return http.response_error(404)
+                return http.response_html(200, page(self.ix.citation(v), verse_body(self.ix, v)))
+
+    def handle(self, req: Request) -> Response:
+        """GET only (anything else is 405); an unknown path is 404."""
+        (path, _, _) = req.path.partition("?")
+        known = path in ["/", "/search", "/api/search", "/keys.js"] or path.startswith("/verse/")
+        if not known:
+            return http.response_error(404)
+        if req.method != "GET":
+            mut r = http.response_error(405)
+            http.response_set_header(r, "allow", "GET")
+            return r
+        if path == "/":
+            return http.response_html(200, page("Bible search", home_body(Query(""), self.demos)))
+        if path == "/search":
+            return self.search_page(http.query_of(req))
+        if path == "/api/search":
+            return self.api_search(http.query_of(req))
+        if path == "/keys.js":
+            return static_js(KEYS_JS)
+        return self.verse_page(path[7:])
+
+
+task serve_loaded(ix: Index, vectors_path: str, host: str, port: int) -> int:
+    """Read the vectors file, then serve `ix` on host:port until stopped."""
+    match load_vectors(vectors_path, ix.dim):
+        case IoError(path, _):
+            print(f"could not read {path}")
+            return 2
+        case index.LoadError(msg):
+            print(f"could not load the vectors: {msg}")
+            return 2
+        case loaded:
+            print(f"{ix.n} verses, {len(loaded.texts)} demo queries; listening on {port}")
+            match serve(port, Bible(ix, loaded.by_key, loaded.texts), host=host):
+                case IoError(path2, _):
+                    print(f"could not listen: {path2}")
+                    return 3
+                case v:
+                    return v
+
+
+task main(argv: List[str]) -> int:
+    """Load the index (and the vectors file), then serve."""
+    mut specs: List[Spec] = []
+    specs.append(opt_int("port", 8080, "the TCP port to listen on"))
+    specs.append(opt_str("host", "127.0.0.1", "the address to listen on"))
+    specs.append(opt_str("vectors", "", "the demo queries' vectors file"))
+    p = parser("bible", "search the Bible by meaning over HTTP", specs)
+    match parse(p, argv):
+        case ArgError(amsg):
+            print(f"argument error: {amsg}")
+            return 2
+        case opts:
+            if len(opts.rest()) != 1:
+                print("usage: bible <index-dir> [--port N] [--host ADDR] [--vectors FILE]")
+                return 2
+            match index.load(opts.rest()[0]):
+                case SafetensorsError(msg, _):
+                    print(f"could not load the index: {msg}")
+                    return 2
+                case IoError(path, _):
+                    print(f"could not read {path}")
+                    return 2
+                case index.LoadError(msg2):
+                    print(f"could not load the index: {msg2}")
+                    return 2
+                case ix:
+                    return serve_loaded(ix, opts.get_str("vectors"), opts.get_str("host"), opts.get_int("port"))

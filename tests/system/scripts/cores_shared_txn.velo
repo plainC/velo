@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# --cores N (gitea #68 S3): TRANSACTION BLOCKS ACROSS CORES, the acceptance
+# rows of docs/shared-collections-design.md §9. Each phase races placed
+# children and checks an invariant only a serializable block keeps:
+#   bank      16 children move 7 between eight accounts of 1000 in blocks:
+#             the sum stays 8000;
+#   mixed     8 children `c[0] += 1` 1000 times outside any block, 8 run 100
+#             blocks of `c[0] += 10`: 8000 + 8000 = 16000;
+#   insert    16 children each try a check-then-insert block for keys
+#             0..199: exactly one insert wins per key (200 wins; the 200
+#             keys hold either way);
+#   skew      8 children decrement a or b (both 30) in a block only while
+#             a + b >= 1 (the write-skew pair): a + b ends at exactly 0;
+#   fairness  one child runs 40 blocks that read 64 keys and increment one
+#             of them, and one runs 4 long blocks of 10^4 reads (§4.5) that
+#             increment one, among 14 children running 400 one-read-one-write
+#             blocks on keys of their own: a wide or long block validated
+#             against the narrow writers loses nothing (5600 + 44 = 5644);
+#             40 and 4 are progress checks (each has one writer).
+# The tsan_cores rung runs this at 8 cores, VM and native.
+"""Transaction blocks on one shared collection from placed children."""
+
+task transfer(d: shared Dict[int, int], i: int) -> int:
+    """300 transfers of 7 between eight accounts."""
+    for r in range(300):
+        src = (i + r) % 8
+        dst = (i * 3 + r * 5 + 1) % 8
+        with d.transaction():
+            a = d[src]
+            if a >= 7 and src != dst:
+                d[src] = a - 7
+                d[dst] = d[dst] + 7
+    return 0
+
+task single(c: shared Dict[int, int]) -> int:
+    """1000 single-op increments, outside any block."""
+    for r in range(1000):
+        c[0] += 1
+    return 0
+
+task tens(c: shared Dict[int, int]) -> int:
+    """100 blocks adding 10."""
+    for r in range(100):
+        with c.transaction():
+            c[0] += 10
+    return 0
+
+task inserter(d: shared Dict[int, int], tally: shared Dict[int, int],
+              i: int) -> int:
+    """A check-then-insert block per key; counts the inserts it won."""
+    mut wins = 0
+    for k in range(200):
+        with d.transaction():
+            fresh = k not in d
+            if fresh:
+                d[k] = i
+        if fresh:
+            wins += 1
+    tally[0] += wins
+    return wins
+
+task skew(d: shared Dict[int, int], j: int) -> int:
+    """Decrements key j while the pair still sums to at least 1."""
+    for r in range(100):
+        with d.transaction():
+            t = d[j]
+            if d[0] + d[1] >= 1:
+                d[j] = t - 1
+    return 0
+
+task wide(d: shared Dict[int, int]) -> int:
+    """40 blocks reading 64 keys, incrementing one of them."""
+    for r in range(40):
+        with d.transaction():
+            mut s = 0
+            for k in range(64):
+                s += d[k]
+            d[r % 64] = d[r % 64] + 1
+            d[100] = d[100] + 1
+            d[101] = s
+    return 0
+
+task long_body(d: shared Dict[int, int]) -> int:
+    """4 blocks of 10^4 reads each, incrementing one key."""
+    for r in range(4):
+        with d.transaction():
+            mut s = 0
+            for k in range(10000):
+                s += d[k % 64]
+            d[r] = d[r] + 1
+            d[102] = d[102] + 1
+            d[103] = s
+    return 0
+
+task narrow(d: shared Dict[int, int], i: int) -> int:
+    """400 one-read-one-write blocks on four keys of its own."""
+    for r in range(400):
+        k = i * 4 + r % 4
+        with d.transaction():
+            d[k] = d[k] + 1
+    return 0
+
+task main() -> int:
+    """Prints each phase's invariant."""
+    bank: shared Dict[int, int] = {}
+    for k in range(8):
+        bank[k] = 1000
+    with Domain() as g:
+        for i in range(16):
+            spawn transfer(bank, i) inside g
+    mut total = 0
+    for k in range(8):
+        total += bank[k]
+    c: shared Dict[int, int] = {}
+    c[0] = 0
+    with Domain() as g2:
+        for i in range(8):
+            spawn single(c) inside g2
+            spawn tens(c) inside g2
+    ins: shared Dict[int, int] = {}
+    tally: shared Dict[int, int] = {}
+    tally[0] = 0
+    with Domain() as g3:
+        for i in range(16):
+            spawn inserter(ins, tally, i) inside g3
+    sk: shared Dict[int, int] = {}
+    sk[0] = 30
+    sk[1] = 30
+    with Domain() as g4:
+        for i in range(8):
+            spawn skew(sk, i % 2) inside g4
+    fr: shared Dict[int, int] = {}
+    for k in range(64):
+        fr[k] = 0
+    fr[100] = 0
+    fr[102] = 0
+    with Domain() as g5:
+        spawn wide(fr) inside g5
+        spawn long_body(fr) inside g5
+        for i in range(14):
+            spawn narrow(fr, i) inside g5
+    mut sum64 = 0
+    for k in range(64):
+        sum64 += fr[k]
+    print(total, c[0], tally[0], len(ins), sk[0] + sk[1], fr[100], fr[102],
+          sum64)
+    return 0

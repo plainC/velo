@@ -1,0 +1,4974 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The shell written in velo (gitea #10): the REPL and the sh language.
+#
+# `main` is the REPL. `exec` runs one command line, for `velo --shell-cmd`, and
+# `script` a `.velosh` file. The command table is here (`_commands`); a row's
+# body is a module's `main`, a C function (builtins.c) or this file's.
+#
+# A stage is a task. Its three stream slots are what wire it: the task that
+# spawns it sets them, spawns, and restores, so two jobs in one process never
+# meet. No byte passes through here, so a pipe's bound and its EOF are the
+# kernel's whichever mix of stages shares it. docs/shell.md is the design.
+#
+# Regenerate: velo --emit-module modules/shell/vsh.velo > modules/shell/vsh.gen.c
+@abi[prefix="vshcmd"]
+"""The velo shell: a REPL, and the POSIX sh language over commands and
+programs."""
+
+from sort import sorted
+from velo import conf
+from velo.core import version
+import path
+import term
+import toml
+import tui
+import vsh_edit
+import vsh_editor
+import vsh_jobs
+import vsh_top
+import time
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_input_ready"]
+task _input_ready() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_read_line"]
+task _read_line() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_line"]
+task _line() -> str
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_adopt"]
+task _job_adopt(text: str, depth: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_state"]
+task _job_state(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_set_reported"]
+task _job_set_reported(id: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_line_ended"]
+task _line_ended(depth: int, status: int, exited: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_line_faulted"]
+task _line_faulted(depth: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_depth"]
+task _job_depth(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_set_stopped"]
+task _job_set_stopped(id: int, on: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_line_top"]
+task _line_top() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_line_job"]
+task _line_job(depth: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_line_release"]
+task _line_release(depth: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_take_fg"]
+task _take_fg(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_catch_suspend"]
+task _catch_suspend() -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_take_suspend"]
+task _take_suspend() -> bool
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_continue_stopped"]
+task _continue_stopped() -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_count_program"]
+task _count_program(scope: int, delta: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_fg_programs"]
+task _fg_programs() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_spawn_flags"]
+task _spawn_flags(scope: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_reader_idle"]
+task _reader_idle() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_set_repl"]
+task _set_repl(on: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_repl"]
+task _in_repl() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_set_interactive"]
+task _set_interactive(on: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_interactive"]
+task _interactive() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_stdin_console"]
+task _stdin_console() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_private_terminal"]
+task _private_terminal() -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_finish"]
+task _finish() -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_flush"]
+task _flush() -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_stage_start"]
+task _stage_start(name: str, args: str, scope: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_take_interrupt"]
+task _take_interrupt() -> bool
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_cancel_stages"]
+task _cancel_stages() -> bool
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_take_line_noted"]
+task _take_line_noted() -> bool
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_take_exit"]
+task _take_exit() -> bool
+
+# borrows=True: a lookup of the built-in table; the answer is a static
+# help text, copied at the boundary.
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_command_help",
+        borrows=True]
+task _command_help(name: str) -> str
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_note_status"]
+task _note_status(status: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_last_status"]
+task _last_status() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_owe_interrupt"]
+task _owe_interrupt(ms: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_claim_wait"]
+task _claim_wait(started: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_programs_started"]
+task _programs_started() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_note_exit"]
+task _note_exit() -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_line_max"]
+task _line_max() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_scope_fork"]
+task _scope_fork(scope: int, own_session: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_scope_free"]
+task _scope_free(scope: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_scope_enter"]
+task _scope_enter(scope: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_scope_leave"]
+task _scope_leave(scope: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_scope_name"]
+task _scope_name(name: str) -> None
+
+# borrows=True on the three: get and isset only compare `name` (strcmp, or
+# _stricmp on Windows); set stores copies of `name` and `value` (shell_scope.c
+# text_copy). A value get answers is copied into velo memory at the boundary.
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_var_get",
+        borrows=True]
+task _var_get(scope: int, name: str) -> str
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_var_isset",
+        borrows=True]
+task _var_isset(scope: int, name: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_var_set",
+        borrows=True]
+task _var_set(scope: int, name: str, value: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_var_unset"]
+task _var_unset(scope: int, name: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_var_push"]
+task _var_push(scope: int, name: str, value: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_var_pop"]
+task _var_pop(scope: int, count: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_var_mark"]
+task _var_mark(scope: int, name: str, flag: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_var_list"]
+task _var_list(scope: int, flag: int) -> str
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_spawn_env"]
+task _spawn_env(scope: int, id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_arg_count"]
+task _arg_count(scope: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_arg"]
+task _arg(scope: int, i: int) -> str
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_args_push"]
+task _args_push(scope: int, word: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_args_enter"]
+task _args_enter(scope: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_args_leave"]
+task _args_leave(scope: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_args_replace"]
+task _args_replace(scope: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_args_shift"]
+task _args_shift(scope: int, n: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_func_set"]
+task _func_set(scope: int, name: str, body: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_func_has"]
+task _func_has(scope: int, name: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_func_body"]
+task _func_body(scope: int, name: str) -> str
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_func_unset"]
+task _func_unset(scope: int, name: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_pipefail"]
+task _pipefail(scope: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_set_pipefail"]
+task _set_pipefail(scope: int, on: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_last_job"]
+task _last_job(scope: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_set_last_job"]
+task _set_last_job(scope: int, job: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_subst_status"]
+task _subst_status(scope: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_set_subst_status"]
+task _set_subst_status(scope: int, status: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_walk_new"]
+task _walk_new() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_walk_free"]
+task _walk_free(walk: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_for_begin"]
+task _for_begin(walk: int, depth: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_for_push"]
+task _for_push(walk: int, depth: int, word: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_for_next"]
+task _for_next(walk: int, depth: int, scope: int, name: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_case_set"]
+task _case_set(walk: int, depth: int, word: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_case_word"]
+task _case_word(walk: int, depth: int) -> str
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_jobs_open"]
+task _jobs_open() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_jobs_close"]
+task _jobs_close() -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_jobs_end"]
+task _jobs_end() -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_submit"]
+task _job_submit(text: str, scope: int, prior: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_take"]
+task _job_take() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_text"]
+task _job_text(id: int) -> str
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_scope"]
+task _job_scope(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_prior"]
+task _job_prior(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_done"]
+task _job_done(id: int, status: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_status"]
+task _job_status(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_kill"]
+task _job_kill(id: int, sig: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_high_water"]
+task _job_high_water() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_kill_pid"]
+task _kill_pid(pid: int, sig: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_signal_of_host"]
+task _signal_of_host(sig: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_signal"]
+task _job_signal(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_cancel_job_stages"]
+task _cancel_job_stages(job: int) -> bool
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_forget"]
+task _job_forget(id: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_next"]
+task _job_next(after: int) -> int
+
+# borrows=True: a stat, access or lstat of `path` (joined into a stack buffer
+# under a file root), on every platform arm; nothing is kept.
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_file_test",
+        borrows=True]
+task _file_test(op: str, path: str) -> int
+
+@extern[header="velo/subprocess.h", name="velo_subprocess_free"]
+task _free_reply(id: int) -> None
+
+@extern[header="velo/subprocess.h", name="velo_subprocess_new"]
+task _sp_new() -> int
+
+@extern[header="velo/subprocess.h", name="velo_subprocess_arg"]
+task _sp_arg(id: int, arg: str) -> int
+
+@extern[header="velo/subprocess.h", name="velo_subprocess_start"]
+task _sp_start(id: int, capture: int) -> int
+
+@extern[header="velo/subprocess.h", name="velo_subprocess_code"]
+task _sp_code(err: int) -> int
+
+
+# velo_shell_line_status_t, as velo_apps_shell_read_line returns it.
+const _LINE_OK: int = 0
+const _LINE_EOF: int = 1
+
+# How a stage ended, as a shell reports it.
+const _STATUS_SYNTAX: int = 2
+const _STATUS_REFUSED: int = 126
+const _STATUS_MISSING: int = 127
+const _STATUS_SIGNAL: int = 128
+# A pipeline a Ctrl-C ended, which in a REPL ends the line as it ends a list in
+# sh: a terminal's signal can reach a program before the shell has read its own.
+const _STATUS_INTERRUPTED: int = 130
+# A stage whose own write met a gone reader, which sh's SIGPIPE would end.
+const _STATUS_BROKEN: int = 141
+
+# VELO_ERROR_SUBPROCESS_NOT_FOUND, a program PATH does not have.
+const _CODE_NOT_FOUND: int = 1901
+# VELO_LAUNCHER_REPLY_SPAWN_ERROR: a reply at or above it is a start failure.
+const _SPAWN_ERROR: int = 4294967296
+
+# subprocess_socket's slot for the reply.
+const _SLOT_REPLY: int = 3
+
+# VELO_APPS_SHELL_STAGE_BUSY.
+const _STAGE_BUSY: int = -2
+
+# shell_host.h's answers.
+const _VAR_TOO_LONG: int = -1
+const _VAR_READONLY: int = -2
+const _MARK_EXPORT: int = 1
+const _MARK_READONLY: int = 2
+const _JOB_RUNNING: int = -1
+const _JOB_UNKNOWN: int = -2
+# velo_apps_shell_job_state's answers for a stopped job and an ended one.
+const _JOB_HALTED: int = 2
+const _JOB_ENDED: int = 3
+# SIGTSTP, for `wait` on a stopped line; SIGCONT and SIGSTOP, which `kill`
+# does not send to one.
+const _SIGTSTP: int = 20
+const _SIGCONT: int = 18
+const _SIGSTOP: int = 19
+const _SIGINT: int = 2
+const _SIGQUIT: int = 3
+
+# A pipeline's bound: `_await_stages`'s channel holds one end per stage and the
+# one that closes the count, and a Chan's capacity is a literal.
+const _MAX_STAGES: int = 128
+
+# What `$(...)` takes before it gives up: a variable's bound.
+const _SUBST_MAX: int = 65536
+
+const _REDIR_READ: int = 0
+const _REDIR_TRUNC: int = 1
+const _REDIR_APPEND: int = 2
+const _REDIR_DUP: int = 3
+
+# When a pipeline of a line runs, given the status before it.
+const _RUN_ALWAYS: int = 0
+const _RUN_ON_ZERO: int = 1
+const _RUN_ON_NONZERO: int = 2
+
+# What a stage and `_run_one` pack above a status: an int, so a loop of
+# `_run_ops` keeps nothing of a pass. STOP is `exit`, or an error that ends a
+# script; FAILED an error that ends the line; RETURN a function's `return`;
+# BROKEN a write to a gone reader; VALUE a status that is a job's, which `wait`
+# gives and no Ctrl-C made, so 130 in it is not an interrupt.
+const _RAN_UNIT: int = 4294967296
+const _RAN_STOP: int = 1
+const _RAN_FAILED: int = 2
+const _RAN_RETURN: int = 4
+const _RAN_BROKEN: int = 8
+const _RAN_VALUE: int = 16
+# A script statement that is not whole: a compound the next line goes on with.
+const _RAN_OPEN: int = 32
+
+# What `_for_next` says.
+const _FOR_DONE: int = 0
+
+# What a part of a word is.
+const _PART_TEXT: int = 0
+const _PART_PARAM: int = 1
+const _PART_ARITH: int = 2
+const _PART_SUBST: int = 3
+const _PART_EXPAND: int = 4
+
+# A step of a compiled line, which `_run_ops` walks. `_OP_SKIP` jumps when its
+# `when` says the status rules a pipeline out, so it serves `if`, `while` and a
+# compound after `&&`.
+const _OP_RUN: int = 0
+const _OP_SKIP: int = 1
+const _OP_JUMP: int = 2
+const _OP_SET_ZERO: int = 3
+const _OP_LOOP_INIT: int = 4
+const _OP_LOOP_SAVE: int = 5
+const _OP_LOOP_CLEAR: int = 6
+const _OP_LOOP_DONE: int = 7
+const _OP_FOR_INIT: int = 8
+const _OP_FOR_NEXT: int = 9
+const _OP_CASE_INIT: int = 10
+const _OP_CASE_TEST: int = 11
+const _OP_FUNC_DEF: int = 12
+const _OP_BACKGROUND: int = 13
+
+# An open compound command.
+const _FRAME_IF: int = 0
+const _FRAME_WHILE: int = 1
+const _FRAME_UNTIL: int = 2
+const _FRAME_FOR: int = 3
+const _FRAME_CASE: int = 4
+const _FRAME_GROUP: int = 5
+const _FRAME_SUBSHELL: int = 6
+const _FRAME_FUNC: int = 7
+
+# What an open compound is reading.
+const _IN_COND: int = 0
+const _IN_BODY: int = 1
+const _IN_ELSE: int = 2
+const _IN_FOR_HEAD: int = 3
+const _IN_PATTERNS: int = 4
+const _IN_ARM: int = 5
+
+
+struct Part:
+    """A piece of a word. `text` is the bytes of a `_PART_TEXT`, a parameter's
+    name, an arithmetic's expression or a substitution's line. `quoted` keeps
+    an expansion whole and a glob character literal. An `${...}` has its
+    operator in `op` and the word after it, as written, in `arg`."""
+    kind: int
+    text: str
+    quoted: bool
+    op: str
+    arg: str
+
+
+struct Word:
+    """A word as the line wrote it, read: what it comes to is known when it
+    runs. What the parser keeps of a word is its text, read again then, so
+    that no struct crosses into the expansion, which can park."""
+    parts: List[Part]
+
+
+struct Redir:
+    """One redirect, in the order the line wrote it. `fd` is the stream it
+    changes; `src` is the stream it copies, for `2>&1`."""
+    fd: int
+    how: int
+    path: str
+    src: int
+
+
+struct Assign:
+    """`name=value`: a command of its own, or a program's for its run."""
+    name: str
+    value: str
+
+
+struct Stage:
+    """One command of a pipeline: its words, then what its streams become, and
+    the assignments before it. A compound in a pipeline is its source text,
+    `body`, run in a subshell when `subshell`; `in_func` lets it `return`."""
+    words: List[str]
+    redirs: List[Redir]
+    assigns: List[Assign]
+    body: str
+    subshell: bool
+    in_func: bool
+
+
+struct Pipeline:
+    """A pipeline's stages, left to right, and when it runs: the `;`, `&&` or
+    `||` before it, as a `_RUN_` constant. `negate` is a leading `!`."""
+    stages: List[Stage]
+    run_when: int
+    negate: bool
+
+
+struct Target:
+    """A redirect as it runs, its word expanded."""
+    fd: int
+    how: int
+    path: str
+    src: int
+
+
+struct Cmd:
+    """A stage as it runs. Expansion happens on the line's task, where an
+    error can end the line, so a stage holds only strings."""
+    words: List[str]
+    targets: List[Target]
+    names: List[str]
+    values: List[str]
+    body: str
+    subshell: bool
+    in_func: bool
+
+
+struct Op:
+    """A step of a compiled line. `depth` is a loop's or a `case`'s nesting;
+    `name` and `items` are a `for`'s, a `case`'s word and patterns, or a
+    function's name; `text` is a function's body or a job's list."""
+    kind: int
+    pipeline: Pipeline
+    when: int
+    target: int
+    depth: int
+    name: str
+    items: List[str]
+    text: str
+
+
+struct Frame:
+    """A compound command the parser is inside. `pending` is the `_OP_SKIP` its
+    condition ends in, `ends` the jumps to its end, `top` where a loop goes back
+    to, `guard` the skip of a `&&` or `||` before it, and `mark` the ops at the
+    start of what is being read, which must not stay empty. `start` is the ops
+    before it all, `line`/`at` where its first word stood and `inner_line`/
+    `inner_at` where its body starts. What the line was building around it,
+    and the list it is part of, wait in the rest."""
+    kind: int
+    state: int
+    pending: int
+    ends: List[int]
+    top: int
+    guard: int
+    mark: int
+    depth: int
+    start: int
+    when: int
+    line: int
+    at: int
+    inner_line: int
+    inner_at: int
+    name: str
+    saved: List[Stage]
+    negate: bool
+    list_set: bool
+    list_line: int
+    list_at: int
+    list_ops: int
+
+
+struct Parser:
+    """What a statement left open for its next line, and the ops so far. Its
+    lines are kept, so a body or a job is its source text. A compound that
+    just closed waits in `closed_*` for a `|`, a redirect or a `&` that makes
+    it a stage; the list being read starts at `list_*`."""
+    ops: List[Op]
+    frames: List[Frame]
+    lines: List[str]
+    in_func: bool
+    closed_start: int
+    closed_when: int
+    closed_text: str
+    closed_saved: List[Stage]
+    closed_negate: bool
+    list_set: bool
+    list_line: int
+    list_at: int
+    list_ops: int
+
+
+struct Plan:
+    """What a pipeline leaves to run. `settled` when nothing is: `status` is its
+    status and `message`, unless empty, what it has to say. `failed` is an
+    error that ends the line. Not a fallible result: its list would not cross a
+    park natively."""
+    cmds: List[Cmd]
+    message: str
+    status: int
+    settled: bool
+    failed: bool
+
+
+struct Token:
+    """A word, or an operator: `op` is True only for one the line left
+    unquoted, so `'|'` stays a word. An operator's text is in `text`. `name` is
+    set when the word is `name=value`, spelt outside any quote, and `value` is
+    what follows the `=`. `line`, `at` and `end` place it in its statement."""
+    text: str
+    word: Word
+    raw: str
+    op: bool
+    name: str
+    value: str
+    line: int
+    at: int
+    end: int
+
+
+struct Ended:
+    """How a run ended: its status, whether the session or script stops,
+    whether a function's `return` ended it, and whether an error did, which
+    ends the line a function or a compound stage was called from too. `value`:
+    the status is a job's, from a `wait` (see _RAN_VALUE)."""
+    status: int
+    stop: bool
+    returned: bool
+    failed: bool
+    value: bool
+
+
+struct StageEnd:
+    """A stage's status, packed, by its place in the pipeline."""
+    index: int
+    status: int
+
+
+struct Gathered:
+    """What a pipeline's stages said: the last one's packed status, if it said
+    anything, the status of the rightmost that failed, and whether any stage
+    ended with the interrupt's status."""
+    tail: int
+    seen: bool
+    worst: int
+    interrupted: bool
+
+
+struct Building:
+    """The pipeline a line is in the middle of. A compound stage has `body`."""
+    stages: List[Stage]
+    words: List[str]
+    redirs: List[Redir]
+    assigns: List[Assign]
+    when: int
+    negate: bool
+    body: str
+    subshell: bool
+
+
+struct Unquoting:
+    """A word being unquoted: its parts, and the text run not yet a part, kept
+    as pieces so that a long quoted word is joined once."""
+    parts: List[Part]
+    bits: List[str]
+    run_quoted: bool
+    forced: bool
+
+
+struct Dollar:
+    """What a `$` opens: a part's kind and text, the index past it, and an
+    `${...}`'s operator and word."""
+    kind: int
+    text: str
+    end: int
+    op: str
+    arg: str
+
+
+struct Cursor:
+    """An arithmetic expression, split, the token next to read, and the scope
+    its names are read in."""
+    tokens: List[str]
+    pos: int
+    scope: int
+
+
+struct Field:
+    """A word being split into fields: the field so far, it as a pattern, and
+    whether it is one; `last` is what ended the field before it."""
+    text: str
+    pattern: str
+    has: bool
+    glob: bool
+    last: int
+
+
+struct Fields:
+    """What a word came to: its fields, or the error that refused it. Not a
+    fallible result, whose list would not cross the park natively."""
+    words: List[str]
+    failed: bool
+    message: str
+
+
+struct Bracket:
+    """A `[...]` of a pattern: the index past it, -1 when it is none, and
+    whether the byte matched."""
+    end: int
+    hit: bool
+
+
+struct Tests:
+    """`test`'s arguments and the next to read."""
+    args: List[str]
+    pos: int
+
+
+struct Printed:
+    """What an escape left: the text, and whether a `\\c` stopped the output."""
+    text: str
+    stop: bool
+
+
+error struct SyntaxError:
+    """A line the grammar refuses, or an error that ends it as one does. An
+    empty `text` was already said."""
+    text: str
+
+
+# ---- words ------------------------------------------------------------------
+
+
+task _is_digit(c: str) -> bool:
+    """True for an ASCII digit."""
+    return c >= "0" and c <= "9"
+
+
+task _is_blank(c: str) -> bool:
+    """True for what separates two words."""
+    return c == " " or c == "\t"
+
+
+task _is_operator(c: str) -> bool:
+    """True for a byte that ends an unquoted word."""
+    return c in "|<>;&()"
+
+
+task _is_name_start(c: str) -> bool:
+    """True for what can start a variable's name."""
+    return c == "_" or (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+
+
+task _name_end(word: str, start: int) -> int:
+    """The index just past the name at `start`."""
+    mut i: int = start
+    while i < len(word) and (_is_name_start(word[i]) or _is_digit(word[i])):
+        i += 1
+    return i
+
+
+task _is_name(word: str) -> bool:
+    """True for a variable's name."""
+    return word != "" and _is_name_start(word[0]) and _name_end(word, 0) == len(word)
+
+
+task _close_of(line: str, start: int, opener: str, closer: str) -> int:
+    """The index just past the `closer` that matches the `opener` before
+    `start`, past quotes and nesting; the line's end when there is none."""
+    mut i: int = start
+    mut open: int = 1
+    mut quote: str = ""
+    while i < len(line):
+        c: str = line[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+        elif c == "\\":
+            i += 1
+        elif quote == "\"":
+            if c == "\"":
+                quote = ""
+        elif c == "#" and opener == "(" and (i == start or line[i - 1] in " \t\n;|&<>()"):
+            while i < len(line) and line[i] != "\n":
+                i += 1
+            continue
+        elif c == "'" or c == "\"":
+            quote = c
+        elif c == opener:
+            open += 1
+        elif c == closer:
+            open -= 1
+            if open == 0:
+                return i + 1
+        i += 1
+    return len(line)
+
+
+task _word_end(line: str, start: int) -> int:
+    """The index just past the word at `start`; its quoting is checked by
+    `_unquote`, which reads it again. A quote, a `$(...)` or a `${...}` hides an
+    operator from this."""
+    mut i: int = start
+    mut quote: str = ""
+    while i < len(line):
+        c: str = line[i]
+        if quote != "'" and c == "$" and line[i + 1:i + 2] == "(":
+            i = _close_of(line, i + 2, "(", ")") - 1
+        elif quote != "'" and c == "$" and line[i + 1:i + 2] == "{":
+            i = _close_of(line, i + 2, "{", "}") - 1
+        elif quote != "":
+            if c == "\\" and quote == "\"":
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c == "'" or c == "\"":
+            quote = c
+        elif c == "\\":
+            i += 1
+        elif _is_blank(c) or _is_operator(c):
+            return i
+        i += 1
+    return min(i, len(line))
+
+
+task _brace(word: str, i: int, close: int) -> Dollar ! SyntaxError:
+    """The `${...}` at `i`, whose `}` ends at `close`."""
+    inner: str = word[i + 2:close - 1]
+    if word[close - 1:close] != "}":
+        fail SyntaxError("${ with no }")
+    if inner.startswith("#") and len(inner) > 1:
+        name: str = inner[1:]
+        if _is_name(name) or name.isdigit():
+            return Dollar(_PART_EXPAND, name, close, "length", "")
+        fail SyntaxError("${" + inner + "}: a bad substitution")
+    mut end: int = 0
+    if inner != "" and _is_name_start(inner[0]):
+        end = _name_end(inner, 0)
+    elif inner != "" and _is_digit(inner[0]):
+        end = 1
+        while end < len(inner) and _is_digit(inner[end]):
+            end += 1
+    elif inner != "" and inner[0] in "?#@*!":
+        end = 1
+    name2: str = inner[:end]
+    rest: str = inner[end:]
+    if name2 == "":
+        fail SyntaxError("${" + inner + "}: a bad substitution")
+    if rest == "":
+        return Dollar(_PART_PARAM, name2, close, "", "")
+    if rest.startswith("["):
+        fail SyntaxError("${" + inner + "}: arrays are not POSIX sh")
+    for op in [":-", ":=", ":+", ":?", "%%", "##", "-", "=", "+", "?", "%", "#"]:
+        if rest.startswith(op):
+            return Dollar(_PART_EXPAND, name2, close, op, rest[len(op):])
+    fail SyntaxError("${" + inner + "}: a bad substitution")
+
+
+task _dollar(word: str, i: int) -> Dollar ! SyntaxError:
+    """What the `$` at `i` is. An expansion this language lacks is refused,
+    never passed on as text. `_PART_TEXT` is a `$` that stands for itself."""
+    if i + 1 >= len(word):
+        return Dollar(_PART_TEXT, "$", i + 1, "", "")
+    c: str = word[i + 1]
+    if c in "?#@*!" or _is_digit(c):
+        return Dollar(_PART_PARAM, c, i + 2, "", "")
+    if _is_name_start(c):
+        end: int = _name_end(word, i + 1)
+        return Dollar(_PART_PARAM, word[i + 1:end], end, "", "")
+    if word[i:i + 3] == "$((":
+        close: int = _close_of(word, i + 2, "(", ")")
+        if word[close - 2:close] != "))":
+            fail SyntaxError("$(( with no ))")
+        return Dollar(_PART_ARITH, word[i + 3:close - 2], close, "", "")
+    if c == "(":
+        close2: int = _close_of(word, i + 2, "(", ")")
+        if word[close2 - 1:close2] != ")":
+            fail SyntaxError("$( with no )")
+        return Dollar(_PART_SUBST, word[i + 2:close2 - 1], close2, "", "")
+    if c == "{":
+        d: Dollar = _brace(word, i, _close_of(word, i + 2, "{", "}")) !
+        return d
+    if c.isalnum() or c in "$-":
+        fail SyntaxError(f"${c}: this expansion is not supported")
+    return Dollar(_PART_TEXT, "$", i + 1, "", "")
+
+
+task _flush_run(mut u: Unquoting) -> None:
+    """Ends the text run as a part, when it has any or a quote made it one."""
+    if len(u.bits) > 0 or u.forced:
+        u.parts.append(Part(_PART_TEXT, "".join(u.bits), u.run_quoted, "", ""))
+    u.bits = []
+    u.forced = False
+
+
+task _add_text(mut u: Unquoting, text: str, quoted: bool) -> None:
+    """Adds to the run; a change of quoting starts a part, so a glob character
+    knows whether it was quoted."""
+    if quoted != u.run_quoted and (len(u.bits) > 0 or u.forced):
+        _flush_run(u)
+    u.run_quoted = quoted
+    if text != "":
+        u.bits.append(text)
+
+
+task _unquote(word: str) -> Word ! SyntaxError:
+    """A word's text with its quotes gone, as sh reads them: nothing is special
+    inside '...', and only \\ before \\ " $ ` is inside "...". An expansion
+    stands outside '...', to be read when the word runs."""
+    mut u: Unquoting = Unquoting([], [], False, False)
+    mut quote: str = ""
+    mut i: int = 0
+    while i < len(word):
+        c: str = word[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            else:
+                _add_text(u, c, True)
+        elif c == "`":
+            fail SyntaxError("`...`: write $(...)")
+        elif c == "$":
+            d: Dollar = _dollar(word, i) !
+            if d.kind == _PART_TEXT:
+                _add_text(u, d.text, quote != "")
+            else:
+                _flush_run(u)
+                u.parts.append(Part(d.kind, d.text, quote != "", d.op, d.arg))
+            i = d.end - 1
+        elif quote == "\"":
+            if c == "\"":
+                quote = ""
+            elif c == "\\" and i + 1 < len(word) and word[i + 1] in "\"\\$`":
+                i += 1
+                _add_text(u, word[i], True)
+            else:
+                _add_text(u, c, True)
+        elif c == "'" or c == "\"":
+            if not u.run_quoted:
+                _flush_run(u)
+            u.run_quoted = True
+            u.forced = True
+            quote = c
+        elif c == "\\":
+            i += 1
+            if i >= len(word):
+                fail SyntaxError("a trailing backslash")
+            _add_text(u, word[i], True)
+        else:
+            _add_text(u, c, False)
+        i += 1
+    if quote != "":
+        fail SyntaxError(f"an unterminated {quote}")
+    _flush_run(u)
+    if len(u.parts) == 0:
+        u.parts.append(Part(_PART_TEXT, "", False, "", ""))
+    return Word(u.parts)
+
+
+task _literal(w: Word) -> str:
+    """The word's text when it is one unquoted piece, which is what a reserved
+    word or an assignment must be; empty otherwise."""
+    if len(w.parts) != 1 or w.parts[0].quoted or w.parts[0].kind != _PART_TEXT:
+        return ""
+    return w.parts[0].text
+
+
+task _literal_of(raw: str) -> str:
+    """`_literal` of a word's text."""
+    match _unquote(raw):
+        case SyntaxError(text):
+            return ""
+        case w:
+            return _literal(w)
+    return ""
+
+
+# ---- arithmetic -------------------------------------------------------------
+
+
+task _arith_param(mut tokens: List[str], value: str) -> None:
+    """A parameter's value in an arithmetic, as the tokens of a number."""
+    v: str = value.strip()
+    if v.startswith("-"):
+        tokens.append("-")
+        tokens.append(v[1:])
+    else:
+        tokens.append(v if v != "" else "0")
+
+
+task _arith_tokens(text: str, status: int, scope: int) -> List[str] ! SyntaxError:
+    """Splits an arithmetic expression. A `$name` is its name, as sh reads it,
+    and `$1`, `$#`, `$?` and an `${...}` their values."""
+    mut tokens: List[str] = []
+    mut i: int = 0
+    while i < len(text):
+        c: str = text[i]
+        if _is_blank(c):
+            i += 1
+        elif c == "$" and i + 1 < len(text) and (text[i + 1] in "?#!" or _is_digit(text[i + 1])):
+            _arith_param(tokens, _param(text[i + 1], status, scope))
+            i += 2
+        elif c == "$" and text[i + 1:i + 2] == "{":
+            close: int = _close_of(text, i + 2, "{", "}")
+            name: str = text[i + 2:close - 1]
+            if not (_is_name(name) or name.isdigit() or name == "#" or name == "?"):
+                fail SyntaxError(f"$(({text})): only a plain parameter expands in it")
+            _arith_param(tokens, _param(name, status, scope))
+            i = close
+        elif _is_digit(c):
+            mut end: int = i
+            while end < len(text) and _is_digit(text[end]):
+                end += 1
+            tokens.append(text[i:end])
+            i = end
+        elif _is_name_start(c) or c == "$":
+            start: int = i + 1 if c == "$" else i
+            end2: int = _name_end(text, start)
+            if end2 == start:
+                fail SyntaxError(f"$(({text})): a bad name")
+            tokens.append(text[start:end2])
+            i = end2
+        elif text[i:i + 2] in ["==", "!=", "<=", ">="]:
+            tokens.append(text[i:i + 2])
+            i += 2
+        elif c in "+-*/%()<>":
+            tokens.append(c)
+            i += 1
+        else:
+            fail SyntaxError(f"$(({text})): {c} is not supported")
+    return tokens
+
+
+task _peek(mut cur: Cursor) -> str:
+    """The next token, empty at the end."""
+    return cur.tokens[cur.pos] if cur.pos < len(cur.tokens) else ""
+
+
+task _arith_number(text: str) -> int ! SyntaxError:
+    """Decimal digits with an optional sign. A leading 0 is octal in sh, which
+    this arithmetic does not read, so it is refused rather than misread."""
+    digits: str = text[1:] if text[0] == "-" or text[0] == "+" else text
+    if len(digits) > 1 and digits[0] == "0":
+        fail SyntaxError(f"$((: {text}: an octal number is not supported")
+    match int(text):
+        case ValueError(what, code):
+            fail SyntaxError(f"$((: {text} is not a number")
+        case value:
+            return value
+    return 0
+
+
+task _arith_value(name: str, scope: int) -> int ! SyntaxError:
+    """A variable in an arithmetic: unset or empty is 0, as in sh."""
+    text: str = _var_get(scope, name).strip()
+    if text == "":
+        return 0
+    v: int = _arith_number(text) !
+    return v
+
+
+task _arith_atom(mut cur: Cursor) -> int ! SyntaxError:
+    """A number, a name, a sign or a parenthesis."""
+    t: str = _peek(cur)
+    cur.pos += 1
+    if t == "(":
+        v: int = _arith_compare(cur) !
+        if _peek(cur) != ")":
+            fail SyntaxError("$((: a ( with no )")
+        cur.pos += 1
+        return v
+    if t == "-":
+        v2: int = _arith_atom(cur) !
+        return 0 - v2
+    if t == "+":
+        v3: int = _arith_atom(cur) !
+        return v3
+    if t != "" and _is_digit(t[0]):
+        n: int = _arith_number(t) !
+        return n
+    if t != "" and _is_name_start(t[0]):
+        v4: int = _arith_value(t, cur.scope) !
+        return v4
+    fail SyntaxError("$((: a value is missing")
+
+
+task _arith_term(mut cur: Cursor) -> int ! SyntaxError:
+    """`*`, `/` and `%`, which truncate as C's do, as sh's do."""
+    mut v: int = _arith_atom(cur) !
+    while _peek(cur) == "*" or _peek(cur) == "/" or _peek(cur) == "%":
+        op: str = _peek(cur)
+        cur.pos += 1
+        r: int = _arith_atom(cur) !
+        if op == "*":
+            v = v * r
+        elif r == 0:
+            fail SyntaxError("$((: division by zero")
+        else:
+            q: int = abs(v) // abs(r)
+            signed: int = q if (v < 0) == (r < 0) else 0 - q
+            v = signed if op == "/" else v - signed * r
+    return v
+
+
+task _arith_sum(mut cur: Cursor) -> int ! SyntaxError:
+    """`+` and `-`."""
+    mut v: int = _arith_term(cur) !
+    while _peek(cur) == "+" or _peek(cur) == "-":
+        op: str = _peek(cur)
+        cur.pos += 1
+        r: int = _arith_term(cur) !
+        v = v + r if op == "+" else v - r
+    return v
+
+
+task _arith_compare(mut cur: Cursor) -> int ! SyntaxError:
+    """One comparison, 1 or 0: the loosest thing this arithmetic has."""
+    v: int = _arith_sum(cur) !
+    op: str = _peek(cur)
+    if op not in ["==", "!=", "<=", ">=", "<", ">"]:
+        return v
+    cur.pos += 1
+    r: int = _arith_sum(cur) !
+    mut holds: bool = v == r
+    if op == "!=":
+        holds = v != r
+    elif op == "<=":
+        holds = v <= r
+    elif op == ">=":
+        holds = v >= r
+    elif op == "<":
+        holds = v < r
+    elif op == ">":
+        holds = v > r
+    return 1 if holds else 0
+
+
+task _arith_expand(text: str, status: int, scope: int) -> str ! SyntaxError:
+    """An arithmetic's `$(...)` and inner `$((...))`, replaced by what they
+    come to, before it is split."""
+    if "$(" not in text:
+        return text
+    mut out: List[str] = []
+    mut i: int = 0
+    while i < len(text):
+        if text[i:i + 2] == "$(":
+            close: int = _close_of(text, i + 2, "(", ")")
+            if text[i:i + 3] == "$((":
+                inner: int = _arith(text[i + 3:close - 2], status, scope) !
+                out.append(str(inner))
+            else:
+                got: str = _subst(text[i + 2:close - 1], status, scope) !
+                out.append(got)
+            i = close
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+task _arith(text: str, status: int, scope: int) -> int ! SyntaxError:
+    """The value of a `$((...))`."""
+    expanded: str = _arith_expand(text, status, scope) !
+    mut tokens: List[str] = _arith_tokens(expanded, status, scope) !
+    mut cur: Cursor = Cursor(tokens, 0, scope)
+    v: int = _arith_compare(cur) !
+    if cur.pos != len(cur.tokens):
+        fail SyntaxError(f"$(({text})): {_peek(cur)} is not expected")
+    return v
+
+
+# ---- patterns and globs -----------------------------------------------------
+
+
+task _bracket(p: str, i: int, c: str) -> Bracket:
+    """The `[...]` at `i` against the byte `c`. A `[` with no `]` is none, and
+    then stands for itself."""
+    mut j: int = i + 1
+    mut negate: bool = False
+    if j < len(p) and (p[j] == "!" or p[j] == "^"):
+        negate = True
+        j += 1
+    mut hit: bool = False
+    mut first: bool = True
+    while j < len(p) and (first or p[j] != "]"):
+        first = False
+        lo: str = p[j]
+        if lo == "\\" and j + 1 < len(p):
+            j += 1
+        mut low: str = p[j]
+        mut high: str = p[j]
+        if j + 2 < len(p) and p[j + 1] == "-" and p[j + 2] != "]":
+            high = p[j + 2]
+            j += 2
+        if c >= low and c <= high:
+            hit = True
+        j += 1
+    if j >= len(p):
+        return Bracket(-1, False)
+    return Bracket(j + 1, hit != negate)
+
+
+task _match(p: str, s: str) -> bool:
+    """True when the pattern `p` matches all of `s`: `*`, `?`, `[...]`, and a
+    backslash before a byte that stands for itself."""
+    mut pi: int = 0
+    mut si: int = 0
+    mut star_p: int = -1
+    mut star_s: int = 0
+    while si < len(s):
+        mut moved: bool = False
+        if pi < len(p):
+            c: str = p[pi]
+            if c == "*":
+                star_p = pi
+                star_s = si
+                pi += 1
+                moved = True
+            elif c == "?":
+                pi += 1
+                si += 1
+                moved = True
+            elif c == "[":
+                br: Bracket = _bracket(p, pi, s[si])
+                if br.end > 0 and br.hit:
+                    pi = br.end
+                    si += 1
+                    moved = True
+                elif br.end < 0 and s[si] == "[":
+                    pi += 1
+                    si += 1
+                    moved = True
+            elif c == "\\" and pi + 1 < len(p):
+                if p[pi + 1] == s[si]:
+                    pi += 2
+                    si += 1
+                    moved = True
+            elif c == s[si]:
+                pi += 1
+                si += 1
+                moved = True
+        if not moved:
+            if star_p < 0:
+                return False
+            star_s += 1
+            si = star_s
+            pi = star_p + 1
+    while pi < len(p) and p[pi] == "*":
+        pi += 1
+    return pi == len(p)
+
+
+task _escape(text: str) -> str:
+    """`text` as a pattern that matches only itself."""
+    mut out: List[str] = []
+    for c in text:
+        if c in "*?[]\\":
+            out.append("\\")
+        out.append(c)
+    return "".join(out)
+
+
+task _unescape(p: str) -> str:
+    """A pattern with no glob character, as the text it matches."""
+    mut out: List[str] = []
+    mut i: int = 0
+    while i < len(p):
+        if p[i] == "\\" and i + 1 < len(p):
+            i += 1
+        out.append(p[i])
+        i += 1
+    return "".join(out)
+
+
+task _has_glob(p: str) -> bool:
+    """True when the pattern has a `*`, a `?` or a `[...]` no backslash hides."""
+    mut i: int = 0
+    while i < len(p):
+        c: str = p[i]
+        if c == "\\":
+            i += 1
+        elif c == "*" or c == "?":
+            return True
+        elif c == "[" and _bracket(p, i, "").end > 0:
+            return True
+        i += 1
+    return False
+
+
+task _dir_of(base: str) -> str:
+    """The directory a glob's `base` names: the session directory, which `cd`
+    moves and every relative path resolves against, for none."""
+    return "." if base == "" else base
+
+
+task _join(base: str, name: str) -> str:
+    """`name` under the glob's `base`."""
+    if base == "":
+        return name
+    if base.endswith("/"):
+        return base + name
+    return base + "/" + name
+
+
+task _glob_names(base: str, comp: str) -> List[str]:
+    """The entries of `base` that `comp` matches, sorted bytewise. A dotfile
+    takes a pattern that starts with a `.`, which `.` and `..` match too, as
+    in sh."""
+    mut found: List[str] = []
+    mut n: int = -1
+    match path.dir_request(_dir_of(base)):
+        case IoError(p, code):
+            n = -1
+        case count:
+            n = count
+    if n >= 0 and comp.startswith("."):
+        for dot in [".", ".."]:
+            if _match(comp, dot):
+                found.append(dot)
+    for i in range(max(n, 0)):
+        name: str = path.dir_name(i)
+        if name == "." or name == "..":
+            pass
+        elif name.startswith(".") and not comp.startswith("."):
+            pass
+        elif _match(comp, name):
+            found.append(name)
+    return sorted(found)
+
+
+task _glob(pattern: str) -> List[str]:
+    """The paths `pattern` matches, a component at a time, against the session
+    directory and under `--file-root`; none, and the word stays as it is."""
+    mut bases: List[str] = ["/"] if pattern.startswith("/") else [""]
+    mut literal_last: bool = False
+    for comp in pattern.split("/"):
+        if comp != "":
+            mut next: List[str] = []
+            if _has_glob(comp):
+                for base in bases:
+                    for name in _glob_names(base, comp):
+                        next.append(_join(base, name))
+                literal_last = False
+            else:
+                for base in bases:
+                    next.append(_join(base, _unescape(comp)))
+                literal_last = True
+            bases = next
+    mut out: List[str] = []
+    for b in bases:
+        if not literal_last or _file_test("e", b) != 0:
+            out.append(b + "/" if pattern.endswith("/") and not b.endswith("/") else b)
+    return out
+
+
+# ---- expansion --------------------------------------------------------------
+
+
+task _ifs(scope: int) -> str:
+    """What splits fields: `IFS`, or blank, tab and newline when it is unset."""
+    if _var_isset(scope, "IFS") != 0:
+        return _var_get(scope, "IFS")
+    return " \t\n"
+
+
+task _param(name: str, status: int, scope: int) -> str:
+    """A parameter's value, with `status` as `$?`."""
+    if name == "?":
+        return str(status)
+    if name == "#":
+        return str(_arg_count(scope))
+    if name == "!":
+        job: int = _last_job(scope)
+        return "" if job < 0 else str(job)
+    if name == "@" or name == "*":
+        ifs: str = _ifs(scope)
+        sep: str = " " if name == "@" or ifs == " \t\n" else ifs[:1]
+        mut words: List[str] = []
+        for i in range(_arg_count(scope)):
+            words.append(_arg(scope, i + 1))
+        return sep.join(words)
+    if _is_digit(name[0]):
+        match int(name):
+            case ValueError(what, code):
+                return ""
+            case n:
+                return _arg(scope, n)
+    return _var_get(scope, name)
+
+
+task _is_set(name: str, scope: int) -> bool:
+    """True when a parameter has a value, an empty one included."""
+    if name == "?" or name == "#" or name == "0":
+        return True
+    if name == "@" or name == "*":
+        return _arg_count(scope) > 0
+    if name == "!":
+        return _last_job(scope) >= 0
+    if _is_digit(name[0]):
+        match int(name):
+            case ValueError(what, code):
+                return False
+            case n:
+                return n <= _arg_count(scope)
+    return _var_isset(scope, name) != 0
+
+
+task _word_text(raw: str, status: int, scope: int) -> str ! SyntaxError:
+    """An `${...}`'s word, unquoted and expanded, as one string."""
+    t: str = _text(raw, status, scope) !
+    return t
+
+
+task _trim(value: str, pattern: str, op: str) -> str:
+    """`${x%p}`, `${x%%p}`, `${x#p}` or `${x##p}`: the shortest or longest
+    suffix or prefix that `pattern` matches, removed."""
+    n: int = len(value)
+    if op == "#" or op == "##":
+        for k in range(n + 1):
+            cut: int = k if op == "#" else n - k
+            if _match(pattern, value[:cut]):
+                return value[cut:]
+        return value
+    for k in range(n + 1):
+        cut2: int = n - k if op == "%" else k
+        if _match(pattern, value[cut2:]):
+            return value[:cut2]
+    return value
+
+
+task _expand_part(name: str, op: str, arg: str, status: int, scope: int) -> str ! SyntaxError:
+    """An `${name<op>arg}`."""
+    value: str = _param(name, status, scope)
+    if op == "length":
+        return str(len(value))
+    if op in ["%", "%%", "#", "##"]:
+        pattern: str = _pattern(arg, status, scope) !
+        return _trim(value, pattern, op)
+    colon: bool = op.startswith(":")
+    present: bool = _is_set(name, scope) and (not colon or value != "")
+    kind: str = op[1:] if colon else op
+    if kind == "+":
+        if not present:
+            return ""
+        alt: str = _word_text(arg, status, scope) !
+        return alt
+    if present:
+        return value
+    if kind == "-":
+        d: str = _word_text(arg, status, scope) !
+        return d
+    if kind == "=":
+        if not _is_name(name):
+            fail SyntaxError("${" + name + op + "}: cannot assign in this way")
+        v: str = _word_text(arg, status, scope) !
+        if _var_set(scope, name, v) != 0:
+            _say(f"velo: {name}: cannot be assigned")
+            fail SyntaxError("")
+        return v
+    mut message: str = _word_text(arg, status, scope) !
+    if message == "":
+        message = "parameter not set"
+    _say(f"velo: {name}: {message}")
+    fail SyntaxError("")
+
+
+task _part_value(kind: int, text: str, op: str, arg: str, status: int, scope: int) -> str ! SyntaxError:
+    """What a part of a word comes to, with `status` as `$?`."""
+    if kind == _PART_TEXT:
+        return text
+    if kind == _PART_PARAM:
+        return _param(text, status, scope)
+    if kind == _PART_ARITH:
+        v: int = _arith(text, status, scope) !
+        return str(v)
+    if kind == _PART_SUBST:
+        out: str = _subst(text, status, scope) !
+        return out
+    e: str = _expand_part(text, op, arg, status, scope) !
+    return e
+
+
+task _text(raw: str, status: int, scope: int) -> str ! SyntaxError:
+    """A word as one string: a redirect's, an assignment's, a `case`'s."""
+    w: Word = _unquote(raw) !
+    mut out: List[str] = []
+    for p in w.parts:
+        v: str = _part_value(p.kind, p.text, p.op, p.arg, status, scope) !
+        out.append(v)
+    return "".join(out)
+
+
+task _pattern(raw: str, status: int, scope: int) -> str ! SyntaxError:
+    """A word as a pattern: what was quoted matches only itself."""
+    w: Word = _unquote(raw) !
+    mut out: List[str] = []
+    for p in w.parts:
+        v: str = _part_value(p.kind, p.text, p.op, p.arg, status, scope) !
+        out.append(_escape(v) if p.quoted else v)
+    return "".join(out)
+
+
+task _emit_field(mut f: Field, mut out: List[str]) -> None:
+    """Ends a field: its glob's matches, or itself."""
+    mut matched: bool = False
+    if f.glob:
+        for path in _glob(f.pattern):
+            out.append(path)
+            matched = True
+    if not matched:
+        out.append(f.text)
+    f.text = ""
+    f.pattern = ""
+    f.has = False
+    f.glob = False
+
+
+task _split_into(mut f: Field, v: str, ifs: str, mut out: List[str]) -> None:
+    """An unquoted expansion's value, split at `ifs` as sh splits it: blanks
+    in it run together and others each end a field."""
+    mut i: int = 0
+    while i < len(v):
+        c: str = v[i]
+        if c in ifs:
+            if c == " " or c == "\t" or c == "\n":
+                if f.has:
+                    _emit_field(f, out)
+                    f.last = 1
+            else:
+                if f.has or f.last != 1:
+                    _emit_field(f, out)
+                f.last = 2
+            i += 1
+        else:
+            mut j: int = i
+            while j < len(v) and not (v[j] in ifs):
+                j += 1
+            chunk: str = v[i:j]
+            f.text = f.text + chunk
+            f.pattern = f.pattern + chunk
+            f.glob = f.glob or "*" in chunk or "?" in chunk or "[" in chunk
+            f.has = True
+            f.last = 0
+            i = j
+
+
+task _fields(raw: str, status: int, scope: int) -> Fields:
+    """What a word comes to: an unquoted expansion splits at `IFS`, one that
+    comes to nothing leaves no word, `"$@"` is a word per parameter, and a
+    field with an unquoted glob character is the paths it matches."""
+    ifs: str = _ifs(scope)
+    mut out: List[str] = []
+    mut parts: List[Part] = []
+    match _unquote(raw):
+        case SyntaxError(text):
+            return Fields([], True, text)
+        case w:
+            parts = w.parts
+    # A quoted `$@` is a word only per parameter, so its quotes make none.
+    mut at_word: bool = False
+    for q in parts:
+        if q.kind == _PART_PARAM and q.text == "@" and q.quoted:
+            at_word = True
+    mut f: Field = Field("", "", False, False, 0)
+    for p in parts:
+        if p.kind == _PART_TEXT:
+            f.text = f.text + p.text
+            f.pattern = f.pattern + (_escape(p.text) if p.quoted else p.text)
+            f.glob = f.glob or (not p.quoted and _has_glob(p.text))
+            f.has = f.has or (p.quoted and not at_word) or p.text != ""
+            if p.text != "":
+                f.last = 0
+        elif p.kind == _PART_PARAM and p.text == "@" and p.quoted:
+            for i in range(_arg_count(scope)):
+                if i > 0:
+                    _emit_field(f, out)
+                a: str = _arg(scope, i + 1)
+                f.text = f.text + a
+                f.pattern = f.pattern + _escape(a)
+                f.has = True
+        else:
+            mut v: str = ""
+            match _part_value(p.kind, p.text, p.op, p.arg, status, scope):
+                case SyntaxError(text):
+                    return Fields([], True, text)
+                case got:
+                    v = got
+            if p.quoted:
+                f.text = f.text + v
+                f.pattern = f.pattern + _escape(v)
+                f.has = True
+            else:
+                _split_into(f, v, ifs, out)
+    if f.has:
+        _emit_field(f, out)
+    return Fields(out, False, "")
+
+
+task _subst(text: str, status: int, scope: int) -> str ! SyntaxError:
+    """`$(text)`: the line run in a subshell, its stdout with the trailing
+    newlines gone. Its status is the scope's, for an assignment's status."""
+    sub: int = _scope_fork(scope, 1)
+    if sub < 0:
+        fail SyntaxError("$(...): subshells nest too deep")
+    defer:
+        _scope_free(sub)
+    if _scope_enter(sub) != 0:
+        fail SyntaxError("$(...): out of memory")
+    defer:
+        _scope_leave(sub)
+    r: File = pipe()
+    w: File = pipe_writer(r)
+    out: File = stdout()
+    mut got: List[str] = []
+    mut size: int = 0
+    mut ended: Ended = Ended(0, False, False, False, False)
+    with Domain() as d:
+        set_stdout(w)
+        run = spawn _run_text(text, status, sub, False, False) inside d
+        set_stdout(out)
+        close(w)
+        mut more: bool = True
+        while more:
+            chunk: str = read(r, 4096)
+            size += len(chunk)
+            more = chunk != "" and size <= _SUBST_MAX
+            got.append(chunk)
+        close(r)
+        ended = await run
+    _set_subst_status(scope, ended.status)
+    if size > _SUBST_MAX:
+        fail SyntaxError(f"$({text}): more than {_SUBST_MAX} bytes")
+    mut result: str = "".join(got)
+    while result.endswith("\n"):
+        result = result[:-1]
+    return result
+
+
+# ---- the parser -------------------------------------------------------------
+
+
+task _op_at(line: str, i: int) -> str:
+    """The operator at `i`, longest first. A leading digit is the operator's
+    only when `_lex` says the word before it ended there."""
+    mut n: int = i
+    if _is_digit(line[n]):
+        n += 1
+    two: str = line[n:n + 2]
+    if two == "&&" or two == "||" or two == ";;":
+        return two
+    if two == ">&" or two == ">>":
+        return line[i:n + 2]
+    return line[i:n + 1]
+
+
+task _assign_name(raw: str) -> str:
+    """The name of a `name=` at the start of `raw`, or empty."""
+    if raw == "" or not _is_name_start(raw[0]):
+        return ""
+    end: int = _name_end(raw, 0)
+    return raw[:end] if end < len(raw) and raw[end] == "=" else ""
+
+
+task _token(raw: str, li: int, at: int) -> Token ! SyntaxError:
+    """The word `raw`, read."""
+    if raw[0] == "~":
+        fail SyntaxError(f"{raw}: ~ does not expand: quote it")
+    w: Word = _unquote(raw) !
+    name: str = _assign_name(raw)
+    if name == "":
+        return Token("", w, raw, False, "", "", li, at, at + len(raw))
+    if raw[len(name) + 1:].startswith("~"):
+        fail SyntaxError(f"{raw}: ~ does not expand: quote it")
+    value: Word = _unquote(raw[len(name) + 1:]) !
+    return Token("", w, raw, False, name, raw[len(name) + 1:], li, at, at + len(raw))
+
+
+task _lex(line: str, li: int) -> List[Token] ! SyntaxError:
+    """Splits a line into words and operators. `#` at the start of a word ends
+    the line, and a digit counts as a stream only directly before a redirect,
+    as in `2>`; `a2>` is the word `a2` and then `>`."""
+    mut tokens: List[Token] = []
+    mut i: int = 0
+    while i < len(line):
+        c: str = line[i]
+        if _is_blank(c):
+            i += 1
+        elif c == "#":
+            return tokens
+        elif _is_operator(c) or (_is_digit(c) and i + 1 < len(line) and (line[i + 1] == ">" or line[i + 1] == "<")):
+            op: str = _op_at(line, i)
+            tokens.append(Token(op, Word([]), op, True, "", "", li, i, i + len(op)))
+            i += len(op)
+            # What follows `>&` is a stream, never the start of `1>`.
+            if op.endswith(">&") and i < len(line) and _is_digit(line[i]):
+                digit: Part = Part(_PART_TEXT, line[i:i + 1], False, "", "")
+                tokens.append(Token("", Word([digit]), line[i:i + 1], False, "", "", li, i, i + 1))
+                i += 1
+        else:
+            end: int = _word_end(line, i)
+            mut t: Token = _token(line[i:end], li, i) !
+            tokens.append(t)
+            i = end
+    return tokens
+
+
+task _redir_of(op: str, target: Word, raw: str) -> Redir ! SyntaxError:
+    """The redirect an operator and its word spell."""
+    mut body: str = op
+    mut fd: int = -1
+    if _is_digit(op[0]):
+        fd = ord(op[0]) - ord("0")
+        body = op[1:]
+    if body == "<":
+        return Redir(0 if fd < 0 else fd, _REDIR_READ, raw, -1)
+    if body == ">":
+        return Redir(1 if fd < 0 else fd, _REDIR_TRUNC, raw, -1)
+    if body == ">>":
+        return Redir(1 if fd < 0 else fd, _REDIR_APPEND, raw, -1)
+    src: str = _literal(target)
+    if body == ">&" and len(src) == 1 and _is_digit(src):
+        return Redir(1 if fd < 0 else fd, _REDIR_DUP, raw, ord(src) - ord("0"))
+    fail SyntaxError(f"a bad redirect {op} {src}")
+
+
+task _is_redirect(t: Token) -> bool:
+    """True for a redirect's operator."""
+    return t.op and ("<" in t.text or ">" in t.text)
+
+
+task _run_when(op: str) -> int:
+    """When the pipeline after `op` runs."""
+    if op == "&&":
+        return _RUN_ON_ZERO
+    if op == "||":
+        return _RUN_ON_NONZERO
+    return _RUN_ALWAYS
+
+
+task _op(kind: int) -> Op:
+    """An op with nothing in its other fields."""
+    return Op(kind, Pipeline([], _RUN_ALWAYS, False), _RUN_ALWAYS, -1, 0, "", [], "")
+
+
+task _emit(mut ps: Parser, mut op: Op) -> int:
+    """Adds `op`; its index, for a later patch."""
+    ps.ops.append(op)
+    return len(ps.ops) - 1
+
+
+task _emit_kind(mut ps: Parser, kind: int, depth: int) -> int:
+    """Adds an op that needs only a depth."""
+    mut op: Op = _op(kind)
+    op.depth = depth
+    return _emit(ps, op)
+
+
+task _emit_skip(mut ps: Parser, when: int) -> int:
+    """Adds a jump past what `when` rules out; its target comes later."""
+    mut op: Op = _op(_OP_SKIP)
+    op.when = when
+    return _emit(ps, op)
+
+
+task _patch(mut ps: Parser, at: int) -> None:
+    """Points the jump at `at` to the next op."""
+    if at >= 0:
+        ps.ops[at].target = len(ps.ops)
+
+
+task _truncate(mut ps: Parser, n: int) -> None:
+    """Drops the ops from `n` on: a body that became text."""
+    while len(ps.ops) > n:
+        ps.ops.pop()
+
+
+task _span(ps: Parser, l0: int, a0: int, l1: int, a1: int) -> str:
+    """The statement's text from line `l0` at `a0` to line `l1` at `a1`."""
+    if l0 == l1:
+        return ps.lines[l0][a0:a1]
+    mut out: List[str] = [ps.lines[l0][a0:]]
+    for k in range(l0 + 1, l1):
+        out.append(ps.lines[k])
+    out.append(ps.lines[l1][:a1])
+    return "\n".join(out)
+
+
+task _top(mut ps: Parser) -> Frame:
+    """The innermost open compound."""
+    return ps.frames[len(ps.frames) - 1]
+
+
+task _in_func(ps: Parser) -> bool:
+    """True where `return` may stand: a function's body."""
+    if ps.in_func:
+        return True
+    for f in ps.frames:
+        if f.kind == _FRAME_FUNC:
+            return True
+    return False
+
+
+task _building() -> Building:
+    """Nothing read yet."""
+    return Building([], [], [], [], _RUN_ALWAYS, False, "", False)
+
+
+task _building_empty(mut b: Building) -> bool:
+    """True when the stage being read has nothing in it."""
+    return len(b.words) == 0 and len(b.redirs) == 0 and len(b.assigns) == 0 and b.body == ""
+
+
+task _open_frame(mut ps: Parser, kind: int, mut b: Building, t: Token) -> Frame:
+    """Opens a compound at `t`. What the line was building waits in it; one
+    after `&&` or `||` that stays in place runs whole or not at all."""
+    start: int = len(ps.ops)
+    inline: bool = len(b.stages) == 0 and kind != _FRAME_SUBSHELL
+    guard: int = _emit_skip(ps, b.when) if inline and b.when != _RUN_ALWAYS else -1
+    mut loops: int = 0
+    for f in ps.frames:
+        if f.kind == _FRAME_WHILE or f.kind == _FRAME_UNTIL or f.kind == _FRAME_FOR:
+            loops += 1
+    mut fr: Frame = Frame(kind, _IN_COND, -1, [], 0, guard, len(ps.ops), loops, start, b.when,
+                          t.line, t.at, t.line, t.end, "", b.stages, b.negate,
+                          ps.list_set, ps.list_line, ps.list_at, ps.list_ops)
+    ps.frames.append(fr)
+    ps.list_set = False
+    b.stages = []
+    b.when = _RUN_ALWAYS
+    b.negate = False
+    return fr
+
+
+task _restore_list(mut ps: Parser, fr: Frame) -> None:
+    """The list the compound was part of goes on."""
+    ps.list_set = fr.list_set
+    ps.list_line = fr.list_line
+    ps.list_at = fr.list_at
+    ps.list_ops = fr.list_ops
+
+
+task _close_frame(mut ps: Parser, mut fr: Frame, t: Token) -> None:
+    """Ends a compound at `t`: everything that jumps to its end lands now. It
+    waits in `closed_*` until what follows says whether it is a stage."""
+    for at in fr.ends:
+        _patch(ps, at)
+    _patch(ps, fr.guard)
+    ps.frames.pop()
+    ps.closed_start = fr.start
+    ps.closed_when = fr.when
+    ps.closed_text = _span(ps, fr.line, fr.at, t.line, t.end)
+    ps.closed_saved = fr.saved
+    ps.closed_negate = fr.negate
+    _restore_list(ps, fr)
+
+
+task _need_body(mut ps: Parser, mut fr: Frame, word: str) -> None ! SyntaxError:
+    """Refuses `word` after nothing, which sh also refuses."""
+    if len(ps.ops) == fr.mark:
+        fail SyntaxError(f"{word} with nothing before it")
+    return None
+
+
+task _check_body(text: str, in_func: bool) -> None ! SyntaxError:
+    """Parses a body that becomes text alone, as it will run: a `break` that
+    reaches out of it is refused here."""
+    mut ps: Parser = _parser(in_func)
+    for line in text.split("\n"):
+        _feed(ps, line) !
+    if len(ps.frames) > 0:
+        fail SyntaxError(f"no {_open_word(ps)}")
+    return None
+
+
+task _to_stage(mut ps: Parser, mut b: Building) -> None ! SyntaxError:
+    """The compound that just closed becomes the stage being read: a pipe, a
+    redirect or a `&` follows it, or a pipe came before it."""
+    if ps.closed_start < 0:
+        fail SyntaxError("a function definition takes no pipe or redirect")
+    _check_body(ps.closed_text, _in_func(ps)) !
+    _truncate(ps, ps.closed_start)
+    b.stages = ps.closed_saved
+    b.when = ps.closed_when
+    b.negate = ps.closed_negate
+    b.body = ps.closed_text
+    b.subshell = False
+    ps.closed_start = -1
+    ps.closed_saved = []
+    return None
+
+
+task _on_then(mut ps: Parser) -> None ! SyntaxError:
+    """`then`: the condition's status decides."""
+    if len(ps.frames) == 0 or _top(ps).kind != _FRAME_IF or _top(ps).state != _IN_COND:
+        fail SyntaxError("then with no if")
+    mut fr: Frame = _top(ps)
+    _need_body(ps, fr, "then") !
+    fr.pending = _emit_skip(ps, _RUN_ON_ZERO)
+    fr.state = _IN_BODY
+    fr.mark = len(ps.ops)
+    return None
+
+
+task _end_branch(mut ps: Parser, mut fr: Frame, word: str) -> None ! SyntaxError:
+    """What `elif`, `else` and `fi` share: the taken branch jumps to the end,
+    and a condition that failed lands here."""
+    if fr.state != _IN_BODY:
+        fail SyntaxError(f"{word} with no then")
+    _need_body(ps, fr, word) !
+    fr.ends.append(_emit(ps, _op(_OP_JUMP)))
+    _patch(ps, fr.pending)
+    fr.pending = -1
+    return None
+
+
+task _on_elif(mut ps: Parser) -> None ! SyntaxError:
+    """`elif`: a new condition."""
+    if len(ps.frames) == 0 or _top(ps).kind != _FRAME_IF:
+        fail SyntaxError("elif with no if")
+    mut fr: Frame = _top(ps)
+    _end_branch(ps, fr, "elif") !
+    fr.state = _IN_COND
+    fr.mark = len(ps.ops)
+    return None
+
+
+task _on_else(mut ps: Parser) -> None ! SyntaxError:
+    """`else`."""
+    if len(ps.frames) == 0 or _top(ps).kind != _FRAME_IF:
+        fail SyntaxError("else with no if")
+    mut fr: Frame = _top(ps)
+    _end_branch(ps, fr, "else") !
+    fr.state = _IN_ELSE
+    fr.mark = len(ps.ops)
+    return None
+
+
+task _on_fi(mut ps: Parser, t: Token) -> None ! SyntaxError:
+    """`fi`. With no branch taken and no `else` the status is 0."""
+    if len(ps.frames) == 0 or _top(ps).kind != _FRAME_IF:
+        fail SyntaxError("fi with no if")
+    mut fr: Frame = _top(ps)
+    if fr.state == _IN_ELSE:
+        _need_body(ps, fr, "fi") !
+    else:
+        _end_branch(ps, fr, "fi") !
+        _emit(ps, _op(_OP_SET_ZERO))
+    _close_frame(ps, fr, t)
+    return None
+
+
+task _on_while(mut ps: Parser, kind: int, mut b: Building, t: Token) -> None:
+    """`while` or `until`."""
+    mut fr: Frame = _open_frame(ps, kind, b, t)
+    _emit_kind(ps, _OP_LOOP_INIT, fr.depth)
+    fr.top = len(ps.ops)
+    fr.mark = len(ps.ops)
+
+
+task _on_do(mut ps: Parser) -> None ! SyntaxError:
+    """`do`: a `while`'s condition decides; a `for` takes its next word."""
+    if len(ps.frames) == 0 or _top(ps).state == _IN_BODY:
+        fail SyntaxError("do with no loop")
+    mut fr: Frame = _top(ps)
+    if fr.kind != _FRAME_WHILE and fr.kind != _FRAME_UNTIL and fr.kind != _FRAME_FOR:
+        fail SyntaxError("do with no loop")
+    if fr.kind == _FRAME_FOR:
+        fr.top = _emit_kind(ps, _OP_FOR_NEXT, fr.depth)
+        ps.ops[fr.top].name = ps.ops[fr.top - 1].name
+        fr.pending = fr.top
+    else:
+        _need_body(ps, fr, "do") !
+        fr.pending = _emit_skip(ps, _RUN_ON_ZERO if fr.kind == _FRAME_WHILE else _RUN_ON_NONZERO)
+    fr.state = _IN_BODY
+    fr.mark = len(ps.ops)
+    return None
+
+
+task _on_done(mut ps: Parser, t: Token) -> None ! SyntaxError:
+    """`done`: the body's status is the loop's, and a `break` lands at the end."""
+    if len(ps.frames) == 0 or _top(ps).state != _IN_BODY:
+        fail SyntaxError("done with no do")
+    mut fr: Frame = _top(ps)
+    if fr.kind != _FRAME_WHILE and fr.kind != _FRAME_UNTIL and fr.kind != _FRAME_FOR:
+        fail SyntaxError("done with no do")
+    _need_body(ps, fr, "done") !
+    _emit_kind(ps, _OP_LOOP_SAVE, fr.depth)
+    mut back: Op = _op(_OP_JUMP)
+    back.target = fr.top
+    _emit(ps, back)
+    _patch(ps, fr.pending)
+    for at in fr.ends:
+        _patch(ps, at)
+    fr.ends = []
+    _emit_kind(ps, _OP_LOOP_DONE, fr.depth)
+    _close_frame(ps, fr, t)
+    return None
+
+
+task _loop_frame(ps: Parser, levels: int, word: str) -> Frame ! SyntaxError:
+    """The loop `levels` out from here. Past the outermost it is the outermost,
+    as in sh; with none at all it is an error, as shellcheck has it. A loop still
+    in its condition has no jump to offer, so that is refused, and a body that
+    runs as text alone, a function's or a subshell's, is no way out."""
+    mut found: int = -1
+    mut left: int = levels
+    mut i: int = len(ps.frames) - 1
+    while i >= 0 and left > 0:
+        k: int = ps.frames[i].kind
+        if k == _FRAME_FUNC or k == _FRAME_SUBSHELL:
+            i = -1
+        else:
+            if k == _FRAME_WHILE or k == _FRAME_UNTIL or k == _FRAME_FOR:
+                if ps.frames[i].state != _IN_BODY:
+                    fail SyntaxError(f"{word} in a loop's condition is not supported")
+                found = i
+                left -= 1
+            i -= 1
+    if found < 0:
+        fail SyntaxError(f"{word} with no loop")
+    return ps.frames[found]
+
+
+task _on_break(mut ps: Parser, word: str, st: Stage) -> None ! SyntaxError:
+    """`break [n]` and `continue [n]`, whose status is 0 and whose loop's is
+    then that too. `n` is a literal: a jump is settled here."""
+    mut levels: int = 1
+    if len(st.redirs) > 0 or len(st.words) > 2:
+        fail SyntaxError(f"{word} takes one number and no redirect")
+    if len(st.words) == 2:
+        n: str = _literal_of(st.words[1])
+        if not n.isdigit() or n == "0":
+            fail SyntaxError(f"{word} takes a literal number from 1")
+        match int(n):
+            case ValueError(what, code):
+                fail SyntaxError(f"{word} takes a literal number from 1")
+            case value:
+                levels = value
+    mut fr: Frame = _loop_frame(ps, levels, word) !
+    _emit_kind(ps, _OP_LOOP_CLEAR, fr.depth)
+    mut jump: Op = _op(_OP_JUMP)
+    if word == "continue":
+        jump.target = fr.top
+        _emit(ps, jump)
+    else:
+        fr.ends.append(_emit(ps, jump))
+    return None
+
+
+task _end_stage(mut b: Building) -> None ! SyntaxError:
+    """Closes the stage being read."""
+    if len(b.words) > 0:
+        first: str = _literal_of(b.words[0])
+        if first == "[" or first == "test":
+            for w in b.words:
+                if _literal_of(w) == "==":
+                    fail SyntaxError(f"{first}: == is not POSIX sh: write =")
+    b.stages.append(Stage(b.words, b.redirs, b.assigns, b.body, b.subshell, False))
+    b.words = []
+    b.redirs = []
+    b.assigns = []
+    b.body = ""
+    b.subshell = False
+    return None
+
+
+task _end_pipeline(mut ps: Parser, mut b: Building) -> None ! SyntaxError:
+    """Closes the pipeline being read. `break` and `continue` that are a whole
+    pipeline are jumps; in a longer one each is a subshell's, and does nothing."""
+    _end_stage(b) !
+    in_func: bool = _in_func(ps)
+    for k in range(len(b.stages)):
+        b.stages[k].in_func = in_func
+    st: Stage = b.stages[0]
+    word: str = _literal_of(st.words[0]) if len(st.words) > 0 else ""
+    if len(b.stages) == 1 and (word == "break" or word == "continue"):
+        if b.when != _RUN_ALWAYS:
+            guard: int = _emit_skip(ps, b.when)
+            _on_break(ps, word, st) !
+            _patch(ps, guard)
+        else:
+            _on_break(ps, word, st) !
+    else:
+        mut op: Op = _op(_OP_RUN)
+        op.pipeline = Pipeline(b.stages, b.when, b.negate)
+        _emit(ps, op)
+    b.stages = []
+    b.when = _RUN_ALWAYS
+    b.negate = False
+    return None
+
+
+task _on_for(mut ps: Parser, mut tokens: List[Token], start: int, mut b: Building) -> int ! SyntaxError:
+    """`for name in word...`, to the `;` or line's end; the index after it. A
+    `for` with no `in` reads `$@`, which is refused: spell `in "$@"`."""
+    if start + 1 >= len(tokens) or tokens[start].op or tokens[start + 1].op:
+        fail SyntaxError("for takes a name and in")
+    name: str = _literal(tokens[start].word)
+    if not _is_name(name):
+        fail SyntaxError("for takes a name and in")
+    if _literal(tokens[start + 1].word) != "in":
+        fail SyntaxError("for with no in is not supported: write in \"$@\"")
+    mut items: List[str] = []
+    mut i: int = start + 2
+    while i < len(tokens) and not tokens[i].op:
+        items.append(tokens[i].raw)
+        i += 1
+    if i < len(tokens) and tokens[i].text != ";":
+        fail SyntaxError("for: a ; or a new line ends its words")
+    mut fr: Frame = _open_frame(ps, _FRAME_FOR, b, tokens[start - 1])
+    _emit_kind(ps, _OP_LOOP_INIT, fr.depth)
+    at: int = _emit_kind(ps, _OP_FOR_INIT, fr.depth)
+    ps.ops[at].name = name
+    ps.ops[at].items = items
+    fr.state = _IN_FOR_HEAD
+    return i + 1 if i < len(tokens) else i
+
+
+task _case_depth(ps: Parser) -> int:
+    """How many `case`s are open: the next one's slot for its word."""
+    mut n: int = 0
+    for f in ps.frames:
+        if f.kind == _FRAME_CASE:
+            n += 1
+    return n
+
+
+task _on_case(mut ps: Parser, mut tokens: List[Token], start: int, mut b: Building) -> int ! SyntaxError:
+    """`case word in`; the index after it. Its patterns follow."""
+    if start + 1 >= len(tokens) or tokens[start].op or _literal(tokens[start + 1].word) != "in":
+        fail SyntaxError("case takes a word and in")
+    depth: int = _case_depth(ps)
+    mut fr: Frame = _open_frame(ps, _FRAME_CASE, b, tokens[start - 1])
+    fr.state = _IN_PATTERNS
+    mut op: Op = _op(_OP_CASE_INIT)
+    op.depth = depth
+    op.items = [tokens[start].raw]
+    _emit(ps, op)
+    fr.mark = len(ps.ops)
+    return start + 2
+
+
+task _on_patterns(mut ps: Parser, mut tokens: List[Token], start: int) -> int ! SyntaxError:
+    """An arm's patterns, `(a|b)` with the `(` optional; the index after the
+    `)`. The arm before it lands here when it does not match."""
+    mut j: int = start
+    if tokens[j].op and tokens[j].text == "(":
+        j += 1
+    mut patterns: List[str] = []
+    while True:
+        if j >= len(tokens) or tokens[j].op:
+            fail SyntaxError("case: a pattern is missing, or its ) is not on its line")
+        patterns.append(tokens[j].raw)
+        j += 1
+        if j < len(tokens) and tokens[j].op and tokens[j].text == "|":
+            j += 1
+        elif j < len(tokens) and tokens[j].op and tokens[j].text == ")":
+            break
+        else:
+            fail SyntaxError("case: | or ) must follow a pattern on its line")
+    mut fr: Frame = _top(ps)
+    _patch(ps, fr.pending)
+    mut op: Op = _op(_OP_CASE_TEST)
+    op.depth = _case_depth(ps) - 1
+    op.items = patterns
+    fr.pending = _emit(ps, op)
+    _emit(ps, _op(_OP_SET_ZERO))
+    fr.state = _IN_ARM
+    fr.mark = len(ps.ops)
+    ps.list_set = False
+    return j + 1
+
+
+task _on_esac(mut ps: Parser, t: Token) -> None ! SyntaxError:
+    """`esac`. A word no arm matched leaves status 0."""
+    if len(ps.frames) == 0 or _top(ps).kind != _FRAME_CASE:
+        fail SyntaxError("esac with no case")
+    mut fr: Frame = _top(ps)
+    if fr.state == _IN_ARM:
+        fr.ends.append(_emit(ps, _op(_OP_JUMP)))
+    _patch(ps, fr.pending)
+    _emit(ps, _op(_OP_SET_ZERO))
+    _close_frame(ps, fr, t)
+    return None
+
+
+task _on_arm_end(mut ps: Parser) -> None ! SyntaxError:
+    """`;;`: the arm jumps to the end, and the next patterns follow."""
+    if len(ps.frames) == 0 or _top(ps).kind != _FRAME_CASE or _top(ps).state != _IN_ARM:
+        fail SyntaxError(";; outside a case arm")
+    mut fr: Frame = _top(ps)
+    fr.ends.append(_emit(ps, _op(_OP_JUMP)))
+    fr.state = _IN_PATTERNS
+    ps.list_set = False
+    return None
+
+
+task _on_close_brace(mut ps: Parser, t: Token) -> None ! SyntaxError:
+    """`}`: a group's end, or a function's, whose body becomes its text."""
+    if len(ps.frames) == 0 or (_top(ps).kind != _FRAME_GROUP and _top(ps).kind != _FRAME_FUNC):
+        fail SyntaxError("} with no {")
+    mut fr: Frame = _top(ps)
+    _need_body(ps, fr, "}") !
+    if fr.kind == _FRAME_GROUP:
+        _close_frame(ps, fr, t)
+        return None
+    body: str = _span(ps, fr.inner_line, fr.inner_at, t.line, t.at)
+    ps.frames.pop()
+    _truncate(ps, fr.start)
+    guard: int = _emit_skip(ps, fr.when) if fr.when != _RUN_ALWAYS else -1
+    mut op: Op = _op(_OP_FUNC_DEF)
+    op.name = fr.name
+    op.text = body
+    _emit(ps, op)
+    _patch(ps, guard)
+    _restore_list(ps, fr)
+    ps.closed_start = -1
+    ps.closed_saved = []
+    return None
+
+
+task _on_close_paren(mut ps: Parser, mut b: Building, t: Token) -> None ! SyntaxError:
+    """`)`: a subshell's end. Its body becomes the text of the stage being
+    read, which runs it in a copy of the scope."""
+    if len(ps.frames) == 0 or _top(ps).kind != _FRAME_SUBSHELL:
+        fail SyntaxError(") with no (")
+    mut fr: Frame = _top(ps)
+    _need_body(ps, fr, ")") !
+    body: str = _span(ps, fr.inner_line, fr.inner_at, t.line, t.at)
+    ps.frames.pop()
+    _truncate(ps, fr.start)
+    b.stages = fr.saved
+    b.when = fr.when
+    b.negate = fr.negate
+    b.body = body
+    b.subshell = True
+    _restore_list(ps, fr)
+    return None
+
+
+task _is_reserved(word: str) -> bool:
+    """True for a word that opens or closes a compound at a command's start."""
+    return word in ["if", "then", "elif", "else", "fi", "while", "until", "do", "done"]
+
+
+task _refusal(word: str) -> str:
+    """Why a word at a command's start is refused: sh this dialect has none of,
+    or more than POSIX sh. Empty for any other word."""
+    if word in ["local", "function", "source", "[[", "]]", "declare", "typeset", "select", "let"]:
+        return f"{word}: not POSIX sh"
+    if word in [".", "exec", "trap", "times"]:
+        return f"{word}: not supported here"
+    return ""
+
+
+task _open_word(ps: Parser) -> str:
+    """The word the innermost open compound still owes."""
+    k: int = ps.frames[len(ps.frames) - 1].kind
+    if k == _FRAME_IF:
+        return "fi"
+    if k == _FRAME_CASE:
+        return "esac"
+    if k == _FRAME_GROUP or k == _FRAME_FUNC:
+        return "}"
+    if k == _FRAME_SUBSHELL:
+        return ")"
+    return "done"
+
+
+task _is_func_def(tokens: List[Token], i: int) -> bool:
+    """True for `name()` at `i`."""
+    return (i + 2 < len(tokens) and not tokens[i].op and tokens[i + 1].op and tokens[i + 1].text == "("
+            and tokens[i + 2].op and tokens[i + 2].text == ")")
+
+
+task _feed(mut ps: Parser, line: str) -> None ! SyntaxError:
+    """Compiles one line onto `ps`. A compound may stay open for the next line;
+    a statement may not: a line's end ends what it was reading."""
+    li: int = len(ps.lines)
+    ps.lines.append(line)
+    mut tokens: List[Token] = _lex(line, li) !
+    mut b: Building = _building()
+    mut dangling: str = ""
+    # A compound just closed, which only a list operator, a pipe, a redirect or
+    # a closer can follow.
+    mut closed: bool = False
+    # After a reserved word, nothing yet to end with a `;`.
+    mut opened: bool = False
+    ps.list_set = False
+    mut i: int = 0
+    while i < len(tokens):
+        mut t: Token = tokens[i]
+        word: str = _literal(t.word) if not t.op else ""
+        if len(ps.frames) > 0 and _top(ps).state == _IN_FOR_HEAD and word != "do":
+            fail SyntaxError("for: do must follow its words")
+        if closed and (t.text == "|" or t.text == "&" or _is_redirect(t)):
+            _to_stage(ps, b) !
+            closed = False
+        if not ps.list_set and t.text not in [";", "&", "&&", "||", "|", ";;", ")"]:
+            ps.list_set = True
+            ps.list_line = li
+            ps.list_at = t.at
+            ps.list_ops = len(ps.ops)
+        cmd_start: bool = _building_empty(b) and not closed
+        list_start: bool = cmd_start and len(b.stages) == 0
+        in_patterns: bool = len(ps.frames) > 0 and _top(ps).kind == _FRAME_CASE and _top(ps).state == _IN_PATTERNS
+        if in_patterns and word == "esac":
+            _on_esac(ps, t) !
+            closed = True
+            opened = False
+        elif in_patterns:
+            after: int = _on_patterns(ps, tokens, i) !
+            i = after - 1
+            opened = True
+        elif not t.op and list_start and word == "!":
+            if b.negate:
+                fail SyntaxError("! twice is not supported")
+            b.negate = True
+        elif not t.op and cmd_start and _refusal(word) != "":
+            fail SyntaxError(_refusal(word))
+        elif not t.op and cmd_start and word == "for":
+            after2: int = _on_for(ps, tokens, i + 1, b) !
+            i = after2 - 1
+            dangling = ""
+            opened = True
+        elif not t.op and cmd_start and word == "case":
+            after3: int = _on_case(ps, tokens, i + 1, b) !
+            i = after3 - 1
+            dangling = ""
+            opened = False
+        elif not t.op and cmd_start and word == "{":
+            mut group: Frame = _open_frame(ps, _FRAME_GROUP, b, t)
+            group.state = _IN_BODY
+            dangling = ""
+            opened = True
+        elif not t.op and list_start and word == "}":
+            _on_close_brace(ps, t) !
+            closed = True
+            opened = False
+        elif not t.op and list_start and word == "esac":
+            _on_esac(ps, t) !
+            closed = True
+            opened = False
+        elif not t.op and cmd_start and (word == "if" or word == "while" or word == "until"):
+            if word == "if":
+                _open_frame(ps, _FRAME_IF, b, t)
+            else:
+                _on_while(ps, _FRAME_WHILE if word == "while" else _FRAME_UNTIL, b, t)
+            dangling = ""
+            opened = True
+        elif not t.op and list_start and _is_reserved(word):
+            if dangling != "":
+                fail SyntaxError(f"{dangling} before {word}")
+            if b.negate:
+                fail SyntaxError(f"! before {word}")
+            if word == "then":
+                _on_then(ps) !
+            elif word == "elif":
+                _on_elif(ps) !
+            elif word == "else":
+                _on_else(ps) !
+            elif word == "fi":
+                _on_fi(ps, t) !
+            elif word == "do":
+                _on_do(ps) !
+            else:
+                _on_done(ps, t) !
+            closed = word == "fi" or word == "done"
+            opened = not closed
+            if opened:
+                ps.list_set = False
+        elif not t.op and list_start and _is_func_def(tokens, i):
+            if not _is_name(word):
+                fail SyntaxError(f"{word}: not a function name")
+            if i + 3 >= len(tokens) or _literal(tokens[i + 3].word) != "{":
+                fail SyntaxError(word + "(): its body is a { ... } begun on its line")
+            mut fr: Frame = _open_frame(ps, _FRAME_FUNC, b, t)
+            fr.name = word
+            fr.state = _IN_BODY
+            fr.inner_line = li
+            fr.inner_at = tokens[i + 3].end
+            i += 3
+            dangling = ""
+            opened = True
+        elif not t.op:
+            if closed or b.body != "":
+                fail SyntaxError("a compound needs a ; before a command")
+            if t.name != "" and len(b.words) == 0:
+                b.assigns.append(Assign(t.name, t.value))
+            else:
+                if len(b.words) == 0 and word == "return" and not _in_func(ps):
+                    fail SyntaxError("return: not in a function")
+                b.words.append(t.raw)
+            dangling = ""
+            opened = False
+        elif t.text == "(":
+            if not cmd_start:
+                if i > 0 and tokens[i - 1].name != "":
+                    fail SyntaxError(f"{tokens[i - 1].name}=( ): arrays are not POSIX sh")
+                fail SyntaxError("( must start a command")
+            mut sub: Frame = _open_frame(ps, _FRAME_SUBSHELL, b, t)
+            sub.state = _IN_BODY
+            dangling = ""
+            opened = True
+        elif t.text == ")":
+            if closed:
+                closed = False
+                if len(ps.closed_saved) > 0 or ps.closed_negate:
+                    _to_stage(ps, b) !
+            if not _building_empty(b) or len(b.stages) > 0:
+                if _building_empty(b):
+                    fail SyntaxError("a pipe with no command after it")
+                _end_pipeline(ps, b) !
+            elif dangling != "":
+                fail SyntaxError(f"{dangling} with no command after it")
+            _on_close_paren(ps, b, t) !
+            dangling = ""
+            opened = False
+        elif t.text == "|":
+            if _building_empty(b):
+                fail SyntaxError("a pipe with no command before it")
+            _end_stage(b) !
+        elif t.text == "&":
+            if _building_empty(b) or opened:
+                fail SyntaxError("& with no command before it")
+            _end_pipeline(ps, b) !
+            text: str = _span(ps, ps.list_line, ps.list_at, li, t.at)
+            _check_body(text, _in_func(ps)) !
+            _truncate(ps, ps.list_ops)
+            mut job: Op = _op(_OP_BACKGROUND)
+            job.text = text
+            _emit(ps, job)
+            ps.list_set = False
+            dangling = ""
+        elif t.text == ";" or t.text == "&&" or t.text == "||" or t.text == ";;":
+            if closed:
+                closed = False
+                if len(ps.closed_saved) > 0 or ps.closed_negate:
+                    _to_stage(ps, b) !
+                    _end_pipeline(ps, b) !
+            elif opened and t.text != ";;":
+                fail SyntaxError(f"{t.text} with no command before it")
+            elif not _building_empty(b):
+                _end_pipeline(ps, b) !
+            elif len(b.stages) > 0:
+                fail SyntaxError("a pipe with no command after it")
+            elif t.text != ";;" or dangling != "":
+                fail SyntaxError(f"{t.text} with no command before it")
+            if t.text == ";;":
+                _on_arm_end(ps) !
+                b.when = _RUN_ALWAYS
+                dangling = ""
+            else:
+                b.when = _run_when(t.text)
+                dangling = "" if t.text == ";" else t.text
+                if t.text == ";":
+                    ps.list_set = False
+            opened = False
+        else:
+            i += 1
+            if i >= len(tokens) or tokens[i].op:
+                fail SyntaxError(f"{t.text} with no word after it")
+            mut r: Redir = _redir_of(t.text, tokens[i].word, tokens[i].raw) !
+            b.redirs.append(r)
+            dangling = ""
+            opened = False
+        i += 1
+    if closed and (len(ps.closed_saved) > 0 or ps.closed_negate):
+        _to_stage(ps, b) !
+    if not _building_empty(b):
+        _end_pipeline(ps, b) !
+    elif len(b.stages) > 0:
+        fail SyntaxError("a pipe with no command after it")
+    elif dangling != "":
+        fail SyntaxError(f"{dangling} with no command after it")
+    elif b.negate:
+        fail SyntaxError("! with no command after it")
+    return None
+
+
+task _parser(in_func: bool) -> Parser:
+    """A parser with nothing read."""
+    return Parser([], [], [], in_func, -1, _RUN_ALWAYS, "", [], False, False, 0, 0, 0)
+
+
+# ---- streams ----------------------------------------------------------------
+
+
+task _say(text: str) -> None:
+    """A diagnostic, on this stage's stderr: red at a session's terminal."""
+    write(stderr(), _painted(text, term.red(), term.Slot.STDERR) + "\n")
+
+
+task _set_stream(fd: int, f: File) -> bool:
+    """Points stream `fd` at `f`. Past stderr there is no slot."""
+    if fd == 0:
+        set_stdin(f)
+    elif fd == 1:
+        set_stdout(f)
+    elif fd == 2:
+        set_stderr(f)
+    else:
+        return False
+    return True
+
+
+task _apply_open(r: Target) -> str:
+    """Opens a redirect's file and points its stream there. The result is what
+    went wrong, or empty. A stream with no slot is refused before the open,
+    which would have truncated the file."""
+    if r.fd > 2:
+        return f"{r.fd}: no such stream"
+    mode: str = "r" if r.how == _REDIR_READ else ("a" if r.how == _REDIR_APPEND else "w")
+    match open(r.path, mode):
+        case IoError(path, code):
+            return f"{r.path}: cannot open"
+        case f:
+            _set_stream(r.fd, f)
+            close(f)
+            return ""
+    return f"{r.path}: cannot open"
+
+
+task _apply_dup(r: Target) -> str:
+    """`n>&m`: stream n becomes what stream m is right now."""
+    mut ok: bool = False
+    if r.src == 1:
+        ok = _set_stream(r.fd, stdout())
+    elif r.src == 2:
+        ok = _set_stream(r.fd, stderr())
+    return "" if ok else f"{r.src}: bad stream to copy"
+
+
+task _apply(targets: List[Target]) -> str:
+    """Applies redirects left to right, which is why `> f 2>&1` and `2>&1 > f`
+    differ, and stops at the first that fails. It must not park: a task that
+    parks is a task of its own natively, and a slot it set would die with it."""
+    for r in targets:
+        mut failure: str = ""
+        if r.how == _REDIR_DUP:
+            failure = _apply_dup(r)
+        else:
+            failure = _apply_open(r)
+        if failure != "":
+            return failure
+    return ""
+
+
+# ---- built-ins --------------------------------------------------------------
+
+
+task _control(e: str) -> str:
+    """The byte the escape `\\e` names, for one of `abfnrtv\\`."""
+    if e == "a":
+        return "\x07"
+    if e == "b":
+        return "\x08"
+    if e == "f":
+        return "\x0c"
+    if e == "n":
+        return "\n"
+    if e == "r":
+        return "\r"
+    if e == "t":
+        return "\t"
+    if e == "v":
+        return "\x0b"
+    return "\\"
+
+
+task _escapes(s: str, echo: bool) -> Printed:
+    """`s` with its backslash escapes read: echo's and `%b`'s when `echo`
+    (`\\0nnn` octal, `\\c` stops), a printf format's otherwise (`\\nnn`)."""
+    mut out: List[str] = []
+    mut i: int = 0
+    while i < len(s):
+        c: str = s[i]
+        if c != "\\" or i + 1 >= len(s):
+            out.append(c)
+            i += 1
+        else:
+            e: str = s[i + 1]
+            i += 2
+            if e == "c" and echo:
+                return Printed("".join(out), True)
+            elif e in "01234567":
+                mut j: int = i if echo and e == "0" else i - 1
+                mut v: int = 0
+                mut n: int = 0
+                while j < len(s) and n < 3 and s[j] in "01234567":
+                    v = v * 8 + ord(s[j]) - ord("0")
+                    j += 1
+                    n += 1
+                out.append(chr(v % 256))
+                i = j
+            elif e in "abfnrtv\\":
+                out.append(_control(e))
+            elif e == "\"" and not echo:
+                out.append("\"")
+            else:
+                out.append("\\" + e)
+    return Printed("".join(out), False)
+
+
+task _echo(words: List[str]) -> int:
+    """`echo`, as dash has it: `-n` first leaves the newline off, and escapes
+    are read, `\\c` ending all output."""
+    mut i: int = 1
+    mut newline: bool = True
+    if len(words) > 1 and words[1] == "-n":
+        newline = False
+        i = 2
+    mut out: List[str] = []
+    while i < len(words):
+        p: Printed = _escapes(words[i], True)
+        out.append(p.text)
+        if p.stop:
+            write(stdout(), " ".join(out))
+            return 0
+        i += 1
+    write(stdout(), " ".join(out) + ("\n" if newline else ""))
+    return 0
+
+
+task _number(arg: str) -> int ! SyntaxError:
+    """printf's number: decimal, `0x` hex, `0` octal, or `'c`'s byte."""
+    if arg == "":
+        return 0
+    if arg[0] == "'" or arg[0] == "\"":
+        return ord(arg[1]) if len(arg) > 1 else 0
+    neg: bool = arg[0] == "-"
+    body: str = arg[1:] if arg[0] == "-" or arg[0] == "+" else arg
+    mut v: int = 0
+    mut base: int = 10
+    mut digits: str = body
+    if body.startswith("0x") or body.startswith("0X"):
+        base = 16
+        digits = body[2:]
+    elif len(body) > 1 and body[0] == "0":
+        base = 8
+        digits = body[1:]
+    if digits == "":
+        fail SyntaxError(arg)
+    for c in digits:
+        d: int = "0123456789abcdef".find(c.lower())
+        if d < 0 or d >= base:
+            fail SyntaxError(arg)
+        v = v * base + d
+    return 0 - v if neg else v
+
+
+task _digits(v: int, base: int, upper: bool) -> str:
+    """A non-negative number's digits."""
+    if v == 0:
+        return "0"
+    table: str = "0123456789ABCDEF" if upper else "0123456789abcdef"
+    mut out: List[str] = []
+    mut n: int = v
+    while n > 0:
+        out.append(table[n % base])
+        n = n // base
+    mut rev: List[str] = []
+    mut k: int = len(out) - 1
+    while k >= 0:
+        rev.append(out[k])
+        k -= 1
+    return "".join(rev)
+
+
+task _pad(text: str, width: int, left: bool, zero: bool) -> str:
+    """`text` padded to `width`."""
+    if len(text) >= width:
+        return text
+    fill: str = (" " if left or not zero else "0") * (width - len(text))
+    if left:
+        return text + fill
+    if zero and text != "" and text[0] in "+- ":
+        return text[0] + fill + text[1:]
+    return fill + text
+
+
+struct Directive:
+    """A printf conversion, read: where it ends and its parts."""
+    end: int
+    left: bool
+    zero: bool
+    plus: bool
+    space: bool
+    width: int
+    precision: int
+    conv: str
+
+
+task _directive(fmt: str, i: int) -> Directive:
+    """The conversion at the `%` at `i`."""
+    mut d: Directive = Directive(i + 1, False, False, False, False, 0, -1, "")
+    while d.end < len(fmt) and fmt[d.end] in "-0+ #":
+        c: str = fmt[d.end]
+        if c == "-":
+            d.left = True
+        elif c == "0":
+            d.zero = True
+        elif c == "+":
+            d.plus = True
+        elif c == " ":
+            d.space = True
+        d.end += 1
+    while d.end < len(fmt) and _is_digit(fmt[d.end]):
+        d.width = d.width * 10 + ord(fmt[d.end]) - ord("0")
+        d.end += 1
+    if d.end < len(fmt) and fmt[d.end] == ".":
+        d.end += 1
+        d.precision = 0
+        while d.end < len(fmt) and _is_digit(fmt[d.end]):
+            d.precision = d.precision * 10 + ord(fmt[d.end]) - ord("0")
+            d.end += 1
+    if d.end < len(fmt):
+        d.conv = fmt[d.end]
+        d.end += 1
+    return d
+
+
+task _convert(d: Directive, arg: str) -> str ! SyntaxError:
+    """One conversion of one argument."""
+    if d.conv == "s" or d.conv == "b":
+        mut s: str = arg
+        if d.conv == "b":
+            s = _escapes(arg, True).text
+        if d.precision >= 0:
+            s = s[:d.precision]
+        return _pad(s, d.width, d.left, False)
+    if d.conv == "c":
+        return _pad(arg[:1], d.width, d.left, False)
+    v: int = _number(arg) !
+    mut body: str = ""
+    if d.conv == "d" or d.conv == "i":
+        body = _digits(abs(v), 10, False)
+    elif d.conv == "u":
+        body = _digits(abs(v), 10, False)
+    elif d.conv == "o":
+        body = _digits(abs(v), 8, False)
+    elif d.conv == "x" or d.conv == "X":
+        body = _digits(abs(v), 16, d.conv == "X")
+    else:
+        fail SyntaxError(f"%{d.conv}: not supported")
+    if d.precision >= 0 and len(body) < d.precision:
+        body = "0" * (d.precision - len(body)) + body
+    sign: str = "-" if v < 0 else ("+" if d.plus and (d.conv == "d" or d.conv == "i") else (" " if d.space else ""))
+    return _pad(sign + body, d.width, d.left, d.zero and d.precision < 0)
+
+
+task _printf(words: List[str]) -> int:
+    """`printf format [argument...]`: the format again while arguments are
+    left, a missing one empty or 0. `%b`'s `\\c` ends all output."""
+    if len(words) < 2:
+        _say("velo: printf: a format is needed")
+        return 2
+    fmt: str = words[1]
+    mut ai: int = 2
+    mut status: int = 0
+    mut out: List[str] = []
+    mut again: bool = True
+    while again:
+        start: int = ai
+        mut i: int = 0
+        while i < len(fmt):
+            c: str = fmt[i]
+            if c == "\\":
+                mut j: int = i + 1
+                if j < len(fmt) and fmt[j] in "01234567":
+                    while j < len(fmt) and j < i + 4 and fmt[j] in "01234567":
+                        j += 1
+                else:
+                    j = min(j + 1, len(fmt))
+                out.append(_escapes(fmt[i:j], False).text)
+                i = j
+            elif c == "%" and fmt[i + 1:i + 2] == "%":
+                out.append("%")
+                i += 2
+            elif c == "%":
+                d: Directive = _directive(fmt, i)
+                arg: str = words[ai] if ai < len(words) else ""
+                if ai < len(words):
+                    ai += 1
+                if d.conv == "b" and "\\c" in arg:
+                    out.append(_escapes(arg, True).text)
+                    write(stdout(), "".join(out))
+                    return status
+                match _convert(d, arg):
+                    case SyntaxError(text):
+                        if d.conv in "diouxX":
+                            _say(f"velo: printf: {text}: expected a number")
+                            status = 1
+                            out.append(_pad("0", d.width, d.left, d.zero))
+                        else:
+                            _say(f"velo: printf: {text}")
+                            write(stdout(), "".join(out))
+                            return 1
+                    case piece:
+                        out.append(piece)
+                i = d.end
+            else:
+                mut j2: int = i
+                while j2 < len(fmt) and fmt[j2] != "\\" and fmt[j2] != "%":
+                    j2 += 1
+                out.append(fmt[i:j2])
+                i = j2
+        again = ai < len(words) and ai > start
+    write(stdout(), "".join(out))
+    return status
+
+
+task _test_unary(op: str, a: str) -> int:
+    """A unary operator's answer, 0 true, 1 false; -1 when `op` is none."""
+    if op == "-n":
+        return 0 if a != "" else 1
+    if op == "-z":
+        return 0 if a == "" else 1
+    if op in ["-e", "-f", "-d", "-r", "-w", "-x", "-s", "-h", "-L", "-p", "-S", "-b", "-c"]:
+        return 0 if _file_test(op[1:], a) != 0 else 1
+    if op == "-t":
+        return 1
+    return -1
+
+
+task _test_int(s: str) -> int ! SyntaxError:
+    """An integer operand."""
+    t: str = s.strip()
+    body: str = t[1:] if t.startswith("-") or t.startswith("+") else t
+    if body == "" or not body.isdigit():
+        fail SyntaxError(f"{s}: an integer is expected")
+    match int(t):
+        case ValueError(what, code):
+            fail SyntaxError(f"{s}: an integer is expected")
+        case v:
+            return v
+    return 0
+
+
+task _test_binary(a: str, op: str, b: str) -> int ! SyntaxError:
+    """A binary operator's answer, 0 true, 1 false; -1 when `op` is none."""
+    if op == "=":
+        return 0 if a == b else 1
+    if op == "!=":
+        return 0 if a != b else 1
+    if op == "==":
+        fail SyntaxError("==: not POSIX sh: write =")
+    if op in ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"]:
+        x: int = _test_int(a) !
+        y: int = _test_int(b) !
+        mut holds: bool = x == y
+        if op == "-ne":
+            holds = x != y
+        elif op == "-lt":
+            holds = x < y
+        elif op == "-le":
+            holds = x <= y
+        elif op == "-gt":
+            holds = x > y
+        elif op == "-ge":
+            holds = x >= y
+        return 0 if holds else 1
+    return -1
+
+
+task _is_binary(op: str) -> bool:
+    """True for test's binary operators, `==` among them to be refused."""
+    return op in ["=", "!=", "==", "-eq", "-ne", "-lt", "-le", "-gt", "-ge"]
+
+
+task _test_primary(mut ts: Tests) -> int ! SyntaxError:
+    """One test: `( expr )`, a binary or unary operator, or a string."""
+    left: int = len(ts.args) - ts.pos
+    if left <= 0:
+        fail SyntaxError("an argument is missing")
+    a: str = ts.args[ts.pos]
+    if left >= 3 and _is_binary(ts.args[ts.pos + 1]):
+        r: int = _test_binary(a, ts.args[ts.pos + 1], ts.args[ts.pos + 2]) !
+        ts.pos += 3
+        return r
+    if a == "(" and left >= 2:
+        ts.pos += 1
+        v: int = _test_or(ts) !
+        if ts.pos >= len(ts.args) or ts.args[ts.pos] != ")":
+            fail SyntaxError("a ( with no )")
+        ts.pos += 1
+        return v
+    if left >= 2:
+        u: int = _test_unary(a, ts.args[ts.pos + 1])
+        if u >= 0:
+            ts.pos += 2
+            return u
+    ts.pos += 1
+    return 0 if a != "" else 1
+
+
+task _test_not(mut ts: Tests) -> int ! SyntaxError:
+    """`! expr`."""
+    if ts.pos < len(ts.args) - 1 and ts.args[ts.pos] == "!":
+        ts.pos += 1
+        v: int = _test_not(ts) !
+        return 1 - v
+    p: int = _test_primary(ts) !
+    return p
+
+
+task _test_and(mut ts: Tests) -> int ! SyntaxError:
+    """`expr -a expr`."""
+    mut v: int = _test_not(ts) !
+    while ts.pos < len(ts.args) and ts.args[ts.pos] == "-a":
+        ts.pos += 1
+        r: int = _test_not(ts) !
+        v = 0 if v == 0 and r == 0 else 1
+    return v
+
+
+task _test_or(mut ts: Tests) -> int ! SyntaxError:
+    """`expr -o expr`."""
+    mut v: int = _test_and(ts) !
+    while ts.pos < len(ts.args) and ts.args[ts.pos] == "-o":
+        ts.pos += 1
+        r: int = _test_and(ts) !
+        v = 0 if v == 0 or r == 0 else 1
+    return v
+
+
+task _test_eval(mut args: List[str]) -> int ! SyntaxError:
+    """`test`'s expression, by POSIX's argument counts up to four."""
+    n: int = len(args)
+    if n == 0:
+        return 1
+    if n == 1:
+        return 0 if args[0] != "" else 1
+    if n == 2:
+        if args[0] == "!":
+            return 0 if args[1] == "" else 1
+        u: int = _test_unary(args[0], args[1])
+        if u < 0:
+            fail SyntaxError(f"{args[0]}: a unary operator is expected")
+        return u
+    if n == 3:
+        if _is_binary(args[1]):
+            r: int = _test_binary(args[0], args[1], args[2]) !
+            return r
+        if args[0] == "!":
+            mut sub: List[str] = [args[1], args[2]]
+            v: int = _test_eval(sub) !
+            return 1 - v
+        if args[0] == "(" and args[2] == ")":
+            return 0 if args[1] != "" else 1
+    if n == 4 and args[0] == "!":
+        mut sub2: List[str] = [args[1], args[2], args[3]]
+        v2: int = _test_eval(sub2) !
+        return 1 - v2
+    mut ts: Tests = Tests(args, 0)
+    w: int = _test_or(ts) !
+    if ts.pos != len(args):
+        fail SyntaxError(f"{args[ts.pos]}: not expected")
+    return w
+
+
+task _test(words: List[str]) -> int:
+    """`test` and `[`: 0 true, 1 false, 2 a malformed expression."""
+    mut args: List[str] = []
+    for k in range(1, len(words)):
+        args.append(words[k])
+    if words[0] == "[":
+        if len(args) == 0 or args[len(args) - 1] != "]":
+            _say("velo: [: a ] is missing")
+            return 2
+        args.pop()
+    match _test_eval(args):
+        case SyntaxError(text):
+            _say(f"velo: {words[0]}: {text}")
+            return 2
+        case v:
+            return v
+    return 2
+
+
+task _read_assign(line: str, names: List[str], scope: int) -> int:
+    """Splits a line `read` took at `IFS`, a field to each name and the rest to
+    the last; 0, or 2 when a name could not be assigned."""
+    ifs: str = _ifs(scope)
+    mut pos: int = 0
+    for k in range(len(names)):
+        while pos < len(line) and line[pos] in ifs and line[pos] in " \t\n":
+            pos += 1
+        mut value: str = ""
+        if k == len(names) - 1:
+            mut end: int = len(line)
+            while end > pos and line[end - 1] in ifs and line[end - 1] in " \t\n":
+                end -= 1
+            value = line[pos:end]
+            pos = len(line)
+        else:
+            start: int = pos
+            while pos < len(line) and not (line[pos] in ifs):
+                pos += 1
+            value = line[start:pos]
+            while pos < len(line) and line[pos] in ifs and line[pos] in " \t\n":
+                pos += 1
+            if pos < len(line) and line[pos] in ifs:
+                pos += 1
+        rc: int = _var_set(scope, names[k], value)
+        if rc != 0:
+            _say(f"velo: read: {names[k]}: cannot be assigned")
+            return 2
+    return 0
+
+
+task _console_line() -> str:
+    """A line of the session's console with its newline, from the prompt's
+    reader and parked while it waits; empty at EOF. A refused line is an empty
+    one."""
+    while _input_ready() == 0:
+        time.sleep(20ms)
+    state: int = _read_line()
+    if state == _LINE_EOF:
+        return ""
+    if state != _LINE_OK:
+        return "\n"
+    return _line() + "\n"
+
+
+task _read(words: List[str], scope: int) -> int:
+    """`read [-r] name...`: a line of stdin, a byte at a time so that no more
+    is taken, its CR gone on Windows as a line reader's is, split at `IFS`; 1
+    at EOF. Without `-r` a backslash keeps the
+    next byte and joins a line to the next."""
+    mut raw: bool = False
+    mut i: int = 1
+    while i < len(words) and words[i].startswith("-") and words[i] != "-":
+        if words[i] == "-r":
+            raw = True
+        elif words[i] == "--":
+            i += 1
+            break
+        else:
+            _say(f"velo: read: {words[i]}: only -r is supported")
+            return 2
+        i += 1
+    if i >= len(words):
+        _say("velo: read: a name is needed")
+        return 2
+    mut names: List[str] = []
+    while i < len(words):
+        if not _is_name(words[i]):
+            _say(f"velo: read: {words[i]}: a bad name")
+            return 2
+        names.append(words[i])
+        i += 1
+    f: File = stdin()
+    # A console takes no park: its lines come from the prompt's reader.
+    console: bool = _stdin_console() != 0
+    mut pending: str = ""
+    mut at: int = 0
+    mut got: List[str] = []
+    mut size: int = 0
+    mut eof: bool = False
+    while True:
+        mut c: str = ""
+        if console:
+            if at >= len(pending):
+                pending = _console_line()
+                at = 0
+            c = pending[at:at + 1]
+            at += 1
+        else:
+            c = read(f, 1)
+        if c == "":
+            eof = True
+            break
+        if c == "\n":
+            break
+        if c == "\\" and not raw:
+            mut n: str = ""
+            if console:
+                if at >= len(pending):
+                    pending = _console_line()
+                    at = 0
+                n = pending[at:at + 1]
+                at += 1
+            else:
+                n = read(f, 1)
+            if n == "":
+                eof = True
+                break
+            if n != "\n":
+                got.append(n)
+        else:
+            got.append(c)
+        size += 1
+        if size > _SUBST_MAX:
+            _say("velo: read: a line over 64 KiB")
+            return 2
+    mut line: str = "".join(got)
+    if line.endswith("\r") and path.is_windows():
+        line = line[:-1]
+    status: int = _read_assign(line, names, scope)
+    if status != 0:
+        return status
+    return 1 if eof else 0
+
+
+task _declare(words: List[str], scope: int, flag: int) -> int:
+    """`export` and `readonly`: each `name` or `name=value` marked; `-p` or no
+    operand lists them. 2 for a bad name or a readonly one assigned."""
+    verb: str = words[0]
+    if len(words) == 1 or (len(words) == 2 and words[1] == "-p"):
+        write(stdout(), _var_list(scope, flag))
+        return 0
+    for k in range(1, len(words)):
+        w: str = words[k]
+        name: str = _assign_name(w)
+        if name != "":
+            rc: int = _var_set(scope, name, w[len(name) + 1:])
+            if rc == _VAR_READONLY:
+                _say(f"velo: {name}: is read only")
+                return 2
+            if rc != 0:
+                _say(f"velo: {name}: the value is too long")
+                return 2
+        elif not _is_name(w):
+            _say(f"velo: {verb}: {w}: a bad variable name")
+            return 2
+        else:
+            name = w
+        _var_mark(scope, name, flag)
+    return 0
+
+
+task _unset(words: List[str], scope: int) -> int:
+    """`unset [-v|-f] name...`."""
+    mut funcs: bool = False
+    mut k: int = 1
+    if k < len(words) and (words[k] == "-f" or words[k] == "-v"):
+        funcs = words[k] == "-f"
+        k += 1
+    while k < len(words):
+        if funcs:
+            _func_unset(scope, words[k])
+        elif not _is_name(words[k]):
+            _say(f"velo: unset: {words[k]}: a bad variable name")
+            return 2
+        elif _var_unset(scope, words[k]) != 0:
+            _say(f"velo: unset: {words[k]}: is read only")
+            return 2
+        k += 1
+    return 0
+
+
+task _set(words: List[str], scope: int) -> int:
+    """`set -o pipefail`, `set +o pipefail` and `set -- word...`."""
+    if len(words) >= 2 and words[1] == "--":
+        for k in range(2, len(words)):
+            _args_push(scope, words[k])
+        _args_replace(scope)
+        return 0
+    if len(words) != 3 or words[2] != "pipefail" or (words[1] != "-o" and words[1] != "+o"):
+        _say("velo: set: only -o pipefail, +o pipefail and -- are supported")
+        return 2
+    _set_pipefail(scope, 1 if words[1] == "-o" else 0)
+    return 0
+
+
+task _shift(words: List[str], scope: int) -> int:
+    """`shift [n]`; 2 when there are fewer than n parameters."""
+    mut n: int = 1
+    if len(words) > 2 or (len(words) == 2 and not words[1].isdigit()):
+        _say("velo: shift: a number is all it takes")
+        return 2
+    if len(words) == 2:
+        match int(words[1]):
+            case ValueError(what, code):
+                n = -1
+            case v:
+                n = v
+    if _args_shift(scope, n) != 0:
+        _say("velo: shift: cannot shift that many")
+        return 2
+    return 0
+
+
+task _wait_one(id: int) -> int:
+    """Parks until job `id` ends; its status, which a later `wait id` gives
+    again, as dash's does, or 127 for no such job."""
+    mut status: int = _job_status(id)
+    while status == _JOB_RUNNING:
+        time.sleep(2ms)
+        status = _job_status(id)
+    if status == _JOB_UNKNOWN:
+        return _STATUS_MISSING
+    _job_set_reported(id)
+    return status
+
+
+task _wait_job(id: int) -> int:
+    """`wait`'s answer for job `id`: a line Ctrl-Z stopped is not waited
+    for, as sh waits for no stopped job: 128 + SIGTSTP."""
+    if _job_state(id) == _JOB_HALTED:
+        return _STATUS_SIGNAL + _SIGTSTP
+    st: int = _wait_one(id)
+    return st
+
+
+task _wait(words: List[str], scope: int) -> int:
+    """`wait [id...]`, an id being what `kill` takes (`n`, `%n`, `%%`): the last id's status, or 0 once every job has ended,
+    which forgets them all."""
+    if len(words) == 1:
+        mut id: int = _job_next(0)
+        while id > 0:
+            # A REPL line held as a job is its frame's, not `wait`'s.
+            if _job_depth(id) < 0:
+                _wait_one(id)
+                _job_forget(id)
+            id = _job_next(id)
+        return 0
+    mut status: int = 0
+    for k in range(1, len(words)):
+        v: int = _job_ref(words[k], scope)
+        if v < 0:
+            _say(f"velo: wait: {words[k]}: not a job")
+            return 2
+        status = _wait_job(v)
+    return status
+
+
+task _exit_status(words: List[str], prior: int) -> int:
+    """`exit [n]`'s and `return [n]`'s status: `n` as a byte, or the status
+    before it."""
+    if len(words) == 1:
+        return prior
+    if len(words) == 2 and words[1].isdigit():
+        match int(words[1]):
+            case ValueError(what, code):
+                pass
+            case value:
+                return value % 256
+    _say(f"velo: {words[0]}: a number from 0 to 255 is all it takes")
+    return _STATUS_SYNTAX
+
+
+# ---- running ----------------------------------------------------------------
+
+
+task _status_of(value: int) -> int:
+    """A subprocess status as a shell reports it: a signal is 128 + n, so a
+    SIGPIPE is the 141 a module stage reports for a gone reader. The number is
+    Linux's on every host (`_sig_numbers`)."""
+    return _STATUS_SIGNAL + _signal_of_host(-value) if value < 0 else value
+
+
+task _reply(id: int) -> str:
+    """Parks until the one line on subprocess `id`'s reply socket arrives; the
+    line, empty when it never came."""
+    taken = subprocess_socket(id, _SLOT_REPLY)
+    _free_reply(id)
+    match taken:
+        case IoError(path, code):
+            return ""
+        case reply:
+            mut text: str = ""
+            mut more: bool = True
+            while more:
+                match sock_read(reply, 32):
+                    case IoError(path, code):
+                        more = False
+                    case chunk:
+                        more = len(chunk) > 0
+                        text = text + chunk
+            close(reply)
+            return text.strip()
+    return ""
+
+
+task _reply_status(id: int) -> int:
+    """A command stage's status, from its one line."""
+    match int(_reply(id)):
+        case ValueError(what, code):
+            return _STATUS_REFUSED
+        case value:
+            return value % 256
+    return _STATUS_REFUSED
+
+
+task _quoted(word: str) -> str:
+    """A word as a module's `args: List[str]` reads it back."""
+    for c in word:
+        if c.isspace() or c == "'" or c == "\"":
+            return "'" + word.replace("'", "'\"'\"'") + "'"
+    return word if word != "" else "''"
+
+
+# ---- the command table ------------------------------------------------------
+
+# A row's body. A module's `main` takes its line as one string, or as
+# `args: List[str]`; a C row is builtins.c's; `help` and `exit` are here.
+const _CMD_MODULE: int = 0
+const _CMD_WORDS: int = 1
+const _CMD_ROW: int = 2
+const _CMD_HELP: int = 3
+const _CMD_EXIT: int = 4
+const _CMD_KILL: int = 5
+const _CMD_JOBS: int = 6
+const _CMD_FG: int = 7
+const _CMD_BG: int = 8
+const _CMD_TOP: int = 9
+const _CMD_EDIT: int = 10
+
+
+struct Command:
+    """A row of the command table: its name, an alias or empty, what `help`
+    says of it, and its body, a `_CMD_` constant."""
+    name: str
+    alias: str
+    usage: str
+    summary: str
+    kind: int
+
+
+task _commands() -> List[Command]:
+    """The command table, in `help`'s order. A row whose body is a module or C
+    is found by its name on the C side too (velo_apps_shell_stage_start)."""
+    return [
+        Command("help", "", "help", "Show this help", _CMD_HELP),
+        Command("version", "", "version", "Show the Velo runtime version", _CMD_MODULE),
+        Command("echo", "", "echo <text>", "Echo the text back", _CMD_MODULE),
+        Command("ps", "", "ps", "List schedulers and their ready-queue depth", _CMD_MODULE),
+        Command("date", "", "date", "Show the current UTC date and time", _CMD_MODULE),
+        Command("uptime", "", "uptime", "Show how long the engine has been running", _CMD_MODULE),
+        Command("ping", "", "ping <host> <port>", "TCP-connect to host:port and report the round trip", _CMD_MODULE),
+        Command("ls", "", "ls [path]", "List a directory's entries (the session's cwd with no argument)", _CMD_MODULE),
+        Command("cd", "", "cd [path]", "Change the session's current directory", _CMD_MODULE),
+        Command("pwd", "", "pwd", "Print the session's current directory", _CMD_MODULE),
+        Command("cat", "", "cat [file]", "Print a file to stdout, or relay stdin with no argument", _CMD_WORDS),
+        Command("head", "", "head [-n NUM] [-c NUM] [file...]", "Print the first lines of a file, or relay stdin with no argument", _CMD_WORDS),
+        Command("tail", "", "tail [-n NUM] [file...]", "Print the last lines of a file, or relay stdin with no argument", _CMD_WORDS),
+        Command("grep", "", "grep [-EFivclnqsx] [-e pat] [-f file] [pat] [file...]", "Print the lines that match a pattern", _CMD_WORDS),
+        Command("sed", "", "sed [-nE] [-e script] [-f file] [script] [file...]", "Edit the lines of a stream: s, p, d, q", _CMD_WORDS),
+        Command("wc", "", "wc [-lwmcb] [file...]", "Count newlines/words/chars/bytes, or relay stdin with no argument", _CMD_WORDS),
+        Command("top", "", "top [-d SECS] [-n FRAMES] [N]", "Show the busiest live tasks, drawn again until a key", _CMD_TOP),
+        Command("edit", "", "edit [file]", "Edit a text file full screen (^O writes it, ^X leaves)", _CMD_EDIT),
+        Command("stats", "", "stats", "Show live VELO_SCHEDSTATS / VELO_MEMSTATS recordings", _CMD_ROW),
+        Command("dbg", "", "dbg <line>", "Debug a .velo program (dbg run <file>)", _CMD_ROW),
+        Command("proc", "", "proc <id>", "Show one scheduler's details (/proc/sched/<id> style)", _CMD_ROW),
+        Command("eval", "lisp", "eval <expr>", "Evaluate a Lisp expression (alias: lisp)", _CMD_ROW),
+        Command("kill", "", "kill [-s SIG] <job>...", "Stop a job (%n or $!); kill -l lists the signals", _CMD_KILL),
+        Command("jobs", "", "jobs", "List the jobs: running, stopped by Ctrl-Z, or ended", _CMD_JOBS),
+        Command("fg", "", "fg [job]", "Bring a job to the foreground: a stopped line goes on, a job is waited for", _CMD_FG),
+        Command("bg", "", "bg [job]", "Let a line Ctrl-Z stopped go on behind the prompt", _CMD_BG),
+        Command("exit", "quit", "exit [n]", "Stop the engine and quit (alias: quit)", _CMD_EXIT),
+    ]
+
+
+task _command(name: str) -> int:
+    """The index of the row `name` or its alias names, -1 for none."""
+    rows: List[Command] = _commands()
+    for i in range(len(rows)):
+        if rows[i].name == name or (rows[i].alias != "" and rows[i].alias == name):
+            return i
+    return -1
+
+
+task _kind_of(name: str) -> int:
+    """The body of the row `name` names, a `_CMD_` constant, or -1 for none."""
+    i: int = _command(name)
+    if i < 0:
+        return -1
+    rows: List[Command] = _commands()
+    return rows[i].kind
+
+
+task _help(words: List[str]) -> int:
+    """`help`: the table, a row a line; `help name`, that row and the long help
+    of its C body. 1 for no such command. Its lines end as the tool's own
+    messages do: CRLF on Windows."""
+    eol: str = "\r\n" if path.is_windows() else "\n"
+    rows: List[Command] = _commands()
+    if len(words) > 1:
+        i: int = _command(words[1])
+        if i < 0:
+            _say(f"help: {words[1]}: no such command")
+            return 1
+        mut text: str = f"{rows[i].usage}{eol}  {rows[i].summary}{eol}"
+        more: str = _command_help(rows[i].name)
+        if more != "":
+            text = text + eol.join(more.split("\n")) + eol
+        write(stdout(), text)
+        return 0
+    mut lines: List[str] = ["Commands:" + eol]
+    for r in rows:
+        lines.append(f"  {_pad(r.usage, 11, True, False)} {r.summary}{eol}")
+    write(stdout(), "".join(lines))
+    return 0
+
+
+task _run_command(name: str, words: List[str], scope: int) -> int:
+    """A command of the table. A module runs on a thread of its own with this
+    task's slots; a C row runs here, and a thread writes its text."""
+    i: int = _command(name)
+    rows: List[Command] = _commands()
+    mut args: str = " ".join(words[1:])
+    if rows[i].kind == _CMD_WORDS:
+        mut quoted: List[str] = []
+        for w in words[1:]:
+            quoted.append(_quoted(w))
+        args = " ".join(quoted)
+    primary: str = rows[i].name
+    mut id: int = _stage_start(primary, args, scope)
+    while id == _STAGE_BUSY:
+        time.sleep(1ms)
+        id = _stage_start(primary, args, scope)
+    if id < 0:
+        _say(f"velo: {name}: cannot start")
+        return _STATUS_REFUSED
+    return _reply_status(id)
+
+
+task _run_program(words: List[str], scope: int) -> int:
+    """A program on PATH, on this task's slots, with the scope's exported
+    variables for its environment. A foreground line's program is counted
+    while it runs: a Ctrl-Z stops only a line that runs one."""
+    _count_program(scope, 1)
+    defer:
+        _count_program(scope, -1)
+    id: int = _sp_new()
+    if id < 0:
+        _say(f"velo: {words[0]}: cannot run")
+        return _STATUS_REFUSED
+    mut rc: int = 0
+    for w in words:
+        if rc == 0:
+            rc = 22 if "\x00" in w else _sp_arg(id, w)
+    if rc == 0:
+        rc = _spawn_env(scope, id)
+        if rc != 0:
+            _free_reply(id)
+            _say(f"velo: {words[0]}: the exported variables do not fit an environment")
+            return _STATUS_REFUSED
+    if rc == 0:
+        rc = _sp_start(id, _spawn_flags(scope))
+    if rc != 0:
+        _free_reply(id)
+        if _sp_code(rc) == _CODE_NOT_FOUND:
+            _say(f"velo: {words[0]}: command not found")
+            return _STATUS_MISSING
+        _say(f"velo: {words[0]}: cannot run")
+        return _STATUS_REFUSED
+    line: str = _reply(id)
+    match int(line):
+        case ValueError(what, code):
+            return _STATUS_REFUSED
+        case value:
+            if value >= _SPAWN_ERROR:
+                if _sp_code(value - _SPAWN_ERROR) == _CODE_NOT_FOUND:
+                    _say(f"velo: {words[0]}: command not found")
+                    return _STATUS_MISSING
+                _say(f"velo: {words[0]}: cannot run")
+                return _STATUS_REFUSED
+            return _status_of(value) % 256
+    return _STATUS_REFUSED
+
+
+task _call(name: str, words: List[str], prior: int, scope: int, script: bool) -> int:
+    """A function: its words are the parameters until it returns. Packed: an
+    `exit` in it, or an error that ends a script, ends the caller too."""
+    body: str = _func_body(scope, name)
+    for k in range(1, len(words)):
+        _args_push(scope, words[k])
+    if _args_enter(scope) != 0:
+        _say(f"velo: {name}: calls nest too deep")
+        return _STATUS_SYNTAX + _RAN_FAILED * _RAN_UNIT
+    defer:
+        _args_leave(scope)
+    ended: Ended = _run_text(body, prior, scope, script, True)
+    return ended.status + _flags_of(ended) * _RAN_UNIT
+
+
+task _flags_of(ended: Ended) -> int:
+    """What a body's end says to the line it was called from: an `exit` or an
+    error that ends a script stops it, and another error ends it."""
+    if ended.stop:
+        return _RAN_STOP
+    if ended.failed:
+        return _RAN_FAILED
+    if ended.value:
+        return _RAN_VALUE
+    return 0
+
+
+task _sig_names() -> List[str]:
+    """The signals `kill` names, in the order of `_sig_numbers`."""
+    return ["HUP", "INT", "QUIT", "ABRT", "KILL", "USR1", "USR2", "PIPE", "ALRM", "TERM"]
+
+
+task _sig_numbers() -> List[int]:
+    """What each of `_sig_names` is on Linux, which a job's `128 + n` status
+    keeps on every platform."""
+    return [1, 2, 3, 6, 9, 10, 12, 13, 14, 15]
+
+
+task _sig_number(spec: str) -> int:
+    """A signal's number, from its number (0 to 64) or its name with or without
+    `SIG`, in any case; -1 for none."""
+    if spec.isdigit():
+        match int(spec):
+            case ValueError(what, code):
+                return -1
+            case n:
+                return n if n <= 64 else -1
+    mut name: str = spec.upper()
+    if name.startswith("SIG"):
+        name = name[3:]
+    names: List[str] = _sig_names()
+    numbers: List[int] = _sig_numbers()
+    for i in range(len(names)):
+        if names[i] == name:
+            return numbers[i]
+    return -1
+
+
+task _sig_name(n: int) -> str:
+    """The name of signal `n`, empty for none."""
+    names: List[str] = _sig_names()
+    numbers: List[int] = _sig_numbers()
+    for i in range(len(names)):
+        if numbers[i] == n:
+            return names[i]
+    return ""
+
+
+task _job_ref(spec: str, scope: int) -> int:
+    """The job a `kill` word names: `%n`, `n`, or `%%` and `%+` for the last one
+    started; 0 for none, -1 for a word that names no job at all."""
+    if spec == "%%" or spec == "%+":
+        # The newest stopped line, else the last job started.
+        top: int = _line_top()
+        if top > 0:
+            return top
+        last: int = _last_job(scope)
+        return last if last > 0 else 0
+    mut digits: str = spec
+    if spec.startswith("%"):
+        digits = spec[1:]
+    if not digits.isdigit():
+        return -1
+    match int(digits):
+        case ValueError(what, code):
+            return 0
+        case n:
+            return n
+
+
+task _kill_list(words: List[str], first: int) -> int:
+    """`kill -l [status...]`: the names, or the name of each signal a number or
+    a `128 + n` status says."""
+    if first >= len(words):
+        for name in _sig_names():
+            print(name)
+        return 0
+    mut status: int = 0
+    for k in range(first, len(words)):
+        mut n: int = -1
+        if words[k].isdigit():
+            match int(words[k]):
+                case ValueError(what, code):
+                    n = -1
+                case v:
+                    n = v
+        if n > 128:
+            n = n - 128
+        if n < 1 or n > 64:
+            _say(f"velo: kill: {words[k]}: not a signal number or exit status")
+            status = _STATUS_SYNTAX
+        else:
+            name2: str = _sig_name(n)
+            print(name2 if name2 != "" else str(n))
+    return status
+
+
+task _kill_pid_error(rc: int) -> str:
+    """What `_kill_pid`'s code says."""
+    if rc == 3:
+        return "No such process"
+    if rc == 1:
+        return "Operation not permitted"
+    return "Invalid argument"
+
+
+task _kill(words: List[str], scope: int) -> int:
+    """`kill [-s SIG | -SIG | -n NUM] job|pid...` and `kill -l [status...]`. A
+    job is `%n`, `%%` or a bare `n` that names a live job (what `$!` is); any
+    other bare number is a process id, signalled with the host's `kill`. A job's
+    status is `128 + n` for a `wait`. Windows stops a job or a pid with TERM or
+    KILL only (TerminateProcess). INT and QUIT leave a job alone when the
+    session has no job control, as in sh. 1 when a job is not there, 2 for
+    a mistake in the line."""
+    mut sig: int = 15
+    mut spec: str = "TERM"
+    mut at: int = 1
+    mut options: bool = True
+    mut listing: bool = False
+    while options and at < len(words):
+        w: str = words[at]
+        if w == "--":
+            at += 1
+            options = False
+        elif w == "-l" or w == "-L":
+            listing = True
+            at += 1
+            options = False
+        elif w == "-s" or w == "-n":
+            if at + 1 >= len(words):
+                _say(f"velo: kill: {w}: needs a signal")
+                return _STATUS_SYNTAX
+            spec = words[at + 1]
+            sig = _sig_number(spec)
+            at += 2
+        elif len(w) > 1 and w.startswith("-"):
+            spec = w[1:]
+            sig = _sig_number(spec)
+            at += 1
+        else:
+            options = False
+        if sig < 0:
+            _say(f"velo: kill: {spec}: not a signal")
+            return _STATUS_SYNTAX
+    if listing:
+        return _kill_list(words, at)
+    if at >= len(words):
+        _say("velo: kill: usage: kill [-s SIG | -SIG] job... or kill -l [status]")
+        return _STATUS_SYNTAX
+    if path.is_windows() and sig != 0 and sig != 9 and sig != 15:
+        _say(f"velo: kill: {spec}: Windows stops a job with TERM or KILL only")
+        return _STATUS_SYNTAX
+    mut status: int = 0
+    for k in range(at, len(words)):
+        job: int = _job_ref(words[k], scope)
+        if job < 0:
+            _say(f"velo: kill: {words[k]}: not a job")
+            return _STATUS_SYNTAX
+        if job > 0 and _job_depth(job) >= 0 and (sig == _SIGCONT or sig == _SIGSTOP or sig == _SIGTSTP):
+            _say(f"velo: kill: {words[k]}: a stopped line goes on with fg or bg")
+            return _STATUS_SYNTAX
+        if job > 0 and (sig == _SIGINT or sig == _SIGQUIT) and _interactive() == 0 and _job_kill(job, 0) != 0:
+            continue
+        if _job_kill(job, sig) == 0:
+            if words[k].isdigit() and job > _job_high_water():
+                rc: int = _kill_pid(job, sig)
+                if rc != 0:
+                    _say(f"velo: kill: ({words[k]}) - {_kill_pid_error(rc)}")
+                    status = 1
+            else:
+                _say(f"velo: kill: {words[k]}: no such job")
+                status = 1
+    return status
+
+
+task _run_words(words: List[str], prior: int, scope: int, script: bool) -> int:
+    """A stage's command, its streams set; its status, packed. `exit` and
+    `return` say so above the status, which only a pipeline of one passes on:
+    elsewhere each is a subshell's, as in sh."""
+    name: str = words[0]
+    if _kind_of(name) == _CMD_EXIT:
+        return _exit_status(words, prior) + _RAN_STOP * _RAN_UNIT
+    if name == "return":
+        return _exit_status(words, prior) + _RAN_RETURN * _RAN_UNIT
+    mut status: int = -1
+    if name == ":" or name == "break" or name == "continue":
+        status = 0
+    elif name == "set":
+        status = _set(words, scope)
+    elif name == "shift":
+        status = _shift(words, scope)
+    elif name == "export":
+        status = _declare(words, scope, _MARK_EXPORT)
+    elif name == "readonly":
+        status = _declare(words, scope, _MARK_READONLY)
+    elif name == "unset":
+        status = _unset(words, scope)
+    if status >= 0:
+        return status + (_RAN_FAILED * _RAN_UNIT if status != 0 and script else 0)
+    if _func_has(scope, name) != 0:
+        r: int = _call(name, words, prior, scope, script)
+        return r
+    if name == "command" and len(words) > 1:
+        mut rest: List[str] = []
+        for k in range(1, len(words)):
+            rest.append(words[k])
+        r2: int = _run_external(rest, scope)
+        return r2
+    if name == "true" or name == "command":
+        return 0
+    if name == "false":
+        return 1
+    if name == "echo":
+        return _echo(words)
+    if name == "printf":
+        return _printf(words)
+    if name == "[" or name == "test":
+        return _test(words)
+    if name == "read":
+        return _read(words, scope)
+    if name == "wait":
+        return _wait(words, scope) + _RAN_VALUE * _RAN_UNIT
+    r3: int = _run_external(words, scope)
+    return r3
+
+
+task _run_external(words: List[str], scope: int) -> int:
+    """A command of the table, or a program."""
+    kind: int = _kind_of(words[0])
+    if kind == _CMD_HELP:
+        return _help(words)
+    if kind == _CMD_KILL:
+        return _kill(words, scope)
+    if kind == _CMD_JOBS:
+        return vsh_jobs.jobs(words, scope)
+    if kind == _CMD_FG:
+        return vsh_jobs.fg(words, scope)
+    if kind == _CMD_BG:
+        return vsh_jobs.bg(words, scope)
+    if kind == _CMD_TOP:
+        st_top: int = vsh_top.top(words)
+        return st_top
+    if kind == _CMD_EDIT:
+        st_edit: int = vsh_editor.edit(words)
+        return st_edit
+    if kind >= 0:
+        st: int = _run_command(words[0], words, scope)
+        return st
+    st2: int = _run_program(words, scope)
+    return st2
+
+
+task _run_body(cmd: Cmd, prior: int, scope: int, script: bool) -> int:
+    """A compound stage: its text, in a copy of the scope when it is a
+    subshell. Only a compound in place passes an `exit` or a `return` on."""
+    if not cmd.subshell:
+        ended: Ended = _run_text(cmd.body, prior, scope, script, cmd.in_func)
+        mut flags: int = _flags_of(ended)
+        if flags == 0 and ended.returned:
+            flags = _RAN_RETURN
+        return ended.status + flags * _RAN_UNIT
+    sub: int = _scope_fork(scope, 1)
+    if sub < 0:
+        _say("velo: subshells nest too deep")
+        return _STATUS_SYNTAX
+    defer:
+        _scope_free(sub)
+    if _scope_enter(sub) != 0:
+        _say("velo: a subshell: out of memory")
+        return _STATUS_REFUSED
+    defer:
+        _scope_leave(sub)
+    ended2: Ended = _run_text(cmd.body, prior, sub, script, cmd.in_func)
+    return ended2.status + (_RAN_VALUE * _RAN_UNIT if ended2.value else 0)
+
+
+task _assign_for(cmd: Cmd, scope: int) -> int:
+    """`x=1 cmd`'s variables, exported for the command's run and put back
+    after it by `_var_pop`; 0, or the status of one that could not be
+    assigned. Every name is pushed, refused or not, so one pop per name puts
+    back exactly what was pushed."""
+    mut status: int = 0
+    for k in range(len(cmd.names)):
+        rc: int = _var_push(scope, cmd.names[k], cmd.values[k])
+        if rc == _VAR_READONLY and status == 0:
+            _say(f"velo: {cmd.names[k]}: is read only")
+            status = _STATUS_SYNTAX
+        elif rc != 0 and status == 0:
+            _say(f"velo: {cmd.names[k]}: the value is too long")
+            status = _STATUS_SYNTAX
+    return status
+
+
+task _run_assigned(cmd: Cmd, prior: int, scope: int, script: bool) -> int:
+    """`x=1 cmd`: the command with its variables, put back however it ends."""
+    defer:
+        _var_pop(scope, len(cmd.names))
+    status: int = _assign_for(cmd, scope)
+    if status != 0:
+        return status
+    ran: int = _run_words(cmd.words, prior, scope, script)
+    return ran
+
+
+task _run_stage(cmd: Cmd, prior: int, index: int, ends: Chan[StageEnd], scope: int, owned: bool, script: bool) -> int:
+    """One stage, end to end. Its failures are its own: a redirect that cannot
+    open fails this stage, and the others run. It says how it ended on `ends`;
+    a stage cancelled at a gone reader says nothing. An `owned` scope is the
+    stage's subshell, freed with it."""
+    defer:
+        if owned:
+            _scope_free(scope)
+    if owned and _scope_enter(scope) != 0:
+        _say("velo: a stage: out of memory")
+        send(ends, StageEnd(index, _STATUS_REFUSED))
+        return 0
+    defer:
+        if owned:
+            _scope_leave(scope)
+    mut status: int = 0
+    failure: str = _apply(cmd.targets)
+    if failure != "":
+        _say(f"velo: {failure}")
+        status = 1
+    elif cmd.body != "":
+        status = _run_body(cmd, prior, scope, script)
+    elif len(cmd.words) > 0 and len(cmd.names) > 0:
+        status = _run_assigned(cmd, prior, scope, script)
+    elif len(cmd.words) > 0:
+        status = _run_words(cmd.words, prior, scope, script)
+    else:
+        for k in range(len(cmd.names)):
+            if status == 0 and _var_set(scope, cmd.names[k], cmd.values[k]) != 0:
+                _say(f"velo: {cmd.names[k]}: cannot be assigned")
+                status = _STATUS_SYNTAX
+    send(ends, StageEnd(index, status))
+    return 0
+
+
+task _run_stages(stages: List[Cmd], prior: int, ends: Chan[StageEnd], scopes: List[int], script: bool) -> int:
+    """A pipeline's stages together, each on its own slots and, in a pipeline
+    of more than one, its own copy of the scope. Each edge's ends are closed
+    here once the stages hold their copies, so a reader's EOF is its writer's
+    exit and a writer's EPIPE its reader's. Nothing is awaited: a stage's
+    status comes on `ends`, and a cancelled one sends none."""
+    out: File = stdout()
+    in0: File = stdin()
+    last: int = len(stages) - 1
+    owned: bool = last > 0
+    with Domain() as d:
+        mut upstream: File = in0
+        for i in range(last):
+            r: File = pipe()
+            w: File = pipe_writer(r)
+            set_stdin(upstream)
+            set_stdout(w)
+            spawn _run_stage(stages[i], prior, i, ends, scopes[i], owned, script) inside d
+            close(w)
+            if i > 0:
+                close(upstream)
+            upstream = r
+        set_stdin(upstream)
+        set_stdout(out)
+        spawn _run_stage(stages[last], prior, last, ends, scopes[last], owned, script) inside d
+        if last > 0:
+            close(upstream)
+        set_stdin(in0)
+    return 0
+
+
+task _gather(ends: Chan[StageEnd], last: int) -> Gathered:
+    """Reads stage ends up to the one with no stage: the last stage's, the
+    status of the rightmost that failed, and whether any ended with the
+    interrupt's status."""
+    mut g: Gathered = Gathered(0, False, 0, False)
+    mut rightmost: int = -1
+    mut e: StageEnd = recv(ends)
+    while e.index >= 0:
+        plain: int = e.status % _RAN_UNIT
+        if e.index == last:
+            g.tail = e.status
+            g.seen = True
+        if plain == _STATUS_INTERRUPTED:
+            g.interrupted = True
+        if plain != 0 and e.index > rightmost:
+            rightmost = e.index
+            g.worst = plain
+        e = recv(ends)
+    return g
+
+
+task _await_stages(cmds: List[Cmd], before: int, scope: int, script: bool) -> int:
+    """A pipeline's run; its status, the last stage's or `pipefail`'s, packed,
+    or the interrupt's when any stage ended with it.
+    A pipeline of more than one runs every stage in a subshell, so nothing in
+    it ends the line; a last stage that said nothing met a gone reader."""
+    mut scopes: List[int] = []
+    for k in range(len(cmds)):
+        scopes.append(scope if len(cmds) == 1 else _scope_fork(scope, 1))
+    for k2 in range(len(scopes)):
+        if scopes[k2] < 0:
+            for k3 in range(len(scopes)):
+                if scopes[k3] > 0 and len(cmds) > 1:
+                    _scope_free(scopes[k3])
+            _say("velo: subshells nest too deep")
+            return _STATUS_SYNTAX
+    ends: Chan[StageEnd] = Chan(129)
+    mut g: Gathered = Gathered(0, False, 0, False)
+    with Domain() as d:
+        gathered = spawn _gather(ends, len(cmds) - 1) inside d
+        stages = spawn _run_stages(cmds, before, ends, scopes, script) inside d
+        ran: int = await stages
+        send(ends, StageEnd(ran - ran - 1, 0))
+        g = await gathered
+    mut status: int = g.tail
+    if not g.seen:
+        status = _STATUS_BROKEN + (_RAN_BROKEN * _RAN_UNIT if len(cmds) == 1 else 0)
+    elif len(cmds) > 1:
+        status = status % _RAN_UNIT
+    if g.interrupted and len(cmds) > 1 and _in_repl() != 0:
+        # A program a Ctrl-C reached ends the whole line, as it does in sh: the
+        # stages behind it see its end of file first and may say 0, before the
+        # REPL's own flag is read. `pipefail` does not outrank it. A script has
+        # no flag: its stop ends it.
+        status = (status // _RAN_UNIT) * _RAN_UNIT + _STATUS_INTERRUPTED
+    elif _pipefail(scope) != 0:
+        status = (status // _RAN_UNIT) * _RAN_UNIT + g.worst
+    return status
+
+
+task _refused(message: str) -> Plan:
+    """A pipeline an error refused, which ends the line."""
+    return Plan([], message, _STATUS_SYNTAX, True, True)
+
+
+task _expand(stages: List[Stage], status: int, scope: int) -> Plan:
+    """A pipeline's stages as they run, with `status` as `$?`. `export` and
+    `readonly` take a `name=value` whole, as an assignment."""
+    mut cmds: List[Cmd] = []
+    for st in stages:
+        mut words: List[str] = []
+        first: str = _literal_of(st.words[0]) if len(st.words) > 0 else ""
+        decl: bool = first == "export" or first == "readonly"
+        for k in range(len(st.words)):
+            if decl and k > 0 and _assign_name(st.words[k]) != "":
+                match _text(st.words[k], status, scope):
+                    case SyntaxError(text):
+                        return _refused(text)
+                    case t:
+                        words.append(t)
+            else:
+                fs: Fields = _fields(st.words[k], status, scope)
+                if fs.failed:
+                    return _refused(fs.message)
+                for x in fs.words:
+                    words.append(x)
+        mut targets: List[Target] = []
+        for r in st.redirs:
+            mut path: str = ""
+            if r.how != _REDIR_DUP:
+                match _text(r.path, status, scope):
+                    case SyntaxError(text):
+                        return _refused(text)
+                    case t2:
+                        path = t2
+            targets.append(Target(r.fd, r.how, path, r.src))
+        mut names: List[str] = []
+        mut values: List[str] = []
+        for a in st.assigns:
+            match _text(a.value, status, scope):
+                case SyntaxError(text):
+                    return _refused(text)
+                case v:
+                    names.append(a.name)
+                    values.append(v)
+        cmds.append(Cmd(words, targets, names, values, st.body, st.subshell, st.in_func))
+    if len(cmds) == 1 and len(cmds[0].words) > 0:
+        name: str = cmds[0].words[0]
+        if name == "break" or name == "continue":
+            return _refused(f"{name}: must be spelt bare")
+    return Plan(cmds, "", 0, False, False)
+
+
+task _assign(assigns: List[Assign], status: int, scope: int) -> int ! SyntaxError:
+    """A stage of assignments, left to right, on the line's task; its status is
+    its last `$(...)`'s, or 0."""
+    _set_subst_status(scope, 0)
+    for a in assigns:
+        value: str = _text(a.value, status, scope) !
+        rc: int = _var_set(scope, a.name, value)
+        if rc == _VAR_READONLY:
+            _say(f"velo: {a.name}: is read only")
+            fail SyntaxError("")
+        if rc != 0:
+            fail SyntaxError(f"{a.name}: the value is too long")
+    return _subst_status(scope)
+
+
+task _rules_out(when: int, status: int) -> bool:
+    """True when a `_RUN_` constant says not to run at `status`."""
+    return (when == _RUN_ON_ZERO and status != 0) or (when == _RUN_ON_NONZERO and status == 0)
+
+
+task _run_one(p: Pipeline, before: int, scope: int, script: bool) -> int:
+    """One pipeline, with `before` as `$?`. A task of its own, so what it makes
+    goes when it ends; the result packs its status with a `_RAN_` flag.
+    Assignments alone are done here; a pipeline is expanded here too, where an
+    error can end the line, and only its commands are left to run."""
+    st: Stage = p.stages[0]
+    if len(p.stages) == 1 and len(st.assigns) > 0 and len(st.words) == 0 and len(st.redirs) == 0 and st.body == "":
+        match _assign(st.assigns, before, scope):
+            case SyntaxError(text):
+                if text != "":
+                    write(stderr(), f"velo: syntax error: {text}\n")
+                return _STATUS_SYNTAX + _RAN_FAILED * _RAN_UNIT
+            case status:
+                return status
+    if len(p.stages) > _MAX_STAGES:
+        write(stderr(), f"velo: more than {_MAX_STAGES} stages\n")
+        return _STATUS_REFUSED
+    plan: Plan = _expand(p.stages, before, scope)
+    if plan.failed:
+        if plan.message != "":
+            write(stderr(), f"velo: syntax error: {plan.message}\n")
+        return _STATUS_SYNTAX + _RAN_FAILED * _RAN_UNIT
+    status2: int = _await_stages(plan.cmds, before, scope, script)
+    return status2
+
+
+task _for_words(items: List[str], walk: int, depth: int, status: int, scope: int) -> bool:
+    """A `for`'s words, expanded, into the host's list for `depth`. False when
+    one was refused. A task of its own for the same reason as `_run_one`."""
+    if _for_begin(walk, depth) != 0:
+        write(stderr(), "velo: syntax error: for: out of memory\n")
+        return False
+    mut fields: List[str] = []
+    for w in items:
+        got: Fields = _fields(w, status, scope)
+        if got.failed:
+            if got.message != "":
+                write(stderr(), f"velo: syntax error: {got.message}\n")
+            return False
+        for x in got.words:
+            fields.append(x)
+    for word in fields:
+        if _for_push(walk, depth, word) != 0:
+            write(stderr(), "velo: syntax error: for: out of memory\n")
+            return False
+    return True
+
+
+task _case_init(w: str, walk: int, depth: int, status: int, scope: int) -> bool:
+    """A `case`'s word, expanded whole, kept for its arms; False when refused."""
+    match _text(w, status, scope):
+        case SyntaxError(text):
+            if text != "":
+                write(stderr(), f"velo: syntax error: {text}\n")
+            return False
+        case value:
+            return _case_set(walk, depth, value) == 0
+    return False
+
+
+task _case_test(patterns: List[str], walk: int, depth: int, status: int, scope: int) -> int:
+    """1 when one of an arm's patterns matches the `case`'s word, 0 when none
+    does, -1 when a pattern was refused."""
+    word: str = _case_word(walk, depth)
+    for w in patterns:
+        match _pattern(w, status, scope):
+            case SyntaxError(text):
+                if text != "":
+                    write(stderr(), f"velo: syntax error: {text}\n")
+                return -1
+            case p:
+                if _match(p, word):
+                    return 1
+    return 0
+
+
+task _run_ops(ops: List[Op], prior: int, walk: int, scope: int, script: bool) -> Ended:
+    """A compiled line, from `prior` as `$?`. An error in an expansion ends it as
+    a syntax error does. In a REPL a pipeline with status 130 ends it: see
+    _STATUS_INTERRUPTED. The walk makes nothing per step, however long a loop in
+    `ops` runs: what a step makes is its child's. `loops` holds each loop's status
+    so far, by depth."""
+    mut deepest: int = 0
+    for o in ops:
+        deepest = max(deepest, o.depth)
+    mut loops: List[int] = []
+    for i in range(deepest + 1):
+        loops.append(0)
+    mut status: int = prior
+    mut stop: bool = False
+    mut returned: bool = False
+    mut failed: bool = False
+    mut value: bool = False
+    mut too_long: int = -1
+    mut pc: int = 0
+    while pc < len(ops):
+        kind: int = ops[pc].kind
+        depth: int = ops[pc].depth
+        target: int = ops[pc].target
+        at: int = pc
+        pc += 1
+        if kind == _OP_RUN:
+            if not _rules_out(ops[at].pipeline.run_when, status):
+                mut ran: int = 0
+                before: int = _programs_started()
+                with Domain() as d:
+                    one = spawn _run_one(ops[at].pipeline, status, scope, script) inside d
+                    ran = await one
+                flags: int = ran // _RAN_UNIT
+                status = ran % _RAN_UNIT
+                if flags == _RAN_STOP:
+                    stop = True
+                    break
+                if flags == _RAN_RETURN:
+                    returned = True
+                    break
+                mut sigint: bool = status == _STATUS_INTERRUPTED and flags != _RAN_VALUE
+                if sigint and _in_repl() == 0:
+                    # A script has no Ctrl-C of its own to take: the terminal's
+                    # signal stops the process, and that cancels this task
+                    # while it waits. A program that ended 130 of itself
+                    # leaves the script going, as in sh.
+                    if _claim_wait(before) != 0:
+                        time.sleep(300ms)
+                    sigint = False
+                if flags == _RAN_FAILED or flags == _RAN_BROKEN or sigint:
+                    stop = script
+                    failed = True
+                    break
+                value = flags == _RAN_VALUE
+                if ops[at].pipeline.negate:
+                    status = 1 if status == 0 else 0
+                    value = False
+        elif kind == _OP_SKIP:
+            if _rules_out(ops[at].when, status):
+                pc = target
+        elif kind == _OP_JUMP:
+            pc = target
+        elif kind == _OP_SET_ZERO:
+            status = 0
+            value = False
+        elif kind == _OP_LOOP_INIT or kind == _OP_LOOP_CLEAR:
+            loops[depth] = 0
+        elif kind == _OP_LOOP_SAVE:
+            loops[depth] = status
+        elif kind == _OP_LOOP_DONE:
+            status = loops[depth]
+        elif kind == _OP_FOR_INIT:
+            mut ok: bool = False
+            with Domain() as d2:
+                words = spawn _for_words(ops[at].items, walk, depth, status, scope) inside d2
+                ok = await words
+            if not ok:
+                status = _STATUS_SYNTAX
+                stop = script
+                failed = True
+                break
+        elif kind == _OP_FOR_NEXT:
+            more: int = _for_next(walk, depth, scope, ops[at].name)
+            if more == _FOR_DONE:
+                pc = target
+            elif more < 0:
+                too_long = at
+                status = _STATUS_SYNTAX
+                stop = script
+                failed = True
+                break
+        elif kind == _OP_CASE_INIT:
+            mut kept: bool = False
+            with Domain() as d3:
+                word = spawn _case_init(ops[at].items[0], walk, depth, status, scope) inside d3
+                kept = await word
+            if not kept:
+                status = _STATUS_SYNTAX
+                stop = script
+                failed = True
+                break
+        elif kind == _OP_CASE_TEST:
+            mut hit: int = 0
+            with Domain() as d4:
+                tested = spawn _case_test(ops[at].items, walk, depth, status, scope) inside d4
+                hit = await tested
+            if hit < 0:
+                status = _STATUS_SYNTAX
+                stop = script
+                failed = True
+                break
+            if hit == 0:
+                pc = target
+        elif kind == _OP_FUNC_DEF:
+            _func_set(scope, ops[at].name, ops[at].text)
+            status = 0
+        elif kind == _OP_BACKGROUND:
+            sub: int = _scope_fork(scope, 0)
+            id: int = _job_submit(ops[at].text, sub, status) if sub >= 0 else -1
+            if id < 0:
+                _scope_free(sub)
+                too_long = -2
+                status = _STATUS_REFUSED
+            else:
+                _set_last_job(scope, id)
+                status = 0
+    if too_long >= 0:
+        with Domain() as said:
+            spawn _say(f"velo: syntax error: {ops[too_long].name}: cannot be assigned") inside said
+    if too_long == -2:
+        with Domain() as said2:
+            spawn _say("velo: &: no job can start here") inside said2
+    return Ended(status, stop, returned, failed, value)
+
+
+task _drive(ops: List[Op], prior: int, scope: int, script: bool) -> Ended:
+    """A compiled line's walk, with the host's lists for its `for`s and
+    `case`s."""
+    walk: int = _walk_new()
+    defer:
+        _walk_free(walk)
+    mut ended: Ended = Ended(prior, False, False, False, False)
+    with Domain() as d:
+        run = spawn _run_ops(ops, prior, walk, scope, script) inside d
+        ended = await run
+    return ended
+
+
+task _run_text(text: str, prior: int, scope: int, script: bool, in_func: bool) -> Ended:
+    """A body, a job's list or a substitution's line, compiled and run in
+    `scope`. A syntax error ends it as it ends a line."""
+    mut ps: Parser = _parser(in_func)
+    mut pending: str = ""
+    mut sc: Scan = _fresh_scan()
+    for raw in text.split("\n"):
+        open_kind: int = _scan(sc, raw)
+        if open_kind == 1:
+            pending = pending + raw + "\n"
+            continue
+        if open_kind == 2:
+            pending = pending + raw[:-1]
+            continue
+        joined: str = pending + raw
+        pending = ""
+        sc = _fresh_scan()
+        match _feed(ps, joined):
+            case SyntaxError(message):
+                write(stderr(), f"velo: syntax error: {message}\n")
+                return Ended(_STATUS_SYNTAX, script, False, True, False)
+            case _:
+                pass
+    if pending != "":
+        write(stderr(), "velo: syntax error: a quote or $( with no end\n")
+        return Ended(_STATUS_SYNTAX, script, False, True, False)
+    if len(ps.frames) > 0:
+        write(stderr(), f"velo: syntax error: no {_open_word(ps)}\n")
+        return Ended(_STATUS_SYNTAX, script, False, True, False)
+    ended: Ended = _drive(ps.ops, prior, scope, script)
+    return ended
+
+
+task _run_line(line: str, prior: int, script: bool) -> Ended:
+    """One command line, compiled and run in the process's scope. `prior` is
+    what `$?` holds at its start. A line is whole here: a compound must end on
+    it."""
+    mut ps: Parser = _parser(False)
+    match _feed(ps, line):
+        case SyntaxError(text):
+            write(stderr(), f"velo: syntax error: {text}\n")
+            return Ended(_STATUS_SYNTAX, script, False, True, False)
+        case _:
+            pass
+    if len(ps.frames) > 0:
+        write(stderr(), f"velo: syntax error: no {_open_word(ps)}\n")
+        return Ended(_STATUS_SYNTAX, script, False, True, False)
+    ended: Ended = _drive(ps.ops, prior, 0, script)
+    return ended
+
+
+struct Scan:
+    """Where the quote reader stands between the lines of one statement: the
+    open quote, what each open `$(` or `(` saved of the quote around it, and
+    whether the next character starts a word."""
+    quote: str
+    stack: List[str]
+    at_word: bool
+
+
+task _scan(mut sc: Scan, line: str) -> int:
+    """Reads `line` on from `sc`. 0: nothing is open at its end. 1: a quote or a
+    `$(` runs past it, so the next line joins after a newline. 2: it ends in a
+    backslash, so the next line joins with the backslash and the newline gone.
+    A `#` at a word start ends the line, as `_lex` ends it."""
+    mut i: int = 0
+    while i < len(line):
+        c: str = line[i]
+        if sc.quote == "'":
+            if c == "'":
+                sc.quote = ""
+        elif c == "\\":
+            if i + 1 >= len(line):
+                sc.at_word = False
+                return 2
+            i += 1
+        elif c == "'" and sc.quote == "":
+            sc.quote = "'"
+        elif c == "\"":
+            sc.quote = "" if sc.quote == "\"" else "\""
+        elif c == "$" and i + 1 < len(line) and line[i + 1] == "(":
+            sc.stack.append(sc.quote)
+            sc.quote = ""
+            sc.at_word = True
+            i += 2
+            continue
+        elif c == "(" and sc.quote == "" and len(sc.stack) > 0:
+            sc.stack.append("(")
+        elif c == ")" and sc.quote == "" and len(sc.stack) > 0:
+            top: str = sc.stack[len(sc.stack) - 1]
+            sc.stack.pop()
+            sc.quote = "" if top == "(" else top
+        elif c == "#" and sc.quote == "" and sc.at_word:
+            break
+        sc.at_word = c in " \t;|&<>()"
+        i += 1
+    sc.at_word = True
+    if sc.quote != "" or len(sc.stack) > 0:
+        return 1
+    return 0
+
+
+task _fresh_scan() -> Scan:
+    """A reader with nothing open."""
+    return Scan("", [], True)
+
+
+task _script_statement(texts: List[str], prior: int) -> int:
+    """The lines of a script statement, parsed and run in a task of its own, so
+    that what it made dies with it and a script keeps little of a statement it
+    has run. Packed as `_run_one`'s are: the status, and above it whether the
+    script stops (`exit`, an error), whether a syntax error ended it (said
+    here), or whether a compound is still open after the last line (nothing
+    ran: the reader gives the same lines again with the next one)."""
+    mut ps: Parser = _parser(False)
+    for text in texts:
+        match _feed(ps, text):
+            case SyntaxError(message):
+                write(stderr(), f"velo: syntax error: {message}\n")
+                return _STATUS_SYNTAX + _RAN_FAILED * _RAN_UNIT
+            case _:
+                pass
+    if len(ps.frames) > 0:
+        return prior + _RAN_OPEN * _RAN_UNIT
+    if len(ps.ops) == 0:
+        return prior
+    ended: Ended = _drive(ps.ops, prior, 0, True)
+    return ended.status + (_RAN_STOP * _RAN_UNIT if ended.stop else 0)
+
+
+task _script_lines(f: File) -> int:
+    """Runs `f`, a statement at a time, read as it runs: a compound runs once
+    its last line is read, so a syntax error stops the script with what came
+    before it done. The status is the last statement's; a blank or a comment
+    leaves it."""
+    mut status: int = 0
+    cap: int = _line_max()
+    mut ps: Parser = _parser(False)
+    mut pending: str = ""
+    mut sc: Scan = _fresh_scan()
+    # The lines of a compound still open, kept as text while it is small: each
+    # line runs them again in a task of their own, so the parse dies with the
+    # task and the script keeps only the text. Once they pass `_BLOCK_MAX`
+    # bytes, or their re-reading passes `_BLOCK_WORK_MAX` bytes in all, they
+    # go to `ps`, which reads the rest of the compound.
+    mut block: List[str] = []
+    mut block_len: int = 0
+    mut block_work: int = 0
+    for raw in f:
+        line: str = raw[:-1] if raw.endswith("\r") else raw
+        if len(line) >= cap:
+            write(stdout(), f"velo: line too long (limit {cap - 1} bytes)\n")
+            if len(ps.frames) > 0 or pending != "" or len(block) > 0:
+                return _STATUS_SYNTAX
+        else:
+            open_kind: int = _scan(sc, line)
+            if open_kind != 0:
+                if len(pending) + len(line) > _OPEN_MAX:
+                    _say(f"velo: a quote or $( open over more than {_OPEN_MAX} bytes")
+                    return _STATUS_SYNTAX
+                pending = pending + (line + "\n" if open_kind == 1 else line[:-1])
+                continue
+            text: str = pending + line
+            pending = ""
+            sc = _fresh_scan()
+            if len(ps.frames) == 0:
+                block.append(text)
+                block_len = block_len + len(text) + 1
+                block_work = block_work + block_len
+                mut ran: int = 0
+                with Domain() as d:
+                    one = spawn _script_statement(block, status) inside d
+                    ran = await one
+                flags: int = ran // _RAN_UNIT
+                status = ran % _RAN_UNIT
+                if flags == _RAN_FAILED or flags == _RAN_STOP:
+                    return status
+                if flags != _RAN_OPEN or (block_len <= _BLOCK_MAX and
+                                          block_work <= _BLOCK_WORK_MAX):
+                    if flags != _RAN_OPEN:
+                        block = []
+                        block_len = 0
+                        block_work = 0
+                    continue
+                # The statement task just parsed these lines cleanly, so this
+                # error arm cannot be reached; it keeps the match total.
+                for held in block:
+                    match _feed(ps, held):
+                        case SyntaxError(message):
+                            write(stderr(), f"velo: syntax error: {message}\n")
+                            return _STATUS_SYNTAX
+                        case _:
+                            pass
+                block = []
+                block_len = 0
+                block_work = 0
+                continue
+            match _feed(ps, text):
+                case SyntaxError(message):
+                    write(stderr(), f"velo: syntax error: {message}\n")
+                    return _STATUS_SYNTAX
+                case _:
+                    pass
+            if len(ps.frames) == 0:
+                if len(ps.ops) > 0:
+                    ended: Ended = _drive(ps.ops, status, 0, True)
+                    status = ended.status
+                    if ended.stop:
+                        return status
+                ps = _parser(False)
+    if pending != "":
+        write(stderr(), "velo: syntax error: a quote or $( with no end\n")
+        return _STATUS_SYNTAX
+    # Held lines the last statement task parsed cleanly as an open compound:
+    # fed only so `ps` names what is left open, never an error here.
+    for held in block:
+        match _feed(ps, held):
+            case SyntaxError(message):
+                pass
+            case _:
+                pass
+    if len(ps.frames) > 0:
+        write(stderr(), f"velo: syntax error: no {_open_word(ps)}\n")
+        return _STATUS_SYNTAX
+    return status
+
+
+task _run_script(path: str) -> int:
+    """A `.velosh` file, through the same chokepoint as any open."""
+    match open(path, "r"):
+        case IoError(p, code):
+            _say(f"velo: cannot open script '{path}'")
+            return 1
+        case f:
+            _scope_name(path)
+            status: int = _script_lines(f)
+            close(f)
+            return status
+    return 1
+
+
+# The most a `--shell-cmd` with newlines in it is run as a script: its text goes
+# through a pipe nothing reads until it is whole, which holds this much.
+const _TEXT_MAX: int = 32768
+
+# The most a quote or `$(` may stay open over, in bytes: the text held until it
+# closes, the same bound as a `--shell-cmd`'s text.
+const _OPEN_MAX: int = 32768
+
+# The most a compound's text is held as lines to run again at each next line,
+# before the parser reads the rest of it: the work grows with its square.
+const _BLOCK_MAX: int = 4096
+
+# The most bytes a compound's held lines are re-read in all (each line re-reads
+# every line before it), before the parser reads the rest: bounds the work of
+# a compound of many short lines, which `_BLOCK_MAX` alone lets grow with the
+# square of its line count.
+const _BLOCK_WORK_MAX: int = 65536
+
+
+task _run_text_script(text: str) -> int:
+    """A command's text with newlines in it, run as a script is: the same
+    reader, so a compound, a quote and a `$(` span lines. A longer text is
+    refused. Only the status comes back, and `$?` starts
+    at 0: `exit` ends the run of `--shell-cmd` and `-c` anyway."""
+    if len(text) > _TEXT_MAX:
+        _say(f"velo: a command with newlines is at most {_TEXT_MAX} bytes")
+        return _STATUS_SYNTAX
+    r: File = pipe()
+    w: File = pipe_writer(r)
+    write(w, text if text.endswith("\n") else text + "\n")
+    close(w)
+    status: int = _script_lines(r)
+    close(r)
+    return status
+
+
+# ---- jobs -------------------------------------------------------------------
+
+
+# A killed job's stages get this many 10 ms polls to end.
+const _JOB_LINGER_POLLS: int = 100
+
+
+task _job_body(id: int, scope: int) -> int:
+    """What a job runs: its list, its status."""
+    ended: Ended = _run_text(_job_text(id), _job_prior(id), scope, False, False)
+    return ended.status
+
+
+task _job(id: int) -> int:
+    """A list `&` started, in its own copy of the scope and on the null device
+    for stdin, as sh starts one; its status for `wait`. A `kill` is read every
+    10 ms: the list is cancelled, its stages asked to end, and the status is
+    `128 + n`."""
+    scope: int = _job_scope(id)
+    defer:
+        _scope_free(scope)
+    if _scope_enter(scope) != 0:
+        _job_done(id, _STATUS_REFUSED)
+        return 0
+    defer:
+        _scope_leave(scope)
+    # An empty pipe is an EOF on every platform and under any file root.
+    r: File = pipe()
+    w: File = pipe_writer(r)
+    close(w)
+    set_stdin(r)
+    close(r)
+    mut status: int = 0
+    mut sig: int = _job_signal(id)
+    if sig == 0:
+        with Domain() as d:
+            run = spawn _job_body(id, scope) inside d
+            mut waiting: bool = True
+            while waiting:
+                select:
+                    case got = await run:
+                        status = got
+                        waiting = False
+                    timeout 10ms:
+                        sig = _job_signal(id)
+                        waiting = sig == 0
+            d.cancel()
+    if sig > 0:
+        mut polls: int = 0
+        while _cancel_job_stages(id) and polls < _JOB_LINGER_POLLS:
+            time.sleep(10ms)
+            polls += 1
+        status = _STATUS_SIGNAL + sig
+    _job_done(id, status)
+    return 0
+
+
+task _hold_jobs(bell: int) -> int:
+    """Starts each job as it is queued, woken by a byte on the doorbell, until
+    the doorbell closes: then the jobs still running are stopped, as a script's
+    end leaves no child of its own behind."""
+    taken = subprocess_socket(bell, _SLOT_REPLY)
+    _free_reply(bell)
+    match taken:
+        case IoError(path, code):
+            return 0
+        case s:
+            _start_jobs(s)
+            close(s)
+    return 0
+
+
+task _start_jobs(s: Socket) -> None:
+    """The doorbell's loop, with the jobs' Domain."""
+    with Domain() as jobs:
+        mut more: bool = True
+        while more:
+            mut chunk: str = ""
+            match sock_read(s, 64):
+                case IoError(path, code):
+                    more = False
+                case got:
+                    chunk = got
+                    more = len(got) > 0
+            mut id: int = _job_take() if more else 0
+            while id > 0:
+                spawn _job(id) inside jobs
+                id = _job_take()
+        jobs.cancel()
+
+
+task _with_jobs(kind: int, arg: str) -> int:
+    """A line (`kind` 0) or a script (1) with a holder for its jobs beside it.
+    The result packs a stop above the status."""
+    bell: int = _jobs_open()
+    mut packed: int = 0
+    with Domain() as top:
+        holder = spawn _hold_jobs(bell) inside top
+        work = spawn _work(kind, arg) inside top
+        packed = await work
+        _jobs_close()
+        held: int = await holder
+        packed = packed + held
+    _jobs_end()
+    return packed
+
+
+task _work(kind: int, arg: str) -> int:
+    """What `_with_jobs` holds jobs for; packed as it says."""
+    if kind == 1:
+        status: int = _run_script(arg)
+        return status
+    if "\n" in arg:
+        multi: int = _run_text_script(arg)
+        return multi
+    ended: Ended = _run_line(arg, _last_status(), False)
+    return ended.status + (_RAN_STOP * _RAN_UNIT if ended.stop else 0)
+
+
+# ---- the entries ------------------------------------------------------------
+
+
+# The prompt for a line that goes on, and the cells it takes; the first
+# line's prompt is `[shell] prompt` of velo.toml (velo.conf), read once by
+# `main` and passed down the REPL's tasks.
+const _MORE: str = "> "
+const _MORE_CELLS: int = 2
+
+
+task _painted(text: str, color: term.Color, slot: term.Slot) -> str:
+    """`text` in `color` when the session is a REPL at a terminal and stdio
+    slot `slot` shows colour (no `NO_COLOR`, no `TERM=dumb`); else itself."""
+    if _interactive() == 0:
+        return text
+    return term.paint_at(text, term.style(color, mods=term.Modifier.BOLD),
+                         term.color_level(slot))
+
+
+task _prompt_text(prompt: str) -> str:
+    """`prompt` as the terminal gets it."""
+    return _painted(prompt, term.green(), term.Slot.STDOUT)
+
+
+task _prompt(prompt: str) -> None:
+    """`prompt`, with no newline, on the terminal now."""
+    write(stdout(), _prompt_text(prompt))
+    _flush()
+
+
+task _prompt_more() -> None:
+    """The continuation prompt, for a line whose quote or `$(` is still open."""
+    write(stdout(), _MORE)
+    _flush()
+
+
+task _line_waiting(more: bool, prompt: str) -> int:
+    """Nonzero when `_read_line` has a line, or the end, for the REPL; `more`
+    for a line at the `> ` prompt, else at `prompt`. At a terminal the line
+    editor reads it, parked until it is typed, and keeps it in the history;
+    elsewhere, or with the console's reader busy, this asks without waiting."""
+    if _interactive() != 0 and _reader_idle() != 0 and term.is_vt(term.Slot.STDOUT):
+        mut state: int = vsh_edit.EDIT_NONE
+        if more:
+            # A Ctrl-C at `> ` drops the open construct's lines.
+            state = vsh_edit.read_line(_MORE, _MORE_CELLS, _line_max(), True)
+        else:
+            state = vsh_edit.read_line(_prompt_text(prompt), tui.text_width(prompt),
+                                       _line_max())
+        # A `> ` line is a piece of one: the history keeps whole first lines.
+        if state == vsh_edit.EDIT_LINE and not more:
+            vsh_edit.remember(_line())
+        if state != vsh_edit.EDIT_NONE:
+            return 1
+    return _input_ready()
+
+
+task _session_start() -> None:
+    """Marks a REPL at a terminal, with stdin and stdout on it, as one
+    whose lines are edited, kept and coloured. Any REPL takes a Ctrl-C as its
+    line's."""
+    _set_repl(1)
+    if term.is_tty(term.Slot.STDIN) and term.is_tty(term.Slot.STDOUT):
+        _set_interactive(1)
+        _catch_suspend()
+        vsh_edit.open_history()
+
+
+task _repl_line(line: str, depth: int) -> int:
+    """A REPL line, on the REPL's own streams: a foreground line has the
+    terminal, as in sh, since the REPL reads nothing while it runs; only a job
+    gets the null device. The jobs it starts are the session's. It notes its
+    own status and `exit`, or its job's end once `bg` sent it on: a line that
+    faults notes neither."""
+    _private_terminal()
+    packed: int = _work(0, line)
+    _line_ended(depth, packed % _RAN_UNIT, 1 if packed >= _RAN_UNIT else 0)
+    return 0
+
+
+task _contain(line: str, depth: int) -> int:
+    """`_repl_line` in a scope that keeps its fault, so a line that faults ends
+    only itself and the REPL goes on."""
+    with Domain(isolate=True) as d:
+        spawn _repl_line(line, depth) inside d
+    _line_faulted(depth)
+    return 0
+
+
+# How many polls an interrupted line's stages get to go once its tasks have
+# ended: the launcher's grace and half a second.
+const _LINGER_POLLS: int = 50
+
+
+# How long a line that a program ended with 130 vouches for the Ctrl-C that
+# has not reached the shell yet. A program that exits 130 of itself leaves the
+# voucher unused, and the next Ctrl-C within this time is dropped.
+const _OWED_MS: int = 5000
+
+# How a prompt's loop ends: the session is over, `fg` took back the line the
+# loop's frame holds, or `kill` stopped that line.
+const _LOOP_END: int = 0
+const _LOOP_FG: int = 1
+const _LOOP_KILL: int = 2
+
+
+task _stop_line(line: str, depth: int, prompt: str) -> int:
+    """A Ctrl-Z while `line` runs at `depth`: when a foreground program runs
+    (the terminal stopped it), the line is a stopped job and a prompt reads
+    above it until `fg` takes it back (`_LOOP_FG`), `kill` stops it
+    (`_LOOP_KILL`) or the session ends (`_LOOP_END`). With none, nothing
+    stopped and the line goes on."""
+    if _fg_programs() <= 0:
+        return _LOOP_FG
+    # Stopped again after `fg`: the same job.
+    mut job: int = _line_job(depth)
+    if job > 0:
+        _job_set_stopped(job, 1)
+    else:
+        job = _job_adopt(line, depth)
+    if job < 0:
+        _continue_stopped()
+        return _LOOP_FG
+    vsh_jobs.say_stopped(job)
+    r: int = _repl_loop(depth + 1, job, prompt)
+    return r
+
+
+task _serve_line(line: str, depth: int, prompt: str) -> bool:
+    """Runs one line in the foreground, the REPL reading nothing more until it
+    ends or Ctrl-Z stops it. A Ctrl-C while it runs cancels it, and only it:
+    its tasks end, its stages are asked to until they have, and `$?` is 130.
+    True when the session ends: the line ran `exit`, or a prompt above it
+    while it was stopped saw the end. A Ctrl-C already pending is this
+    line's: its first poll cancels it. `prompt` is the REPL's, for the prompt
+    above the line when it stops."""
+    _take_line_noted()
+    started: int = _programs_started()
+    # Drains a Ctrl-Z taken before this line: it was not this line's.
+    stale: bool = _take_suspend()
+    mut interrupted: bool = False
+    mut over: int = -1
+    with Domain() as d:
+        run = spawn _contain(line, depth) inside d
+        mut waiting: bool = True
+        while waiting:
+            select:
+                case done = await run:
+                    waiting = False
+                timeout 50ms:
+                    if _take_interrupt():
+                        interrupted = True
+                        waiting = False
+                    elif _take_suspend():
+                        r: int = _stop_line(line, depth, prompt)
+                        if r != _LOOP_FG:
+                            over = r
+                            waiting = False
+        if over >= 0:
+            # Stopped programs take no signal but SIGKILL until continued.
+            _continue_stopped()
+        # Nothing is left to cancel unless the wait was ended early.
+        d.cancel()
+    mut polls: int = 0
+    while (interrupted or over >= 0) and _cancel_stages() and polls < _LINGER_POLLS:
+        time.sleep(50ms)
+        polls += 1
+    # A terminal's Ctrl-C reaches a program directly, which can end the line
+    # before a poll sees it: it was still this line's.
+    if _take_interrupt():
+        interrupted = True
+    noted: bool = _take_line_noted()
+    # The same Ctrl-C reaches this process through its watcher thread, which
+    # may not have run yet. A line a program ended with 130 vouches for it, so
+    # it is dropped when it comes and is not the next line's.
+    if noted and not interrupted and over < 0 and _last_status() == _STATUS_INTERRUPTED and _programs_started() > started:
+        _owe_interrupt(_OWED_MS)
+    job: int = _line_job(depth)
+    sig: int = _job_signal(job) if job > 0 else 0
+    if job > 0 and over != _LOOP_END and _job_state(job) == _JOB_ENDED:
+        # It ended behind a prompt, `bg` having sent it on.
+        _note_status(_job_status(job))
+        noted = True
+    _line_release(depth)
+    if over == _LOOP_END:
+        # The session ended above it: its status is the one that stands.
+        pass
+    elif over == _LOOP_KILL:
+        _note_status(_STATUS_SIGNAL + sig)
+    elif interrupted:
+        _note_status(_STATUS_INTERRUPTED)
+    elif not noted:
+        _note_status(_STATUS_REFUSED)
+    _flush()
+    return _take_exit() or over == _LOOP_END
+
+
+task _next_prompt(prompt: str) -> None:
+    """`prompt`, after the jobs that ended since the last are told of."""
+    if _interactive() != 0:
+        vsh_jobs.report_ended()
+    _prompt(prompt)
+
+
+task _repl_loop(depth: int, job: int, prompt: str) -> int:
+    """The prompts at REPL depth `depth`: 0, or one above the stopped line
+    job `job`. A quote or `$(` left open takes more lines at the `> ` prompt
+    (`_scan`), at most `_OPEN_MAX` bytes, past which what it swallows is
+    dropped. A `_LOOP_` constant."""
+    _next_prompt(prompt)
+    mut result: int = -1
+    mut pending: str = ""
+    mut continued: bool = False
+    mut discarding: bool = False
+    mut sc: Scan = _fresh_scan()
+    while result < 0:
+        if _line_waiting(continued or discarding, prompt) != 0:
+            state: int = _read_line()
+            if state == _LINE_EOF:
+                if continued or discarding:
+                    write(stderr(), "velo: syntax error: a quote or $( with no end\n")
+                    _note_status(_STATUS_SYNTAX)
+                print("")
+                _flush()
+                result = _LOOP_END
+            elif state == _LINE_OK:
+                typed: str = _line()
+                open_kind: int = _scan(sc, typed)
+                if discarding:
+                    # Past the cap: what the open construct swallows is not run.
+                    if open_kind == 0:
+                        discarding = False
+                        sc = _fresh_scan()
+                        _next_prompt(prompt)
+                    else:
+                        _prompt_more()
+                elif open_kind != 0 and len(pending) + len(typed) > _OPEN_MAX:
+                    _say(f"velo: a quote or $( open over more than {_OPEN_MAX} bytes: dropped")
+                    _note_status(_STATUS_SYNTAX)
+                    discarding = True
+                    pending = ""
+                    continued = False
+                    _prompt_more()
+                elif open_kind != 0:
+                    pending = pending + (typed + "\n" if open_kind == 1 else typed[:-1])
+                    continued = True
+                    _prompt_more()
+                else:
+                    text: str = pending + typed
+                    pending = ""
+                    continued = False
+                    sc = _fresh_scan()
+                    if _take_interrupt():
+                        # A Ctrl-C after the line was read cancels it, as
+                        # bash's does: it never runs, and `$?` is 130.
+                        _note_status(_STATUS_INTERRUPTED)
+                        _flush()
+                        _next_prompt(prompt)
+                    elif _serve_line(text, depth, prompt):
+                        result = _LOOP_END
+                    elif job != 0 and _take_fg(job) != 0:
+                        result = _LOOP_FG
+                    elif job != 0 and _job_signal(job) != 0:
+                        result = _LOOP_KILL
+                    else:
+                        _next_prompt(prompt)
+            else:
+                # Refused, or a Ctrl-C at the `> ` prompt: the open lines go.
+                pending = ""
+                continued = False
+                discarding = False
+                sc = _fresh_scan()
+                _next_prompt(prompt)
+        elif _take_interrupt():
+            # A Ctrl-C at the prompt drops what was typed, as sh's does.
+            pending = ""
+            continued = False
+            discarding = False
+            sc = _fresh_scan()
+            print("")
+            _next_prompt(prompt)
+        else:
+            # Parked, not blocked: the wait for a line holds no scheduler.
+            time.sleep(20ms)
+    return result
+
+
+@module_task
+task exec(args: str) -> int:
+    """Runs one command line and returns its status."""
+    _private_terminal()
+    packed: int = _with_jobs(0, args)
+    _note_status(packed % _RAN_UNIT)
+    if packed >= _RAN_UNIT:
+        _note_exit()
+    return packed % _RAN_UNIT
+
+
+@module_task
+task script(args: str) -> int:
+    """Runs the `.velosh` file `args` and returns its status."""
+    _private_terminal()
+    status: int = _with_jobs(1, args)
+    _note_status(status)
+    return status
+
+
+task _configured_prompt() -> str:
+    """The REPL's prompt: `[shell] prompt` of velo.toml. A file that does not
+    decode is told of once, on stderr, and the default prompt is used."""
+    match conf.load():
+        case toml.TomlError(m, f, l, c, k):
+            write(stderr(), f"velo: {str(toml.TomlError(m, f, l, c, k))}\n")
+            return conf.ShellConf().prompt
+        case cfg:
+            return cfg.shell.prompt
+
+
+task main(args: List[str]) -> int:
+    """The REPL. `-c <line>` runs one line and `-f <file>` a script, which is how
+    the VM reaches them. However the REPL ends, the session and engine end."""
+    if len(args) >= 2 and args[0] == "-c":
+        packed: int = _with_jobs(0, args[1])
+        return packed % _RAN_UNIT
+    if len(args) >= 2 and args[0] == "-f":
+        status: int = _with_jobs(1, args[1])
+        return status
+    defer:
+        _finish()
+    _session_start()
+    prompt: str = _configured_prompt()
+    print(f"Velo interactive shell (version {version()}). Type 'help' for commands.")
+    # The session's jobs outlive the line that started them.
+    bell: int = _jobs_open()
+    with Domain() as top:
+        holder = spawn _hold_jobs(bell) inside top
+        loop = spawn _repl_loop(0, 0, prompt) inside top
+        ended: int = await loop
+        _jobs_close()
+        held: int = await holder
+    _jobs_end()
+    return _last_status()

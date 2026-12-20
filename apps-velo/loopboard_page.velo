@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_page: the loop board's time stamps and paged history (gitea #1350).
+# A module of apps-velo/loopboard.velo, not a program: no `task main` here.
+#
+# TIME. The server and the JSON stay UTC. Every time a page shows is a
+# `<time data-utc="YYYY-MM-DDTHH:MM:SSZ" title="YYYY-MM-DD HH:MM:SS UTC">`
+# whose content is that same UTC text, so a page without script still reads
+# right and a hover always gives UTC. `local_script` rewrites the content of
+# each one to the browser's local date and time (24 h). A relative age ("8 s
+# ago") is the same element with `data-ago`: its text is kept and only its
+# hover carries the time.
+#
+# PAGING. The history sections (landings, ruled decisions, finished
+# lanes) show `history_limit` rows a page; `?page=N` picks the page
+# (from 1) for all of them at once. A JSON read takes `page` and `limit` (at
+# most `max_limit`). The current-state sections are never paged.
+"""loopboard_page: local-time stamps and paged history for the loop board."""
+
+import color
+import css
+import html
+from loopboard_box import utc_iso
+
+
+# Rows of a history section on one page of the board.
+const history_limit: int = 20
+
+# The most rows a JSON read returns, whatever `limit` asks.
+const max_limit: int = 100
+
+# The last page number a request can name: a larger one is this, and empty.
+const page_cap: int = 1000000
+
+
+# Rewrites each absolute `<time data-utc>` to the browser's local time. It
+# touches no form field and runs once, so it never counts as typing to the
+# reload guard.
+const local_script: str = "(function(){var p=function(n){return String(n).padStart(2,'0')};for(var e of document.querySelectorAll('time[data-utc]')){if(e.hasAttribute('data-ago'))continue;var d=new Date(e.getAttribute('data-utc'));if(isNaN(d))continue;e.textContent=d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds())}})();"
+
+# --- the page frame -----------------------------------------------------------
+
+struct Scheme:
+    """One colour scheme's page colours. The sheet sets each as a custom
+    property (`--rule`, `--muted`, `--landed`, `--open`, `--ok`, `--warn`,
+    `--bad`, and `--chart-1`..`--chart-4` for the `chart` module's series),
+    the light scheme on `html`, the dark one inside
+    `prefers-color-scheme: dark`, and the rules read them with `var()`."""
+    rule: color.Color
+    muted: color.Color
+    landed: color.Color
+    open: color.Color
+    ok: color.Color
+    warn: color.Color
+    bad: color.Color
+    chart: List[color.Color]
+
+
+task light_scheme() -> Scheme:
+    """The light scheme, over the browser's own white page and black text.
+    The four chart colours are the bounce causes' (loopboard_stats.velo),
+    none of them the status red, amber or green."""
+    return Scheme(color.hex("#ccc"), color.hex("#555"), color.hex("#777"),
+                  color.hex("#fff6dd"), color.hex("#e3f6e3"),
+                  color.hex("#ffe9b3"), color.hex("#f8c9c9"),
+                  [color.hex("#2b6cb0"), color.hex("#c05621"),
+                   color.hex("#b83280"), color.hex("#6b7280")])
+
+
+task dark_scheme() -> Scheme:
+    """The dark scheme: `page_sheet` sets the dark page's own background,
+    text and link colours beside it."""
+    return Scheme(color.hex("#3a3f47"), color.hex("#a0a7b0"),
+                  color.hex("#8b929a"), color.hex("#3b3417"),
+                  color.hex("#1d3b24"), color.hex("#4a3b12"),
+                  color.hex("#4f1f22"),
+                  [color.hex("#63b3ed"), color.hex("#f6ad55"),
+                   color.hex("#f687b3"), color.hex("#a0aec0")])
+
+
+task scheme_rule(s: Scheme) -> css.Rule:
+    """The rule setting scheme `s`'s custom properties on `html`."""
+    mut d: List[css.Decl] = [
+        css.decl("--rule", s.rule), css.decl("--muted", s.muted),
+        css.decl("--landed", s.landed), css.decl("--open", s.open),
+        css.decl("--ok", s.ok), css.decl("--warn", s.warn),
+        css.decl("--bad", s.bad)]
+    mut i: int = 1
+    for c in s.chart:
+        d.append(css.decl(f"--chart-{i}", c))
+        i += 1
+    return css.rule("html", d)
+
+
+# The lane colours: a band at the left of a lane's rows and a faint wash
+# (alpha 0x14) over them, the same in both schemes; none of them red, amber
+# or green so no lane reads as a status.
+task lane_palette() -> List[color.Color]:
+    """The lane colours, `lane_colors` of them, in `lc<N>` order."""
+    return [color.hex("#1f6feb"), color.hex("#8250df"), color.hex("#178f94"),
+            color.hex("#8b5e34"), color.hex("#c2417a"), color.hex("#4f5bd5"),
+            color.hex("#6e7781"), color.hex("#2a6f9e")]
+
+
+task page_sheet() -> css.Stylesheet:
+    """The page's stylesheet: the light scheme's properties, the layout and
+    the rules that read the properties, the lane bands, charts that shrink
+    with a narrow page, then the dark scheme."""
+    zero: css.Number = css.number(0)
+    mut items: List[css.Item] = [
+        scheme_rule(light_scheme()),
+        css.rule("body", [
+            css.decl("font-family",
+                     css.values([css.ident("system-ui"),
+                                 css.ident("sans-serif")], comma=True)),
+            css.decl("margin", css.rem(1.5)),
+            css.decl("max-width", css.rem(72))]),
+        css.rule("table", [css.decl("border-collapse", css.ident("collapse")),
+                           css.decl("width", css.percent(100))]),
+        css.rule("td,th", [
+            css.decl("border-bottom",
+                     css.values([css.px(1), css.ident("solid"),
+                                 css.var("--rule")])),
+            css.decl("padding", css.values([css.rem(0.3), css.rem(0.5)])),
+            css.decl("text-align", css.ident("left")),
+            css.decl("vertical-align", css.ident("top"))]),
+        css.rule(".open", [css.decl("background", css.var("--open"))]),
+        css.rule(".rec", [css.decl("color", css.var("--muted"))]),
+        css.rule("form", [css.decl("display", css.ident("inline"))]),
+        css.rule("pre", [css.decl("white-space", css.ident("pre-wrap"))]),
+        css.rule(".plan td", [css.decl("padding-top", zero)]),
+        css.rule(".joined td", [css.decl("border-bottom", css.ident("none"))]),
+        css.rule(".sub td", [css.decl("padding-top", zero),
+                             css.decl("color", css.var("--muted"))]),
+        css.rule(".landed", [css.decl("color", css.var("--landed"))]),
+        css.rule(".lv-ok", [css.decl("background", css.var("--ok"))]),
+        css.rule(".lv-warn", [css.decl("background", css.var("--warn"))]),
+        css.rule(".lv-bad", [css.decl("background", css.var("--bad"))])]
+    mut n: int = 0
+    for c in lane_palette():
+        items.append(css.rule(f".lc{n}>td:first-child", [
+            css.decl("border-left",
+                     css.values([css.px(6), css.ident("solid"), c]))]))
+        items.append(css.rule(f".lc{n}>td", [
+            css.decl("background", color.rgb(c.r, c.g, c.b, a=0x14))]))
+        n += 1
+    items.append(css.rule("nav", [css.decl("margin-bottom", css.rem(1))]))
+    items.append(css.rule("nav a,nav button",
+                          [css.decl("margin-right", css.rem(0.8))]))
+    items.append(css.rule("nav form", [css.decl("display", css.ident("inline"))]))
+    items.append(css.rule(".plan .epic,.plan .next", [
+        css.decl("margin", css.values([css.rem(0.2), zero]))]))
+    items.append(css.rule("svg.velo-chart", [
+        css.decl("max-width", css.percent(100)),
+        css.decl("height", css.ident("auto"))]))
+    items.append(css.rule(".chart", [
+        css.decl("margin", css.values([css.rem(0.5), zero]))]))
+    items.append(css.media("prefers-color-scheme", css.ident("dark"), [
+        scheme_rule(dark_scheme()),
+        css.rule("body", [css.decl("background", color.hex("#16181d")),
+                          css.decl("color", color.hex("#dde1e6"))]),
+        css.rule("a", [css.decl("color", color.hex("#8ab4f8"))])]))
+    return css.sheet(items)
+
+
+# Reload every 30 s, but never over an answer in progress: a reload wipes a
+# half-typed form, so skip it while a field has focus or holds text, or a
+# submit is in flight. Password fields are not scanned (autofill fills the
+# token without the user typing) and a select always has a value.
+const reload_script: str = "var sent=false;addEventListener('submit',function(){sent=true});setInterval(function(){var a=document.activeElement;if(sent||(a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)))return;for(var e of document.querySelectorAll('input:not([type=password]),textarea'))if(e.value)return;location.reload()},30000)"
+
+
+# How many lane colours there are: `lane_palette` holds as many.
+const lane_colors: int = 8
+
+
+task lane_class(key: str) -> str:
+    """The CSS class of the lane `key` (`orchestrator/name`): one of
+    `lane_colors`, the same on every load and for every row of that lane."""
+    mut h: int = 7
+    for c in key.encode():
+        h = (h * 31 + c) % 8191
+    return f"lc{h % lane_colors}"
+
+
+task menu(who: str) -> html.Element:
+    """The top menu: board, milestones, issues, bench, nightly, ladder times,
+    trends, then
+    sign in, or sign out for a browser signed in as `who`."""
+    mut nav = html.nav().cls("menu")
+    for item in [["/", "board"], ["/milestones", "milestones"], ["/issues", "issues"], ["/bench", "bench"], ["/nightly", "nightly"], ["/ladder", "ladder times"], ["/trends", "trends"]]:
+        nav.add(html.a().attr("href", item[0]).text(item[1]))
+        nav.add(html.text(" "))
+    if who == "":
+        nav.add(html.a().attr("href", "/signin").text("sign in"))
+    else:
+        nav.add(html.form().attr("method", "post").attr("action", "/signout").add(html.button().text("sign out")))
+    return nav
+
+
+task page(title: str, mut content: html.Element, who: str) -> str:
+    """A whole page: the style, the menu, then `content`."""
+    mut wrap = html.main_()
+    wrap.add(html.style().text(css.render(page_sheet())))
+    wrap.add(menu(who))
+    wrap.add(content)
+    wrap.add(html.script().add(html.raw(local_script + reload_script)))
+    return html.document(title, wrap, lang="en")
+
+
+task utc_text(iso: str) -> str:
+    """`YYYY-MM-DDTHH:MM:SSZ` as `YYYY-MM-DD HH:MM:SS UTC`."""
+    return iso[0:10] + " " + iso[11:19] + " UTC"
+
+
+task time_el(stamp: str) -> html.Element:
+    """The time `stamp` (ISO 8601, any zone) as a `<time>` the page script
+    shows in local time; plain text for "" or a stamp that is not a time."""
+    iso: str = utc_iso(stamp)
+    if iso == "":
+        return html.span().text(stamp if stamp != "" else "-")
+    text: str = utc_text(iso)
+    return html.element("time").attr("data-utc", iso).attr("title", text).text(text)
+
+
+task ago_el(text: str, stamp: str) -> html.Element:
+    """`text` (a relative age) as a `<time>` that keeps it, with the time
+    `stamp` on hover; plain text when `stamp` is not a time."""
+    iso: str = utc_iso(stamp)
+    if iso == "":
+        return html.span().text(text)
+    return html.element("time").attr("data-utc", iso).attr("data-ago", "1").attr("title", utc_text(iso)).text(text)
+
+
+task is_digits(s: str) -> bool:
+    """Whether `s` is one or more ASCII digits."""
+    if s == "":
+        return False
+    for c in s.encode():
+        if c < 48 or c > 57:
+            return False
+    return True
+
+
+task page_num(raw: str) -> int:
+    """The page a `page` parameter names: from 1; anything else (empty,
+    zero, negative, not a number) is 1, and a huge one is `page_cap`."""
+    s: str = raw.strip()
+    if not is_digits(s):
+        return 1
+    if len(s) > 6:
+        return page_cap
+    match int(s):
+        case ValueError(m, c):
+            return 1
+        case n:
+            return max(1, min(n, page_cap))
+
+
+task limit_num(raw: str, fallback: int) -> int:
+    """The rows a `limit` parameter asks for: `fallback` when it is not a
+    positive number, at most `max_limit`."""
+    s: str = raw.strip()
+    if not is_digits(s):
+        return fallback
+    if len(s) > 6:
+        return max_limit
+    match int(s):
+        case ValueError(m, c):
+            return fallback
+        case n:
+            return fallback if n < 1 else min(n, max_limit)
+
+
+task param_href(base: str, param: str, page: int, anchor: str) -> str:
+    """The link to `page` of the list under `anchor` that the query
+    parameter `param` pages."""
+    return f"{base}?{param}={page}#{anchor}"
+
+
+task page_links(base: str, anchor: str, page: int, shown: int, more: bool) -> html.Element:
+    """The links under one history section on `page` (`param_links` of the
+    `page` parameter)."""
+    return param_links(base, "page", anchor, page, shown, more)
+
+
+task param_links(base: str, param: str, anchor: str, page: int, shown: int, more: bool) -> html.Element:
+    """The links under a list that the query parameter `param` pages, on
+    `page`: newer, older, and from a page past the end a way back to the
+    latest. Nothing on page 1 with no older rows."""
+    mut p = html.p().cls("rec")
+    mut linked: bool = False
+    if page > 1 and shown == 0:
+        p.add(html.text("no rows on this page "))
+        p.add(html.a().attr("href", param_href(base, param, 1, anchor)).text("back to the latest"))
+        return p
+    if page > 1:
+        p.add(html.a().attr("href", param_href(base, param, page - 1, anchor)).text("← newer"))
+        linked = True
+    if more:
+        if linked:
+            p.add(html.text(" "))
+        p.add(html.a().attr("href", param_href(base, param, page + 1, anchor)).text("older →"))
+        linked = True
+    if not linked:
+        return html.span()
+    return p

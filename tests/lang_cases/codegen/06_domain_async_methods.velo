@@ -1,0 +1,1510 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: async struct methods,
+# borrowed receives and the name-collision joints, split out of
+# 06_domain_spawn_select.velo.
+
+# @case native_async_method
+"""An async STRUCT METHOD lowers natively (backlog #46): `c.tick()` on a
+parking method takes the sync-call-to-async shape — the receiver crosses as
+the child's `self` spawn argument (a method's param list already carries
+`self` first), the caller parks on the result future. Before #46 any parking
+method declined the whole struct; the containment collapsed to task_is_native
+when the drivers learned to route a task_needs_async_lowering method through
+the async emitters."""
+import time
+struct Counter:
+    n: int
+
+    def tick(self) -> int:
+        """d"""
+        time.sleep(1)
+        return self.n + 1
+
+task main() -> int:
+    """42: tick reads the snapshotted receiver across a park."""
+    c: Counter = Counter(41)
+    v: int = c.tick()
+    print(v)
+    return 0
+
+# @case native_async_method_two_structs
+"""TWO structs, each with an async `tick` — the NAMING pin: async task
+structs and run_fns are owner-qualified (velo_user_<Struct>_<name>_task_t /
+_run) through cg_async_name_stem, mirroring cg_gen_name's method generators.
+Unqualified, these two methods would emit colliding C symbols."""
+import time
+struct A:
+    x: int
+
+    def tick(self) -> int:
+        """d"""
+        time.sleep(1)
+        return self.x + 1
+
+struct B:
+    y: int
+
+    def tick(self) -> int:
+        """d"""
+        time.sleep(1)
+        return self.y + 2
+
+task main() -> int:
+    """33 = (10+1) + (20+2)."""
+    a: A = A(10)
+    b: B = B(20)
+    p: int = a.tick()
+    q: int = b.tick()
+    print(p + q)
+    return 0
+
+# @case native_async_method_calls_task
+"""A method whose body sync-calls an async TASK — the REACHABILITY pin:
+main -> w.go() -> slow() must mark `slow` reachable through the METHOD edge
+(spawns_reach walks struct methods since #46), or slow's task struct and
+run_fn are never emitted while go's spawn site still names them —
+uncompilable C, this slice's measured chain failure."""
+import time
+task slow(x: int) -> int:
+    """d"""
+    time.sleep(1)
+    return x * 2
+
+struct Wrap:
+    k: int
+
+    def go(self) -> int:
+        """d"""
+        v: int = slow(self.k)
+        return v + 1
+
+task main() -> int:
+    """41 = 20*2 + 1."""
+    w: Wrap = Wrap(20)
+    r: int = w.go()
+    print(r)
+    return 0
+
+# @case async_method_mut_self_vm
+"""The PREMISE of the receiver fence, pinned on the VM: a blocked method call
+runs against the caller's receiver IN PLACE, so `self.n = self.n + 1` is
+visible in the caller's `c` after the call — v and c.n are BOTH 42. This is
+exactly why the native ruling DECLINES a method that writes through self
+(the spawn lowering snapshots the receiver, so the write would be lost): the
+decline row in test_codegen_async_method_declines is this case's twin, and
+neither may change without the other."""
+import time
+struct Counter:
+    n: int
+
+    def bump(mut self) -> int:
+        """d"""
+        time.sleep(1)
+        self.n = self.n + 1
+        return self.n
+
+task main() -> int:
+    """84 = 42 + 42: the write through self reached the caller's c."""
+    mut c: Counter = Counter(41)
+    v: int = c.bump()
+    return v + c.n
+
+# @case native_async_method_mut_self
+"""Gitea #292: the NATIVE twin of async_method_mut_self_vm, above — the same
+program now LOWERS. Before #292 the LET-bound form (`v: int = c.bump()`)
+declined outright ("sync-call-to-async: method uses self beyond field
+reads..."), because the receiver's only admitted crossing was a deep COPY
+into the child's own region (gitea #46/#90), and a write through a copy is
+lost. struct_param_cross_mode (codegen.c) now also admits a BORROW: when the
+body's only use of self beyond field reads is a direct `self.<field> = ...`
+write, the receiver crosses as the caller's own pointer, sound because the
+caller is blocked on the spawned child's future for the whole call — the
+same premise gitea #284's Socket/File borrow rests on. 84 = 42 + 42, IDENTICAL
+to the VM answer this case's twin pins."""
+import time
+struct Counter:
+    """d"""
+    n: int
+
+    def bump(mut self) -> int:
+        """d"""
+        time.sleep(1)
+        self.n = self.n + 1
+        return self.n
+
+task main() -> int:
+    """84 = 42 + 42: the write through the BORROWED self reaches the
+    caller's c natively too."""
+    mut c: Counter = Counter(41)
+    v: int = c.bump()
+    return v + c.n
+
+# @case native_async_method_mut_self_renamed_receiver
+"""Gitea #292: the SAME write with the receiver renamed `me` — the removed
+decline row's own twin, now admitted. struct_param_cross_mode keys on the
+method's first PARAMETER (whatever it is named), never the literal `self`,
+exactly the way param_is_read_only already had to for the pre-#292 read-only
+case. 84 = 42 + 42."""
+import time
+struct Counter:
+    """d"""
+    n: int
+
+    def bump(mut me) -> int:
+        """d"""
+        time.sleep(1)
+        me.n = me.n + 1
+        return me.n
+
+task main() -> int:
+    """d"""
+    mut c: Counter = Counter(41)
+    v: int = c.bump()
+    return v + c.n
+
+# @case native_async_method_mut_self_stmt
+"""Gitea #292: the bare EXPR_STMT twin — a discarded call to a mutating
+parking method (hoisted_async_call_ok's own root). 6 = 5 + 1: the mutation
+made by the discarded call's spawned child is still visible in `p.n`
+afterward, on both backends."""
+import time
+struct P:
+    """d"""
+    n: int
+
+    def bump(mut self) -> int:
+        """d"""
+        time.sleep(1)
+        self.n = self.n + 1
+        return self.n
+
+task main() -> int:
+    """d"""
+    mut p: P = P(5)
+    p.bump()
+    return p.n
+
+# @case native_async_method_mut_self_domain
+"""Gitea #292: the mutating-receiver borrow inside a `with Domain()` body —
+the LET/ASSIGN Domain-branch root (call_to_async_ok reached through
+domain_branch_ok) takes the identical struct_param_cross_mode path as the
+task-top-level root. 84 = 42 + 42, same as native_async_method_mut_self,
+proving the Domain wrapper changes nothing about the receiver crossing."""
+import time
+struct Counter:
+    """d"""
+    n: int
+
+    def bump(mut self) -> int:
+        """d"""
+        time.sleep(1)
+        self.n = self.n + 1
+        return self.n
+
+task main() -> int:
+    """d"""
+    mut c: Counter = Counter(41)
+    mut v: int = 0
+    with Domain() as d:
+        v = c.bump()
+    return v + c.n
+
+# @case native_async_method_mut_self_loop
+"""Gitea #292: the mutating-receiver borrow called repeatedly inside a `for`
+loop — each iteration's hidden spawn borrows the SAME `c`, so the mutations
+accumulate exactly as three in-place VM writes would. 3 = 0+1+1+1."""
+import time
+struct Counter:
+    """d"""
+    n: int
+
+    def bump(mut self) -> int:
+        """d"""
+        time.sleep(1)
+        self.n = self.n + 1
+        return self.n
+
+task main() -> int:
+    """d"""
+    mut c: Counter = Counter(0)
+    for i in range(3):
+        c.bump()
+    return c.n
+
+# @case native_async_method_mut_self_args_ret
+"""Gitea #292: a mutating parking method that also takes an ARGUMENT and
+returns a VALUE computed from both self and the argument — the receiver-
+crossing rule is independent of the ordinary argument/result crossing rules,
+so the two compose. 30 = 15 + 15 (self.n = 10 + 5 = 15; the call returns
+15, and self.n reads back 15 afterward)."""
+import time
+struct Counter:
+    """d"""
+    n: int
+
+    def add(mut self, delta: int) -> int:
+        """d"""
+        time.sleep(1)
+        self.n = self.n + delta
+        return self.n
+
+task main() -> int:
+    """d"""
+    mut c: Counter = Counter(10)
+    v: int = c.add(5)
+    return v + c.n
+
+# @case native_async_method_mut_self_fallible_bang
+"""Gitea #292: a FALLIBLE parking method (`-> T ! E`) with a mutating
+receiver, called with the try-prop `!` operator — the ok-half crossing
+(gitea #107) and the receiver-mutation borrow (#292) compose independently.
+`run` (not `main`, which async+fallible does not lower yet — gitea #125, a
+separate limitation this case is not about) is itself async+fallible;
+`main` calls it through the ordinary async-fallible-task `match` shape
+(gitea #171's own admission). 30 = 15 + 15, same arithmetic as the sibling
+case above, reached through `!` instead of a bare LET."""
+import time
+error struct Err292:
+    """d"""
+    msg: str
+
+struct Counter:
+    """d"""
+    n: int
+
+    def add(mut self, delta: int) -> int ! Err292:
+        """d"""
+        time.sleep(1)
+        if delta < 0:
+            fail Err292("negative")
+        self.n = self.n + delta
+        return self.n
+
+task run() -> int ! Err292:
+    """d"""
+    mut c: Counter = Counter(10)
+    v: int = c.add(5)!
+    return v + c.n
+
+task main() -> int:
+    """d"""
+    match run():
+        case Err292(m):
+            return 0 - 1
+        case v:
+            return v
+
+# @case native_async_method_mut_self_protocol_dispatch
+"""Gitea #292: the issue's own "dispatch to different concrete methods, one
+of which mutates and parks" shape, via the mechanism that actually admits a
+polymorphic dispatch natively today (gitea #133's protocol dispatch — a
+`match` whose SUBJECT is a SUM TYPE with a parking arm stays boxed, a
+separate, pre-existing limitation native_async_match_ok's own comment names
+as unbuilt and NOT this issue's scope). `b`'s static type is the PROTOCOL,
+not the concrete SlowCounter, so a snapshot-per-call receiver would answer
+84 (41+1 twice, independently) while a BORROW that persists across calls
+answers 85 (41+1, then 42+1) — matching `b` against a concrete struct
+pattern to read the field back is a SEPARATE, still-declined shape (a plain
+sync `match` over a protocol-typed subject), so this case discriminates the
+two without needing it. 85 = 42 + 43."""
+import time
+protocol Bumper292:
+    def bump(mut self) -> int
+
+struct SlowCounter292:
+    """Parks and mutates."""
+    n: int
+
+    def bump(mut self) -> int:
+        """d"""
+        time.sleep(1)
+        self.n = self.n + 1
+        return self.n
+
+struct FastCounter292:
+    """Never parks — the dispatch is async as a WHOLE because one
+    implementation does, per node_is_proto_async_dispatch's own rule."""
+    n: int
+
+    def bump(mut self) -> int:
+        """d"""
+        self.n = self.n + 1
+        return self.n
+
+task main() -> int:
+    """d"""
+    mut b: Bumper292 = SlowCounter292(41)
+    v1: int = b.bump()
+    v2: int = b.bump()
+    return v1 + v2
+
+# @case borrow_recv_str_write
+"""Gitea #454: a parking method that writes a freshly built str into a field
+of its BORROWED receiver (gitea #292's tier). The str is minted inside the
+hidden child; before #454 it landed in the child's own arena, which the child
+fini's at terminate, so the caller's `l.tag` pointed at freed memory — parity
+printed the right answer, tools/parity-asan.sh reported a heap-use-after-free.
+The child now allocates into the caller's arena (task_borrows_caller_frame,
+`velo__borrow_arena`). 63 = len("defg!1") * 10 + 1 + 2. Also run under
+ASan by ctest codegen_parity_asan (the `borrow_` prefix)."""
+import time
+struct Log454:
+    """d"""
+    tag: str
+    n: int
+
+    def push(mut self, s: str) -> int:
+        """d"""
+        time.sleep(1)
+        self.tag = s + "!" + str(self.n)
+        self.n = self.n + 1
+        return self.n
+
+task main() -> int:
+    """d"""
+    mut l: Log454 = Log454("", 0)
+    a: int = l.push("abc")
+    b: int = l.push("defg")
+    if l.tag != "defg!1":
+        return 1
+    return len(l.tag) * 10 + a + b
+
+# @case borrow_recv_str_write_loop
+"""Gitea #454: the str-writing borrowed receiver called from a CALLER loop
+that mints a str per iteration — the caller's own loop scope must not give
+back what the hidden child allocated into the caller's arena on its behalf.
+32 = 10 * 3 + 2 (l.tag == "k2!2", so len 4 is checked separately)."""
+import time
+struct Log454b:
+    """d"""
+    tag: str
+    n: int
+
+    def push(mut self, s: str) -> int:
+        """d"""
+        time.sleep(1)
+        self.tag = s + "!" + str(self.n)
+        self.n = self.n + 1
+        return self.n
+
+task main() -> int:
+    """d"""
+    mut l: Log454b = Log454b("", 0)
+    for i in range(3):
+        l.push("k" + str(i))
+    if l.tag != "k2!2":
+        return 1
+    return 10 * l.n + 2
+
+# @case borrow_recv_str_write_child_loop
+"""Gitea #454: the borrowed receiver's str field rewritten on every
+iteration of a PARKING loop inside the child — each write reads the
+previous one back, so a value freed by the child's own loop scope, or left
+in the child's arena, would be read after free. 55 = 5 * 10 + 5
+("x0123")."""
+import time
+struct Log454c:
+    """d"""
+    tag: str
+    n: int
+
+    def fill(mut self, k: int) -> int:
+        """d"""
+        for i in range(k):
+            time.sleep(1)
+            self.tag = self.tag + str(i)
+        return len(self.tag)
+
+task main() -> int:
+    """d"""
+    mut l: Log454c = Log454c("x", 0)
+    n: int = l.fill(4)
+    if l.tag != "x0123":
+        return 1
+    return n * 10 + len(l.tag)
+
+# @case borrow_recv_str_write_protocol
+"""Gitea #454: the same str write reached through PROTOCOL dispatch (gitea
+#133) — each arm of the tag switch hands its own concrete child the borrow,
+so the arena hand-down must reach the arm's child too. The second call reads
+back the str the first one wrote. 6 = 2 + 4."""
+import time
+protocol Tagger454:
+    def grow(mut self) -> int
+
+struct SlowTagger454:
+    """Parks and appends to its str field."""
+    tag: str
+
+    def grow(mut self) -> int:
+        """d"""
+        time.sleep(1)
+        self.tag = self.tag + "ab"
+        return len(self.tag)
+
+struct FastTagger454:
+    """Never parks."""
+    tag: str
+
+    def grow(mut self) -> int:
+        """d"""
+        self.tag = self.tag + "c"
+        return len(self.tag)
+
+task main() -> int:
+    """d"""
+    mut t: Tagger454 = SlowTagger454("")
+    v1: int = t.grow()
+    v2: int = t.grow()
+    return v1 + v2
+
+# @case borrow_handle_struct_client
+"""Gitea #454: the `Client` struct shape — a struct HOLDING A SOCKET with a
+parking method that writes and reads through the handle field and records
+scalar/str bookkeeping in its other fields (`self.sent`, `self.last`), and a
+parking TASK taking the same struct as a read-only argument. Before #454 a
+struct holding a handle could not cross a sync-call-to-async boundary at all
+(not boundary-copyable), and passing `self.sock` to sock_write counted as a
+by-ref field escape. Now such a struct BORROWS (E2's STRUCT cell, read
+through struct_param_cross_mode) and a handle field passed straight to an
+ordinary call is a read (expr_is_handle_field). 42 when the echo server saw
+7 bytes and the client computed 5*1000 + 2*100 + (3 + 7)."""
+import time
+struct Client454:
+    """A connection plus bookkeeping."""
+    sock: Socket
+    sent: int
+    last: str
+
+    def ask(mut self, msg: str) -> int:
+        """Writes msg, reads the echo back, and records both."""
+        match sock_write(self.sock, msg):
+            case IoError(ep, code):
+                return -1
+            case wn:
+                self.sent = self.sent + wn
+        match sock_read(self.sock, 64, timeout=3000):
+            case IoError(ep2, code2):
+                return -2
+            case got:
+                self.last = got
+        return len(self.last)
+
+task peek(c: Client454) -> int:
+    """A read-only struct ARGUMENT holding a socket."""
+    time.sleep(1ms)
+    match sock_write(c.sock, "bye"):
+        case IoError(ep, code):
+            return -1
+        case wn:
+            return wn + c.sent
+
+task echo_server(ready: Chan[int]) -> int ! IoError:
+    """Echoes every read until the peer says bye; returns the bytes echoed."""
+    match listen(0):
+        case IoError(ep, code):
+            send(ready, -1)
+            return -1
+        case srv:
+            send(ready, sock_port(srv))
+            c: Socket = accept(srv)!
+            mut total: int = 0
+            mut running: bool = True
+            while running:
+                match sock_read(c, 64, timeout=3000):
+                    case IoError(ep2, code2):
+                        running = False
+                    case got:
+                        if got == "" or got == "bye":
+                            running = False
+                        else:
+                            total = total + len(got)
+                            match sock_write(c, got):
+                                case IoError(ep3, code3):
+                                    running = False
+                                case wn:
+                                    pass
+            close(c)
+            close(srv)
+            return total
+    return 0
+
+task client(ready: Chan[int]) -> int:
+    """Drives one Client454 through two parking method calls and one
+    parking task call."""
+    p: int = recv(ready)
+    if p <= 0:
+        return -100
+    match connect("127.0.0.1", p):
+        case IoError(ep, code):
+            return -200
+        case s:
+            mut c: Client454 = Client454(s, 0, "")
+            a: int = c.ask("hello")
+            b: int = c.ask("hi")
+            if c.last != "hi":
+                return -300
+            e: int = peek(c)
+            close(s)
+            return a * 1000 + b * 100 + e
+    return 0
+
+task main() -> int ! IoError:
+    """d"""
+    ready: Chan[int] = Chan()
+    mut a: int = 0
+    mut b: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn echo_server(ready) inside d
+        cl = spawn client(ready) inside d
+        a = (await sv) !
+        b = await cl
+    if a != 7:
+        return 1
+    if b != 5210:
+        return 2
+    return 42
+
+# @case borrow_struct_arg_rw
+"""Gitea #454: a parking TASK writing a scalar and a freshly built str
+through a `mut` struct ARGUMENT — gitea #292's receiver RW tier widened to
+every struct parameter (struct_param_cross_mode). The written str lives in
+the caller's arena (task_borrows_caller_frame). 36 = 3 * 10 + 6, and the
+caller sees "x!2!3"."""
+import time
+struct Acc454:
+    """d"""
+    total: int
+    name: str
+
+task bump(mut a: Acc454, k: int) -> int:
+    """A parking task writing a scalar and a fresh str through a struct ARGUMENT."""
+    time.sleep(1ms)
+    a.total = a.total + k
+    a.name = a.name + "!" + str(k)
+    return a.total
+
+task main() -> int:
+    """d"""
+    mut a: Acc454 = Acc454(1, "x")
+    r: int = bump(a, 2)
+    s: int = bump(a, 3)
+    if a.name != "x!2!3":
+        return 1
+    return r * 10 + s
+
+# @case borrow_struct_arg_alias
+"""Gitea #454: `two(a, a)` — the SAME object passed as a read-only `p` and a
+written `q`. The VM shares one object, so `p.total` reads the write made
+through `q` (6). A COPY of `p` beside a BORROW of `q` would read the stale 1;
+decl_has_rw_borrow therefore makes every struct parameter of a decl that
+writes through one borrow too. 66 = 6 * 10 + 6 (16 natively without the
+rule — measured by planting it out)."""
+import time
+struct Acc454b:
+    """d"""
+    total: int
+
+task two(p: Acc454b, mut q: Acc454b) -> int:
+    """`p` is only read, `q` is written — the caller passes the SAME object."""
+    time.sleep(1ms)
+    q.total = q.total + 5
+    return p.total
+
+task main() -> int:
+    """d"""
+    mut a: Acc454b = Acc454b(1)
+    r: int = two(a, a)
+    return r * 10 + a.total
+
+# @case borrow_struct_arg_rw_contexts
+"""Gitea #454: the written-through struct argument from every block context a
+sync-call-to-async root reaches in a Domain-less task — a for body, a while
+body, an if arm and a match arm. 6 calls, log "ffwwim"."""
+import time
+struct Tally454:
+    """d"""
+    n: int
+    log: str
+
+task note(mut t: Tally454, s: str) -> int:
+    """d"""
+    time.sleep(1ms)
+    t.n = t.n + 1
+    t.log = t.log + s
+    return t.n
+
+task main() -> int:
+    """The borrowed-and-written struct argument from every block context a
+    sync-call-to-async root reaches in a Domain-less task: a for body, a
+    while body, an if arm and a match arm."""
+    mut t: Tally454 = Tally454(0, "")
+    for i in range(2):
+        note(t, "f")
+    mut k: int = 0
+    while k < 2:
+        r: int = note(t, "w")
+        k = k + 1
+    if t.n == 4:
+        note(t, "i")
+    match t.n:
+        case 5:
+            note(t, "m")
+        case _:
+            pass
+    if t.log != "ffwwim":
+        return 1
+    return t.n
+
+# @case borrow_struct_arg_rw_domain
+"""Gitea #454: the same written-through struct argument inside a `with
+Domain()` body (a Domain-bearing task admits a call root only there). 2."""
+import time
+struct Tally454d:
+    """d"""
+    n: int
+    log: str
+
+task note(mut t: Tally454d, s: str) -> int:
+    """d"""
+    time.sleep(1ms)
+    t.n = t.n + 1
+    t.log = t.log + s
+    return t.n
+
+task main() -> int:
+    """The same borrowed-and-written struct argument inside a Domain body."""
+    mut t: Tally454d = Tally454d(0, "")
+    with Domain() as d:
+        v: int = note(t, "d")
+        w: int = note(t, "e")
+    if t.log != "de":
+        return 1
+    return t.n
+
+# @case borrow_rw_beside_scalar_list
+"""Gitea #454: a written-through receiver beside a List[int] argument still
+lowers — a list of ints reaches no struct, so its COPY cannot be a stale view
+of the receiver (copied_arg_reaches_struct). 66 = 6 * 10 + 6."""
+import time
+struct Box454b:
+    """d"""
+    n: int
+
+    def add_all(mut self, xs: List[int]) -> int:
+        """Writes through the borrowed receiver beside a List[int] argument:
+        a list of ints reaches no struct, so its COPY cannot be a stale view
+        of the receiver and the call still lowers. 6."""
+        time.sleep(1ms)
+        for x in xs:
+            self.n = self.n + x
+        return self.n
+
+task main() -> int:
+    """d"""
+    mut b: Box454b = Box454b(0)
+    xs: List[int] = [1, 2, 3]
+    r: int = b.add_all(xs)
+    return r * 10 + b.n
+
+# @case borrow_handle_field_alias
+"""Gitea #454's handle-field alias: a parking method binds `self.sock` to a
+local. Under the frame borrow (gitea #967) the local is a plain alias of
+the caller's handle, so it lowers. 42."""
+import time
+struct Holder454:
+    """d"""
+    sock: Socket
+    n: int
+
+    def grab(self) -> int:
+        """Binds the handle field to a local: a plain alias of the caller's
+        handle under the frame borrow."""
+        time.sleep(1ms)
+        s: Socket = self.sock
+        return self.n
+
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(ep, code):
+            return 1
+        case srv:
+            h: Holder454 = Holder454(srv, 41)
+            r: int = h.grab()
+            close(srv)
+            return r + 1
+    return 0
+
+# @case borrow_handle_field_ident
+"""Gitea #454's laundered handle: a borrowed struct's handle field passed
+through an IDENTITY call into a local. Under the frame borrow (gitea #967)
+the local is a plain alias of the caller's handle; a further spawn of it,
+the move that once crashed natively, is refused by the checker on both
+backends ("may share its Socket with another name"). 42."""
+import time
+struct Holder454i:
+    """d"""
+    sock: Socket
+    n: int
+
+    def grab(self) -> int:
+        """Launders the handle field through an identity call into a
+        local."""
+        time.sleep(1ms)
+        s: Socket = ident(self.sock)
+        return self.n
+
+task ident(s: Socket) -> Socket:
+    """d"""
+    return s
+
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(ep, code):
+            return 1
+        case srv:
+            h: Holder454i = Holder454i(srv, 41)
+            r: int = h.grab()
+            close(srv)
+            return r + 1
+    return 0
+
+# @case borrow_rw_beside_struct_list
+"""A `List[<struct>]` argument read beside a struct written through a
+borrow. The list borrows too (a read-only container beside a written
+borrow, gitea #967 S2), so it is the VM's one object. 3."""
+import time
+struct Box454:
+    """d"""
+    n: int
+
+task add_all(mut b: Box454, xs: List[Box454]) -> int:
+    """Writes through the borrowed `b` while a List of the same struct type,
+    read beside the written borrow, borrows too."""
+    time.sleep(1ms)
+    for x in xs:
+        b.n = b.n + 1 + x.n
+    return b.n
+
+task main() -> int:
+    """3 on the VM: the second element IS `b`, already written (0+1+0, then
+    1+1+1)."""
+    mut b: Box454 = Box454(0)
+    xs: List[Box454] = [b, b]
+    r: int = add_all(b, xs)
+    return r
+
+# @case borrow_method_list_struct_arg
+"""Gitea #454 (found while probing): a parking METHOD taking a
+`List[<struct>]` argument. The sync-call-to-async hidden spawn deep-copies
+the list through `velo_cguser_copylist_<S>__rec`, but the walks deciding
+which copy helpers exist looked at TASK signatures only, so the generated C
+named an undeclared helper (parity exit 4) — the task form was fine. Both
+walks now share program_sig_has_container_of_struct, which reads methods
+too. 6 = 2 + 2 + 2."""
+import time
+struct Box8:
+    """d"""
+    n: int
+
+    def total(self, xs: List[Box8]) -> int:
+        """d"""
+        time.sleep(1ms)
+        mut t: int = self.n
+        for x in xs:
+            t = t + x.n
+        return t
+
+task main() -> int:
+    """d"""
+    b: Box8 = Box8(2)
+    xs: List[Box8] = [b, b]
+    r: int = b.total(xs)
+    return r
+
+# @case borrow_method_dict_struct_arg
+"""Gitea #454 S3's Dict twins: a parking method taking `Dict[str, <struct>]`
+and `Dict[int, <struct>]` arguments (len-only, read-only) reaches the same
+copy-helper walk with the dict container kinds — uncompilable C before S3
+like the List form. 121 = 1 + 2 * 10 + 1 * 100."""
+import time
+struct Box6:
+    """d"""
+    n: int
+
+    def count(self, a: Dict[str, Box6], b: Dict[int, Box6]) -> int:
+        """d"""
+        time.sleep(1ms)
+        return self.n + len(a) * 10 + len(b) * 100
+
+task main() -> int:
+    """d"""
+    x: Box6 = Box6(1)
+    a: Dict[str, Box6] = {"p": x, "q": Box6(2)}
+    b: Dict[int, Box6] = {7: x}
+    r: int = x.count(a, b)
+    return r
+
+# @case handle_move_owned_origins
+"""gitea #473: every Socket a spawn may still MOVE — bound straight from
+`accept`, the `case k:` capture of `connect`, and a task PARAMETER moved on
+into a further spawn — run over a real loopback connection on both backends
+and under ASan (ctest codegen_parity_asan, the `handle_move_` corpus). The
+aliasing shapes the checker now refuses are pinned in typecheck.velo
+(error_socket_spawn_*). 55 = 5 bytes written, 5 read."""
+
+task reader(c: Socket) -> int:
+    """Owns the accepted socket (moved in): reads one message and closes."""
+    mut n: int = 0
+    match sock_read(c, 64, timeout=3000):
+        case IoError(ep, code):
+            n = -1
+        case got:
+            n = len(got)
+    close(c)
+    return n
+
+task writer(c: Socket) -> int:
+    """Owns the connected socket (moved in twice): writes and closes."""
+    mut n: int = 0
+    match sock_write(c, "hello"):
+        case IoError(ep, code):
+            n = -1
+        case wn:
+            n = wn
+    close(c)
+    return n
+
+task fwd(c: Socket) -> int:
+    """A parameter owns its handle, so it may move it on into a spawn."""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn writer(c) inside d
+        r = await h
+    return r
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """`c` is bound straight from accept, so the spawn may move it."""
+    match listen(0):
+        case IoError(ep, code):
+            send(ready, -1)
+            return -1
+        case srv:
+            send(ready, sock_port(srv))
+            c: Socket = accept(srv)!
+            mut r: int = 0
+            with Domain() as d:
+                h = spawn reader(c) inside d
+                r = await h
+            close(srv)
+            return r
+    return 0
+
+task client(ready: Chan[int]) -> int:
+    """`k` is a capture of connect's own result, so it owns the handle."""
+    p: int = recv(ready)
+    if p <= 0:
+        return -100
+    match connect("127.0.0.1", p):
+        case IoError(ep, code):
+            return -200
+        case k:
+            mut r: int = 0
+            with Domain() as d:
+                h = spawn fwd(k) inside d
+                r = await h
+            return r
+    return 0
+
+task main() -> int ! IoError:
+    """5 bytes written, 5 read: 55."""
+    ready: Chan[int] = Chan()
+    mut a: int = 0
+    mut b: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server(ready) inside d
+        cl = spawn client(ready) inside d
+        a = (await sv) !
+        b = await cl
+    return a * 10 + b
+
+# @case borrow_async_method_mut_self_further_spawn
+"""A mutating receiver forwards `self` bare into a further spawn. The spawn
+snapshots its argument on both backends, so the frame borrow (gitea #967)
+admits it. The VM and native answer 42."""
+import time
+task touch292(c: Counter292) -> int:
+    """d"""
+    return c.n
+
+struct Counter292:
+    n: int
+
+    def bump(mut self) -> int:
+        """d"""
+        time.sleep(1)
+        self.n = self.n + 1
+        with Domain() as d:
+            h = spawn touch292(self) inside d
+            r: int = await h
+        return r
+
+task main() -> int:
+    """d"""
+    mut c: Counter292 = Counter292(41)
+    v: int = c.bump()
+    return v
+
+# @case native_method_task_name_collision
+"""A SYNC method sharing its name with a SPAWNED ASYNC free task. The
+collision must confuse nothing: the spawn resolves the free task, the call
+resolves the method — and since spawns RESOLVE to declarations
+(node_spawns_decl), a resolver can never return a method, so `A.tick` stays
+a plain function with no phantom run_fn.
+The sibling case below is the SYNC-task spelling, the one that actually
+failed twice in review."""
+import time
+task tick(x: int) -> int:
+    """d"""
+    time.sleep(1)
+    return x * 3
+
+struct A:
+    n: int
+
+    def tick(self) -> int:
+        """d"""
+        return self.n + 1
+
+task main() -> int:
+    """14 = (10+1) + 1*3."""
+    a: A = A(10)
+    mut r: int = a.tick()
+    mut w: int = 0
+    with Domain() as d:
+        h = spawn tick(1) inside d
+        w = await h
+    print(r + w)
+    return 0
+
+# @case native_method_task_name_collision_sync
+"""The collision with a SYNC free task — the spelling that defeated the
+first #46 cut TWICE (review-measured, both uncompilable C): the
+then-textual spawn match (since replaced by the resolving
+node_spawns_decl) classified the method child-shaped, which first
+tripped the exclusive driver arms (no plain symbol emitted) and then, with
+those independent, the region include latch (a dead run_fn carried a
+`self___I___rgn` member while program_spawns_byref_arg, walking only
+TASK_DECLs, left velo_region_t undeclared). The ASYNC-task sibling above
+cannot fail either way: its sleep turns the future machinery on, which masks
+the include half. Fixed at the root — a method never classifies child-shaped
+from a name — so this program emits no method run_fn at all."""
+
+task tick(x: int) -> int:
+    """d"""
+    return x + 100
+
+struct A:
+    n: int
+
+    def tick(self) -> int:
+        """d"""
+        return self.n + 1
+
+task main() -> int:
+    """42 = 41 + 1; the spawned free tick(1) runs detached."""
+    a: A = A(41)
+    with Domain() as d:
+        spawn tick(1) inside d
+    p: int = a.tick()
+    print(p)
+    return 0
+
+# @case native_member_joint_task_collision
+"""The DIRECT name collision, GRADUATED (the leak-list divergence closed by
+the reserved member joint ___S___): a free task literally named A_tick used
+to BE the C spelling of struct A's method tick — the VM answered, the C did
+not compile. The method now mints velo_user_A___S___tick, which no source
+name can forge (the lexer reserves the run), so both symbols coexist and
+both backends agree."""
+
+task A_tick(x: int) -> int:
+    """The free task whose name IS the old mangling of A.tick."""
+    return x * 100
+
+struct A:
+    n: int
+
+    def tick(self) -> int:
+        """d"""
+        return self.n + 1
+
+task main() -> int:
+    """142 = A_tick(1) + a.tick() with a.n = 41."""
+    a: A = A(41)
+    print(A_tick(1) + a.tick())
+    return 0
+
+# @case native_member_joint_enum_collision
+"""The ENUM half of the same closed divergence: task Color_RED beside enum
+Color's member RED — the member constant used to mint velo_user_Color_RED,
+the free task's exact C name (an enumerator and a function share C's
+ordinary namespace, so the duplicate did not compile). Now
+velo_user_Color___S___RED."""
+
+task Color_RED(x: int) -> int:
+    """d"""
+    return x + 7
+
+enum Color:
+    RED
+    GREEN
+
+task main() -> int:
+    """9 = Color_RED(1) + int(GREEN) — GREEN (1), not RED (0), so the sum
+    DISTINGUISHES a wrong enum lowering rather than adding zero."""
+    c: Color = Color.GREEN
+    mut r: int = Color_RED(1)
+    if c == Color.GREEN:
+        r = r + int(c)
+    print(r)
+    return 0
+
+# @case native_internal_joint_run_collision
+"""The task half of the internal joint ___I___ (gitea #1040): a parking
+task's run function and task type, and a function value's thunk record,
+were minted by gluing `_run`, `_task_t` and `_rec` onto the task's name,
+which the plain tasks `f_run`, `f_task_t` and `g_rec` also mint, so the C
+did not compile. Now `velo_user_f___I___run`, `velo_user_f___I___task_t`
+and `velo_cgthunk_g___I___rec`: 1 + 2 + 3 + 4 + 5 = 15."""
+import time
+task f() -> int:
+    """Parks, so it lowers to a run function and a task type."""
+    time.sleep(1ms)
+    return 1
+
+task f_run() -> int:
+    """Spells f's run function as it was minted with a plain `_`."""
+    return 2
+
+task f_task_t() -> int:
+    """Spells f's task type as it was minted with a plain `_`."""
+    return 3
+
+task g() -> int:
+    """Read as a function value, so it has a thunk record."""
+    return 4
+
+task g_rec() -> int:
+    """Also a function value: its thunk was g's thunk record."""
+    return 5
+
+task main() -> int:
+    """15."""
+    h: () -> int = g
+    k: () -> int = g_rec
+    return f() + f_run() + f_task_t() + h() + k()
+
+# @case native_internal_joint_copy_collision
+"""The copy half of the internal joint ___I___ (gitea #1040): a struct's
+graph-copy worker was its copy function's name plus `__rec`, which the copy
+function of a struct named `P__rec` also is, so the C did not compile. Now
+`velo_cguser_P___I___copy___I___rec`. Both cross a spawn by copy: 1 + 2 = 3."""
+import time
+struct P:
+    """A struct that crosses a spawn by a graph copy."""
+    x: int
+    kids: List[P]
+
+struct P__rec:
+    """Spells P's copy worker as it was minted with `__rec`."""
+    y: int
+    more: List[P__rec]
+
+task take(p: P, q: P__rec) -> int:
+    """Spawned with both."""
+    time.sleep(1ms)
+    return p.x + q.y
+
+task main() -> int:
+    """3."""
+    mut t: int = 0
+    with Domain() as d:
+        a = spawn take(P(1, []), P__rec(2, [])) inside d
+        t = await a
+    return t
+
+# @case native_internal_joint_generic_copy_collision
+"""The generic twin of native_internal_joint_copy_collision (gitea #1040):
+`Box[int]`'s copy worker was `velo_cguser_Box___G___int___I___copy___I___rec`, the
+copy function of `Box[int__rec]`. Now `..._Box___G___int___I___rec`:
+1 + 2 = 3."""
+import time
+struct int__rec:
+    """Spells the tail of Box[int]'s copy worker."""
+    z: int
+
+struct Box[T]:
+    """A generic struct that crosses a spawn by a graph copy."""
+    v: T
+    kids: List[Box[T]]
+
+task take(a: Box[int], b: Box[int__rec]) -> int:
+    """Spawned with both instances."""
+    time.sleep(1ms)
+    return a.v + b.v.z
+
+task main() -> int:
+    """3."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn take(Box(1, []), Box(int__rec(2), [])) inside d
+        t = await h
+    return t
+
+# @case native_internal_joint_fn_copy_collision
+"""The function-type half of the internal joint (gitea #1046): a function
+type's copy helpers were its signature's mangle plus `__rec`
+(velo_cgclosure_copy_<m>__rec, velo_cglist_fn_dup_<m>__rec and the two
+Dict twins), which is the mangle of the signature returning `P__rec` when
+<m> returns `P`, so the C did not compile. Now joined by the internal
+joint. Both cross a spawn by copy: 1 + 2 = 3."""
+import time
+struct P:
+    """Returned by one function type."""
+    x: int
+
+struct P__rec:
+    """Returned by another, whose mangle spelled the first's copy worker."""
+    y: int
+
+task mk() -> P:
+    """1."""
+    return P(1)
+
+task mk2() -> P__rec:
+    """2."""
+    return P__rec(2)
+
+task call(f: () -> P, fs: List[() -> P__rec]) -> int:
+    """Spawned with a function value and a list of them."""
+    time.sleep(1ms)
+    return f().x + fs[0]().y
+
+task main() -> int:
+    """3."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn call(mk, [mk2]) inside d
+        t = await h
+    return t
+
+# @case native_internal_joint_tuple_collision
+"""The tuple-shape half of the internal joint (gitea #1046): a tuple
+shape's helpers were its C name plus `_eq`, `_new` and `_copy`, which is
+the C name of the same shape over an enum named `Color_eq`, `Color_new` or
+`Color_copy` in place of `Color`, so the C did not compile. Now joined by
+the internal joint. Each shape is compared, stored in a list and crosses a
+spawn by copy: 1 + 2 + 4 + 8 + 16 = 31."""
+import time
+enum Color:
+    """The plain enum."""
+    RED
+    GREEN
+
+enum Color_eq:
+    """Spells (int, Color)'s equality helper."""
+    BLUE
+    PINK
+
+enum Color_new:
+    """Spells (int, Color)'s slot constructor."""
+    GREY
+
+enum Color_copy:
+    """Spells (int, Color)'s copy helper."""
+    TEAL
+
+task take(a: Tuple[int, Color], b: Tuple[int, Color_eq],
+          c: Tuple[int, Color_new], e: Tuple[int, Color_copy]) -> int:
+    """Spawned with one tuple of each shape."""
+    time.sleep(1ms)
+    return a[0] + b[0] + c[0] + e[0]
+
+task main() -> int:
+    """31."""
+    a: Tuple[int, Color] = (1, Color.RED)
+    b: Tuple[int, Color_eq] = (2, Color_eq.PINK)
+    c: Tuple[int, Color_new] = (4, Color_new.GREY)
+    e: Tuple[int, Color_copy] = (8, Color_copy.TEAL)
+    xs: List[Tuple[int, Color]] = [a]
+    ys: List[Tuple[int, Color_eq]] = [b]
+    mut n: int = 0
+    if a == (1, Color.RED) and b == (2, Color_eq.PINK):
+        n = n + 16
+    if xs == [(1, Color.RED)] and ys == [(2, Color_eq.PINK)]:
+        mut t: int = 0
+        with Domain() as d:
+            h = spawn take(a, b, c, e) inside d
+            t = await h
+        n = n + t
+    return n
+
+# @case native_internal_joint_gen_collision
+"""The generator half of the internal joint (gitea #1046): a generator's
+state type was `velo_gen_<g>_t`, so a generator named `outcome` redefined
+the runtime's velo_gen_outcome_t and the C did not compile. Its state type,
+step and close functions are now joined by the internal joint:
+(0 + 1 + 2) + (3 + 4) = 10."""
+
+task outcome(n: int) -> yields int:
+    """Named like the runtime's step outcome type."""
+    for i in range(n):
+        yield i
+
+task g(a: int, b: int) -> yields int:
+    """A second generator beside it."""
+    yield a
+    yield b
+
+task main() -> int:
+    """10."""
+    mut s: int = 0
+    for v in outcome(3):
+        s = s + v
+    for w in g(3, 4):
+        s = s + w
+    return s
+
+# @case native_internal_joint_struct_keyed_collision
+"""The struct-keyed half of the internal joint (gitea #1046): a struct set's
+helpers were `velo_cgset_<S>_<op>`, so a set of a struct named `i64`
+redefined the runtime's velo_cgset_i64_contains; a struct-keyed dict's were
+`velo_cgdict_<S>_<op>`, the runtime's velo_cgdict_ii_* for a struct named
+`ii`; a derived struct's kinds table was `velo_cgsl_<S>_kinds`, the layout
+table of a struct named `P_kinds`. Now joined by the internal joint."""
+
+struct i64:
+    """A struct named after the runtime's int set token."""
+    v: int
+
+    def __eq__(self, o: i64) -> bool:
+        """By v."""
+        return self.v == o.v
+
+    def __hash__(self) -> int:
+        """By v."""
+        return self.v
+
+struct ii:
+    """A struct named after the runtime's int-keyed dict token."""
+    k: int
+
+    def __eq__(self, o: ii) -> bool:
+        """By k."""
+        return self.k == o.k
+
+    def __hash__(self) -> int:
+        """By k."""
+        return self.k
+
+@derive[eq, hash]
+struct P:
+    """A derived struct: its layout table and kinds array."""
+    x: int
+
+@derive[eq, hash]
+struct P_kinds:
+    """Spells P's kinds array."""
+    y: int
+
+task main() -> int:
+    """1 + 2 + 4 + 8 = 15."""
+    s: Set[i64] = {i64(1), i64(2), i64(1)}
+    d: Dict[ii, int] = {ii(1): 10, ii(2): 20}
+    ps: Set[P] = {P(1), P(1)}
+    qs: Set[P_kinds] = {P_kinds(2)}
+    mut n: int = 0
+    if i64(2) in s and len(s) == 2:
+        n = n + 1
+    if d[ii(2)] == 20 and ii(3) not in d:
+        n = n + 2
+    if P(1) in ps and len(ps) == 1:
+        n = n + 4
+    if P_kinds(2) in qs:
+        n = n + 8
+    return n
+
+# @case native_eu_typedef_name_collision
+"""An error union's typedef name (gitea #1051) joined its ok token and its
+error struct with a plain `_`, so `A_B ! C` and `A ! B_C` both named
+velo_cgeu_s_velo_user_A_B_C_0 and the C did not compile. The error part is
+now length-prefixed. Each union is matched in the task and read across an
+await: 1 + 2 + 4 + 8 = 15."""
+
+struct A_B:
+    """ok one."""
+    x: int
+
+struct A:
+    """ok two."""
+    y: int
+
+error struct C:
+    """err one."""
+    code: int
+
+error struct B_C:
+    """err two."""
+    code: int
+
+task f(k: int) -> A_B ! C:
+    """One."""
+    if k > 50:
+        fail C(1)
+    return A_B(k)
+
+task g(k: int) -> A ! B_C:
+    """Two."""
+    if k > 50:
+        fail B_C(2)
+    return A(k)
+
+task main() -> int:
+    """15."""
+    mut t: int = 0
+    match f(1):
+        case C(c):
+            return c
+        case a:
+            t += a.x
+    match g(2):
+        case B_C(c2):
+            return c2
+        case b:
+            t += b.y
+    with Domain() as d:
+        h1 = spawn f(4) inside d
+        h2 = spawn g(8) inside d
+        r1 = await h1
+        r2 = await h2
+    match r1:
+        case C(c3):
+            return c3
+        case a2:
+            t += a2.x
+    match r2:
+        case B_C(c4):
+            return c4
+        case b2:
+            t += b2.y
+    return t
+
+# @case native_eu_minted_sum_name_collision
+"""A multi-error union's minted sum name (gitea #1051) joined each member as
+`<name>_<module>` with `__` between, so `P | Q_0__R` and `P_0__Q | R` both
+minted one name and the second union was handed the first one's error set:
+both backends rejected `fail P_0__Q(3)` in g. Each member is now
+length-prefixed: 4 + 20 = 24."""
+
+error struct P:
+    """p."""
+    a: int
+
+error struct Q_0__R:
+    """q."""
+    b: int
+
+error struct P_0__Q:
+    """pq."""
+    c: int
+
+error struct R:
+    """r."""
+    d: int
+
+task f(k: int) -> int ! P | Q_0__R:
+    """One."""
+    if k > 50:
+        fail P(1)
+    if k > 40:
+        fail Q_0__R(2)
+    return k
+
+task g(k: int) -> int ! P_0__Q | R:
+    """Two."""
+    if k > 50:
+        fail P_0__Q(3)
+    if k > 40:
+        fail R(4)
+    return k
+
+task main() -> int:
+    """g fails R(4), f fails Q_0__R(2): 4 + 20 = 24."""
+    mut t: int = 0
+    match g(45):
+        case R(d):
+            t += d
+        case P_0__Q(c):
+            t += c
+        case v:
+            t += v
+    match f(45):
+        case Q_0__R(b):
+            t += b * 10
+        case P(a):
+            t += a
+        case v2:
+            t += v2
+    return t
+
+# @case native_tuple_shape_name_collision
+"""A tuple shape's own C name (gitea #1051) joined its position tokens with
+a plain `_`, so Tuple[A_B, C_i64] and Tuple[A_B_e_velo_user_C, int] both
+named velo_cgtup2_s_velo_user_A_B_e_velo_user_C_i64 and the C did not
+compile. A token holding a `_` is now length-prefixed. Each shape is held
+in a list, crosses a spawn by copy and returns across a park."""
+import time
+struct A_B:
+    """Position 0 of the first shape."""
+    x: int
+
+enum C_i64:
+    """Position 1 of the first shape."""
+    P
+    Q
+
+struct A_B_e_velo_user_C:
+    """Position 0 of the second shape: its token spells the first two."""
+    q: int
+
+task take(t: Tuple[A_B, C_i64], u: Tuple[A_B_e_velo_user_C, int]) -> int:
+    """Spawned with one tuple of each shape."""
+    time.sleep(1ms)
+    return t[0].x + u[0].q + u[1]
+
+task pair(k: int) -> Tuple[A_B_e_velo_user_C, int]:
+    """Returns the second shape across a park."""
+    time.sleep(1ms)
+    return (A_B_e_velo_user_C(k), k)
+
+task main() -> int:
+    """1 + 2 + 4 + 8 + 8 + 32 = 55."""
+    t: Tuple[A_B, C_i64] = (A_B(1), C_i64.Q)
+    u: Tuple[A_B_e_velo_user_C, int] = (A_B_e_velo_user_C(2), 4)
+    ts: List[Tuple[A_B, C_i64]] = [t]
+    mut n: int = 0
+    if ts[0][1] == C_i64.Q:
+        n = n + 32
+    with Domain() as d:
+        h = spawn take(t, u) inside d
+        n = n + await h
+    p = pair(8)
+    return n + p[0].q + p[1]

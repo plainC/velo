@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; a case name is unique across it).
+# Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_zlib.c. This file: the zlib fuzz smoke
+# (docs/zlib-design.md section 10, Z4): seeded mutations of zlib, gzip and
+# raw streams through every decoder, each outcome an error code or the
+# right bytes, the same on both backends; run it under tools/parity-asan.sh
+# and tools/parity-ubsan.sh with other seeds by hand.
+
+# @case zlib_fuzz_smoke
+"""Seeded mutations of zlib, gzip and raw streams through every decoder: each
+outcome is a ZlibError code or the right bytes' CRC-32, the same on both
+backends; nothing crashes, hangs or grows past its bound."""
+import gzip
+import zlib
+
+
+struct Rng:
+    """A 31-bit LCG (glibc's constants), so both backends draw alike."""
+    s: int
+
+    def next(mut self, n: int) -> int:
+        """A draw in 0..n-1."""
+        self.s = (self.s * 1103515245 + 12345) % 2147483648
+        return (self.s // 65536) % n
+
+
+task corpus() -> List[bytes]:
+    """The seeds: text and zeros in each format, a gzip member with FEXTRA,
+    FNAME, FCOMMENT and FHCRC, two members, a 1 MiB FNAME without its NUL,
+    a 64 KiB FEXTRA, 2000 empty members, and zlib headers with FDICT set
+    and with a window past 32 KiB."""
+    text: bytes = ("the quick brown fox " * 300).encode()
+    mut z: bytes = b"\x00"
+    while len(z) < 100000:
+        z = z + z
+    mut out: List[bytes] = []
+    for f in [zlib.Format.ZLIB, zlib.Format.GZIP, zlib.Format.RAW]:
+        out.append(zlib.compress(text, format=f))
+        out.append(zlib.compress(z, level=9, format=f))
+    # FLG = FHCRC | FEXTRA | FNAME | FCOMMENT; FHCRC is correct as written,
+    # a mutation in the header makes it mismatch.
+    hdr: bytes = (b"\x1f\x8b\x08\x1e\x00\x00\x00\x00\x00\xff"
+                  + b"\x04\x00abcd" + b"name\x00" + b"comment\x00")
+    crc: int = zlib.crc32(hdr) % 65536
+    body: bytes = zlib.compress(text, format=zlib.Format.GZIP)
+    out.append(hdr + bytes([crc % 256, crc // 256]) + body[10:])
+    out.append(body + body)
+    # Header floods: a 1 MiB FNAME with no NUL, a 64 KiB FEXTRA, then a
+    # member; 2000 empty members.
+    mut flood: bytes = b"n"
+    while len(flood) < 1048576:
+        flood = flood + flood
+    out.append(b"\x1f\x8b\x08\x08\x00\x00\x00\x00\x00\xff" + flood)
+    mut extra: bytes = b"x"
+    while len(extra) < 65535:
+        extra = extra + extra
+    out.append(b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\xff\xff"
+               + extra[0:65535] + body[10:])
+    empty: bytes = zlib.compress(b"", format=zlib.Format.GZIP)
+    mut many: bytes = b""
+    for i in range(2000):
+        many = many + empty
+    out.append(many)
+    # Valid zlib headers no bit flip reaches (FCHECK keeps CMF.FLG a
+    # multiple of 31): FDICT set, and a window past 32 KiB.
+    raw: bytes = zlib.compress(text, format=zlib.Format.RAW)
+    out.append(b"\x78\xbb\x00\x00\x00\x01" + raw)
+    out.append(b"\x88\x1c" + raw)
+    return out
+
+
+task mutate(mut r: Rng, b: bytes) -> bytes:
+    """One mutation: a truncation, a few bit flips, an inserted run, a
+    deleted run, or an appended copy."""
+    k: int = r.next(5)
+    n: int = len(b)
+    if n == 0:
+        return b
+    if k == 0:
+        return b[0:r.next(n)]
+    if k == 1:
+        mut a: List[int] = []
+        for c in b:
+            a.append(c)
+        for i in range(1 + r.next(4)):
+            p: int = r.next(n)
+            a[p] = a[p] ^ (1 << r.next(8))
+        return bytes(a)
+    if k == 2:
+        p: int = r.next(n)
+        mut ins: List[int] = []
+        for i in range(1 + r.next(64)):
+            ins.append(r.next(256))
+        return b[0:p] + bytes(ins) + b[p:]
+    if k == 3:
+        p: int = r.next(n)
+        return b[0:p] + b[min(n, p + 1 + r.next(32)):]
+    return b + b[0:r.next(n)]
+
+
+task one_shot(b: bytes, f: zlib.Format, cap: int) -> str:
+    """zlib.decompress under `cap` bytes."""
+    match zlib.decompress(b, format=f, max_output=cap):
+        case zlib.ZlibError(m, code, off):
+            return f"e{code}"
+        case out:
+            return f"{len(out)}:{zlib.crc32(out)}"
+    return ""
+
+
+task streamed(b: bytes, piece: int) -> str:
+    """An AUTO inflater fed `piece` bytes a time, every slice drained, under
+    a 1 MiB total."""
+    mut inf = zlib.inflater(max_output=1048576)
+    mut n: int = 0
+    mut crc: int = 0
+    mut i: int = 0
+    while i < len(b):
+        inf.feed(b[i:min(i + piece, len(b))])
+        i += piece
+        mut more: bool = True
+        while more:
+            match inf.next():
+                case zlib.ZlibError(m, code, off):
+                    return f"e{code}"
+                case s:
+                    more = len(s) > 0
+                    n += len(s)
+                    crc = zlib.crc32(s, crc)
+    match inf.finish():
+        case zlib.ZlibError(m, code, off):
+            return f"e{code}"
+        case _:
+            pass
+    mut more2: bool = True
+    while more2:
+        match inf.next():
+            case zlib.ZlibError(m, code, off):
+                return f"e{code}"
+            case s:
+                more2 = len(s) > 0
+                n += len(s)
+                crc = zlib.crc32(s, crc)
+    return f"{n}:{crc}"
+
+
+task main(args: List[str]) -> None ! ValueError:
+    """`args[0]` seeds from `args[1]` (40 from 1 by default): the clean
+    corpus first, then each seed's outcomes, summed up as how many decoded,
+    the count of each error code, and a CRC-32 of every outcome in order."""
+    mut seeds: int = 40
+    mut first: int = 1
+    if len(args) > 1:
+        seeds = int(args[0]) !
+        first = int(args[1]) !
+    seeds_in: List[bytes] = corpus()
+    mut clean: List[str] = []
+    for c in seeds_in:
+        clean.append(one_shot(c, zlib.Format.AUTO, 1048576))
+    print(" ".join(clean))
+    mut digest: int = 0
+    mut ok: int = 0
+    mut codes: List[int] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for seed in range(first, first + seeds):
+        mut r: Rng = Rng(seed)
+        for c in seeds_in:
+            m: bytes = mutate(r, c)
+            mut outs: List[str] = [one_shot(m, zlib.Format.AUTO, 1048576),
+                                   one_shot(m, zlib.Format.RAW, 1048576),
+                                   one_shot(m, zlib.Format.ZLIB, 100000),
+                                   streamed(m, 1 + r.next(300))]
+            match gzip.decompress(m, max_output=1048576):
+                case zlib.ZlibError(gm, gcode, goff):
+                    outs.append(f"e{gcode}")
+                case gout:
+                    outs.append(f"{len(gout)}:{zlib.crc32(gout)}")
+            for o in outs:
+                digest = zlib.crc32((o + " ").encode(), digest)
+                if o.startswith("e"):
+                    codes[int(o[1:]) !] += 1
+                else:
+                    ok += 1
+    print(seeds, ok, codes, digest)

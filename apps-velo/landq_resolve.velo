@@ -1,0 +1,459 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# landq_resolve: the text half of resolving a conflicted pick (gitea #1569,
+# docs/landq-design.md section 5). A module of apps-velo/landq.velo; the git
+# half is landq_land's.
+#
+# An APPEND file's conflict is resolved here when every hunk's diff3 base
+# section is empty (both sides added lines at one place); a hunk with a base
+# is an edit on both sides and is refused, so the pick bounces. A naming row (naming.md, naming-rulings*.md) number
+# two sides both took is renumbered on the incoming side, with every
+# reference to it in the lines the ticket added. The REGENERATE table
+# (tools/landq_regen.tsv) is read here: the generated paths a conflict may
+# take master's side of, and the generator that rewrites each. A ROW TABLE
+# (tools/landq_rows.tsv) is merged row by row: each side's changes stand
+# unless both changed one base line or a row key ends up held twice.
+"""landq_resolve: keep both sides of an append conflict; renumber naming rows;
+read the regeneration table; merge a row table's conflict row by row."""
+
+from landq_store import int_of
+
+
+struct Merged:
+    """A conflicted file's text resolved, or why it cannot be ("" when it
+    was)."""
+    text: str
+    why: str
+
+
+task keep_both(text: str, theirs_first: bool) -> Merged:
+    """`text`, a file git left with diff3 conflict markers, with each hunk
+    replaced by both sides' lines: ours then theirs, or theirs above ours
+    when `theirs_first` (NEWS.md's prepend mode). Refused when a hunk has
+    a base (an edit, not an append) or its markers are not diff3's. A
+    content line that is itself `=======`, or starts with a marker, reads
+    as one, which refuses or misplaces that hunk."""
+    mut out: List[str] = []
+    mut ours: List[str] = []
+    mut base: List[str] = []
+    mut theirs: List[str] = []
+    # 0 outside a hunk, 1 in ours, 2 in the base, 3 in theirs.
+    mut at: int = 0
+    mut hunks: int = 0
+    for line in text.split("\n"):
+        if at == 0:
+            if line.startswith("<<<<<<<"):
+                at = 1
+                ours = []
+                base = []
+                theirs = []
+            else:
+                out.append(line)
+        elif at == 1:
+            if line.startswith("|||||||"):
+                at = 2
+            elif line == "=======":
+                return Merged("", "a conflict without its base")
+            else:
+                ours.append(line)
+        elif at == 2:
+            if line == "=======":
+                at = 3
+            else:
+                base.append(line)
+        elif line.startswith(">>>>>>>"):
+            if len(base) > 0:
+                return Merged("", "an edit, not an append")
+            if theirs_first:
+                out += theirs
+                out += ours
+            else:
+                out += ours
+                out += theirs
+            at = 0
+            hunks += 1
+        else:
+            theirs.append(line)
+    if at != 0:
+        return Merged("", "an unterminated conflict")
+    if hunks == 0:
+        return Merged("", "no conflict markers")
+    return Merged("\n".join(out), "")
+
+
+task rule_of(line: str) -> int:
+    """The number of the naming rule the row `line` opens
+    (`- **R<n> ...`), -1 for any other line."""
+    if not line.startswith("- **R"):
+        return -1
+    mut i: int = 5
+    while i < len(line) and line[i].isdigit():
+        i += 1
+    if i == 5:
+        return -1
+    return int_of(line[5:i])
+
+
+struct Renumbering:
+    """The ticket's naming rows that move: each old number and its new
+    one, in file order (empty when no row of the ticket collides)."""
+    old: List[int]
+    new: List[int]
+
+
+task _count(d: Dict[int, int], n: int) -> int:
+    """`d[n]`, 0 without it."""
+    return d[n] if n in d else 0
+
+
+task renumbering(base: str, final: str) -> Renumbering:
+    """The rows the ticket added to the naming files (`final`'s rows not in the
+    remote's `base`): when one takes a number another row has, every row of
+    the ticket whose number collides or is new is numbered on from the
+    largest number in `base`, in file order. A number collides when
+    `final` has more rows of it than `base` had, so a row the ticket only
+    edited keeps its number, a duplicate `base` already had included."""
+    mut seen: Set[str] = set()
+    mut had: Dict[int, int] = {}
+    mut top: int = 0
+    for line in base.split("\n"):
+        seen.add(line)
+        n: int = rule_of(line)
+        if n >= 0:
+            had[n] = _count(had, n) + 1
+            top = max(top, n)
+    mut count: Dict[int, int] = {}
+    mut added: List[int] = []
+    for line in final.split("\n"):
+        n: int = rule_of(line)
+        if n >= 0:
+            count[n] = _count(count, n) + 1
+            if not (line in seen):
+                added.append(n)
+    mut collides: bool = False
+    for n in added:
+        if count[n] > 1 and count[n] > _count(had, n):
+            collides = True
+    mut r: Renumbering = Renumbering([], [])
+    if not collides:
+        return r
+    mut next: int = top + 1
+    for n in added:
+        if count[n] > _count(had, n) and not (n in r.old):
+            r.old.append(n)
+            r.new.append(next)
+            next += 1
+    return r
+
+
+task _slot(r: Renumbering, n: int) -> int:
+    """Where the old number `n` is in `r`, -1 when it does not move."""
+    mut i: int = 0
+    while i < len(r.old):
+        if r.old[i] == n:
+            return i
+        i += 1
+    return -1
+
+
+task rewrite_refs(line: str, r: Renumbering) -> str:
+    """`line` with every rule reference `R<old>` (not inside a longer
+    word or number) spelled with its new number."""
+    if line.find("R") < 0:
+        return line
+    mut out: str = ""
+    mut i: int = 0
+    while i < len(line):
+        if line[i] == "R" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+            mut j: int = i + 1
+            while j < len(line) and line[j].isdigit():
+                j += 1
+            k: int = _slot(r, int_of(line[i + 1:j])) if j > i + 1 else -1
+            if k >= 0:
+                out += f"R{r.new[k]}"
+                i = j
+                continue
+        out += line[i]
+        i += 1
+    return out
+
+
+task rewrite_added(base: str, final: str, r: Renumbering) -> str:
+    """`final` with the references renumbered in the lines it has that
+    `base` lacks (the lines the ticket added); a line `base` has is never
+    touched, so another lane's reference stays."""
+    mut seen: Set[str] = set()
+    for line in base.split("\n"):
+        seen.add(line)
+    mut out: List[str] = []
+    for line in final.split("\n"):
+        out.append(line if line in seen else rewrite_refs(line, r))
+    return "\n".join(out)
+
+
+task renumbered(r: Renumbering) -> str:
+    """The renumbering as a ticket's note says it: `R145->R146, ...`."""
+    mut parts: List[str] = []
+    mut i: int = 0
+    while i < len(r.old):
+        parts.append(f"R{r.old[i]}->R{r.new[i]}")
+        i += 1
+    return ", ".join(parts)
+
+
+struct Regen:
+    """One row of the REGENERATE table (docs/landq-design.md section 5): the
+    generated path it owns (one ending in `/` owns every file under it), the
+    seconds its generator may run, and the generator, a `sh -c` command run
+    in the landing worktree after the build."""
+    path: str
+    secs: int
+    command: str
+
+
+task regen_table(text: str) -> List[Regen]:
+    """The rows of the table `text`, tab-separated `<path> <seconds>
+    <command>`; a blank line and a `#` comment are skipped, and so is a
+    malformed row (not three cells, or seconds that are not a positive
+    number), whose path then has no generator and its conflict bounces."""
+    mut rows: List[Regen] = []
+    for line in text.split("\n"):
+        if line.strip() != "" and not line.startswith("#"):
+            cells: List[str] = line.split("\t")
+            if len(cells) == 3 and cells[0] != "" and cells[2].strip() != "":
+                secs: int = int_of(cells[1])
+                if secs > 0:
+                    rows.append(Regen(cells[0], secs, cells[2]))
+    return rows
+
+
+task regen_row(rows: List[Regen], path: str) -> int:
+    """The index of the first row of `rows` owning `path`, -1 when none
+    does."""
+    mut i: int = 0
+    while i < len(rows):
+        p: str = rows[i].path
+        if path == p or (p.endswith("/") and path.startswith(p)):
+            return i
+        i += 1
+    return -1
+
+
+task regen_label(r: Regen) -> str:
+    """The row's path as a note and `git add` name it (a tree without its
+    `/`)."""
+    return r.path[:len(r.path) - 1] if r.path.endswith("/") else r.path
+
+
+struct RowTable:
+    """One row of the ROW TABLE list (tools/landq_rows.tsv, docs/landq-design.md
+    section 5): a file whose lines are independent rows, and the comment
+    directives (`pin` for `# pin: <name>`) whose lines are keyed rows too,
+    comma-separated, "" for none (a str: a List field read off an element
+    of the table would keep the C backend from lowering the resolver)."""
+    path: str
+    directives: str
+
+
+task row_tables(text: str) -> List[RowTable]:
+    """The rows of the table `text`, tab-separated `<path> <directives>`
+    (comma-separated, `-` for none); a blank line and a `#` comment are
+    skipped, and so is a malformed row (not two cells), whose file then
+    has no row resolver."""
+    mut rows: List[RowTable] = []
+    for line in text.split("\n"):
+        if line.strip() != "" and not line.startswith("#"):
+            cells: List[str] = line.split("\t")
+            d: str = cells[1].strip() if len(cells) == 2 else ""
+            if len(cells) == 2 and cells[0] != "" and d != "":
+                rows.append(RowTable(cells[0], "" if d == "-" else d))
+    return rows
+
+
+task directive_list(directives: str) -> List[str]:
+    """A row table's directives as a list, empty entries dropped."""
+    mut out: List[str] = []
+    for d in directives.split(","):
+        if d != "":
+            out.append(d)
+    return out
+
+
+task row_table_of(rows: List[RowTable], path: str) -> int:
+    """The index of the row of `rows` naming `path`, -1 when none does."""
+    mut i: int = 0
+    while i < len(rows):
+        if rows[i].path == path:
+            return i
+        i += 1
+    return -1
+
+
+task first_word(s: str) -> str:
+    """The first word of `s`, split at a space or a TAB; leading and
+    trailing white space (a CR included) never counts."""
+    return s.replace("\t", " ").strip().split(" ")[0]
+
+
+task row_key(line: str, keyed: List[str]) -> str:
+    """The key of the row `line`: its first word (first_word); for a
+    `# <d>: <name>` line of a directive `d` in `keyed`, `# <d>: <name>`;
+    "" for a blank line and any other comment, indented too (prose,
+    never a row)."""
+    if line.strip() == "":
+        return ""
+    if line.strip().startswith("#"):
+        for d in keyed:
+            p: str = "# " + d + ":"
+            if line.startswith(p):
+                return p + " " + first_word(line[len(p):])
+        return ""
+    return first_word(line)
+
+
+struct Aligned:
+    """One side of a conflict hunk against its base: whether the side
+    keeps each base line, and the lines it puts in each gap (gap `g`
+    before base line `g`, the last gap after the last line)."""
+    kept: List[bool]
+    ins: List[List[str]]
+
+
+task align(base: List[str], side: List[str]) -> Aligned:
+    """`side` against `base` along a longest common subsequence of whole
+    lines (exact text: a whitespace or CR change is a changed line); a
+    base line off it is dropped, a side line off it inserted in the gap
+    where it falls."""
+    n: int = len(base)
+    m: int = len(side)
+    w: int = m + 1
+    # lcs[i * w + j]: the common subsequence length of base[i:] and side[j:].
+    mut lcs: List[int] = []
+    for k in range((n + 1) * w):
+        lcs.append(0)
+    mut i: int = n - 1
+    while i >= 0:
+        mut j: int = m - 1
+        while j >= 0:
+            if base[i] == side[j]:
+                lcs[i * w + j] = lcs[(i + 1) * w + j + 1] + 1
+            else:
+                lcs[i * w + j] = max(lcs[(i + 1) * w + j], lcs[i * w + j + 1])
+            j -= 1
+        i -= 1
+    mut a: Aligned = Aligned([], [])
+    for k in range(n):
+        a.kept.append(False)
+    for k in range(n + 1):
+        a.ins.append([])
+    i = 0
+    mut j: int = 0
+    while i < n and j < m:
+        if base[i] == side[j] and lcs[i * w + j] == lcs[(i + 1) * w + j + 1] + 1:
+            a.kept[i] = True
+            i += 1
+            j += 1
+        elif lcs[(i + 1) * w + j] == lcs[i * w + j]:
+            i += 1
+        else:
+            a.ins[i].append(side[j])
+            j += 1
+    while j < m:
+        a.ins[i].append(side[j])
+        j += 1
+    return a
+
+
+task merge_hunk(base: List[str], ours: List[str], theirs: List[str], keyed: List[str]) -> str:
+    """The hunk merged row by row, each line ended by a newline, or
+    `!<why>` when a base line is changed (edited, moved or removed) by
+    both sides (named by its row_key, else whole). In each gap ours'
+    lines come before theirs'; a base line stays when both sides keep it
+    and goes when one side dropped it."""
+    o: Aligned = align(base, ours)
+    t: Aligned = align(base, theirs)
+    mut out: str = ""
+    mut g: int = 0
+    while g <= len(base):
+        for line in o.ins[g]:
+            out += line + "\n"
+        for line in t.ins[g]:
+            out += line + "\n"
+        if g < len(base):
+            if not o.kept[g] and not t.kept[g]:
+                key: str = row_key(base[g], keyed)
+                what: str = key if key != "" else (base[g] if base[g].strip() != "" else "a blank line")
+                return "!a row both sides changed: " + what
+            if o.kept[g] and t.kept[g]:
+                out += base[g] + "\n"
+        g += 1
+    return out
+
+
+task is_marker(line: str) -> bool:
+    """Whether `line` reads as a diff3 conflict marker."""
+    return line.startswith("<<<<<<<") or line.startswith("|||||||") or line.startswith(">>>>>>>") or line == "======="
+
+
+task merge_rows(text: str, keyed: List[str]) -> Merged:
+    """`text`, a row table git left with diff3 conflict markers, with each
+    hunk merged row by row (merge_hunk): refused when a base line is
+    changed by both sides, or when any row key (row_key) is then held by
+    more than one row of the whole file, so the same row added twice,
+    added beside its own edit, or written by both sides where git merged
+    cleanly, never lands. A content line that reads as a marker where its
+    section expects none is refused, never taken for one."""
+    mut out: str = ""
+    mut ours: List[str] = []
+    mut base: List[str] = []
+    mut theirs: List[str] = []
+    # 0 outside a hunk, 1 in ours, 2 in the base, 3 in theirs.
+    mut at: int = 0
+    mut hunks: int = 0
+    lines: List[str] = text.split("\n")
+    mut k: int = 0
+    while k < len(lines):
+        line: str = lines[k]
+        if at == 0 and line.startswith("<<<<<<<"):
+            at = 1
+            ours = []
+            base = []
+            theirs = []
+        elif at == 1 and line.startswith("|||||||"):
+            at = 2
+        elif at == 1 and line == "=======":
+            return Merged("", "a conflict without its base")
+        elif at == 2 and line == "=======":
+            at = 3
+        elif at == 3 and line.startswith(">>>>>>>"):
+            h: str = merge_hunk(base, ours, theirs, keyed)
+            if h.startswith("!"):
+                return Merged("", h[1:])
+            out += h
+            at = 0
+            hunks += 1
+        elif is_marker(line):
+            return Merged("", "a line that reads as a conflict marker")
+        elif at == 0:
+            out += line + ("\n" if k + 1 < len(lines) else "")
+        elif at == 1:
+            ours.append(line)
+        elif at == 2:
+            base.append(line)
+        else:
+            theirs.append(line)
+        k += 1
+    if at != 0:
+        return Merged("", "an unterminated conflict")
+    if hunks == 0:
+        return Merged("", "no conflict markers")
+    mut count: Dict[str, int] = {}
+    for line in out.split("\n"):
+        key: str = row_key(line, keyed)
+        if key != "":
+            count[key] = (count[key] if key in count else 0) + 1
+    for line in out.split("\n"):
+        key: str = row_key(line, keyed)
+        if key != "" and count[key] > 1:
+            return Merged("", f"row {key} twice")
+    return Merged(out, "")

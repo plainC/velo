@@ -1,0 +1,374 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# a `defer:` / `errdefer:` whose body sends on an unbounded channel or replies
+# to a request, in a task that parks, in every block context (gitea #1624).
+# Neither parks there, so the deferred block is plain code at each exit edge.
+
+# @case defer_send_park_contexts
+"""A deferred send in an unbounded program: at the task's exit, in an `if`,
+a `for`, a `while` and a `match` arm of a parking task, one left early by a
+`return` from a parking loop, one on a `fail` edge (with an `errdefer`), in
+a parking method, in a Domain body and in a select arm. Prints 1412, 56,
+327, 21 and 76."""
+import time
+error struct Bad:
+    """A failure."""
+    code: int
+
+task nested(c: Chan[int], k: int) -> None:
+    """Each block sends at its own exit."""
+    defer:
+        send(c, 1000)
+        close(c)
+    if k > 0:
+        defer:
+            send(c, 1)
+        time.sleep(1ms)
+    for i in range(2):
+        if i == 1:
+            defer:
+                send(c, 10 + i)
+            time.sleep(1ms)
+    mut j = 0
+    while j < 1:
+        defer:
+            send(c, 100)
+        time.sleep(1ms)
+        j = j + 1
+    match k:
+        case 3:
+            defer:
+                send(c, 300)
+            time.sleep(1ms)
+        case _:
+            pass
+
+task early(c: Chan[int], k: int) -> None:
+    """Returns from inside a parking loop."""
+    defer:
+        send(c, 50)
+        close(c)
+    for i in range(10):
+        if i == k:
+            return
+        time.sleep(1ms)
+        send(c, i)
+
+task failing(c: Chan[int], k: int) -> int ! Bad:
+    """Fails after a park."""
+    defer:
+        if k > 0:
+            send(c, 7)
+        close(c)
+    errdefer:
+        send(c, 20)
+    time.sleep(1ms)
+    if k > 1:
+        fail Bad(k)
+    return k
+
+struct Pump:
+    """Owns a channel."""
+    c: Chan[int]
+
+    def run(self, k: int) -> int:
+        """Parks; sends at exit."""
+        defer:
+            send(self.c, k * 2)
+        time.sleep(1ms)
+        return k
+
+task spin(c: Chan[int]) -> int:
+    """Runs the pump."""
+    p: Pump = Pump(c)
+    r = p.run(7)
+    close(c)
+    return r
+
+task owner(d: Chan[int]) -> int:
+    """Sends from a Domain body's defer."""
+    mut t = 0
+    with Domain() as g:
+        defer:
+            send(d, 5)
+            close(d)
+        f = spawn spin(Chan()) inside g
+        select:
+            case r = await f:
+                defer:
+                    send(d, 1)
+                t = r
+            timeout 5000ms:
+                t = -1
+    return t
+
+task main() -> int:
+    """1412, 56, 327, 21, 76."""
+    c: Chan[int] = Chan()
+    mut t = 0
+    with Domain() as g:
+        spawn nested(c, 3) inside g
+        for v in c:
+            t = t + v
+    print(t)
+    a: Chan[int] = Chan()
+    mut u = 0
+    with Domain() as g2:
+        spawn early(a, 4) inside g2
+        for v in a:
+            u = u + v
+    print(u)
+    b: Chan[int] = Chan()
+    mut s = 0
+    with Domain() as g3:
+        f = spawn failing(b, 3) inside g3
+        for v in b:
+            s = s + v
+        match await f:
+            case Bad(code):
+                s = s + code * 100
+            case v:
+                s = s + v
+    print(s)
+    pc: Chan[int] = Chan()
+    mut m = 0
+    with Domain() as g4:
+        f = spawn spin(pc) inside g4
+        for v in pc:
+            m = m + v
+        m = m + await f
+    print(m)
+    d: Chan[int] = Chan()
+    mut o = 0
+    with Domain() as g5:
+        f = spawn owner(d) inside g5
+        for v in d:
+            o = o + v
+        o = o + await f * 10
+    print(o)
+    return 0
+
+# @case defer_reply_park_contexts
+"""A deferred reply: in an `if`, a `for`, a `while` and a `match` arm of a
+parking task, one left early by a `return` from a parking loop, and one in
+an `errdefer` on a `fail` edge. Each ask gets the reply its block's exit
+sends. Prints `30 5 7 9 11`, 101, 2, -8 and `bad 3`."""
+import time
+task resource(inbox: Chan[int, int], k: int) -> None:
+    """Replies at exits of blocks."""
+    if k > 0:
+        req = recv(inbox)
+        defer:
+            reply(inbox, req * 10)
+        time.sleep(1ms)
+    if k > 0:
+        r2 = recv(inbox)
+        defer:
+            reply(inbox, r2 + 1)
+        time.sleep(1ms)
+    for i in range(1):
+        r3 = recv(inbox)
+        defer:
+            reply(inbox, r3 + 2)
+        time.sleep(1ms)
+    mut j = 0
+    while j < 1:
+        r4 = recv(inbox)
+        defer:
+            reply(inbox, r4 + 3)
+        time.sleep(1ms)
+        j = j + 1
+    match k:
+        case 1:
+            r5 = recv(inbox)
+            defer:
+                reply(inbox, r5 + 4)
+            time.sleep(1ms)
+        case _:
+            pass
+
+task early(inbox: Chan[int, int], k: int) -> int:
+    """Replies once even when it returns early from a parking loop."""
+    req = recv(inbox)
+    defer:
+        reply(inbox, req + 100)
+    for i in range(10):
+        if i == k:
+            return i
+        time.sleep(1ms)
+    return -1
+
+error struct Bad:
+    """A failure."""
+    code: int
+
+task failing(inbox: Chan[int, int], k: int) -> int ! Bad:
+    """Replies through its errdefer on the fail edge."""
+    req = recv(inbox)
+    errdefer:
+        reply(inbox, 0 - req)
+    time.sleep(1ms)
+    if k > 1:
+        fail Bad(k)
+    reply(inbox, req)
+    return k
+
+task main() -> int:
+    """`30 5 7 9 11`, 101, 2, -8, `bad 3`."""
+    inbox: Chan[int, int] = Chan()
+    with Domain() as d:
+        spawn resource(inbox, 1) inside d
+        a: int = ask(inbox, 3)
+        b: int = ask(inbox, 4)
+        c: int = ask(inbox, 5)
+        e: int = ask(inbox, 6)
+        f: int = ask(inbox, 7)
+        print(a, b, c, e, f)
+    i2: Chan[int, int] = Chan()
+    with Domain() as d2:
+        h = spawn early(i2, 2) inside d2
+        x: int = ask(i2, 1)
+        print(x)
+        y: int = await h
+        print(y)
+    i3: Chan[int, int] = Chan()
+    with Domain() as d3:
+        h3 = spawn failing(i3, 3) inside d3
+        z: int = ask(i3, 8)
+        print(z)
+        match await h3:
+            case Bad(code):
+                print("bad", code)
+            case v:
+                print(v)
+    return 0
+
+# @case defer_reply_sync_block
+"""A deferred reply in blocks that do not park, so they lower as plain
+statements of the parking task: in an `if`, a `for` left by `continue`, a
+`while True` left by `break`; left by a `return`, and by a `fail` with an
+`errdefer`; in a Domain body, a chan `for` and a select arm. Each ask gets
+the reply its block's exit sends."""
+
+error struct Bad:
+    """A failure."""
+    code: int
+
+task blocks(inbox: Chan[int, int], k: int) -> None:
+    """Deferred replies in blocks that do not park."""
+    req = recv(inbox)
+    if k > 0:
+        defer:
+            reply(inbox, req * 10)
+        print("in if")
+    for i in range(3):
+        r2 = recv(inbox)
+        defer:
+            reply(inbox, r2 + i)
+        if i < 2:
+            continue
+    mut j = 0
+    while True:
+        r3 = recv(inbox)
+        defer:
+            reply(inbox, r3 + 100)
+        j = j + 1
+        if j == 1:
+            break
+
+task leaves(inbox: Chan[int, int], k: int) -> int ! Bad:
+    """Returns or fails out of a block holding a deferred reply."""
+    req = recv(inbox)
+    if k == 1:
+        defer:
+            reply(inbox, req + 100)
+        return 7
+    defer:
+        print("leaving")
+    if k > 1:
+        errdefer:
+            reply(inbox, 0 - req)
+        fail Bad(k)
+    reply(inbox, req)
+    return 0
+
+task in_domain(inbox: Chan[int, int], c: Chan[int]) -> int:
+    """A deferred reply in a Domain body, a select arm and a chan-for."""
+    mut t = 0
+    with Domain() as d:
+        req = recv(inbox)
+        defer:
+            reply(inbox, req + 1)
+        t = t + req
+    for v in c:
+        r2 = recv(inbox)
+        defer:
+            reply(inbox, r2 + v)
+        t = t + v
+    r3 = recv(inbox)
+    with Domain() as g:
+        hh = spawn one() inside g
+        select:
+            case w = await hh:
+                defer:
+                    reply(inbox, r3 * 2 + w)
+                t = t + r3
+            timeout 5000ms:
+                t = -1
+    return t
+
+task one() -> int:
+    """1."""
+    return 1
+
+task feed(c: Chan[int]) -> None:
+    """Two values, then close."""
+    send(c, 4)
+    send(c, 5)
+    close(c)
+
+task main() -> int:
+    """`30 5 10 11 107`, 101, 7, -8, `bad 3`, `11 24 35 13`, 25."""
+    i1: Chan[int, int] = Chan()
+    with Domain() as d1:
+        spawn blocks(i1, 1) inside d1
+        a: int = ask(i1, 3)
+        b: int = ask(i1, 5)
+        c: int = ask(i1, 9)
+        e: int = ask(i1, 9)
+        f: int = ask(i1, 7)
+        print(a, b, c, e, f)
+    i2: Chan[int, int] = Chan()
+    with Domain() as d2:
+        h = spawn leaves(i2, 1) inside d2
+        x: int = ask(i2, 1)
+        print(x)
+        match await h:
+            case Bad(code):
+                print("bad", code)
+            case v:
+                print(v)
+    i3: Chan[int, int] = Chan()
+    with Domain() as d3:
+        h3 = spawn leaves(i3, 3) inside d3
+        z: int = ask(i3, 8)
+        print(z)
+        match await h3:
+            case Bad(code):
+                print("bad", code)
+            case v:
+                print(v)
+    i4: Chan[int, int] = Chan()
+    ch: Chan[int] = Chan()
+    with Domain() as d4:
+        spawn feed(ch) inside d4
+        h4 = spawn in_domain(i4, ch) inside d4
+        p: int = ask(i4, 10)
+        q: int = ask(i4, 20)
+        r: int = ask(i4, 30)
+        s: int = ask(i4, 6)
+        print(p, q, r, s)
+        y: int = await h4
+        print(y)
+    return 0

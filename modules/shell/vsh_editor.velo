@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The shell's `edit` (gitea #997): a full-screen text editor over `term` and
+# `tui`. This file is the part that touches the world: the arguments, the
+# terminal's modes and keys, and reading and writing the file. The buffer, its
+# keys and its frame are the standard module velo.editor's. `vsh.velo` imports
+# it and runs it in the line's own task, since it parks on the keys (a module
+# stage may not); its generated C is part of vsh.gen.c.
+"""The velo shell's `edit`: a text file, edited full screen."""
+
+import path
+import term
+import tui
+from velo.editor import Editor, Loaded, editor, load, resize, press, paste, draw, save, text_of, note_saved, set_color_level
+
+
+task _usage() -> int:
+    """The usage line, on stderr."""
+    write(stderr(), "edit: usage: edit [--] [file]\n")
+    return 2
+
+
+task _frame_size() -> tui.Rect:
+    """The terminal's size as a frame's area; 80x24 when it reports none."""
+    sz: term.Size = term.size()
+    return tui.Rect(0, 0, sz.cols if sz.cols > 0 else 80,
+                    sz.rows if sz.rows > 0 else 24)
+
+
+task _write_out(mut ed: Editor) -> None:
+    """Does the write the keys asked for."""
+    ok: bool = save(ed.path, text_of(ed))
+    note_saved(ed, ok, len(ed.lines))
+
+
+task _run(mut ed: Editor) -> int:
+    """The keys, the redraw after each, until the editor says it is done or
+    the input ends (1: the buffer is lost)."""
+    level: term.ColorLevel = term.color_level()
+    ch: Chan[term.Event] = Chan()
+    mut size: tui.Rect = _frame_size()
+    resize(ed, size.width, size.height)
+    mut prev: tui.Buffer = tui.buffer(size.width, size.height)
+    mut status: int = 0
+    mut closed: bool = False
+    with Domain() as d:
+        spawn term.events(ch) inside d
+        mut whole: bool = True
+        mut more: bool = True
+        while more:
+            mut f: tui.Buffer = tui.buffer(size.width, size.height)
+            draw(ed, f)
+            if whole:
+                term.put(tui.redraw(f, level))
+            else:
+                term.put(tui.diff(prev, f, level))
+            whole = False
+            prev = f
+            ev: term.Event = recv(ch)
+            match ev:
+                case term.Key(code, mods):
+                    press(ed, term.Key(code, mods))
+                case term.Paste(text):
+                    paste(ed, text)
+                case term.Closed(reason):
+                    more = False
+                    closed = True
+                    status = 1
+                case term.Resize(cols, rows):
+                    size = tui.Rect(0, 0, cols, rows)
+                    resize(ed, cols, rows)
+                    whole = True
+                case _:
+                    pass
+            if ed.save:
+                _write_out(ed)
+            if ed.leave:
+                more = False
+        if not closed:
+            term.stop_events()
+        # The reader's end, before the next reader of the terminal starts.
+        mut waiting: bool = not closed
+        while waiting:
+            last: term.Event = recv(ch)
+            match last:
+                case term.Closed(reason):
+                    waiting = False
+                case _:
+                    pass
+        d.cancel()
+    return status
+
+
+task edit(words: List[str]) -> int:
+    """`edit [--] [file]`: edits the file full screen (a new buffer when it is not
+    there yet). ^S or ^O writes it, ^X leaves, asking first when the buffer is
+    modified; the arrows, Home, End, PgUp, PgDn move, Enter, Backspace and
+    Delete change the text; ^K cuts a line, Alt-6 copies one, ^U pastes.
+    Needs a terminal."""
+    mut first: int = 1
+    if len(words) > 1 and words[1] == "--":
+        first = 2
+    elif len(words) > 1 and words[1].startswith("-"):
+        return _usage()
+    if len(words) > first + 1:
+        return _usage()
+    name: str = words[first] if len(words) == first + 1 else ""
+    if not (term.is_tty(term.Slot.STDIN) and term.is_tty(term.Slot.STDOUT) and term.is_vt(term.Slot.STDOUT)):
+        write(stderr(), "edit: needs a terminal\n")
+        return 1
+    mut lines: List[str] = []
+    mut got: Loaded = Loaded.READ
+    if name != "":
+        if path.is_dir(path.make(name)):
+            write(stderr(), f"edit: {name}: is a directory\n")
+            return 1
+        if path.exists(path.make(name)) and not path.is_file(path.make(name)):
+            write(stderr(), f"edit: {name}: not a regular file\n")
+            return 1
+        got = load(name, lines)
+        if got == Loaded.UNREADABLE:
+            write(stderr(), f"edit: {name}: cannot read\n")
+            return 1
+    mut ed: Editor = editor(name, lines, 80, 24)
+    set_color_level(ed, term.color_level())
+    if name != "" and len(lines) == 0 and got == Loaded.MISSING:
+        ed.note = "New file"
+    if not term.enter(term.Mode.FULL_SCREEN):
+        write(stderr(), "edit: needs a terminal\n")
+        return 1
+    defer:
+        term.leave(term.Mode.FULL_SCREEN)
+    st: int = _run(ed)
+    return st

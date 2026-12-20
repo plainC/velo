@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# a protocol method that parks and returns None, called as a statement
+# (docs/supervision-lang-design.md slice SUP-S1).
+# tests/unit/test_lang_codegen_proto_void.c holds the absolute output.
+
+# @case proto_void_dispatch_contexts
+"""`c.run()` through the `Child` protocol, where `Pinger.run` parks and
+returns None, as a statement in every block context that admits it: a Domain
+body, an if arm, a while and a for body, a for over a list of protocol
+values, a select arm, a match arm and a struct method calling through a
+protocol field. `tick` before `after` is the park pin: a caller that ran the
+method without parking would print `after` first. `total 10` counts the ten
+sends, so every dispatch ran exactly once."""
+protocol Child:
+    """One method."""
+    def run(self) -> None
+
+struct Pinger:
+    """Sends after a park."""
+    out: Chan[int]
+    n: int
+
+    def run(self) -> None:
+        """Parks, then sends."""
+        time.sleep(30ms)
+        send(self.out, self.n)
+
+struct Quiet:
+    """Does not park."""
+    n: int
+
+    def run(self) -> None:
+        """Prints."""
+        print("quiet", self.n)
+
+struct Holder:
+    """A child behind a field."""
+    c: Child
+
+    def go(self) -> int:
+        """Runs the held child twice from a method body."""
+        self.c.run()
+        self.c.run()
+        return 2
+
+task ticker() -> int:
+    """Prints while a dispatched child parks."""
+    time.sleep(5ms)
+    print("tick")
+    return 1
+
+task main() -> int:
+    """Every block context."""
+    ch: Chan[int] = Chan(64)
+    p: Child = Pinger(ch, 1)
+    q: Child = Quiet(5)
+    with Domain() as d:
+        t = spawn ticker() inside d
+        p.run()
+        print("after")
+        r: int = await t
+        print("r", r)
+    if True:
+        p.run()
+    else:
+        q.run()
+    i: int = 0
+    while i < 2:
+        p.run()
+        i = i + 1
+    for k in range(2):
+        q.run()
+        p.run()
+    with Domain() as d2:
+        f = spawn ticker() inside d2
+        select:
+            case x = await f:
+                p.run()
+                print("sel", x)
+    kids: List[Child] = [p, q]
+    for c in kids:
+        c.run()
+    match i:
+        case 2:
+            p.run()
+        case _:
+            q.run()
+    h = Holder(p)
+    print("go", h.go())
+    total: int = 0
+    while total < 10:
+        total = total + recv(ch)
+    print("total", total)
+    return 0
+import time
+# @case proto_void_dispatch_restart
+"""The supervision shape (probe S07): children of two kinds behind the
+`Child` protocol, each run by a spawned wrapper task under
+`Domain(isolate=True)` and restarted while `await h ! TaskFault` reads a
+fault. `Crasher.run` faults on its first two attempts; `Pinger.run` parks on
+its send and finishes first. Returns the restart counts (0 and 2) as `ra * 10 + rb`."""
+import time
+protocol Child:
+    """One method."""
+    def run(self, attempt: int) -> None
+
+struct Pinger:
+    """Sends then returns."""
+    out: Chan[int]
+
+    def run(self, attempt: int) -> None:
+        """Parks on the send."""
+        send(self.out, attempt)
+        time.sleep(1ms)
+        return
+
+struct Crasher:
+    """Faults until attempt reaches limit."""
+    limit: int
+
+    def run(self, attempt: int) -> None:
+        """An index fault while attempt < limit."""
+        xs: List[int] = [1]
+        time.sleep(20ms)
+        if attempt < self.limit:
+            print(xs[attempt + 3])
+        return
+
+task run_child(c: Child, attempt: int) -> None:
+    """The per-start child body."""
+    c.run(attempt)
+
+task keep(c: Child, limit: int) -> int:
+    """one_for_one on one child: the number of restarts, or -1."""
+    attempt: int = 1
+    restarts: int = 0
+    while restarts <= limit:
+        with Domain(isolate=True) as d:
+            h = spawn run_child(c, attempt) inside d
+            r = await h ! TaskFault
+        match r:
+            case TaskFault(name, text, code, line, spawn_line):
+                print(f"fault {restarts}: {text}")
+                restarts = restarts + 1
+                attempt = attempt + 1
+            case _:
+                print("ok")
+                return restarts
+    return -1
+
+task main() -> int:
+    """Two kinds of children."""
+    ch: Chan[int] = Chan()
+    with Domain() as d:
+        a = spawn keep(Pinger(ch), 3) inside d
+        b = spawn keep(Crasher(3), 3) inside d
+        ra = await a
+        rb = await b
+    print("got", recv(ch))
+    return ra * 10 + rb

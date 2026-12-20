@@ -1,0 +1,3959 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: park loops in branch arms, socket
+# reads/writes and the `tls` module.
+
+# @case native_park_loop_in_if_and_else_arms
+"""A PARK LOOP IN AN `if` ARM AND A `for` PARK LOOP IN ITS `else` (gitea #131).
+
+The `match`-arm twin above and this one reach the SAME gate
+(`async_branch_ok`), which is exactly why both are pinned: an arm is an arm to
+that gate, so a fix that served only one of them would mean the arm had been
+written in the wrong place.
+
+The `else` half carries the `for` variant on purpose. `native_park_loop_ok`
+admits two loop headers -- a resumable range `for` and a bool-condition `while`
+-- and they take different paths through `emit_async_loop`; pinning only the
+`while` would leave the range form's resume (a persisted loop variable rather
+than a re-evaluated condition) unexercised inside a branch."""
+import time
+task worker(on: int) -> int:
+    """A while-park loop in the if arm; a for-park loop in the else."""
+    mut n: int = 0
+    if on > 0:
+        mut i: int = 0
+        while i < 3:
+            time.sleep(1ms)
+            n = n + i
+            i = i + 1
+    else:
+        for j in range(4):
+            time.sleep(1ms)
+            n = n + j
+    return n
+
+task main() -> int:
+    """3 (the if arm) + 6 (the else arm) = 9."""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn worker(1) inside d
+        b = spawn worker(0) inside d
+        r = await a
+        r = r + await b
+    print(r)
+    return 0
+
+# @case native_park_loop_nested_two_levels
+"""A PARK LOOP TWO ARM-LEVELS DEEP (gitea #131).
+
+A `match` arm holding an `if` holding a park loop. The gate recurses
+(`native_async_match_ok` -> `async_branch_ok` -> `native_async_if_ok` ->
+`async_branch_ok`), so one arm in one place has to serve every depth -- and the
+park COUNT has to follow it down the same way (`native_block_park_count`'s
+MATCH arm sums arm bodies, its IF arm sums branches, and its loop arm sums a
+body's parks). An under-count at any level lands a resume on the dispatch's
+`default:` and FAILS the task, which is a wrong ANSWER rather than a decline --
+the reason this depth is pinned separately from the one-level cases."""
+import time
+task worker(mode: int) -> int:
+    """Park in a loop inside an if inside a match arm."""
+    mut n: int = 0
+    match mode:
+        case 0:
+            n = 99
+        case m:
+            if m > 1:
+                for i in range(3):
+                    time.sleep(1ms)
+                    n = n + i
+            else:
+                n = 7
+    return n
+
+task main() -> int:
+    """3 (mode 2 takes the inner if) + 7 (mode 1 takes the inner else) = 10."""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn worker(2) inside d
+        b = spawn worker(1) inside d
+        r = await a
+        r = r + await b
+    print(r)
+    return 0
+
+# gitea #249 (review): a bare `close(ch)` in an `if` ARM outside any Domain,
+# in a task that is async only because it `recv`s -- async_branch_ok, the
+# non-Domain twin of domain_branch_ok (the gate #249's own fix widened), had
+# no arm for this shape. The generic node_has_async(s) fallback that gate
+# falls to (the same misread domain_branch_ok's new arm heads off) declined
+# it with "an async construct not at a top-level park position", found by
+# review while checking #249's fix for symmetry. worker never opens its own
+# Domain or spawns -- only main's Domain awaits it -- so this exercises
+# async_branch_ok specifically, not domain_branch_ok.
+# @case native_async_if_bare_close
+"""m"""
+task worker(ch: Chan[int], flag: bool) -> int:
+    """d"""
+    if flag:
+        close(ch)
+    total: int = recv(ch)
+    return total
+
+task main() -> int:
+    """d"""
+    ch: Chan[int] = Chan()
+    send(ch, 42)
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn worker(ch, False) inside d
+        r = await h
+    return r
+
+# @case native_accept_loop_in_match_arm
+"""THE SHAPE gitea #131 WAS FILED FOR: an accept loop under a `match` (S5).
+
+`listen()` answers `Socket ! IoError`, so a server that reads that failure as a
+VALUE rather than propagating it with `!` puts its whole accept loop inside a
+`match` arm. Before this slice that one `match` was the difference between a
+program that lowers and one that runs on the VM.
+
+Two clients so the loop actually turns twice and the fd park resumes -- a
+one-iteration loop would pass with the resume broken."""
+
+task server(path: str, ready: Chan[int]) -> int ! IoError:
+    """Unwrap listen()'s union, then accept twice inside the arm. Sends the
+    ready signal TWICE -- once per client below."""
+    mut n: int = 0
+    match listen(path):
+        case IoError(m, code):
+            n = 0 - code
+        case s:
+            send(ready, 1)
+            send(ready, 1)
+            mut i: int = 0
+            while i < 2:
+                c: Socket = accept(s)!
+                msg: str = sock_recv(c)
+                n = n + len(msg)
+                close(c)
+                i = i + 1
+            close(s)
+    return n
+
+task client(path: str, msg: str, ready: Chan[int]) -> int ! IoError:
+    """Connect once and send."""
+    rdy: int = recv(ready)
+    c: Socket = connect(path) !
+    sock_send(c, msg)
+    close(c)
+    return 0
+
+task main() -> int ! IoError:
+    """5 -- the server read "ab" (2) and "cde" (3)."""
+    p = "park_loop_match_arm.sock"
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(p, ready) inside d
+        c1 = spawn client(p, "ab", ready) inside d
+        c2 = spawn client(p, "cde", ready) inside d
+        r = (await srv) !
+        a = await c1
+        b = await c2
+    print(r)
+    return 0
+
+# @case native_park_loop_in_arm_with_return
+"""A `return` INSIDE a park loop in an arm now LOWERS (gitea #108).
+
+`native_park_loop_ok` used to refuse a body containing a `return` -- the
+resumable goto-loop's `return` edge is the SAME one an async body's `return`
+already takes anywhere else (the walker's own RETURN arm; see
+native_park_loop_ok's doc), so gitea #108 dropped that blanket refusal. #131
+had already widened WHERE the gate is consulted (an arm, not just the top
+level); this is that same program, and it now agrees with the VM's 3 instead
+of declining.
+
+Was pinned as `..._declines`; renamed and re-pinned as an absolute VALUE
+(assert_codegen_value) the moment the gate admitted it, which is the point: a
+widening that only relaxes ONE gate should flip exactly this program from a
+decline to an answer, with nothing else touched."""
+import time
+task worker(on: int) -> int:
+    """A park loop in a match arm whose body returns early."""
+    match on:
+        case 0:
+            return 99
+        case k:
+            mut i: int = 0
+            while i < k:
+                time.sleep(1ms)
+                if i == 1:
+                    return 3
+                i = i + 1
+    return 0
+
+task main() -> int:
+    """3 on both backends."""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn worker(4) inside d
+        r = await h
+    return r
+# @case native_park_loop_top_level_return
+"""A `return` from inside a top-level (non-Domain) park loop LOWERS (gitea
+#108). `while`'s body parks on `sleep`; the `return` sits inside a NESTED
+`if` arm -- the natural early-return shape a velo author writes first (an
+accumulator loop with an exit check), rather than the mutable-accumulator
+workaround http.velo's read_request used before this issue. No Domain is
+open here, so there is nothing to join: the sync lowerer's own RETURN arm
+(in_native_main_task) already emits the terminate funnel correctly, and the
+gate's blanket `node_has_return` refusal was the only thing standing in the
+way."""
+import time
+task main() -> int:
+    """30: the loop parks 3 times (i reaches 3) before returning i * 10."""
+    mut i: int = 0
+    while i < 5:
+        time.sleep(1ms)
+        i += 1
+        if i == 3:
+            return i * 10
+    return -1
+
+# @case native_park_loop_top_level_return_spawned
+"""review Should-fix (gitea #108, commit 22550066): the SPAWNED-CHILD /
+future-crossing variant of `native_park_loop_top_level_return` above --
+`poll`'s park loop is the SAME shape (a top-level, non-Domain `while` that
+parks on `sleep` and `return`s from a nested `if` arm), but here the
+task is `spawn`ed inside a `with Domain()` and its result crosses back to
+`main` through an `await` -- the normal terminate funnel
+(`velo__t->velo__result = ...; goto velo__terminate;`) and
+`velo_promise_fulfill`, not a bare C `return`. The sibling case only
+proved the terminate funnel fires correctly when `main` itself is the
+one whose stack unwinds through it; this proves the SAME funnel's result
+is also the one a future actually delivers across a spawn/await
+boundary -- a different crossing this issue's own probes (p_parkret_spawn)
+exercised by hand but that had no codegen-parity PIN until now."""
+import time
+task poll(n: int) -> int:
+    """A spawned child whose park loop returns early."""
+    mut i: int = 0
+    while i < n:
+        time.sleep(1ms)
+        i += 1
+        if i == 3:
+            return i * 10
+    return -1
+
+task main() -> int:
+    """30: `poll(5)` parks 3 times before returning 30, crossed back to
+    `main` through `await`."""
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn poll(5) inside d
+        r = await f
+    return r
+
+# @case native_park_loop_domain_return_joins_child
+"""A `return` from inside a Domain-owned park loop JOINS its live children
+before the task exits (gitea #108) -- the same escape-join a `break`/
+`continue` crossing a Domain boundary already gets (emit_async_branch's own
+RETURN arm, gated on `cg->n_domain_marks > 0`). The loop's `return` sits at
+the loop body's own top level (domain_branch_ok's per-statement RETURN arm
+admits it directly, and native_park_loop_ok's body gate for `in_domain=true`
+is that same domain_branch_ok), so this shape needed no emitter change --
+only the gate's node_has_return blanket refusal was ever in the way.
+
+The PIN is the print ORDER: `worker` sleeps past the loop's own park before
+printing "worker done", so if the join did not run before the exit funnel,
+native would print the result before (or without) "worker done" while the VM
+(which always joins) would not -- a divergence assert_codegen's stdout diff
+would catch. Both backends print start, done, THEN the result."""
+import time
+task worker(tag: int) -> None:
+    """Sleeps briefly, then reports."""
+    print(f"worker {tag} start")
+    time.sleep(5ms)
+    print(f"worker {tag} done")
+
+task main() -> int:
+    """100: the loop parks twice (i reaches 2) before returning i * 100,
+    after `worker` has been joined."""
+    mut i: int = 0
+    with Domain() as d:
+        spawn worker(1) inside d
+        while i < 5:
+            time.sleep(1ms)
+            i += 1
+            return i * 100
+    return -1
+
+# @case native_park_loop_for_range_return
+"""A `return` from inside a `for i in range(...)` park loop LOWERS (gitea
+#108) -- the resumable RANGE shape (for_range_resumable_ok) that
+native_park_loop_ok admits for `for`, exactly as the `while` twin above."""
+import time
+task main() -> int:
+    """30: the loop parks until i reaches 3, then returns i * 10."""
+    for i in range(5):
+        time.sleep(1ms)
+        if i == 3:
+            return i * 10
+    return -1
+
+# @case native_park_loop_bare_return
+"""A BARE `return` (`-> None`) from inside a park loop LOWERS (gitea #108).
+No result to hoist into `velo__t->velo__result` -- the sync RETURN arm's
+value-less branch (`n->a == NULL`) still emits the terminate funnel, just
+with nothing assigned first. Printed output is the only observable, so this
+case is pinned by assert_codegen (VM vs native agreement) rather than an
+absolute int."""
+import time
+task main() -> None:
+    """Prints "bare return" and stops after the second park; a fall-through
+    would additionally print "fell through", which must NOT appear."""
+    mut i: int = 0
+    while i < 5:
+        time.sleep(1ms)
+        i += 1
+        if i == 2:
+            print("bare return")
+            return
+    print("fell through")
+
+# @case native_park_loop_fallible_ok
+"""A `return` from inside a FALLIBLE task's (`-> int ! E`) park loop LOWERS
+(gitea #108) on the OK edge -- the ok half of the return-value wrap
+(lower_eu_return_value's passthrough / scalar-wrap arm) applies on this edge
+exactly as it does at any other return site; the loop reaches its `return`
+before the trailing `fail`."""
+import time
+error struct LoopErr:
+    """Reported when the loop runs out before finding what it wants."""
+    msg: str
+
+task risky(n: int) -> int ! LoopErr:
+    """Parks n-1 times at most, returning early at i == 3."""
+    mut i: int = 0
+    while i < n:
+        time.sleep(1ms)
+        i += 1
+        if i == 3:
+            return i * 10
+    fail LoopErr("never got there")
+
+task main() -> int:
+    """30: n=5 reaches i==3 well before the loop is exhausted."""
+    match risky(5):
+        case LoopErr(m):
+            print(m)
+            return -1
+        case v:
+            return v
+
+# @case native_park_loop_fallible_error
+"""The FAIL twin of native_park_loop_fallible_ok: n=2 is exhausted before the
+loop's own `return` ever fires, so this exercises the error-union edge
+(the trailing `fail`) with an ADMITTED return still present earlier in the
+same body -- the two edges must not interfere with each other's lowering."""
+import time
+error struct LoopErr2:
+    """Reported when the loop runs out before finding what it wants."""
+    msg: str
+
+task risky2(n: int) -> int ! LoopErr2:
+    """Parks n-1 times at most, returning early at i == 3 (never reached
+    when n < 3)."""
+    mut i: int = 0
+    while i < n:
+        time.sleep(1ms)
+        i += 1
+        if i == 3:
+            return i * 10
+    fail LoopErr2("never got there")
+
+task main() -> int:
+    """-1: n=2 never reaches i==3, so risky2 fails and main prints the
+    message before returning -1."""
+    match risky2(2):
+        case LoopErr2(m):
+            print(m)
+            return -1
+        case v:
+            return v
+
+# @case native_coop_while_return
+"""A `return` inside a `coop while` loop LOWERS natively (gitea #563 S6): the
+loop body is walked by emit_async_branch, whose RETURN arm is the same edge
+a plain park loop's `return` takes (gitea #108) -- the tick-budget state
+needs no exit edge of its own. It declined, named, from #108 until S6."""
+
+task main() -> int:
+    """30 on both backends."""
+    mut i: int = 0
+    coop while i < 5:
+        i += 1
+        if i == 3:
+            return i * 10
+    return -1
+
+# @case tls_parking_round_trip
+"""THE PARKING TLS ROUND TRIP, on BOTH backends (gitea #127 / C16). A server and
+a client shake hands over 127.0.0.1 and echo one message, and every wait is a
+cooperative park inside a `@native` builtin rather than a velo-level spin loop.
+
+The client SLEEPS 50 ms before its first byte on purpose, which is the half a
+plain round trip cannot show: the server is already inside `read_tls` when the
+peer goes quiet, so the whole delay is spent PARKED on the fd. C15's version of
+this program burned that time in `while ...: time.sleep(1ms)`; if the park ever
+regressed to a busy-yield this case would still pass (it measures bytes, not
+slices), so the spin/park distinction itself is pinned by the wall-clock check
+in tests/unit/test_tls_shim.c and by the direction rule there -- what THIS case
+pins is that a park across a real delay RESUMES and delivers the right bytes on
+both backends.
+
+The certificate and key arrive as ARGUMENTS (DEC-CLS-4(b)), which is why the
+registration uses assert_codegen_args."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, write_tls
+from tls import close_conn
+import time
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept, hand-shake, echo -- parking at each wait."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 1
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print("server", hm)
+        case ok:
+            pass
+    got = read_tls(tc, 256)
+    mut reply: str = ""
+    match got:
+        case TlsError(rm, rd):
+            print("server", rm)
+        case body:
+            reply = "echo:" + body
+    put = write_tls(tc, reply)
+    mut n: int = 0
+    match put:
+        case TlsError(wm, wd):
+            print("server", wm)
+        case w:
+            n = w
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return n
+
+task client(port: int, ca: str, ready: Chan[int]) -> int ! IoError:
+    """Connect, hand-shake, wait 50 ms, then talk."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0 - 1
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print("client", hm)
+        case ok:
+            pass
+    # The server is parked inside read_tls for all of this.
+    time.sleep(50ms)
+    put = write_tls(tc, "ping")
+    match put:
+        case TlsError(wm, wd):
+            print("client", wm)
+        case w:
+            pass
+    got = read_tls(tc, 256)
+    mut n: int = 0
+    match got:
+        case TlsError(rm, rd):
+            print("client", rm)
+        case body:
+            print(body)
+            n = len(body)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return n
+
+task main() -> int:
+    """9 (the client read "echo:ping") + 9 (the server wrote it) = 18."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = r + v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                r = 0 - code2
+            case v2:
+                r = r + v2
+    return r
+
+# @case tls_fault_frees_session
+"""A TLS HANDLER THAT FAULTS FREES ITS SESSION (gitea #489), on BOTH backends.
+A fault runs no `defer`, so each `handler` below skips both its
+`defer: close_conn(t)` and its `defer: close(c)`; before #489 the moved Socket
+was still reclaimed by the handler's pool but the `SSL*` riding it was not --
+a peer that could make a handler fault at will grew server memory without
+bound (found by parity-asan of cores_https's `/boom` row). The session is now
+OWNED by the Socket it rides (socket.h `tls_sessions`), so the pool that
+closes the Socket frees the session first.
+
+The VALUE (40 sessions the client saw end + 40 accepts) pins that 40 faulting
+handlers are contained and every peer sees its connection close; the LEAK is
+pinned by running this case under ASan/LSan in `codegen_parity_asan` (its
+TLS-fixture corpus) and by the VM's own ASan run -- a neutered reap leaks one
+session per fault there."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls
+from tls import close_conn
+
+task handler(c: Socket, ctx: TlsContext) -> int:
+    """Shake hands, then fault past both defers."""
+    defer:
+        close(c)
+    match accept_tls(ctx, c):
+        case TlsError(am, ad):
+            return 0
+        case t:
+            defer:
+                close_conn(t)
+            match handshake_tls(t):
+                case TlsError(hm, hd):
+                    return 0
+                case ok:
+                    pass
+            xs: List[int] = []
+            return xs[5]
+    return 0
+
+task server(cert: str, key: str, ready: Chan[int], n: int) -> int ! IoError:
+    """Accept n connections, each handled by a task that faults."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 1
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    mut k: int = 0
+    with Domain(isolate=True) as d:
+        while k < n:
+            c: Socket = accept(l)!
+            spawn handler(c, ctx) inside d
+            k += 1
+    close(l)
+    close_context(ctx)
+    return k
+
+task client(ca: str, ready: Chan[int], n: int) -> int ! IoError:
+    """n sessions; each sees the server side vanish after the handshake."""
+    port: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0 - 1
+    mut seen: int = 0
+    mut k: int = 0
+    while k < n:
+        s: Socket = connect("127.0.0.1", port) !
+        match connect_tls(ctx, s, "localhost"):
+            case TlsError(m, d):
+                pass
+            case tc:
+                match handshake_tls(tc):
+                    case TlsError(hm, hd):
+                        pass
+                    case ok:
+                        match read_tls(tc, 16):
+                            case TlsError(rm, rd):
+                                seen += 1
+                            case body:
+                                if body == "":
+                                    seen += 1
+                close_conn(tc)
+        close(s)
+        k += 1
+    close_context(ctx)
+    return seen
+
+task main() -> int:
+    """40 + 40: every handler faulted, every client saw it."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(argv[0], argv[1], ready, 40) inside d
+        cli = spawn client(argv[0], ready, 40) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                r = 0 - 100
+            case v:
+                r = r + v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                r = 0 - 200
+            case v2:
+                r = r + v2
+    return r
+
+# @case tls_fault_split_spawn_spawner_closes
+"""gitea #489 (review Blocker): the Socket MOVES into a spawned child while the
+spawner keeps its TlsConn and closes it after the join. Owner-freeing alone
+freed the session at the child's teardown and the spawner's `close_conn` was a
+use-after-free (both backends, ASan); the spawn move hands the session to the
+SPAWNER's pool (velo_lang_socket_spawn_move), so the close frees it once. The
+return / fault / cancel shapes are 41_tls_spawn_keep.velo's. Run under ASan by
+`codegen_parity_asan` (the tls_fault_ corpus) -- 1 on both backends."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import close_conn
+
+task worker(s: Socket, t: TlsConn) -> int:
+    """Owns the socket now; leaves the session to the spawner."""
+    return 1
+
+task split(ca: str, l: Socket) -> int ! IoError:
+    """Begin a session, move its Socket away, close the session after."""
+    ctx: TlsContext = client_context(ca)
+    mut r: int = 0
+    s: Socket = connect("127.0.0.1", sock_port(l)) !
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            r = 0 - 1
+        case t:
+            with Domain() as d:
+                f = spawn worker(s, t) inside d
+                r = await f
+            close_conn(t)
+    close_context(ctx)
+    return r
+
+task main() -> int:
+    """1: the worker ran and the spawner closed its session safely."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 0
+    if not available():
+        return 0
+    mut r: int = 0
+    match listen(0):
+        case IoError(p, code):
+            r = 0 - 2
+        case l:
+            match split(argv[0], l):
+                case IoError(p2, code2):
+                    r = 0 - 3
+                case v:
+                    r = v
+            close(l)
+    return r
+
+# @case tls_parks_two_pairs
+"""TWO TLS SESSIONS IN FLIGHT AT ONCE (gitea #127 / C16). Four tasks on one
+engine: two servers, two clients, two independent handshakes. A park that
+blocked the scheduler thread would deadlock, since the peer could not run at
+all; a park that spun would still finish, so this case pins cooperation rather
+than the absence of spinning.
+
+How the two pairs interleave is the scheduler's (it differs between runs and
+between the backends, gitea #1336), so no task prints on its way: each returns
+what it moved, and main prints the four results in a fixed order. Only a
+failed step prints where it happens."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, write_tls
+from tls import close_conn
+
+task echo_once(tag: str, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """One server side; returns the bytes it wrote, prints only a failed
+    step."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 1
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print(tag, "session", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print(tag, "handshake", hm)
+        case ok:
+            pass
+    got = read_tls(tc, 256)
+    mut reply: str = ""
+    match got:
+        case TlsError(rm, rd):
+            print(tag, "read", rm)
+        case body:
+            reply = tag + ":" + body
+    put = write_tls(tc, reply)
+    mut n: int = 0
+    match put:
+        case TlsError(wm, wd):
+            print(tag, "write", wm)
+        case w:
+            n = w
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return n
+
+task talk_once(tag: str, ca: str, hold: int, ready: Chan[int]) -> int ! IoError:
+    """One client side; returns the bytes it read back (`hold` is unused)."""
+    port: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0 - 1
+    c: Socket = connect("127.0.0.1", port) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print(tag, "session", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print(tag, "handshake", hm)
+        case ok:
+            pass
+    put = write_tls(tc, "hi")
+    match put:
+        case TlsError(wm, wd):
+            print(tag, "write", wm)
+        case w:
+            pass
+    got = read_tls(tc, 256)
+    mut n: int = 0
+    match got:
+        case TlsError(rm, rd):
+            print(tag, "read", rm)
+        case body:
+            n = len(body)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return n
+
+task main() -> int:
+    """Both pairs complete: each side moves "a:hi" or "b:hi", 4 bytes, so
+    4 x 4 = 16."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    ready_a: Chan[int] = Chan()
+    ready_b: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        sa = spawn echo_once("a", argv[0], argv[1], ready_a) inside d
+        sb = spawn echo_once("b", argv[0], argv[1], ready_b) inside d
+        ca = spawn talk_once("a", argv[0], 0, ready_a) inside d
+        cb = spawn talk_once("b", argv[0], 1, ready_b) inside d
+        r1 = await ca
+        match r1:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                print("client a", v)
+                r = r + v
+        r2 = await cb
+        match r2:
+            case IoError(q2, code2):
+                r = 0 - code2
+            case v2:
+                print("client b", v2)
+                r = r + v2
+        r3 = await sa
+        match r3:
+            case IoError(q3, code3):
+                r = 0 - code3
+            case v3:
+                print("server a", v3)
+                r = r + v3
+        r4 = await sb
+        match r4:
+            case IoError(q4, code4):
+                r = 0 - code4
+            case v4:
+                print("server b", v4)
+                r = r + v4
+    return r
+
+# @case tls_handshake_name_mismatch_is_value
+"""A FAILED HANDSHAKE IS A `TlsError` VALUE, NOT A FAULT (gitea #127 / C16).
+
+The client verifies the server's certificate against the name `wrong.example`
+while the fixture is issued for `localhost`, so verification fails INSIDE the
+handshake -- the exact class a server must survive from an untrusted peer. Both
+backends must come back with a matched `TlsError` whose `msg` is `handshake`
+(the one spelling velo_tlslang_op_name gives them) rather than terminating the
+task, and the program must still reach its own `return`.
+
+`detail` is deliberately NOT printed: it is OpenSSL's own wording and differs
+between versions, which is exactly the kind of text a parity case must not
+compare."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls
+from tls import close_conn
+
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Offer the handshake the client is about to reject."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 1
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server session", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    mut got: int = 0
+    match hs:
+        case TlsError(hm, hd):
+            # The peer walked away mid-handshake: a value here too.
+            got = 1
+        case ok:
+            got = 2
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return got
+
+task client(port: int, ca: str, ready: Chan[int]) -> int ! IoError:
+    """Verify against a name the certificate does not carry."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0 - 1
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "wrong.example")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client session", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    mut rc: int = 0
+    match hs:
+        case TlsError(hm, hd):
+            print("client", hm)
+            rc = 7
+        case ok:
+            print("client accepted a bad name")
+            rc = 0
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return rc
+
+task main() -> int:
+    """The client rejects (7); the server sees its own handshake fail (1)."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = r + v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                r = 0 - code2
+            case v2:
+                r = r + v2
+    return r
+
+# @case tls_no_session_is_value
+"""NO SESSION AT ALL is a `TlsError` VALUE on both backends (gitea #127 / C16).
+
+`handshake_tls`/`read_tls`/`write_tls` on a None session answer through the same
+channel a bad certificate does, which is the point: a caller writes ONE
+`TlsError` arm and it covers every way the operation can fail to happen. The
+message comes from the shim's own NULL guard, so neither backend special-cases
+it -- and neither is allowed to FAULT, which is what this case would catch.
+
+Needs no certificate and no peer, so it runs wherever the module loads at all --
+including a build with NO TLS backend, whose not-supported arm answers ERROR for
+exactly the same reason a None session does.
+
+WHOLLY INSIDE `main`, and that is forced rather than chosen: a task that can park
+has no plain C symbol, so `main` could not CALL a `probe()` helper containing
+these parks ("the callee has no plain symbol", codegen_gate.c). Same fence
+`examples/tls_echo.velo` documents."""
+from tls import TlsConn, TlsError
+from tls import handshake_tls, read_tls, write_tls
+
+task main() -> int:
+    """7 -- handshake, read and write each reported a value, none faulted."""
+    mut tc: TlsConn = None
+    mut score: int = 0
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(m, d):
+            print("handshake", m)
+            score = score + 1
+        case ok:
+            print("handshake succeeded on nothing")
+    rd = read_tls(tc, 16)
+    match rd:
+        case TlsError(m2, d2):
+            print("read", m2)
+            score = score + 2
+        case body:
+            print("read succeeded on nothing")
+    wr = write_tls(tc, "x")
+    match wr:
+        case TlsError(m3, d3):
+            print("write", m3)
+            score = score + 4
+        case n:
+            print("write succeeded on nothing")
+    return score
+
+# @case tls_match_subject_no_session
+"""A PARKING `tls` OPERATION AS A `match` SUBJECT, written directly (gitea
+#156).
+
+The twin of `tls_no_session_is_value` above, and the ONLY difference is the
+spelling: each park is the `match` scrutinee itself rather than a bound name
+read by a following `match`. That spelling used to SEGFAULT the C backend --
+the gate admitted it (a `@native` declaration is body-less, so nothing about
+the DECLARATION says it parks) and the emitter then called
+`lower_native_expr`, which reached for the registry row's `cname`. A parking
+row's `cname` is NULL, so the emitted-C writer ran `strlen(NULL)`.
+
+The answer is the same 7 as its twin, on purpose: a hoisted subject is not a
+second lowering of a `tls` park, it is the SAME one (emit_async_tls_park_into)
+pointed at the match's own temp -- so the two spellings of this program must
+agree with each other as well as across the backends. Needs no certificate and
+no peer, exactly like its twin, so it runs wherever the module loads.
+
+WHOLLY INSIDE `main` for the reason its twin states: a task that can park has
+no plain C symbol, so nothing may call a helper holding these parks."""
+from tls import TlsConn, TlsError
+from tls import handshake_tls, read_tls, write_tls
+
+task main() -> int:
+    """7 -- handshake, read and write each reported a value, none faulted."""
+    mut tc: TlsConn = None
+    mut score: int = 0
+    match handshake_tls(tc):
+        case TlsError(m, d):
+            print("handshake", m)
+            score = score + 1
+        case ok:
+            print("handshake succeeded on nothing")
+    match read_tls(tc, 16):
+        case TlsError(m2, d2):
+            print("read", m2)
+            score = score + 2
+        case body:
+            print("read succeeded on nothing")
+    match write_tls(tc, "x"):
+        case TlsError(m3, d3):
+            print("write", m3)
+            score = score + 4
+        case n:
+            print("write succeeded on nothing")
+    return score
+
+# @case tls_match_subject_in_branch
+"""A PARKING `match` SUBJECT NESTED IN AN `if` ARM AND IN A LOOP (gitea #156).
+
+The hoist is not a top-level-only shape: `emit_goto_match_subject` is reached
+from the universal async walker, so a subject park has to reserve its resume
+state wherever the walker meets it. This case puts one inside an `if` arm and
+one inside a `while` body, which is what makes the park COUNT the observable --
+an under-count is a resume that lands on the dispatch's `default:` and fails
+the task, and the count family's assert (`native_async_state_count` vs the
+emit walk) catches it in Debug.
+
+Runs on a None session like `tls_match_subject_no_session`, so it costs the
+ladder no network and no certificate."""
+from tls import TlsConn, TlsError
+from tls import handshake_tls, read_tls
+
+task main() -> int:
+    """1 (the if arm) + 2 + 2 (two loop turns) = 5."""
+    mut tc: TlsConn = None
+    mut score: int = 0
+    mut guard: int = 1
+    if guard > 0:
+        match handshake_tls(tc):
+            case TlsError(m, d):
+                score = score + 1
+            case ok:
+                print("handshake succeeded on nothing")
+    mut i: int = 0
+    while i < 2:
+        match read_tls(tc, 8):
+            case TlsError(m2, d2):
+                score = score + 2
+            case body:
+                print("read succeeded on nothing")
+        i = i + 1
+    return score
+
+# @case tls_park_in_return
+"""A PARKING `tls` OPERATION RETURNED FROM A FALLIBLE TASK (gitea #156,
+#1800). A parking `@native` row has no plain C symbol: it lowers only as a
+park, at a binding or a `match` subject. The park hoist makes the `return`
+one, `t = handshake_tls(tc)` then `return t`; the VM answers 5 and so does
+the C backend."""
+from tls import TlsConn, TlsError
+from tls import handshake_tls
+
+task helper(tc: TlsConn) -> bool ! TlsError:
+    """a RETURN position: the hoist binds it."""
+    return handshake_tls(tc)
+
+task main() -> int:
+    """5 on both backends."""
+    mut tc: TlsConn = None
+    r = helper(tc)
+    return 5
+
+# @case tls_match_subject_round_trip
+"""THE PARKING TLS ROUND TRIP WRITTEN WITH DIRECT `match` SUBJECTS (gitea
+#156).
+
+`tls_parking_round_trip` above is this same program in the bind-then-match
+spelling, and it answers 18. So does this one, which is the whole claim the
+hoist makes: `match <park>(...)` is not a new lowering, it is the SAME park
+emitter writing into the match's own temp instead of a named local.
+
+What this case adds over `tls_match_subject_no_session` is a REAL WAIT through
+a hoisted subject -- the client sleeps 50 ms with the server parked inside a
+hoisted `read_tls`, so the resume path (persist locals, return IO_WAIT, re-enter
+at the park's label, re-step) is exercised rather than only the not-supported
+answer. The certificate and key arrive as ARGUMENTS (DEC-CLS-4(b))."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, write_tls
+from tls import close_conn
+import time
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept, hand-shake, echo -- every park a `match` subject."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 1
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    mut tc: TlsConn = None
+    match accept_tls(ctx, c):
+        case TlsError(m, d):
+            print("server", m)
+        case t:
+            tc = t
+    match handshake_tls(tc):
+        case TlsError(hm, hd):
+            print("server", hm)
+        case ok:
+            pass
+    mut reply: str = ""
+    match read_tls(tc, 256):
+        case TlsError(rm, rd):
+            print("server", rm)
+        case body:
+            reply = "echo:" + body
+    mut n: int = 0
+    match write_tls(tc, reply):
+        case TlsError(wm, wd):
+            print("server", wm)
+        case w:
+            n = w
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return n
+
+task client(port: int, ca: str, ready: Chan[int]) -> int ! IoError:
+    """Connect, hand-shake, wait 50 ms, then talk -- same direct spelling."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0 - 1
+    c: Socket = connect("127.0.0.1", rdy) !
+    mut tc: TlsConn = None
+    match connect_tls(ctx, c, "localhost"):
+        case TlsError(m, d):
+            print("client", m)
+        case t:
+            tc = t
+    match handshake_tls(tc):
+        case TlsError(hm, hd):
+            print("client", hm)
+        case ok:
+            pass
+    # The server is parked inside a HOISTED read_tls for all of this.
+    time.sleep(50ms)
+    match write_tls(tc, "ping"):
+        case TlsError(wm, wd):
+            print("client", wm)
+        case w:
+            pass
+    mut n: int = 0
+    match read_tls(tc, 256):
+        case TlsError(rm, rd):
+            print("client", rm)
+        case body:
+            print(body)
+            n = len(body)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return n
+
+task main() -> int:
+    """9 (the client read "echo:ping") + 9 (the server wrote it) = 18."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = r + v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                r = 0 - code2
+            case v2:
+                r = r + v2
+    return r
+# @case tls_read_bad_max_faults
+"""A NON-POSITIVE `max` IS A FAULT, and it faults BEFORE the session is stepped
+(gitea #127 / C16) -- `sock_read`'s posture and its reason: a request that can
+never succeed must not wait on a peer for an answer about it. The ONE fault this
+surface has; every peer-caused failure is a `TlsError` value instead
+(tls_no_session_is_value).
+
+Pinned by fault POSITION on both backends, which pins the ORDERING too: the
+session here is None, so a check moved after the step would not fault at all --
+it would come back as an ordinary `TlsError` value and this case would report a
+result instead of a fault."""
+from tls import TlsConn
+from tls import read_tls
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = read_tls(tc, 0)
+    return 1
+
+# @case sock_read_bytes_bad_max_fault_names_the_call
+"""gitea #408: the native fault line must NAME THE CALLED OPERATION, byte for byte the VM's (assert_fault_position compares the message). `sock_read_bytes` with a non-positive `max` must say `sock_read_bytes()`. Pins existing behaviour (the call-site check names the call) so a refactor through the shared read wrapper cannot regress it."""
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            r = sock_read_bytes(l, 0)
+            match r:
+                case IoError(path, c2):
+                    return -2
+                case v:
+                    return len(v)
+    return -3
+
+# @case sock_read_bad_max_fault_names_the_call
+"""gitea #408: the native fault line must NAME THE CALLED OPERATION, byte for byte the VM's (assert_fault_position compares the message). The str twin of sock_read_bytes_bad_max_fault_names_the_call: `sock_read() max must be positive`."""
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            r = sock_read(l, 0)
+            match r:
+                case IoError(path, c2):
+                    return -2
+                case v:
+                    return len(v)
+    return -3
+
+# @case sock_read_bytes_bad_timeout_fault_names_the_call
+"""gitea #408: the native fault line must NAME THE CALLED OPERATION, byte for byte the VM's (assert_fault_position compares the message). A negative `timeout=` once faulted with NO text natively (the VM says `sock_read_bytes() timeout must be a duration ...`)."""
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            r = sock_read_bytes(l, 5, timeout=-1ms)
+            match r:
+                case IoError(path, c2):
+                    return -2
+                case v:
+                    return len(v)
+    return -3
+
+# @case sock_read_bad_timeout_fault_names_the_call
+"""gitea #408: the native fault line must NAME THE CALLED OPERATION, byte for byte the VM's (assert_fault_position compares the message). Str twin: `sock_read() timeout must be a duration ...`."""
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            r = sock_read(l, 5, timeout=-1ms)
+            match r:
+                case IoError(path, c2):
+                    return -2
+                case v:
+                    return len(v)
+    return -3
+
+# @case sock_write_bytes_bad_timeout_fault_names_the_call
+"""gitea #408: the native fault line must NAME THE CALLED OPERATION, byte for byte the VM's (assert_fault_position compares the message). `sock_write_bytes() timeout must be a duration ... or None ...` (a negative one; 0 polls)."""
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            r = sock_write_bytes(l, b"x", timeout=-1ms)
+            match r:
+                case IoError(path, c2):
+                    return -2
+                case v:
+                    return v
+    return -3
+
+# @case sock_write_bad_timeout_fault_names_the_call
+"""gitea #408: the native fault line must NAME THE CALLED OPERATION, byte for byte the VM's (assert_fault_position compares the message). Str twin: `sock_write() timeout must be a duration ... or None ...`."""
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            r = sock_write(l, "x", timeout=-1ms)
+            match r:
+                case IoError(path, c2):
+                    return -2
+                case v:
+                    return v
+    return -3
+
+# @case accept_bad_timeout_fault_names_the_call
+"""gitea #408: the native fault line must NAME THE CALLED OPERATION, byte for byte the VM's (assert_fault_position compares the message). `accept(l, timeout=-1ms)`: `accept() timeout must be a duration ...`."""
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            r = accept(l, timeout=-1ms)
+            match r:
+                case IoError(path, c2):
+                    return -2
+                case c:
+                    return 1
+    return -3
+
+# @case tls_read_bytes_bad_max_fault_names_the_call
+"""gitea #408: the native fault line must NAME THE CALLED OPERATION, byte for byte the VM's (assert_fault_position compares the message). `read_tls_bytes` with a non-positive `max`: `read_tls_bytes() max must be positive`, checked before the session is stepped (a None session suffices)."""
+from tls import TlsConn, TlsError, read_tls_bytes
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = read_tls_bytes(tc, 0)
+    return 1
+
+# @case tls_read_bad_timeout_fault_names_the_call
+"""gitea #408: the native fault line must NAME THE CALLED OPERATION, byte for byte the VM's (assert_fault_position compares the message). `read_tls(tc, 5, timeout=-1ms)`: `read_tls() timeout must be a duration ...`."""
+from tls import TlsConn, TlsError, read_tls
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = read_tls(tc, 5, timeout=-1ms)
+    return 1
+
+# @case tls_alias_read_bytes_bad_max_names_the_operation
+"""gitea #432: the native fault line must NAME THE OPERATION, byte for byte the VM's (assert_fault_position compares the message), whatever the call is SPELLED. `read_tls_bytes as rb`, max 0: `read_tls_bytes() max must be positive`, not `rb()`."""
+from tls import TlsConn, TlsError, read_tls_bytes as rb
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = rb(tc, 0)
+    return 1
+
+# @case tls_alias_read_bytes_bad_timeout_names_the_operation
+"""gitea #432: the native fault line must NAME THE OPERATION, byte for byte the VM's (assert_fault_position compares the message), whatever the call is SPELLED. `read_tls_bytes as rb`, `timeout=-1ms`: `read_tls_bytes() timeout must be ...`."""
+from tls import TlsConn, TlsError, read_tls_bytes as rb
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = rb(tc, 5, timeout=-1ms)
+    return 1
+
+# @case tls_alias_read_bad_max_names_the_operation
+"""gitea #432: the native fault line must NAME THE OPERATION, byte for byte the VM's (assert_fault_position compares the message), whatever the call is SPELLED. the STR twin renamed to the BYTES twin's name: the types, not the spelling, decide -- `read_tls() max must be positive`."""
+from tls import TlsConn, TlsError, read_tls as read_tls_bytes
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = read_tls_bytes(tc, 0)
+    return 1
+
+# @case tls_alias_read_bad_timeout_names_the_operation
+"""gitea #432: the native fault line must NAME THE OPERATION, byte for byte the VM's (assert_fault_position compares the message), whatever the call is SPELLED. `read_tls as rt`, `timeout=-1ms`: `read_tls() timeout must be ...`."""
+from tls import TlsConn, TlsError, read_tls as rt
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = rt(tc, 5, timeout=-1ms)
+    return 1
+
+# @case tls_alias_write_bytes_bad_timeout_names_the_operation
+"""gitea #432: the native fault line must NAME THE OPERATION, byte for byte the VM's (assert_fault_position compares the message), whatever the call is SPELLED. `write_tls_bytes as wb`, `timeout=-1ms` (0 polls): `write_tls_bytes() timeout must be ...`."""
+from tls import TlsConn, TlsError, write_tls_bytes as wb
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = wb(tc, b"x", timeout=-1ms)
+    return 1
+
+# @case tls_alias_write_bad_timeout_names_the_operation
+"""gitea #432: the native fault line must NAME THE OPERATION, byte for byte the VM's (assert_fault_position compares the message), whatever the call is SPELLED. `write_tls as wt`, `timeout=-1ms` (0 polls): `write_tls() timeout must be ...`."""
+from tls import TlsConn, TlsError, write_tls as wt
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = wt(tc, "x", timeout=-1ms)
+    return 1
+
+# @case tls_dotted_read_bytes_bad_timeout_names_the_operation
+"""gitea #432: the native fault line must NAME THE OPERATION, byte for byte the VM's (assert_fault_position compares the message), whatever the call is SPELLED. the dotted spelling `tls.read_tls_bytes(...)` with `timeout=-1ms` (the checker accepts `timeout=` on it, gitea #432 item 3)."""
+from tls import TlsConn, TlsError
+import tls
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = tls.read_tls_bytes(tc, 5, timeout=-1ms)
+    return 1
+
+# @case tls_dotted_write_bad_timeout_names_the_operation
+"""gitea #432: the native fault line must NAME THE OPERATION, byte for byte the VM's (assert_fault_position compares the message), whatever the call is SPELLED. the dotted spelling `tls.write_tls(...)` with `timeout=-1ms` (0 polls)."""
+from tls import TlsConn, TlsError
+import tls
+
+task main() -> int:
+    """m"""
+    mut tc: TlsConn = None
+    got = tls.write_tls(tc, "x", timeout=-1ms)
+    return 1
+
+# @case accept_poll_failure_fault_text
+"""gitea #432: a poll failure faults natively with the VM's text `socket poll failed` (it carried none). Untimed accept. A CLOSED socket makes the readiness poll fail deterministically."""
+task main() -> int ! IoError:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            close(l)
+            r = accept(l)!
+            return 1
+    return -3
+
+# @case accept_timeout_poll_failure_fault_text
+"""gitea #432: a poll failure faults natively with the VM's text `socket poll failed` (it carried none). Timed accept. A CLOSED socket makes the readiness poll fail deterministically."""
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            close(l)
+            r = accept(l, timeout=50ms)
+            return 1
+    return -3
+
+# @case sock_read_poll_failure_fault_text
+"""gitea #432: a poll failure faults natively with the VM's text `socket poll failed` (it carried none). sock_read. A CLOSED socket makes the readiness poll fail deterministically."""
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            close(l)
+            r = sock_read(l, 5)
+            return 1
+    return -3
+
+# @case sock_write_poll_failure_fault_text
+"""gitea #432: a poll failure faults natively with the VM's text `socket poll failed` (it carried none). sock_write. A CLOSED socket makes the readiness poll fail deterministically."""
+task main() -> int:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            close(l)
+            r = sock_write(l, "x", timeout=50ms)
+            return 1
+    return -3
+
+# @case tls_write_direction_park
+"""THE WRITE-DIRECTION PARK, on BOTH backends (gitea #127 review Blocker). None
+of the four cases above ever forces a `write_tls`/`handshake_tls` park to WAIT
+ON WRITABILITY -- every payload they move fits in one non-blocking send, so
+the emitted `.io` manifest's `VELO_IO_READ`-only claim (an accept/sock_recv/
+sock_read park never needs anything else) went unexercised on the one shape
+that CAN'T satisfy it: `handshake_tls`/`write_tls` can hit
+`SSL_ERROR_WANT_WRITE` under ordinary TCP backpressure, and the pre-fix native
+binary aborted the instant that happened (`io_check_manifest`'s
+`VELO_TASK_INFO not declared` assertion) while the VM ran the identical
+program to completion.
+
+The repro needs REAL backpressure, not a token amount: the server pushes 32 MiB
+(built by doubling a 1-byte seed 25 times, not a byte-at-a-time fill loop,
+so the VM oracle does not spend millions of bytecode dispatches building it)
+while the client stays completely silent for 300 ms -- long enough on every
+box this was measured on for the kernel's send buffer AND the client's own
+un-drained receive window to fill, forcing at least one `write_tls` call to
+park on WANT_WRITE rather than complete immediately. Both sides loop on the
+REMAINDER (`write_tls`'s own documented contract: a partial write is normal),
+so the exact total transferred is deterministic -- 33554432 both ways --
+regardless of how many parks the OS actually needed to get there, which is
+what makes an ABSOLUTE expectation possible here despite the real network
+timing underneath."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, write_tls
+from tls import close_conn
+import time
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept, hand-shake, then push 32 MiB at a peer that reads nothing for
+    300 ms -- forcing write_tls to park on WANT_WRITE at least once."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 1
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server accept", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print("server hs", hm)
+        case ok:
+            pass
+    mut data: str = "x"
+    while len(data) < 33554432:
+        data = data + data
+    mut sent: int = 0
+    mut go: bool = True
+    while go:
+        # `chunk` is bound BEFORE the park, in its own statement, on purpose:
+        # a resume re-enters at the write_tls STATEMENT and re-evaluates its
+        # operands, so an inline slice expression there (`data[sent:]`) would
+        # allocate a NEW buffer on every retry -- and OpenSSL's own contract
+        # for a WANT_WRITE retry is the same function, the SAME arguments
+        # (velo_cg_tls_write_attempt's doc references this; DEC-C16-3 states
+        # it for the session operand, and it holds for the data buffer too).
+        # Binding to a local first means the retried statement re-reads one
+        # already-arena-allocated `str`, whose address does not move.
+        stop: int = sent + 65536
+        if stop > 33554432:
+            stop = 33554432
+        chunk: str = data[sent:stop]
+        put = write_tls(tc, chunk)
+        match put:
+            case TlsError(wm, wd):
+                print("server write", wm)
+                go = False
+            case n:
+                sent = sent + n
+                if sent >= 33554432:
+                    go = False
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return sent
+
+task client(port: int, ca: str, ready: Chan[int]) -> int ! IoError:
+    """Connect, hand-shake, then go silent for 300 ms before reading anything
+    back -- the delay the server's backlog needs to actually form."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0 - 1
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client connect", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print("client hs", hm)
+        case ok:
+            pass
+    # The server is already pushing 32 MiB into a peer (us) that reads NOTHING
+    # for this whole delay.
+    time.sleep(300ms)
+    mut received: int = 0
+    mut go: bool = True
+    mut had_error: bool = False
+    while go:
+        got = read_tls(tc, 262144)
+        match got:
+            case TlsError(rm, rd):
+                had_error = True
+                go = False
+            case body:
+                if len(body) == 0:
+                    go = False
+                else:
+                    received = received + len(body)
+                    if received >= 33554432:
+                        go = False
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    if had_error:
+        return 0 - 1
+    return received
+
+task main() -> int:
+    """33554432 both ways, or the program reports 0 -- see the case docstring
+    for why an exact total is possible despite the real network timing."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut client_bytes: int = 0
+    mut server_bytes: int = 0
+    with Domain() as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                client_bytes = 0 - 1
+            case v:
+                client_bytes = v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                server_bytes = 0 - 1
+            case v2:
+                server_bytes = v2
+    if client_bytes == 33554432 and server_bytes == 33554432:
+        return 33554432
+    return 0
+
+# @case tls_http_round_trip
+"""THE FULL TLS+HTTP ROUND TRIP, on BOTH backends (gitea #128 / C17): a real
+HTTP/1.1 request, encrypted end-to-end, served entirely through
+`http.read_request_tls`/`http.write_response_tls` -- never `sock_read`/
+`sock_write` -- so this pins the one property the whole slice exists for:
+`Request`/`Response` and `parse_request`/`serialize_response` are unchanged
+by the transport underneath them.
+
+`write_response_tls` is now reached through a BARE call (gitea #155):
+until this slice it needed an EXPLICIT `spawn ... inside d; await`, and NOT
+because a by-ref struct argument cannot cross a sync-call-to-async at all --
+gitea #90 landed that, on the proof that the callee only READS it.
+`write_response_tls` does not read `resp` itself -- it FORWARDS it to
+`serialize_response(resp)` (gitea #170's forwarding carve-out), whose OWN
+body iterates `resp.headers`, a `List[Header]` FIELD -- exactly the by-ref
+FIELD read #155 now admits (iteration reading only `h.name`/`h.value`,
+both scalar/str). The two rulings compose: #170 proves the forward itself
+is transparent, #155 proves what `serialize_response` does with the
+forwarded field is read-only, so `param_is_read_only` is satisfied
+end-to-end and the bare call lowers.
+`docs/classifier-app-design.md`'s "C17 AS LANDED" / "#155 AS LANDED"
+sections record this as the fix for the first of the two counts
+`examples/classifier_serve.velo`'s own `handle` used to decline natively
+on -- the second (a bare call nested inside a `match` arm, gitea #156)
+remains open. Certificate and key arrive as ARGUMENTS (DEC-CLS-4(b)),
+matching every other `tls` codegen-parity case."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, write_tls, read_tls, close_conn
+from http import Request, Response, HttpError
+from http import read_request_tls, write_response_tls, response
+from http import default_read_timeout_ms
+
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept, hand off entirely to the TLS/HTTP twins, answer the request."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server", m)
+        case t:
+            tc = t
+    mut resp: Response = response(500, "no request")
+    mut parsed_ok: int = 0
+    with Domain() as d2:
+        h1 = spawn read_request_tls(tc, default_read_timeout_ms) inside d2
+        rr = await h1
+        match rr:
+            case HttpError(m2, status, _):
+                print("server", m2, status)
+            case req:
+                if req.method == "POST" and req.path == "/x" and req.body == "hello":
+                    parsed_ok = 1
+                resp = response(200, "echo:" + req.body)
+        wr = write_response_tls(tc, resp)
+        match wr:
+            case TlsError(m3, d3):
+                print("server", m3)
+            case w:
+                pass
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return parsed_ok
+
+task client(port: int, ca: str, ready: Chan[int]) -> int ! IoError:
+    """Connect, hand-shake, send a real HTTP POST, read the response."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client", m)
+        case t:
+            tc = t
+    req_text: str = ("POST /x HTTP/1.1\r\nHost: localhost\r\n" +
+                      "Content-Length: 5\r\n\r\nhello")
+    put = write_tls(tc, req_text)
+    match put:
+        case TlsError(wm, wd):
+            print("client", wm)
+        case w:
+            pass
+    got = read_tls(tc, 4096)
+    mut ok: int = 0
+    match got:
+        case TlsError(rm, rd):
+            print("client", rm)
+        case resp_text:
+            if resp_text.find("200") >= 0 and resp_text.find("echo:hello") >= 0:
+                ok = 1
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return ok
+
+task main() -> int:
+    """1 (client saw a "200" response containing "echo:hello") * 10 + 1
+    (server parsed method/path/body correctly off the SAME session) = 11
+    when the whole TLS+HTTP round trip agrees on both backends."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                pass
+            case v:
+                r = r + v * 10
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                pass
+            case v2:
+                r = r + v2
+    return r
+
+
+# @case classifier_serve_round_trip
+"""THE CLASSIFIER'S OWN `handle`/`route`/`classify`/`predict`
+shapes (gitea #109, classifier epic slice C19, `examples/classifier_serve
+.velo`), driven through a REAL TLS+HTTP round trip exactly the way
+`tls_http_round_trip` drives `http.read_request_tls`/`write_response_tls` --
+UPDATED for gitea #181: `server` below now literally mirrors
+`classifier_serve.velo`'s own `serve` -- it SPAWNS a `handle` task per
+connection, forwarding the model `m` BARE (`spawn handle(ctx, c, m) inside
+d`), exactly the shape node_uses_binding_beyond_reads' third carve-out
+admits, rather than calling `route`/`classify` inline in the accept loop
+the way an earlier revision of this case did.
+a genuine loopback handshake, a genuine `POST /classify` body, and the
+SAME `route`/`classify`/`predict` bodies the example file carries (mirrored
+here rather than imported, since `examples/*.velo` are programs, not
+modules -- the same reason `tls_http_round_trip` itself reimplements a
+`handle`-equivalent inline instead of importing one). `classify` calls
+`m.vocab.transform([text])` directly (gitea #179: `Classifier.vocab` is a
+real `datasets.Vocab`, D-CS3 closed), the same fix `classifier_serve.velo`
+itself now carries -- no locally re-implemented `vectorize`/`_vocab_index`
+left to mirror.
+
+The model is a hand-built `Classifier` (`make_model`, no `.vtm` file: three
+terms, a literal `[3, 1]` weight column, zero bias), chosen so the two
+requests this case sends land unambiguously on either side of the 0.5
+decision boundary: `matmul([1,1,0], w) = 4.0` -> `sigmoid(4.0)` = spam,
+`matmul([0,0,1], w) = -2.0` -> `sigmoid(-2.0)` = ham. Both are ABSOLUTE
+expectations (`%.4f`, computed independently in Python: 0.9820 / 0.1192),
+not merely "the two backends agree with each other" -- a shared C core
+(`sigmoid`/`matmul` are both native kernels behind an `@extern`/`@native`
+boundary on some builds) means parity alone could not catch a wrong answer
+both sides share (the `bits`/`velo.version()` lesson this suite already
+carries). The SPAM response is read back over the wire and checked byte
+for byte; the HAM response is checked by substring (the client's own
+socket read may return the reply in more than one `read_tls` chunk when
+run under load, which a byte-exact SECOND check does not need to re-prove).
+
+Encoding (client * 10 + server, matching `tls_http_round_trip`'s own
+convention): client contributes 1 for a spam-label response containing the
+exact score, server contributes 1 for a request whose route/classify path
+was reached and returned 200. 11 means both backends agree exactly."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, write_tls, read_tls, close_conn
+from http import Request, Response, HttpError
+from http import read_request_tls, write_response_tls, response
+from http import response_json, response_error
+from json import parse as json_parse, obj_get, as_str, JsonError
+from model import Classifier
+from datasets import vocab_from_terms
+
+
+task predict(m: Classifier, x: Tensor[F32]) -> Tensor[F32]:
+    """Mirrors `classifier_serve.velo`'s own `predict` (D-CS4)."""
+    if m.hidden == 0:
+        return (x.matmul(m.w1) + m.b1).sigmoid()
+    h = (x.matmul(m.w1) + m.b1).relu()
+    return (h.matmul(m.w2) + m.b2).sigmoid()
+
+
+task classify(m: Classifier, text: str) -> Response:
+    """Mirrors `classifier_serve.velo`'s own `classify`, byte for byte."""
+    x = m.vocab.transform([text])
+    p = predict(m, x)
+    score: float = p[0, 0]
+    label: str = "spam" if score >= 0.5 else "ham"
+    return response_json(200, f"{{\"label\":\"{label}\",\"score\":{score:.4f}}}")
+
+
+task route(m: Classifier, req: Request) -> Response:
+    """Mirrors `classifier_serve.velo`'s own `route`, unchanged."""
+    if req.path != "/classify":
+        return response_error(404)
+    if req.method != "POST":
+        return response_error(405)
+    match json_parse(req.body):
+        case JsonError(msg, pos):
+            return response_json(400, "{\"error\":\"body is not JSON\"}")
+        case doc:
+            return classify(m, as_str(obj_get(doc, "text")))
+
+
+task make_model() -> Classifier:
+    """A tiny hand-built `Classifier`, no `.vtm` file: vocabulary `["free",
+    "win", "coffee"]`, `w1 = [[2],[2],[-2]]`, zero bias -- see the case
+    docstring for the chosen decision-boundary arithmetic."""
+    mut w1 = Tensor[F32](3, 1)
+    w1[0, 0] = 2.0
+    w1[1, 0] = 2.0
+    w1[2, 0] = 0.0 - 2.0
+    b1 = Tensor[F32](1, 1)
+    w2 = Tensor[F32](1, 1)
+    b2 = Tensor[F32](1, 1)
+    vocab = vocab_from_terms(["free", "win", "coffee"])
+    return Classifier(vocab, 0, w1, b1, w2, b2)
+
+
+task handle(ctx: TlsContext, c: Socket, m: Classifier) -> int:
+    """One connection, handshake to response -- THE EXACT SHAPE gitea #181
+    admits, mirroring `examples/classifier_serve.velo`'s own `handle`
+    byte-for-byte: `m` reaches `route` only after crossing a SPAWN (below,
+    in `server`) that forwarded it BARE, never through a plain forwarding
+    call. Calling `accept_tls`/`read_request_tls`/`write_response_tls`
+    directly (no nested spawn) is fine here because `handle` ITSELF is the
+    spawned task -- a park inside a spawned task's own body is ordinary
+    cooperative scheduling, not a second sync-call-to-async crossing."""
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m1, d1):
+            print("server", m1)
+            close(c)
+            return 0
+        case t:
+            tc = t
+    rr = read_request_tls(tc)
+    mut ok: int = 0
+    mut resp: Response = response(500, "no request")
+    match rr:
+        case HttpError(m2, status, _):
+            print("server", m2, status)
+        case req:
+            resp = route(m, req)
+            if resp.status == 200:
+                ok = 1
+    wr = write_response_tls(tc, resp)
+    match wr:
+        case TlsError(m3, d3):
+            print("server", m3)
+        case w:
+            pass
+    close_conn(tc)
+    close(c)
+    return ok
+
+task server(m: Classifier, port: int, cert: str, key: str,
+           ready: Chan[int]) -> int ! IoError:
+    """Accept, SPAWN `handle` per connection FORWARDING `m` BARE (gitea
+    #181) -- the exact `examples/classifier_serve.velo` `serve` shape, ONE
+    `Domain` with the accept loop nested inside it (D-CS6/D-CS8: a `while`
+    wrapping a per-iteration `with Domain()` is a DIFFERENT, declined
+    shape, `codegen.c`'s "an async-callee call outside the admitted root
+    position" -- the Domain must be the outer container so the loop rides
+    its nursery through `domain_branch_ok`). `m` is a PARAMETER, not a
+    local `make_model()` call (unlike an earlier revision of this case) --
+    THAT is what makes `run_server`'s call below actually exercise the
+    #181 fence: `param_is_read_only` asks whether THIS task's body forwards
+    its OWN struct parameter beyond field reads, which says nothing about a
+    struct the body merely creates for itself.
+
+    gitea #242: `ready` crosses `run_server`'s own PLAIN SYNC CALL below
+    exactly as `m` does -- a `Chan[int]` argument shares identically on
+    both backends (native passes the raw pool pointer unchanged, same as
+    the VM), so `send(ready, sock_port(s))` here is visible to `client`'s `recv`
+    however this task is reached. Sent the instant `listen()` returns, the
+    canonical loopback ready-signal shape (docs/loopback-tests.md) --
+    replacing the pre-#242 `time.sleep(30ms)` guess `client` used to make."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    mut ok: int = 0
+    with Domain() as d:
+        mut n: int = 0
+        while n < 2:
+            c: Socket = accept(s)!
+            h1 = spawn handle(ctx, c, m) inside d
+            ok = ok + await h1
+            n = n + 1
+    close_context(ctx)
+    close(s)
+    if ok == 2:
+        return 1
+    return 0
+
+task run_server(m: Classifier, port: int, cert: str, key: str,
+                ready: Chan[int]) -> int:
+    """THE #181 GATE ITSELF, exercised directly: a PLAIN SYNC CALL to
+    `server` (a Domain-opening async task) with `m` forwarded bare --
+    `async_callee_fences_ok`/`async_call_inputs_alias_free` fire HERE,
+    asking whether `server`'s own body (above) uses `m` beyond field
+    reads, which is exactly the question `node_uses_binding_beyond_reads`'
+    third carve-out answers. A `spawn` of `server` (what an earlier
+    revision of this case did) never asks this question at all -- spawning
+    is unconditional and always deep-copies regardless of gitea #181, so
+    ONLY a plain call site like this one actually pins the gate. `main`
+    below spawns THIS wrapper (never `server` directly) so the client can
+    still run concurrently with it.
+
+    gitea #242: `ready` ALSO crosses here, forwarded bare to `server` --
+    the same sync-call-to-async channel-argument admission `server`'s own
+    call takes, pinned twice in one case (once per sync-call hop)."""
+    match server(m, port, cert, key, ready):
+        case IoError(p, c):
+            return 0
+        case v:
+            return v
+
+
+task one_request(port: int, ca: str, body: str) -> str ! IoError:
+    """Connect, hand-shake, POST `body` to `/classify`, return the raw
+    reply (or `""` on a TLS-level failure along the way -- a plain
+    `connect`/IoError propagates to the caller instead)."""
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return ""
+    c: Socket = connect("127.0.0.1", port) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client", m)
+        case t:
+            tc = t
+    req_text: str = ("POST /classify HTTP/1.1\r\nHost: localhost\r\n" +
+                     "Content-Length: " + str(len(body)) + "\r\n\r\n" + body)
+    put = write_tls(tc, req_text)
+    match put:
+        case TlsError(wm, wd):
+            print("client", wm)
+        case w:
+            pass
+    got = read_tls(tc, 4096)
+    mut out: str = ""
+    match got:
+        case TlsError(rm, rd):
+            print("client", rm)
+        case resp_text:
+            out = resp_text
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return out
+
+
+task client(port: int, ca: str, ready: Chan[int]) -> int:
+    """One spam request (checked byte-for-byte) and one ham request
+    (checked by substring -- see the case docstring).
+
+    gitea #242: `recv(ready)` replaces the pre-#242 `time.sleep(30ms)` guess --
+    parks until `run_server`'s `server` has actually bound the listener,
+    deterministically, the same fix docs/loopback-tests.md already
+    documents for every OTHER loopback case in this file. This is the one
+    case that could not take it before #242 landed (the channel could not
+    cross the plain sync call `run_server` makes into `server`)."""
+    rdy: int = recv(ready)
+    mut ok: int = 0
+    match one_request(rdy, ca, "{\"text\":\"free win\"}"):
+        case IoError(ep, code):
+            pass
+        case spam:
+            if (spam.find("200") >= 0 and
+                spam.find("{\"label\":\"spam\",\"score\":0.9820}") >= 0):
+                ok = ok + 1
+    match one_request(rdy, ca, "{\"text\":\"coffee\"}"):
+        case IoError(ep2, code2):
+            pass
+        case ham:
+            if ham.find("200") >= 0 and ham.find("\"label\":\"ham\"") >= 0:
+                ok = ok + 1
+    if ok == 2:
+        return 1
+    return 0
+
+
+task main() -> int:
+    """1 (client saw both exact/expected responses) * 10 + 1 (server
+    routed both requests to a 200) = 11 when the whole classify round trip
+    agrees on both backends. Spawns `run_server` (never `server` directly)
+    so the client still runs CONCURRENTLY with it, while `run_server`'s own
+    body is what puts `m` through the #181 gate -- see its docstring.
+
+    gitea #242: `ready` is minted here (the implicit owner's own channel,
+    `native_sync_call_chan_owner`'s shape) and handed to BOTH spawned
+    siblings -- `run_server` forwards it into its own sync call, `client`
+    recvs it before its first connect. Converts this case off its
+    pre-#242 `time.sleep(30ms)` guess onto the canonical ready-signal shape."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    m = make_model()
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn run_server(m, port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rc: int = await cli
+        r = r + rc * 10
+        rs: int = await srv
+        r = r + rs
+    return r
+
+
+# @case tls_http_bytes_round_trip
+"""gitea #363 (DEC-363-5): the TLS twin carries a BINARY body both ways,
+on both backends. The client POSTs a body holding a NUL and a `\\xff`
+with `write_tls_bytes`; the server reads it with `read_request_tls`, takes
+it as `bytes` (`request_body_bytes`), and answers `response_bytes(200,
+b"\\xff" + body)` through `write_response_tls` (now
+`serialize_response_bytes` + `write_tls_bytes`); the client reads with
+`read_tls_bytes` until the exact expected tail arrives. Certificate and key
+arrive as ARGUMENTS, like every other `tls` codegen-parity case.
+client_ok(1)*10 + server_ok(1) = 11."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, write_tls_bytes, read_tls_bytes, close_conn
+from http import Request, Response, HttpError
+from http import read_request_tls, write_response_tls, response, response_bytes
+from http import request_body_bytes, default_read_timeout_ms
+
+task server(cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept, read one request over TLS, echo its body as bytes."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server", m)
+        case t:
+            tc = t
+    mut resp: Response = response(500, "no request")
+    mut parsed_ok: int = 0
+    with Domain() as d2:
+        h1 = spawn read_request_tls(tc, default_read_timeout_ms) inside d2
+        rr = await h1
+        match rr:
+            case HttpError(m2, status, _):
+                print("server", m2, status)
+            case req:
+                body: bytes = request_body_bytes(req)
+                if req.path == "/bin" and body == bytes([0, 255, 7, 0]):
+                    parsed_ok = 1
+                resp = response_bytes(200, b"\xff" + body)
+        wr = write_response_tls(tc, resp)
+        match wr:
+            case TlsError(m3, d3):
+                print("server", m3)
+            case w:
+                pass
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return parsed_ok
+
+task client(ca: str, ready: Chan[int]) -> int ! IoError:
+    """Connect, hand-shake, POST a binary body, read the binary reply."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client", m)
+        case t:
+            tc = t
+    req_bytes: bytes = ("POST /bin HTTP/1.1\r\nHost: localhost\r\n" +
+                        "Content-Length: 4\r\n\r\n").encode() + bytes([0, 255, 7, 0])
+    put = write_tls_bytes(tc, req_bytes)
+    match put:
+        case TlsError(wm, wd):
+            print("client", wm)
+        case w:
+            pass
+    want: bytes = b"\r\nContent-Length: 5\r\nConnection: close\r\n\r\n\xff\x00\xff\x07\x00"
+    mut buf: bytes = b""
+    mut going: bool = True
+    while going:
+        got = read_tls_bytes(tc, 4096)
+        match got:
+            case TlsError(rm, rd):
+                going = False
+            case piece:
+                if len(piece) == 0:
+                    going = False
+                else:
+                    buf = buf + piece
+                    if len(buf) >= len(want) and buf[len(buf) - len(want):] == want:
+                        going = False
+    mut ok: int = 0
+    if len(buf) >= len(want) and buf[len(buf) - len(want):] == want:
+        ok = 1
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return ok
+
+task main() -> int:
+    """client_ok(1)*10 + server_ok(1) = 11."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(argv[0], argv[1], ready) inside d
+        cli = spawn client(argv[0], ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                pass
+            case v:
+                r = r + v * 10
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                pass
+            case v2:
+                r = r + v2
+    return r
+
+# @case tls_http_plaintext_client_gets_value
+"""A PLAINTEXT PEER TALKING TO A TLS SERVER YIELDS A VALUE, NEVER A FAULT
+(gitea #128 / C17). The client connects and writes raw HTTP bytes with NO
+TLS handshake at all; `read_request_tls`'s own internal `handshake_tls` call
+(DEC-C17-1: it drives the handshake before its first read) sees garbage
+where a TLS ClientHello belongs, fails, and `read_request_tls` maps that
+`TlsError` to an ordinary `HttpError` VALUE -- the same "every peer-caused
+failure is a value" posture the rest of this module takes, extended across
+the transport boundary this slice adds. Proves the server task neither
+faults nor hangs when handed a non-TLS peer.
+
+AND IT ASSERTS THE STATUS, WHICH IS WHAT PINS DEC-C17-1 ITSELF (review
+Should-fix 2). Accepting any `HttpError` at all left the handshake drive
+UNPINNED: OpenSSL's `SSL_read_ex` drives the handshake implicitly, so
+deleting `hs = handshake_tls(c)` from both tasks left this case -- and the
+whole suite -- green. What the drive changes is WHOSE failure this is: with
+it the handshake fails first and the answer is a 400; without it the first
+`read_tls` fails and the answer is a 500. Keying on `status == 400` is
+therefore exactly the difference the drive makes, and it closes a second
+hole in passing: a `tc` left None by a failed `accept_tls` also produces an
+`HttpError`, which this case used to count as a pass."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, close_context, accept_tls, close_conn
+from http import HttpError
+from http import read_request_tls
+
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept one plaintext peer behind the TLS accept; prove
+    read_request_tls answers a value rather than crashing."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server", m)
+        case t:
+            tc = t
+    rr = read_request_tls(tc)
+    mut got_value: int = 0
+    match rr:
+        case HttpError(msg, status, _):
+            if status == 400:
+                got_value = 1
+        case req:
+            got_value = 0
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return got_value
+
+task client(port: int, ready: Chan[int]) -> int ! IoError:
+    """A plain TCP client: no TLS at all, just raw HTTP bytes."""
+    rdy: int = recv(ready)
+    c: Socket = connect("127.0.0.1", rdy) !
+    wr = sock_write(c, "GET / HTTP/1.1\r\n\r\n")
+    mut ok: bool = False
+    match wr:
+        case IoError(path, code):
+            ok = False
+        case n:
+            ok = True
+    close(c)
+    if ok:
+        return 1
+    return 0
+
+task main() -> int:
+    """1 (server saw an HttpError VALUE carrying the handshake's own 400
+    status, never faulted/crashed) + 1 (the plaintext client's own write
+    completed) = 2."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                pass
+            case v:
+                r = r + v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                pass
+            case v2:
+                r = r + v2
+    return r
+
+# @case tls_http_peer_close_is_400
+"""A PEER THAT HANGS UP MID-REQUEST IS A 400, NOT A 500 (gitea #128 / C17
+review Should-fix 3). `read_request_tls`'s docstring promises
+`read_request`'s own mapping -- "an unreadable peer is a 500, a connection
+that goes away before a complete request is a 400" -- and on the TLS path
+that 400 arm was UNREACHABLE when the twins landed: the empty-chunk arm
+only sees a CLEAN `close_notify`, and every other way a peer disappears
+(a half-written body then `close`, with or without a lingering socket)
+arrives as an ordinary `TlsError` and took the 500 arm with everything
+else. The fix is one structured bit from the shim,
+`tls.last_error_is_peer_close()` (velo/tls.h), read inside that arm --
+never a match on the message text.
+
+The client here shakes hands properly, writes a request whose
+`Content-Length` promises five body bytes, sends two of them, and then
+drops the session WITHOUT a `close_notify` (`close_conn` frees the session;
+it does not send one) -- the exact shape of a client that dies mid-request.
+The server must answer 400, on both backends."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, write_tls, close_conn
+from http import HttpError
+from http import read_request_tls
+
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Read one request off a peer that hangs up half way through it."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server", m)
+        case t:
+            tc = t
+    rr = read_request_tls(tc)
+    mut got_400: int = 0
+    match rr:
+        case HttpError(msg, status, _):
+            if status == 400:
+                got_400 = 1
+        case req:
+            got_400 = 0
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return got_400
+
+task client(port: int, ca: str, ready: Chan[int]) -> int ! IoError:
+    """Half a request, then an abrupt hang-up with no close_notify."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client", m)
+        case t:
+            tc = t
+    half: str = ("POST /x HTTP/1.1\r\nHost: localhost\r\n" +
+                  "Content-Length: 5\r\n\r\nab")
+    put = write_tls(tc, half)
+    mut ok: int = 0
+    match put:
+        case TlsError(wm, wd):
+            ok = 0
+        case w:
+            ok = 1
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return ok
+
+task main() -> int:
+    """1 (the server mapped the abrupt hang-up to 400, not 500) + 1 (the
+    client's own half-request write completed) = 2."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                pass
+            case v:
+                r = r + v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                pass
+            case v2:
+                r = r + v2
+    return r
+
+# @case tls_http_write_backpressure_loop
+"""A MULTI-MEGABYTE RESPONSE THROUGH `write_response_tls`, WITH THE PEER
+STALLED (gitea #128 / C17 follow-up review SF-A). Every other HTTP case in
+this file moves a response of a few TENS OF BYTES, which one non-blocking
+send clears before the record layer has ever had to wait -- so the whole of
+`write_response_tls` past its first `write_tls` call (its remainder
+accumulator, its zero-progress `fail` arm, and the WRITE-DIRECTION park
+underneath both) went unexercised THROUGH THE HTTP TWIN. `tls_write_direction
+_park` above pins that park for a bare `write_tls`; this pins it for a real
+serialized `Response`, where the bytes on the wire are the status line, the
+headers and a 16 MiB body rather than a hand-built buffer.
+
+The shape is `tls_write_direction_park`'s, for its reasons: the body is built
+by DOUBLING a 1-byte seed 24 times (not a byte-at-a-time fill, so the VM
+oracle does not spend millions of dispatches building it) and the client goes
+completely silent for 300 ms after its handshake, long enough on every box
+this was measured on for the kernel's send buffer and the client's own
+un-drained receive window to fill. `write_response_tls` is reached through an
+EXPLICIT `spawn ... inside d; await` for the reason `tls_http_round_trip`'s
+docstring gives at length (it FORWARDS its `r` to `serialize_response`, so
+`param_is_read_only` refuses the sync-call-to-async crossing) -- and the
+server never calls `handshake_tls` itself, so this also exercises DEC-C17-1's
+idempotent drive from inside `write_response_tls` rather than from a caller.
+
+BOTH EXPECTATIONS ARE ABSOLUTE, and they are two different properties:
+`write_response_tls` must return EXACTLY `len(serialize_response(r))` (the
+server compares the two itself, and answers -1 if they differ), and the
+client must read every one of those bytes back off the wire. 16777358 =
+16777216 body + 142 bytes of status line, `content-type`, `Date` (gitea
+#305 -- always exactly 37 bytes, `Date: ` + the fixed-width IMF-fixdate
+value + `\r\n`), `Content-Length` and `Connection: close` -- see
+`http.serialize_response`.
+
+WHAT PINS THE REMAINDER LOOP (gitea #172): the shim sets
+`SSL_MODE_ENABLE_PARTIAL_WRITE`, so `write_tls` answers SHORT counts (one
+16 KiB record per call) and `write_response_tls`'s loop must carry on from
+the right offset; the 300 ms stall forces WANT_WRITE parks between them.
+Reverting the loop to one `write_tls` call makes the server's count differ
+from `len(serialize_response(r))` (it answers -1), so this case goes red.
+The 64 KiB slicing in the loop is what keeps the remainder copy linear. `tls_partial_write_exact_bytes` below adds the byte-for-byte check this
+case's all-`x` body cannot make."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, close_conn
+from http import Response
+from http import write_response_tls, response, serialize_response
+from http import default_write_timeout_ms
+import time
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept, then hand a 16 MiB response to `write_response_tls` -- which
+    drives the handshake itself -- and report the count it returned, or -1
+    if that count is not `len(serialize_response(r))`."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 1
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server accept", m)
+        case t:
+            tc = t
+    mut body: str = "x"
+    while len(body) < 16777216:
+        body = body + body
+    resp: Response = response(200, body)
+    expected: int = len(serialize_response(resp))
+    mut wrote: int = 0 - 1
+    with Domain() as d2:
+        h = spawn write_response_tls(tc, resp, default_write_timeout_ms) inside d2
+        wr = await h
+        match wr:
+            case TlsError(wm, wd):
+                print("server write", wm)
+            case w:
+                if w == expected:
+                    wrote = w
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return wrote
+
+task client(port: int, ca: str, ready: Chan[int]) -> int ! IoError:
+    """Hand-shake, then go silent for 300 ms before draining anything -- the
+    delay the server's write backlog needs to actually form -- then read the
+    whole response and report its byte count."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0 - 1
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client connect", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print("client hs", hm)
+        case ok:
+            pass
+    # The server is already pushing a 16 MiB response into a peer (us) that
+    # reads NOTHING for this whole delay.
+    time.sleep(300ms)
+    mut received: int = 0
+    mut go: bool = True
+    mut had_error: bool = False
+    while go:
+        got = read_tls(tc, 262144)
+        match got:
+            case TlsError(rm, rd):
+                had_error = True
+                go = False
+            case chunk:
+                if len(chunk) == 0:
+                    go = False
+                else:
+                    received = received + len(chunk)
+                    if received >= 16777358:
+                        go = False
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    if had_error:
+        return 0 - 1
+    return received
+
+task main() -> int:
+    """16777358 on BOTH sides (gitea #305 added the `Date` header -- see
+    the case docstring) -- the exact `len(serialize_response(r))` out of
+    `write_response_tls` and the exact same count read back by the client --
+    or the program reports 0."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut client_bytes: int = 0
+    mut server_bytes: int = 0
+    with Domain() as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                client_bytes = 0 - 1
+            case v:
+                client_bytes = v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                server_bytes = 0 - 1
+            case v2:
+                server_bytes = v2
+    if client_bytes == 16777358 and server_bytes == 16777358:
+        return 16777358
+    return 0
+
+# @case tls_write_response_cumulative_deadline
+"""gitea #172: `write_response_tls`'s `write_timeout` bounds the WHOLE response,
+not each `write_tls` call. Partial-write mode makes every call move one
+16 KiB record, so a reader that drains slowly but steadily (16 KiB every
+50 ms, i.e. well inside a per-call 1000 ms deadline) would never trip a
+per-call bound while taking ~40 s for a 16 MiB body. With the cumulative
+deadline the server must fail with the timeout `TlsError` after about one
+second. The server measures its own elapsed time and answers 1 only for the
+timeout error arriving between 900 ms and 8 seconds; anything else (success,
+another error, or a timeout outside that window) answers 0. BOTH edges are
+teeth for the deadline's UNIT (gitea #433): the upper bound catches a unit
+that is too large (the deadline never expires inside the window), the lower
+bound catches one that is too small (ms read as us or ns would expire at once,
+which the upper bound alone happily accepts). The ready signal is the Chan[int] shape
+of docs/loopback-tests.md and the port is ephemeral."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, close_conn
+from http import Response
+from http import write_response_tls, response
+from debug import uptime_ns
+import time
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept, push a 16 MiB response with a 1000 ms write_timeout at the slow
+    reader, and report 1 when the cumulative timeout fires in time."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server accept", m)
+        case t:
+            tc = t
+    mut body: str = "x"
+    while len(body) < 16777216:
+        body = body + body
+    resp: Response = response(200, body)
+    mut verdict: int = 0
+    start: int = uptime_ns()
+    with Domain() as d2:
+        h = spawn write_response_tls(tc, resp, 1000) inside d2
+        wr = await h
+        elapsed: int = (uptime_ns() - start) // 1000000
+        match wr:
+            case TlsError(wm, wd):
+                if wd == "operation timed out" and elapsed >= 900 and elapsed < 8000:
+                    verdict = 1
+                else:
+                    print("server write", wm, wd, elapsed)
+            case w:
+                print("server wrote all", w, elapsed)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return verdict
+
+task client(port: int, ca: str, ready: Chan[int]) -> int ! IoError:
+    """Handshake, then drain 16 KiB every 50 ms until the server gives up."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client connect", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print("client hs", hm)
+        case ok:
+            pass
+    mut go: bool = True
+    while go:
+        got = read_tls(tc, 16384)
+        match got:
+            case TlsError(rm, rd):
+                go = False
+            case chunk:
+                if len(chunk) == 0:
+                    go = False
+        time.sleep(50ms)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 1
+
+task main() -> int:
+    """1 when the server's cumulative write deadline fired in time."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut verdict: int = 0
+    with Domain() as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rs = await srv
+        match rs:
+            case IoError(q, code):
+                verdict = 0
+            case v:
+                verdict = v
+        rc = await cli
+        match rc:
+            case IoError(q2, code2):
+                verdict = 0
+            case v2:
+                pass
+    return verdict
+
+# @case tls_partial_write_exact_bytes
+"""gitea #172: a 32 MiB payload through a bare `write_tls` loop, with the
+reader stalled, must arrive BYTE FOR BYTE. The shim sets
+`SSL_MODE_ENABLE_PARTIAL_WRITE` (+ `ACCEPT_MOVING_WRITE_BUFFER`), so
+`write_tls` answers SHORT counts (one 16 KiB record per call); the server
+advances by exactly the count it was given and re-slices a bounded remainder,
+and the 300 ms stall forces WANT_WRITE parks between the short writes. The
+payload is a 251-character cycle (a prime, so a lost or
+duplicated run of bytes shifts every later byte against the expectation, which
+an all-`x` body cannot show), and the client compares the whole received text
+to the same text built independently.
+
+BOTH EXPECTATIONS ARE ABSOLUTE: the client's received text equals the expected
+text, AND the server needed MORE THAN 512 `write_tls` calls: the 64 KiB slices
+alone make 512 calls for 32 MiB, so only partial-write mode (one 16 KiB record
+per call, about 2040 measured) gets past it -- without the mode the case goes red. The
+ready signal is the Chan[int] shape of docs/loopback-tests.md and the port is
+ephemeral, so there is no fixed port to collide."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, write_tls
+from tls import close_conn
+import time
+task make_payload() -> str:
+    """A 251-character cycle, doubled and trimmed to exactly 33554432."""
+    mut seed: str = ""
+    mut i: int = 0
+    while i < 251:
+        seed = seed + chr(33 + (i * 7) % 90)
+        i = i + 1
+    mut body: str = seed
+    while len(body) < 33554432:
+        body = body + body
+    return body[0:33554432]
+
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept, then push the payload with an explicit remainder loop and report
+    how many `write_tls` calls it took, or -1 if the bytes did not all go."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 1
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server accept", m)
+        case t:
+            tc = t
+    data: str = make_payload()
+    total: int = len(data)
+    mut sent: int = 0
+    mut calls: int = 0
+    mut ok: bool = True
+    while sent < total and ok:
+        stop: int = sent + 65536
+        if stop > total:
+            stop = total
+        rest: str = data[sent:stop]
+        put = write_tls(tc, rest)
+        calls = calls + 1
+        match put:
+            case TlsError(wm, wd):
+                print("server write", wm)
+                ok = False
+            case w:
+                if w <= 0:
+                    ok = False
+                else:
+                    sent = sent + w
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    if not ok or sent != total:
+        return 0 - 1
+    return calls
+
+task client(port: int, ca: str, ready: Chan[int]) -> str ! IoError:
+    """Handshake, stall 300 ms so the server's writes back up, then read the
+    whole payload and return it."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return ""
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client connect", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print("client hs", hm)
+        case ok:
+            pass
+    time.sleep(300ms)
+    mut got: str = ""
+    mut go: bool = True
+    while go:
+        r = read_tls(tc, 262144)
+        match r:
+            case TlsError(rm, rd):
+                go = False
+            case chunk:
+                if len(chunk) == 0:
+                    go = False
+                else:
+                    got = got + chunk
+                    if len(got) >= 33554432:
+                        go = False
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return got
+
+task main() -> int:
+    """1 when the received text equals the independently built payload and the
+    server needed more than one `write_tls` call; 0 otherwise."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut got: str = ""
+    mut calls: int = 0
+    with Domain() as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                got = ""
+            case v:
+                got = v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                calls = 0 - 1
+            case v2:
+                calls = v2
+    want: str = make_payload()
+    if got == want and calls > 512:
+        return 1
+    return 0
+
+# @case native_tls_read_operands_evaluated_once
+"""gitea #342: `read_tls`'s session/max operands are evaluated from source
+EXACTLY ONCE -- emit_async_tls_park_into's own re-entry/re-lowering class,
+the TLS twin of gitea #328's `native_sock_read_operands_evaluated_once`.
+Before the fix, `a0` (the session) and `items[1]` (max) were each
+RE-LOWERED FROM SOURCE at several of this emitter's internal sites
+(the step call AND the direction-wait call both re-read `a0`; the bad-max
+fault check AND the step call both re-read `max`) -- so even a SINGLE entry
+evaluated each operand TWICE, and a not-yet-done re-entry doubled that
+again. An EFFECTFUL session/max operand (`_mk_conn`/`_mk_max`, each
+appending to its own counter) counted with an ABSOLUTE expectation
+(`assert_codegen_value`) catches this where the differential codegen-parity
+comparison alone cannot: a count the two backends happen to SHARE (e.g. both
+re-evaluating twice) would still pass a plain `assert_codegen`. The client
+handshakes, then sleeps 300ms before writing a single byte, guaranteeing the
+server's `read_tls` hits at least one not-yet-done re-entry (WANT_READ,
+nothing has arrived yet) before the real read completes -- a regression back
+to re-lowering from source would read either counter's length well past 1
+here, not exactly 1. Uses the ephemeral-port + `Chan[int]` ready-signal
+recipe (docs/loopback-tests.md). After the read, the raw socket must see
+the client's close as an EOF, not a reset."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, write_tls
+from tls import close_conn
+import time
+task _mk_conn(mut counter: List[int], c: TlsConn) -> TlsConn:
+    """appends to counter -- an evaluation-count probe -- then returns the
+    session unchanged."""
+    counter.append(1)
+    return c
+
+task _mk_max(mut counter: List[int]) -> int:
+    """appends to counter -- an evaluation-count probe -- then returns an
+    ordinary, generous max."""
+    counter.append(1)
+    return 256
+
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 2
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    mut conn_counter: List[int] = []
+    mut max_counter: List[int] = []
+    r = read_tls(_mk_conn(conn_counter, tc), _mk_max(max_counter))
+    mut result: int = 0
+    match r:
+        case TlsError(rm, rd):
+            result = 0 - 6
+        case data:
+            # The client's close must be a FIN: its session's free drops the
+            # tickets it never read, and a close over them would be a reset.
+            mut eof: bool = False
+            match sock_read_bytes(c, 1, timeout=2000):
+                case IoError(ep, ec):
+                    eof = False
+                case tail:
+                    eof = len(tail) == 0
+            if (data == "hi" and len(conn_counter) == 1 and
+                    len(max_counter) == 1 and eof):
+                result = 1
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return result
+
+task client(port: int, ca: str) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port) !
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        close(c)
+        return 0
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    time.sleep(300ms)
+    put = write_tls(tc, "hi")
+    match put:
+        case TlsError(wm, wd):
+            pass
+        case n:
+            pass
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 0
+
+task main() -> int:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server(port, argv[0], argv[1], ready) inside d
+        rdy: int = recv(ready)
+        _ = spawn client(rdy, argv[0]) inside d
+        rs = await sv
+        match rs:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = v
+    return r
+
+# @case native_tls_write_operands_evaluated_once
+"""gitea #342: `write_tls`'s session/data operands are evaluated from
+source EXACTLY ONCE -- the write twin of the read-side pin above, forced
+through a REAL WANT_WRITE re-entry rather than WANT_READ: the server pushes
+32 MiB (built by doubling a 1-byte seed, `tls_write_direction_park`'s own
+shape) at a client that stays completely silent for 300ms before draining
+anything, long enough on every box this was measured on for the kernel's
+send buffer and the client's own un-drained receive window to fill. An
+EFFECTFUL session/data operand (`_mk_conn`/`_mk_data`, each appending to its
+own counter) is called ONCE per `write_tls` STATEMENT in the server's own
+remainder loop (the loop itself re-evaluates a fresh call each iteration,
+same as `tls_write_direction_park`'s own `chunk: str = data[sent:]` binding
+pattern) -- so the absolute expectation is `len(counter) == 1` PER CALL,
+checked by comparing it against a running tally that must advance by
+EXACTLY ONE on every loop iteration, never more."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, write_tls
+from tls import close_conn
+import time
+task _mk_conn(mut counter: List[int], c: TlsConn) -> TlsConn:
+    """appends to counter -- an evaluation-count probe -- then returns the
+    session unchanged."""
+    counter.append(1)
+    return c
+
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 2
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    mut data: str = "x"
+    while len(data) < 33554432:
+        data = data + data
+    mut conn_counter: List[int] = []
+    mut sent: int = 0
+    mut go: bool = True
+    mut bad_count: bool = False
+    while go:
+        stop: int = sent + 65536
+        if stop > 33554432:
+            stop = 33554432
+        chunk: str = data[sent:stop]
+        before: int = len(conn_counter)
+        put = write_tls(_mk_conn(conn_counter, tc), chunk)
+        if len(conn_counter) != before + 1:
+            bad_count = True
+        match put:
+            case TlsError(wm, wd):
+                go = False
+            case n:
+                sent = sent + n
+                if sent >= 33554432:
+                    go = False
+    mut result: int = 0
+    if bad_count:
+        result = 0 - 6
+    if sent == 33554432 and not bad_count:
+        result = 1
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return result
+
+task client(port: int, ca: str) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port) !
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        close(c)
+        return 0
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    time.sleep(300ms)
+    mut received: int = 0
+    mut go: bool = True
+    while go:
+        got = read_tls(tc, 262144)
+        match got:
+            case TlsError(rm, rd):
+                go = False
+            case body:
+                if len(body) == 0:
+                    go = False
+                else:
+                    received = received + len(body)
+                    if received >= 33554432:
+                        go = False
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 0
+
+task main() -> int:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server(port, argv[0], argv[1], ready) inside d
+        rdy: int = recv(ready)
+        _ = spawn client(rdy, argv[0]) inside d
+        rs = await sv
+        match rs:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = v
+    return r
+
+# @case tls_read_timeout_fires_bounded
+"""A TIMED `read_tls` (gitea #253): a server handshakes, then reads with a
+200ms deadline against a peer that handshakes and then sends NOTHING. The
+deadline must fire NEITHER too early NOR never -- bounded WITHOUT a wall-clock
+read, the same `native_sock_read_timeout_fires_bounded` proof (gitea #193's
+own pin (b)): a `marker` sleeps 50ms, well inside the 200ms deadline, and a
+`select` races the two futures -- if `reader` had already finished (fired too
+early), its own case would win the race instead. The resulting `TlsError`
+must be a genuine TIMEOUT, not some other failure, checked the structured way
+(`tls.last_error_is_timeout()`) rather than by matching `detail`'s text.
+
+Teeth (the identical #241-lesson net gitea #193's own pin uses): with the
+deadline never armed (a neutered fix), `reader` would park inside `read_tls`
+forever -- wrapped in an outer `Domain(3000ms)`, generous next to the
+200ms/50ms inner numbers, so a regression here is a FAST, NAMED deadline
+fault rather than a hung ctest worker."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls
+from tls import close_conn, last_error_is_timeout
+import time
+task reader(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 2
+    mut result: int = 0 - 7
+    match listen(port):
+        case IoError(p, code):
+            result = 0 - 3
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            sess = accept_tls(ctx, c)
+            mut tc: TlsConn = None
+            match sess:
+                case TlsError(m, d):
+                    pass
+                case t:
+                    tc = t
+            hs = handshake_tls(tc)
+            match hs:
+                case TlsError(hm, hd):
+                    pass
+                case established:
+                    pass
+            r = read_tls(tc, 16, timeout=200)
+            match r:
+                case TlsError(rm, rd):
+                    if last_error_is_timeout():
+                        result = 1
+                    else:
+                        result = 0 - 6
+                case data:
+                    result = 0 - 1
+            close_conn(tc)
+            close(c)
+            close(l)
+    close_context(ctx)
+    return result
+
+task client(port: int, ca: str) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port) !
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        close(c)
+        return 0
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    time.sleep(1000ms)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 1
+
+task marker() -> int:
+    """d"""
+    time.sleep(50ms)
+    return 1
+
+task main() -> int ! IoError:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut lower_ok: bool = False
+    mut got: int = 0
+    with Domain(3000ms) as guard:
+        rd = spawn reader(port, argv[0], argv[1], ready) inside guard
+        rdy: int = recv(ready)
+        _ = spawn client(rdy, argv[0]) inside guard
+        em = spawn marker() inside guard
+        select:
+            case v = await rd:
+                lower_ok = False
+                got = v !
+            case m = await em:
+                lower_ok = True
+                rv: int = (await rd) !
+                got = rv
+    if lower_ok and got == 1:
+        return 1
+    return 0
+
+# @case tls_write_timeout_fires_bounded
+"""A TIMED `write_tls` (gitea #330): the write twin of `tls_read_timeout_
+fires_bounded` above -- a server handshakes, then writes one 64 KiB chunk repeatedly (up to 256 MiB) with a 200ms
+deadline at a peer that handshakes and then reads NOTHING AT ALL (never
+drains the connection, unlike `tls_write_direction_park`'s 300ms-then-read
+peer): `write_tls` answers short counts (gitea #172: partial-write mode, one
+16 KiB record per call), and once the kernel buffers are full the next `write_tls(tc, rest,
+timeout=200)` call below never completes on its own, so the deadline is what
+ends the loop. Same marker-race
+bounding and the same outer `Domain(3000ms)` teeth net as the read-side pin;
+same structured `last_error_is_timeout()` check."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, write_tls
+from tls import close_conn, last_error_is_timeout
+import time
+task writer(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 2
+    mut result: int = 0 - 7
+    match listen(port):
+        case IoError(p, code):
+            result = 0 - 3
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            sess = accept_tls(ctx, c)
+            mut tc: TlsConn = None
+            match sess:
+                case TlsError(m, d):
+                    pass
+                case t:
+                    tc = t
+            hs = handshake_tls(tc)
+            match hs:
+                case TlsError(hm, hd):
+                    pass
+                case established:
+                    pass
+            mut data: str = "x"
+            while len(data) < 65536:
+                data = data + data
+            # Partial writes are on (gitea #172): every call answers a SHORT
+            # count (one record). The same chunk is written until the timed
+            # call fails: the peer reads nothing, so once the kernel buffers
+            # are full (loopback absorbs several MiB, more with a larger
+            # tcp_wmem) the next call parks and the deadline ends the loop.
+            # `total` only bounds a run in which the buffers never fill.
+            total: int = 268435456
+            mut sent: int = 0
+            result = 0 - 1
+            while sent < total:
+                rest: str = data
+                put = write_tls(tc, rest, timeout=200)
+                match put:
+                    case TlsError(wm, wd):
+                        if last_error_is_timeout():
+                            result = 1
+                        else:
+                            result = 0 - 6
+                        sent = total
+                    case n:
+                        sent = sent + n
+                        if n <= 0:
+                            sent = total
+            close_conn(tc)
+            close(c)
+            close(l)
+    close_context(ctx)
+    return result
+
+task client(port: int, ca: str) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port) !
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        close(c)
+        return 0
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    # Never reads a single byte -- the point of this peer.
+    time.sleep(1000ms)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 1
+
+task marker() -> int:
+    """d"""
+    time.sleep(50ms)
+    return 1
+
+task main() -> int ! IoError:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut lower_ok: bool = False
+    mut got: int = 0
+    with Domain(3000ms) as guard:
+        wr = spawn writer(port, argv[0], argv[1], ready) inside guard
+        rdy: int = recv(ready)
+        _ = spawn client(rdy, argv[0]) inside guard
+        em = spawn marker() inside guard
+        select:
+            case v = await wr:
+                lower_ok = False
+                got = v !
+            case m = await em:
+                lower_ok = True
+                rv: int = (await wr) !
+                got = rv
+    if lower_ok and got == 1:
+        return 1
+    return 0
+
+# @case tls_handshake_timeout_fires_bounded
+"""A TIMED `handshake_tls` (gitea #481): the CLIENT side of a handshake
+against a peer that accepts the TCP connection and then never answers the
+ClientHello. `handshake_tls(tc, timeout=200)` must end with a `TlsError` that
+`last_error_is_timeout()` names -- bounded without a wall-clock read by the
+same 50ms marker race `tls_read_timeout_fires_bounded` uses (a handshake that
+gave up too early wins the race instead), inside the same outer
+`Domain(3000ms)` net so a deadline that is never armed is a fast, named fault
+rather than a hung worker. The silent peer is plain TCP: no TLS context, no
+certificate needed on its side."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context
+from tls import connect_tls, handshake_tls, close_conn, last_error_is_timeout
+import time
+task silent(ready: Chan[int]) -> int ! IoError:
+    """d: accept the TCP connection, read nothing, answer nothing"""
+    match listen(0):
+        case IoError(p, code):
+            send(ready, 0)
+            return 0 - 3
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            time.sleep(1000ms)
+            close(c)
+            close(l)
+    return 1
+
+task shaker(port: int, ca: str) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port) !
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        close(c)
+        return 0 - 2
+    mut result: int = 0 - 7
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            result = 0 - 4
+        case t:
+            tc = t
+    hs = handshake_tls(tc, timeout=200)
+    match hs:
+        case TlsError(hm, hd):
+            if last_error_is_timeout():
+                result = 1
+            else:
+                result = 0 - 6
+        case established:
+            result = 0 - 1
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return result
+
+task marker() -> int:
+    """d"""
+    time.sleep(50ms)
+    return 1
+
+task main() -> int:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 0
+    if not available():
+        return 0
+    ready: Chan[int] = Chan()
+    mut lower_ok: bool = False
+    mut got: int = 0
+    with Domain(3000ms) as guard:
+        _ = spawn silent(ready) inside guard
+        rdy: int = recv(ready)
+        sh = spawn shaker(rdy, argv[0]) inside guard
+        em = spawn marker() inside guard
+        select:
+            case v = await sh:
+                lower_ok = False
+                match v:
+                    case IoError(ip, ic):
+                        got = 0 - 9
+                    case n:
+                        got = n
+            case m = await em:
+                lower_ok = True
+                rv = await sh
+                match rv:
+                    case IoError(ip2, ic2):
+                        got = 0 - 9
+                    case n2:
+                        got = n2
+    if lower_ok and got == 1:
+        return 1
+    return got
+
+# @case tls_handshake_timeout_in_stdlib
+"""A TIMED handshake in the two TLS clients (gitea #481): `ws_connect_tls`'s
+`io_timeout` and `httpclient.get`'s `io_timeout` now bound the TLS handshake
+through `handshake_tls(c, timeout=...)`. A plain-TCP peer accepts both
+connections and never answers a ClientHello: the WebSocket client fails
+`WsError(_, 0, 1504)` and the HTTP client `ClientError(_, err_timeout)`, each
+after its own 200ms. The server twin: `http.read_request_tls` bounds the
+handshake it drives by `read_timeout`, so a TCP client that never sends a
+ClientHello is a 408. All inside an outer `Domain(3000ms)` net, so a handshake
+that is never bounded is a fast, named fault. 111 when all three hold."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError, available, client_context, close_context, close_conn
+from tls import server_context, accept_tls
+from http import read_request_tls, HttpError
+from websocket import ws_connect_tls, WsError
+import httpclient
+import time
+task silent(ready: Chan[int]) -> int ! IoError:
+    """d: accept two TCP connections, answer neither"""
+    match listen(0):
+        case IoError(p, code):
+            send(ready, 0)
+            return 0 - 3
+        case l:
+            send(ready, sock_port(l))
+            a: Socket = accept(l)!
+            b: Socket = accept(l)!
+            time.sleep(1500ms)
+            close(a)
+            close(b)
+            close(l)
+    return 1
+
+task clients(port: int, ca: str) -> int ! IoError:
+    """d"""
+    mut digits: int = 0
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0 - 2
+    s: Socket = connect("127.0.0.1", port) !
+    w = ws_connect_tls(ctx, s, "localhost", "/", io_timeout=200)
+    match w:
+        case WsError(wm, wc, wio):
+            if wc == 0 and wio == 1504:
+                digits = 100
+        case tc:
+            close_conn(tc)
+    close(s)
+    close_context(ctx)
+    url: str = "https://127.0.0.1:" + str(port) + "/"
+    g = httpclient.get(url, io_timeout=200, ca=ca)
+    match g:
+        case httpclient.ClientError(gm, gc):
+            if gc == httpclient.err_timeout:
+                digits = digits + 10
+        case resp:
+            pass
+    return digits
+
+task tls_server(cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """d: a TLS server whose client never sends a ClientHello"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        send(ready, 0)
+        return 0 - 2
+    mut result: int = 0 - 7
+    match listen(0):
+        case IoError(p, code):
+            send(ready, 0)
+            result = 0 - 3
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            match accept_tls(ctx, c):
+                case TlsError(am, ad):
+                    result = 0 - 4
+                case tc:
+                    match read_request_tls(tc, read_timeout=200):
+                        case HttpError(hm, status, _):
+                            if status == 408:
+                                result = 1
+                            else:
+                                result = 0 - 6
+                        case req:
+                            result = 0 - 1
+                    close_conn(tc)
+            close(c)
+            close(l)
+    close_context(ctx)
+    return result
+
+task mute(port: int) -> int ! IoError:
+    """d: connect, say nothing"""
+    s: Socket = connect("127.0.0.1", port) !
+    time.sleep(1000ms)
+    close(s)
+    return 1
+
+task main() -> int ! IoError:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    ready: Chan[int] = Chan()
+    mut got: int = 0
+    with Domain(3000ms) as guard:
+        _ = spawn silent(ready) inside guard
+        rdy: int = recv(ready)
+        h = spawn clients(rdy, argv[0]) inside guard
+        r = await h
+        match r:
+            case IoError(ip, ic):
+                got = 0 - 9
+            case n:
+                got = n
+        srv_ready: Chan[int] = Chan()
+        sv = spawn tls_server(argv[0], argv[1], srv_ready) inside guard
+        sport: int = recv(srv_ready)
+        _ = spawn mute(sport) inside guard
+        sr: int = (await sv) !
+        got = got + sr
+    return got
+
+# @case tls_http_read_timeout_is_408
+"""THE HTTP-LEVEL MAPPING, END TO END (gitea #253): `read_request_tls`'s new
+`read_timeout` parameter answers a client that handshakes and then sends
+nothing with a `408`, exactly like `read_request`'s own plaintext mapping
+(`native_sock_read_timeout_isolate_siblings_unaffected` and friends). A
+short, explicit `read_timeout=200` (the default is 30s, far too slow for a
+ctest case) is passed positionally -- `read_request_tls(tc, 200)` -- since
+this is a PLAIN call, not a `spawn`, so the omitted-default fence-lift
+finding (gitea #193's own) does not apply here."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, close_conn
+from http import HttpError
+from http import read_request_tls
+import time
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept, then read a request with a short deadline off a peer that
+    never writes one."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server", m)
+        case t:
+            tc = t
+    rr = read_request_tls(tc, 200)
+    mut got_408: int = 0
+    match rr:
+        case HttpError(msg, status, _):
+            if status == 408:
+                got_408 = 1
+        case req:
+            got_408 = 0
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return got_408
+
+task client(port: int, ca: str, ready: Chan[int]) -> int ! IoError:
+    """Handshake, then go silent -- never writes a request."""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    time.sleep(1000ms)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 1
+
+task main() -> int:
+    """1 (the server mapped the silent peer's read timeout to 408) + 1 (the
+    client ran to completion) = 2."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain(3000ms) as d:
+        srv = spawn server(port, argv[0], argv[1], ready) inside d
+        cli = spawn client(port, argv[0], ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                pass
+            case v:
+                r = r + v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                pass
+            case v2:
+                r = r + v2
+    return r
+
+# @case native_user_task_shadows_tls_read
+"""A user task NAMED `read_tls`, with no `from tls import` and a signature that
+matches none of the bespoke op's, must lower and run as an ordinary user task
+(gitea #127 review Should-fix 3). The bare-name park predicates
+(tls_call_named/tls_park_kind) match by NAME alone, with no declaration
+resolution -- exactly like node_is_chan_recv's OWN name-only base before it
+grew a shadow guard (codegen.c, `call_is_user_task`) -- so before that guard
+this program was DECLINED outright, safe only because a downstream
+authoritative re-check (tls_park_kind_of, which DOES resolve the declaration)
+never let the miscategorised park reach emission. This case is what turns "safe
+by a downstream re-check" into "recognised correctly at the syntactic site
+too": it must LOWER (not decline) and answer the same on both backends."""
+task read_tls(c: int, max: int) -> str:
+    """same NAME as the tls module's bespoke op, unrelated signature"""
+    return str(c + max)
+
+task main() -> int:
+    """d"""
+    s = read_tls(3, 4)
+    if s != "7":
+        return 1
+    return 0
+
+# @case native_tls_shadow_with_genuine_async
+"""A DIFFERENT bare-name reader than the case above (gitea #127 review
+Should-fix follow-up): node_has_async_impl (read through node_has_async /
+node_has_async_or_call) and task_inst_is_native_impl's top_level_park term
+also matched `read_tls` by NAME alone, with cg/mod already in scope at every
+one of their callers -- the sweep in the first Should-fix pass missed both.
+Unlike the plain-call case above (safe by a downstream re-check), a false
+positive HERE does not merely miscategorise -- it makes node_has_async(_or_
+call) see a park where there is none, so a Domain body that ALSO does genuine
+async work (a real spawn/await, sitting right beside the shadow-named call)
+was declined outright with "unsupported async construct in a branch / Domain
+body", while the VM ran the identical program fine. This case needs that
+genuine async sibling to reach the bug at all -- a Domain body with only the
+shadow call never entered node_has_async_or_call's decline path, which is
+exactly why the case above did not catch this."""
+task read_tls(r: int) -> int:
+    """same NAME as the tls module's bespoke op, unrelated signature"""
+    return r + 1
+
+task helper() -> int:
+    """the genuine async work: spawned and awaited beside the shadow call"""
+    return 41
+
+task main() -> int:
+    """e"""
+    with Domain() as d:
+        x = read_tls(1)
+        f = spawn helper() inside d
+        y: int = await f
+    if x + y != 43:
+        return 1
+    return 0
+
+# @case tls_renamed_native_park_in_return
+"""gitea #359: the TLS twin of `tls_park_in_return`, the parking op reached
+through a `@native` declaration whose name is not its row's: `tls`'s own
+`read_tls_bytes`, bound to the `read_tls` row: a user module may not declare
+`@native` (gitea #2136), and that is the stdlib's one renamed parking
+binding, so the read stands in for the handshake. tls_park_kind_of keys on the resolved declaration's
+REGISTRY ROW, never on the callee's text, so the hoist binds it exactly as it
+binds the row-named case; both backends answer 5."""
+from tls import TlsConn, TlsError, read_tls_bytes
+
+task helper(tc: TlsConn) -> bytes ! TlsError:
+    """a RETURN position: no outer statement-level gate covers it, so the
+    row's own resolution decides."""
+    return read_tls_bytes(tc, 8)
+
+task main() -> int:
+    """5 on both backends."""
+    mut tc: TlsConn = None
+    r = helper(tc)
+    return 5
+
+# @case native_tls_renamed_native_round_trip
+"""gitea #359: the SAME round trip as `native_tls_read_operands_evaluated_
+once`, but the read side is reached through a `@native` declaration whose
+name is not its row's: `tls`'s own `read_tls_bytes`, bound to the identical
+`read_tls` registry row (a user module may not declare `@native`, gitea
+#2136) -- the row, not the declaring task's own name, is what codegen.c's
+tls_park_kind_of must key on. Operands are nested calls (`_mk_conn`/`_mk_max`,
+each counted), so this also proves the renamed binding's own arguments are
+still evaluated exactly once through the bespoke park emitter, not the
+generic native-call path a mis-resolved row would have fallen back to.
+
+Half the fix alone (codegen.c's resolver fixed, codegen_gate_spawn.c's
+stmt_is_socket_park_bind still reading a syntactic name table) admits the
+LET-rhs bind while the statement classifier reserves it no resume state:
+`emit_native_async_run`'s `state_drift` assertion aborts. Both read the one
+resolver (tls_park_kind_of), so this program LOWERS, exactly as
+`native_tls_read_operands_evaluated_once` does under the row's name."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, write_tls
+from tls import close_conn, read_tls_bytes
+import time
+
+task _mk_conn_renamed(mut counter: List[int], c: TlsConn) -> TlsConn:
+    """appends to counter -- an evaluation-count probe -- then returns the
+    session unchanged."""
+    counter.append(1)
+    return c
+
+task _mk_max_renamed(mut counter: List[int]) -> int:
+    """appends to counter -- an evaluation-count probe -- then returns an
+    ordinary, generous max."""
+    counter.append(1)
+    return 256
+
+task server_renamed(port: int, cert: str, key: str,
+                    ready: Chan[int]) -> int ! IoError:
+    """d"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 2
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    mut conn_counter: List[int] = []
+    mut max_counter: List[int] = []
+    r = read_tls_bytes(_mk_conn_renamed(conn_counter, tc),
+                       _mk_max_renamed(max_counter))
+    mut result: int = 0
+    match r:
+        case TlsError(rm, rd):
+            result = 0 - 6
+        case data:
+            if (data == b"hi" and len(conn_counter) == 1 and
+                    len(max_counter) == 1):
+                result = 1
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return result
+
+task client_renamed(port: int, ca: str) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port) !
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        close(c)
+        return 0
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    time.sleep(300ms)
+    put = write_tls(tc, "hi")
+    match put:
+        case TlsError(wm, wd):
+            pass
+        case n:
+            pass
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 0
+
+task main() -> int:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server_renamed(port, argv[0], argv[1], ready) inside d
+        rdy: int = recv(ready)
+        _ = spawn client_renamed(rdy, argv[0]) inside d
+        rs = await sv
+        match rs:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = v
+    return r
+

@@ -1,0 +1,476 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# site_test: the tests of apps-velo/site/site.velo (gitea #2189).
+# `velo --test --both apps-velo/site/site.velo` runs them (ctest case
+# site_tests). They call the server's `answer` directly on requests built
+# here, over a small tree made under fs.temp_dir(); one test serves on a
+# loopback port.
+"""site_test: velolang.org's server answers its routes and refuses escapes."""
+
+import datetime
+import fs
+from http import Request, Response, Header, Text, response
+from site import Site, Logged, answer, content_type, access_line, logger
+from site import serve_plain, site_max_conn_requests, site_max_open
+from site import site_idle_timeout_ms, site_request_timeout_ms
+
+
+const PAGE: str = "<p>velo</p>\n"
+
+
+task header(r: Response, name: str) -> str:
+    """The value of `r`'s header `name`, or ""."""
+    for h in r.headers:
+        if h.name == name:
+            return h.value
+    return ""
+
+
+task text(r: Response) -> str:
+    """`r`'s body when it is text, else "<not text>"."""
+    match r.body:
+        case Text(t):
+            return t
+        case _:
+            return "<not text>"
+    return "<not text>"
+
+
+task get(site: Site, target: str, headers: List[Header] = []) -> Response:
+    """`site`'s answer to `GET target` with `headers`."""
+    return answer(site, Request("GET", target, "HTTP/1.1", headers, ""))
+
+
+task tree() -> str:
+    """A fresh site root: index.html, a big page, style.css, a binary, a
+    sub/ directory, a dot file, a .well-known security.txt, a dot file
+    inside it and a .well-known ACME token; or a failed
+    test."""
+    match fs.make_temp_dir("site-test"):
+        case IoError(p, c):
+            assert False, p
+            return ""
+        case d:
+            mut big: str = ""
+            for i in range(2000):
+                big = big + PAGE
+            files: Dict[str, str] = {
+                "/index.html": "<h1>home</h1>\n",
+                "/big.html": big,
+                "/style.css": "body {}\n",
+                "/logo.png": "\x89PNG\x00\x01\x02",
+                "/.secret": "s3cret\n",
+                "/.well-known/security.txt": "Contact: x\n",
+                "/.well-known/.hidden": "h\n",
+                "/sub/index.html": "sub\n",
+                "/acme/.well-known/acme-challenge/tok_EN-1": "tok_EN-1.key\n",
+            }
+            for dir in ["/sub", "/.well-known", "/acme", "/acme/.well-known", "/acme/.well-known/acme-challenge"]:
+                match fs.make_dir(d + dir):
+                    case IoError(p, c):
+                        assert False, p
+                    case _:
+                        pass
+            for name, body in files.items():
+                match fs.write_file(d + name, body):
+                    case IoError(p, c):
+                        assert False, p
+                    case _:
+                        pass
+            match fs.resolve(d):
+                case IoError(p, c):
+                    assert False, p
+                    return ""
+                case real:
+                    return str(real)
+    return ""
+
+
+task done(root: str):
+    """Remove the tree."""
+    match fs.remove_tree(root):
+        case IoError(p, c):
+            assert False, p
+        case _:
+            pass
+
+
+@test
+task the_files_answer_with_type_cache_and_etag() -> None:
+    """index.html for `/` and for a directory with its slash, each file's
+    media type, Cache-Control by kind, the common headers, a binary byte
+    for byte, a 304 for a matching ETag."""
+    root: str = tree()
+    site: Site = Site(root, "", "velolang.org", False, False)
+    home: Response = get(site, "/")
+    assert home.status == 200 and text(home) == "<h1>home</h1>\n"
+    assert header(home, "content-type") == "text/html; charset=utf-8"
+    assert header(home, "cache-control") == "no-cache"
+    assert header(home, "x-content-type-options") == "nosniff"
+    assert header(home, "strict-transport-security") == ""
+    assert header(home, "server") == "velo"
+    assert text(get(site, "/sub/")) == "sub\n"
+    css: Response = get(site, "/style.css?v=2")
+    assert css.status == 200 and header(css, "content-type") == "text/css; charset=utf-8"
+    assert header(css, "cache-control") == "public, max-age=3600"
+    png: Response = get(site, "/logo.png")
+    assert header(png, "content-type") == "image/png"
+    assert text(png) == "\x89PNG\x00\x01\x02"
+    etag: str = header(css, "etag")
+    assert etag.startswith("W/\"")
+    same: Response = get(site, "/style.css", [Header("if-none-match", etag)])
+    assert same.status == 304 and text(same) == ""
+    assert header(same, "vary") == "Accept-Encoding"
+    done(root)
+
+
+@test
+task a_directory_without_its_slash_redirects() -> None:
+    """`/sub` is a 301 to `/sub/`."""
+    root: str = tree()
+    site: Site = Site(root, "", "velolang.org", False, False)
+    r: Response = get(site, "/sub")
+    assert r.status == 301 and header(r, "location") == "/sub/"
+    q: Response = get(site, "/sub?a=1")
+    assert q.status == 301 and header(q, "location") == "/sub/?a=1"
+    for t in ["/%2Fsub", "//sub"]:
+        e: Response = get(site, t)
+        assert not header(e, "location").startswith("//"), t
+        assert e.status == 404 or e.status == 400, t
+    done(root)
+
+
+@test
+task no_path_leaves_the_root() -> None:
+    """Parent segments (raw or percent-encoded), dot files, backslashes and
+    a missing file are all 404s."""
+    root: str = tree()
+    site: Site = Site(root, "", "velolang.org", False, False)
+    for t in ["/../etc/passwd", "/%2e%2e/%2e%2e/etc/passwd", "/sub/../../x",
+              "/.secret", "/%2esecret", "/sub%5c..%5c.secret", "/nope.html",
+              "/acme/.well-known/acme-challenge/tok_EN-1", "/%2Fetc/passwd",
+              "/.well-known", "/.well-known/.hidden", "/.well-known/../.secret",
+              "/sub/.well-known/security.txt", "/%2ewell-known/.hidden"]:
+        r: Response = get(site, t)
+        assert r.status == 404, t
+    done(root)
+
+
+@test
+task the_well_known_directory() -> None:
+    """A leading /.well-known/ is the one dot directory served (RFC 8615):
+    security.txt answers as text, with and without TLS."""
+    root: str = tree()
+    for secure in [False, True]:
+        site: Site = Site(root, "", "velolang.org", False, secure)
+        r: Response = get(site, "/.well-known/security.txt")
+        assert r.status == 200 and text(r) == "Contact: x\n"
+        assert header(r, "content-type") == "text/plain; charset=utf-8"
+    done(root)
+
+
+@test
+task health_and_methods() -> None:
+    """/healthz is 200 "ok" uncached; POST is a 405 naming GET and HEAD."""
+    root: str = tree()
+    site: Site = Site(root, "", "velolang.org", True, False)
+    h: Response = get(site, "/healthz")
+    assert h.status == 200 and text(h) == "ok\n"
+    assert header(h, "cache-control") == "no-store"
+    p: Response = answer(site, Request("POST", "/", "HTTP/1.1", [], "x"))
+    assert p.status == 405 and header(p, "allow") == "GET, HEAD"
+    done(root)
+
+
+@test
+task the_redirects() -> None:
+    """The plain listener of a TLS site sends every page to https://apex,
+    the query kept; www.apex goes to apex on either listener."""
+    root: str = tree()
+    plain: Site = Site(root, "", "velolang.org", True, False)
+    r: Response = get(plain, "/a/b?c=1", [Header("host", "velolang.org")])
+    assert r.status == 301 and header(r, "location") == "https://velolang.org/a/b?c=1"
+    secure: Site = Site(root, "", "velolang.org", False, True)
+    w: Response = get(secure, "/x", [Header("host", "WWW.velolang.org:443")])
+    assert w.status == 301 and header(w, "location") == "https://velolang.org/x"
+    home: Response = get(secure, "/", [Header("host", "velolang.org")])
+    assert home.status == 200
+    assert header(home, "strict-transport-security") == "max-age=86400"
+    for t in ["@evil.com", ".evil.com/x", "//evil.com/x", "*"]:
+        bad: Response = get(plain, t, [Header("host", "velolang.org")])
+        assert bad.status == 400 and header(bad, "location") == "", t
+        www: Response = get(secure, t, [Header("host", "www.velolang.org")])
+        assert www.status == 400 and header(www, "location") == "", t
+    open_site: Site = Site(root, "", "velolang.org", False, False)
+    o: Response = get(open_site, "/", [Header("host", "www.velolang.org")])
+    assert o.status == 301 and header(o, "location") == "http://velolang.org/"
+    done(root)
+
+
+@test
+task the_acme_challenge() -> None:
+    """A token under the ACME webroot answers its file, on the redirecting
+    listener too; a malformed or unknown token, or no webroot, is 404."""
+    root: str = tree()
+    site: Site = Site(root, root + "/acme", "velolang.org", True, False)
+    ok: Response = get(site, "/.well-known/acme-challenge/tok_EN-1")
+    assert ok.status == 200 and text(ok) == "tok_EN-1.key\n"
+    for t in ["..%2f..%2f.secret", "tok.EN", "", "missing"]:
+        r: Response = get(site, "/.well-known/acme-challenge/" + t)
+        assert r.status == 404, t
+    bare: Site = Site(root, "", "velolang.org", True, False)
+    assert get(bare, "/.well-known/acme-challenge/tok_EN-1").status == 404
+    done(root)
+
+
+@test
+task a_big_text_page_is_gzipped() -> None:
+    """With Accept-Encoding: gzip a page past the threshold is compressed;
+    without it, it is not."""
+    root: str = tree()
+    site: Site = Site(root, "", "", False, False)
+    z: Response = get(site, "/big.html", [Header("accept-encoding", "gzip")])
+    assert z.status == 200 and header(z, "content-encoding") == "gzip"
+    p: Response = get(site, "/big.html")
+    assert header(p, "content-encoding") == "" and len(text(p)) == 2000 * len(PAGE)
+    done(root)
+
+
+@test
+task source_files_are_plain_text() -> None:
+    """A .velo or .py file is served as UTF-8 plain text, like .txt; an
+    unknown suffix stays application/octet-stream."""
+    assert content_type("a.velo") == "text/plain; charset=utf-8"
+    assert content_type("b.py") == "text/plain; charset=utf-8"
+    assert content_type("c.txt") == "text/plain; charset=utf-8"
+    assert content_type("d.bin") == "application/octet-stream"
+
+
+task at() -> datetime.DateTime:
+    """The fixed instant the access-log tests stamp: 2026-12-17 18:02:03 UTC."""
+    match datetime.datetime(2026, 12, 17, 18, 2, 3):
+        case ValueError(m, c):
+            assert False, m
+            return datetime.now()
+        case t:
+            return t
+    return datetime.now()
+
+
+task logged(method: str, target: str, client: str, headers: List[Header]) -> str:
+    """The access-log line for `method target` from `client`, answered 200
+    with a 12-byte body in 3.456789 ms."""
+    req: Request = Request(method, target, "HTTP/1.1", headers, "", client)
+    return access_line(req, response(200, "hello world\n"), at(), 3456789)
+
+
+@test
+task an_access_line_is_nginx_combined() -> None:
+    """The combined format with the client cut to its /24 or /48, the
+    referrer and agent quoted ("-" when absent), the request time last; HEAD
+    sends no body; a client that is no IP address is "-"."""
+    ua: List[Header] = [Header("user-agent", "curl/8.5"), Header("referer", "https://velolang.org/")]
+    assert logged("GET", "/a?b=1", "203.0.113.77", ua) == "203.0.113.0 - - [17/Dec/2026:18:02:03 +0000] \"GET /a?b=1 HTTP/1.1\" 200 12 \"https://velolang.org/\" \"curl/8.5\" 0.003\n"
+    assert logged("HEAD", "/", "2001:db8:1:2::9", []) == "2001:db8:1:: - - [17/Dec/2026:18:02:03 +0000] \"HEAD / HTTP/1.1\" 200 0 \"-\" \"-\" 0.003\n"
+    assert logged("GET", "/", "", []).startswith("- - - [")
+
+
+@test
+task a_client_cannot_forge_an_access_line() -> None:
+    """Control bytes, quotes, backslashes and non-ASCII bytes a client wrote
+    are \\xHH, so a line is one line with its fields where they belong; an
+    overlong request line or header is cut and marked."""
+    evil: str = "/x\" 200 0 \"-\" \"-\" 0.000\n6.6.6.6 - - [x] \"GET /\\ä"
+    line: str = logged("GET", evil, "198.51.100.1", [Header("user-agent", "a\rb\x00c\x7f")])
+    assert line == "198.51.100.0 - - [17/Dec/2026:18:02:03 +0000] \"GET /x\\x22 200 0 \\x22-\\x22 \\x22-\\x22 0.000\\x0A6.6.6.6 - - [x] \\x22GET /\\x5C\\xC3\\xA4 HTTP/1.1\" 200 12 \"-\" \"a\\x0Db\\x00c\\x7F\" 0.003\n", line
+    assert line.count("\n") == 1 and line.count("\"") == 6
+    mut long: str = "/"
+    for i in range(3000):
+        long = long + "a"
+    capped: str = logged("GET", long, "198.51.100.1", [])
+    assert ("\"GET /" + long[1:2044] + "...\" 200 ") in capped, capped
+
+
+task file_text(p: str) -> str:
+    """`p`'s text, or "<missing>"."""
+    match fs.read_file(p):
+        case IoError(e, c):
+            return "<missing>"
+        case t:
+            return t
+    return "<missing>"
+
+
+@test
+task the_logger_appends_and_reopens() -> None:
+    """Each line is appended; at a reopen ("", what SIGUSR1 sends) a file
+    logrotate moved away is left to it and a new one started; a file that
+    cannot be opened costs its lines, not the logger, and the next reopen
+    tries again."""
+    root: str = tree()
+    path: str = root + "/access.log"
+    # Capacity 1: a send returns once the logger took the value before it,
+    # so the logger has finished with the one before that: the file is open
+    # before the rename, and the failed reopen is done before the mkdir.
+    lines: Chan[str] = Chan(1)
+    with Domain() as d:
+        _ = spawn logger(path, lines) inside d
+        send(lines, "a\n")
+        send(lines, "b\n")
+        match fs.rename(path, path + ".1"):
+            case IoError(p, c):
+                assert False, p
+            case _:
+                pass
+        send(lines, "")
+        send(lines, "c\n")
+        close(lines)
+    assert file_text(path + ".1") == "a\nb\n"
+    assert file_text(path) == "c\n"
+    missing: str = root + "/later/access.log"
+    more: Chan[str] = Chan(1)
+    with Domain() as d:
+        _ = spawn logger(missing, more) inside d
+        send(more, "lost\n")
+        send(more, "")
+        send(more, "lost\n")
+        send(more, "lost\n")
+        match fs.make_dir(root + "/later"):
+            case IoError(p, c):
+                assert False, p
+            case _:
+                pass
+        send(more, "")
+        send(more, "kept\n")
+        close(more)
+    assert file_text(missing) == "kept\n"
+    done(root)
+
+
+@test
+task a_write_error_does_not_stop_the_logger() -> None:
+    """A write that fails (a full disk) is said at the reopen, not a fault:
+    the logger drains on. Where /dev/full exists."""
+    match open("/dev/full", "a"):
+        case IoError(p, c):
+            return None
+        case probe:
+            close(probe)
+    lines: Chan[str] = Chan(1)
+    with Domain() as d:
+        _ = spawn logger("/dev/full", lines) inside d
+        send(lines, "a\n")
+        send(lines, "")
+        send(lines, "b\n")
+        send(lines, "c\n")
+        close(lines)
+    return None
+
+
+task healthz_reply(c: Socket) -> str:
+    """One /healthz response, or what came before a 2 s silence or the end
+    of stream, `T` or `E` appended."""
+    mut got: str = ""
+    while not got.endswith("\r\n\r\nok\n"):
+        match sock_read(c, 4096, timeout=2000):
+            case IoError(p, code):
+                return got + "T"
+            case data:
+                if data == "":
+                    return got + "E"
+                got = got + data
+    return got
+
+
+task closed_at(port: int) -> int:
+    """On one kept-alive connection, the number of the first response that
+    says `Connection: close`, or 0 for none or for a stream that does not
+    end right after it."""
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(p, c):
+            return 0
+        case c:
+            mut at: int = 0
+            for i in range(1, site_max_conn_requests + 2):
+                if at == 0:
+                    _ = sock_write(c, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+                    if "Connection: close" in healthz_reply(c):
+                        at = i
+            if at != 0 and healthz_reply(c) != "E":
+                at = 0
+            close(c)
+            return at
+    return 0
+
+
+@test
+task the_tenth_request_closes_a_kept_alive_connection() -> None:
+    """The plain listener closes a kept-alive connection with its
+    `site_max_conn_requests`th response, then ends the stream."""
+    root: str = tree()
+    ready: Chan[int] = Chan(1)
+    stop: Chan[int] = Chan(1)
+    site: Logged = Logged(Site(root, "", "", False, False), Chan(1), False)
+    mut at: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn serve_plain(0, site, site_max_open, ready, stop) inside d
+        port: int = recv(ready)
+        at = closed_at(port)
+        send(stop, 1)
+        n = await srv
+    done(root)
+    assert site_max_conn_requests == 10
+    assert at == 10
+
+
+task closes_within(port: int, ask: bool, ms: int) -> bool:
+    """A connection that sends one /healthz request (when `ask`) or nothing,
+    then waits: True when the server ends it within `ms` (a 408 may come
+    first)."""
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(p, code):
+            return False
+        case c:
+            if ask:
+                _ = sock_write(c, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+                if not healthz_reply(c).endswith("ok\n"):
+                    close(c)
+                    return False
+            # A silent client is answered 408 first, then the stream ends.
+            mut ended: bool = False
+            mut reads: int = 0
+            while not ended and reads < 3:
+                reads += 1
+                match sock_read(c, 4096, timeout=ms):
+                    case IoError(p, code):
+                        reads = 3
+                    case data:
+                        ended = data == ""
+            close(c)
+            return ended
+    return False
+
+
+@test[deadline=40s]
+task idle_and_silent_connections_are_closed_soon() -> None:
+    """A kept-alive connection is closed within its idle bound, a silent one
+    within the request bound (each with 4 s of slack, under the defaults'
+    20 s and 30 s)."""
+    root: str = tree()
+    ready: Chan[int] = Chan(1)
+    stop: Chan[int] = Chan(1)
+    site: Logged = Logged(Site(root, "", "", False, False), Chan(1), False)
+    mut idle: bool = False
+    mut silent: bool = False
+    with Domain(30000ms) as d:
+        srv = spawn serve_plain(0, site, site_max_open, ready, stop) inside d
+        port: int = recv(ready)
+        a = spawn closes_within(port, True, site_idle_timeout_ms + 4000) inside d
+        b = spawn closes_within(port, False, site_request_timeout_ms + 4000) inside d
+        idle = await a
+        silent = await b
+        send(stop, 1)
+        n = await srv
+    done(root)
+    assert idle
+    assert silent

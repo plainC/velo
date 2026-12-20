@@ -1,0 +1,695 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `datetime` standard-library module: calendar date and time — naive UTC,
+# plus fixed-offset time zones.
+#
+# Ordinary velo source, embedded at build time. The calendar arithmetic is
+# PURE velo — the civil-from-days / days-from-civil algorithms (Howard Hinnant's,
+# valid across the proleptic Gregorian calendar) over plain integer `//` and `%`
+# — so `fromtimestamp`, `timestamp`, `isoformat` and `weekday` are FFI-free and
+# parity-tested value-for-value on both backends, and run on -DVELO_EXTERN=OFF.
+# Only `now()` and the named zones reach outside velo, through `@native`
+# registry rows (the real-time clock, velo/timer.h; the zoneinfo lookup,
+# velo/lang/tzlang.h): no libffi on either backend.
+#
+# Two kinds of DateTime, like Python's naive vs aware split. fromtimestamp/now
+# are NAIVE (in the UTC frame, like datetime.utcnow) — no offset, isoformat has
+# no suffix. at_offset/astimezone are AWARE — they carry a FIXED UTC offset (a
+# formula: whole minutes east of UTC), so isoformat renders `+05:30` and
+# timestamp() maps back to the right instant. Named IANA zones and daylight
+# saving are a database and a policy, not a formula, and stay a later slice.
+# Microsecond resolution (the *_us functions and the .ffffff isoformat field);
+# the clock's sub-microsecond nanoseconds are dropped.
+#
+# `http_date()` (gitea #305) is the OTHER wire rendering besides isoformat():
+# RFC 9110's IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), the format the
+# `http` stdlib module's `Date` response header needs. Pure velo (an if-elif
+# name table over the weekday()/month already in hand), so it is FFI-free and
+# parity-tested the same as everything above it.
+"""Calendar date and time — naive UTC, plus fixed-offset time zones (Python-like).
+
+@author Velo"""
+
+from time import sleep
+
+# The system real-time clock in nanoseconds since the Unix epoch. `@native`
+# (gitea #305 follow-up), NOT `@extern`: velo_clock_realtime_ns is a CORE
+# runtime primitive (velo/timer.h, already linked into every build), so
+# binding it to velo's own builtin registry — the same "no dlsym, no
+# libffi" mechanism `bits`/`tls`/`path` use, see bits.velo's own module
+# docstring — needs no foreign-function call at all. Module-private (#27)
+# — callers use now(), which presents a DateTime rather than a raw count.
+#
+# WAS an `@extern` until this: `http.serialize_response` calls now() ->
+# http_date() on EVERY response (gitea #305's `Date` header), which made
+# this the first `datetime` primitive an ordinary HTTP program reaches
+# UNCONDITIONALLY — and an `@extern` needs libffi to run on the VM
+# (velo_lang_run_vm), so every FFI-less build (no libffi installed, or
+# built with -DVELO_EXTERN=OFF; the Windows cross build under wine is
+# exactly this) faulted on the VM for EVERY http response:
+# "@extern is not executable: this build has no libffi". `@native` has no
+# such dependency on either backend — the VM calls the registry row's C
+# function pointer directly (no dlsym, no ffi_call), and the C backend
+# emits a direct call to the row's `cname`, exactly as it already did for
+# the `@extern` spelling. Behaviour is UNCHANGED: same C function, same
+# signed-cast-of-a-`uint64_t` contract (below), same result.
+#
+# The C function returns uint64_t; bound as `-> int` (signed 64-bit), so the
+# count is exact until it crosses 2^63 ns after the epoch — around the year 2262.
+
+@native[module="datetime", name="realtime_ns"]
+task _realtime_ns() -> int
+
+# The runtime's MONOTONIC clock in nanoseconds (velo_clock_now_ns, gitea
+# #413), bound the same `@native` way. Never steps with the wall clock and
+# needs no velo_init, so a timeout or deadline computed from it cannot be
+# stretched or cut by NTP / settimeofday. Public: see monotonic_ns().
+@native[module="datetime", name="monotonic_ns"]
+task _monotonic_ns() -> int
+
+# Zero-padding for the ISO 8601 rendering — pure velo, so isoformat() is exact on
+# both backends.
+
+task _pad2(n: int) -> str:
+    """n as at least two digits (05, 42)."""
+    if n < 10:
+        return "0" + str(n)
+    return str(n)
+
+task _pad4(n: int) -> str:
+    """n as at least four digits (0007, 2026) — the ISO year field."""
+    if n < 10:
+        return "000" + str(n)
+    if n < 100:
+        return "00" + str(n)
+    if n < 1000:
+        return "0" + str(n)
+    return str(n)
+
+task _offset_str(minutes: int) -> str:
+    """The ISO 8601 zone suffix for a UTC offset in minutes: +HH:MM / -HH:MM
+    (so 0 is +00:00, 330 is +05:30, -480 is -08:00)."""
+    sign: str = "+"
+    m: int = minutes
+    if m < 0:
+        sign = "-"
+        m = -m
+    return sign + _pad2(m // 60) + ":" + _pad2(m % 60)
+
+# The RFC 9110 section 5.6.7 IMF-fixdate rendering (gitea #305, the HTTP
+# `Date` response header -- also usable for `Last-Modified`/`If-Modified-
+# Since`) needs three-letter weekday/month names; `DateTime.weekday()`
+# already gives Monday=0..Sunday=6 and the Y/M/D fields are already in
+# hand, so the only missing piece is this pair of name tables. Pure velo
+# (an if-elif chain, the same idiom `http.reason_phrase` uses for its own
+# status-to-name table), so `http_date()` below is FFI-free and parity-
+# tested value-for-value on both backends like the rest of this module --
+# module-private (#27), reached only through `DateTime.http_date()`.
+
+task _weekday_name(w: int) -> str:
+    """The three-letter IMF-fixdate weekday abbreviation for
+    DateTime.weekday()'s Monday=0..Sunday=6 convention."""
+    if w == 0:
+        return "Mon"
+    if w == 1:
+        return "Tue"
+    if w == 2:
+        return "Wed"
+    if w == 3:
+        return "Thu"
+    if w == 4:
+        return "Fri"
+    if w == 5:
+        return "Sat"
+    return "Sun"
+
+task _month_name(m: int) -> str:
+    """The three-letter IMF-fixdate month abbreviation for a 1..12 month
+    number (DateTime.month's own range)."""
+    if m == 1:
+        return "Jan"
+    if m == 2:
+        return "Feb"
+    if m == 3:
+        return "Mar"
+    if m == 4:
+        return "Apr"
+    if m == 5:
+        return "May"
+    if m == 6:
+        return "Jun"
+    if m == 7:
+        return "Jul"
+    if m == 8:
+        return "Aug"
+    if m == 9:
+        return "Sep"
+    if m == 10:
+        return "Oct"
+    if m == 11:
+        return "Nov"
+    return "Dec"
+
+task _pad6(n: int) -> str:
+    """n as at least six digits (000123) — the ISO microsecond field."""
+    if n < 10:
+        return "00000" + str(n)
+    if n < 100:
+        return "0000" + str(n)
+    if n < 1000:
+        return "000" + str(n)
+    if n < 10000:
+        return "00" + str(n)
+    if n < 100000:
+        return "0" + str(n)
+    return str(n)
+
+struct Naive:
+    """No zone: the wall clock is the UTC frame (fromtimestamp, now)."""
+
+struct Fixed:
+    """A fixed UTC offset, `offset_minutes` whole minutes east of UTC
+    (at_offset, astimezone). It has no zone to consult, so duration arithmetic
+    keeps the offset."""
+    offset_minutes: int
+
+struct Named:
+    """A named IANA zone (in_zone, to_zone): `name` is the zone
+    ("America/New_York"), `abbr` its abbreviation at this instant ("EDT"),
+    `offset_minutes` the offset in effect then. Duration arithmetic
+    re-resolves `abbr` and `offset_minutes` for the new instant."""
+    name: str
+    abbr: str
+    offset_minutes: int
+
+# A DateTime's zone: naive, a fixed offset, or a named zone.
+type Zone = Naive | Fixed | Named
+
+task _zone_offset(z: Zone) -> int:
+    """The zone's offset in whole minutes east of UTC; 0 for a naive value."""
+    match z:
+        case Fixed(m):
+            return m
+        case Named(_, _, m):
+            return m
+        case _:
+            return 0
+
+struct DateTime:
+    """A date and time to the microsecond. The Y-M-D-H-M-S.microsecond fields
+    are the wall clock in `zone`: the UTC frame for a `Naive` zone, the local
+    time at the offset for a `Fixed` or `Named` one (an AWARE value)."""
+    year: int
+    month: int
+    day: int
+    hour: int
+    minute: int
+    second: int
+    microsecond: int
+    zone: Zone
+
+    def timestamp_us(self) -> int:
+        """MICROSECONDS since the Unix epoch (1970-01-01T00:00:00 UTC)."""
+        # days_from_civil, inlined: days since the epoch for this Y-M-D. The
+        # divisions are floor (velo's `//`), and every operand is non-negative
+        # for any year the era adjustment keeps in range, so it is exact.
+        y: int = self.year
+        if self.month <= 2:
+            y = y - 1
+        era: int = y // 400
+        yoe: int = y - era * 400                 # [0, 399]
+        mp: int = self.month + 9
+        if self.month > 2:
+            mp = self.month - 3
+        doy: int = (153 * mp + 2) // 5 + self.day - 1     # [0, 365]
+        doe: int = yoe * 365 + yoe // 4 - yoe // 100 + doy  # [0, 146096]
+        days: int = era * 146097 + doe - 719468
+        local_s: int = days * 86400 + self.hour * 3600 + self.minute * 60 + self.second
+        local_us: int = local_s * 1000000 + self.microsecond
+        # A naive value's fields are already UTC; an aware value's are the LOCAL
+        # wall clock, so subtract the offset to get back to the UTC instant.
+        return local_us - _zone_offset(self.zone) * 60 * 1000000
+
+    def timestamp(self) -> int:
+        """Whole SECONDS since the Unix epoch (the sub-second part is dropped;
+        timestamp_us() keeps it)."""
+        return self.timestamp_us() // 1000000
+
+    def weekday(self) -> int:
+        """Day of week, Monday=0 .. Sunday=6 (Python's convention)."""
+        # Off the LOCAL wall clock (the calendar day you see), so `days` here is
+        # local, not the UTC instant. 1970-01-01 was a Thursday (3); `%` follows
+        # the divisor's sign, so the result is [0, 6] even for a pre-epoch date.
+        y: int = self.year
+        if self.month <= 2:
+            y = y - 1
+        era: int = y // 400
+        yoe: int = y - era * 400
+        mp: int = self.month + 9
+        if self.month > 2:
+            mp = self.month - 3
+        doy: int = (153 * mp + 2) // 5 + self.day - 1
+        doe: int = yoe * 365 + yoe // 4 - yoe // 100 + doy
+        days: int = era * 146097 + doe - 719468
+        return (days + 3) % 7
+
+    def utcoffset(self) -> int:
+        """The UTC offset in SECONDS (0 for a naive value — use is_aware() to
+        tell a naive value from an aware one that happens to be at UTC)."""
+        return _zone_offset(self.zone) * 60
+
+    def is_aware(self) -> bool:
+        """True if this DateTime carries a UTC offset (a `Fixed` or `Named`
+        zone), False if it is naive (UTC frame, no zone)."""
+        match self.zone:
+            case Naive():
+                return False
+            case _:
+                return True
+
+    def tzname(self) -> str:
+        """The zone ABBREVIATION for this instant — "EST"/"EDT"/"GMT"/"UTC"/… for
+        a named-zone value from in_zone(); "" for a naive or fixed-offset value
+        (which carries no zone name), like Python's naive tzname()."""
+        match self.zone:
+            case Named(_, abbr, _):
+                return abbr
+            case _:
+                return ""
+
+    def astimezone(self, offset: int) -> DateTime:
+        """The SAME instant (to the microsecond) re-rendered at a new fixed offset
+        (whole minutes east of UTC). A naive receiver is read as UTC (velo has no
+        system zone). The result is a FIXED-offset value (frozen under duration
+        arithmetic); use to_zone() for a DST-tracking named zone."""
+        return at_offset_us(self.timestamp_us(), offset)
+
+    def to_zone(self, zone: str) -> DateTime ! TzError:
+        """The SAME instant (to the microsecond) re-rendered in a named IANA zone
+        (e.g. "America/New_York"), with the correct DST offset and abbreviation
+        for that instant from the OS zoneinfo database — the method form of
+        in_zone() over this value's instant. A naive receiver is read as UTC. The
+        result CARRIES its zone, so `dt.to_zone(z) + duration` re-resolves DST
+        across a transition. Fails `TzError` for a zone the database does not
+        have."""
+        return in_zone_us(self.timestamp_us(), zone)!
+
+    def add(self, ms: int) -> DateTime:
+        """A new DateTime advanced by `ms` MILLISECONDS — the unit of velo's
+        duration literals, so `dt.add(90 * 1s)` adds 90 seconds. Instant
+        arithmetic: the wall clock moves by that much REAL elapsed time. A
+        NAMED-ZONE value (from in_zone()) RE-RESOLVES its DST offset and
+        abbreviation for the new instant — crossing a spring-forward boundary
+        updates EST->EDT and the wall clock jumps the missing hour. A naive or
+        FIXED-OFFSET value has no zone to consult, so its offset is kept (a frozen
+        snapshot)."""
+        new_us: int = self.timestamp_us() + ms * 1000  # the new UTC instant
+        match self.zone:
+            case Named(name, _, _):
+                # Re-resolve the offset + abbreviation at the shifted instant (a
+                # whole UTC second, matching in_zone's lookup resolution).
+                new_secs: int = new_us // 1000000
+                off_sec: int = _tz_offset(name, new_secs)
+                if off_sec != _tz_unknown:
+                    off_min: int = off_sec // 60
+                    abbr: str = _tz_abbr(name, new_secs)
+                    return _civil(new_us + off_min * 60 * 1000000, Named(name, abbr, off_min))
+                # The zone stopped resolving (should not happen once it did):
+                # keep the current offset rather than silently dropping to naive.
+            case _:
+                pass
+        # Naive or fixed: no zone database to consult, the offset is kept.
+        return _civil(new_us + _zone_offset(self.zone) * 60 * 1000000, self.zone)
+
+    def sub(self, ms: int) -> DateTime:
+        """A new DateTime moved back by `ms` milliseconds — the inverse of add."""
+        return self.add(-ms)
+
+    def __add__(self, ms: int) -> DateTime:
+        """`dt + duration` shifts the instant forward — sugar for add(). A duration
+        literal is a whole-millisecond int (`1s` == 1000), so `dt + 90 * 1s` reads
+        naturally. The RHS is a duration, not a DateTime; there is no `dt + dt`."""
+        return self.add(ms)
+
+    def __sub__(self, ms: int) -> DateTime:
+        """`dt - duration` shifts the instant back — sugar for sub(). The RHS is a
+        duration (a whole-millisecond int), so `dt - 500ms` works. To measure the
+        gap BETWEEN two DateTimes use diff(): a dunder has one signature, and this
+        one takes a duration, so `dt - other_dt` is deliberately a type error."""
+        return self.sub(ms)
+
+    def diff(self, other: DateTime) -> int:
+        """MILLISECONDS from `other` to `self` (self - other), by absolute instant
+        — the same unit as add()/sub() and duration literals. Negative if `self`
+        precedes `other`; a naive value is compared as UTC. Exact for a whole-ms
+        gap; a sub-millisecond gap (the values are microsecond-resolution) is
+        truncated toward negative infinity, so `a.diff(b)` need not equal
+        `-b.diff(a)` in that case."""
+        return (self.timestamp_us() - other.timestamp_us()) // 1000
+
+    def isoformat(self) -> str:
+        """ISO 8601: YYYY-MM-DDTHH:MM:SS, then a `.ffffff` microsecond field when
+        non-zero, then a `+HH:MM` zone suffix when aware — a naive whole-second
+        value has neither, matching Python."""
+        base: str = _pad4(self.year) + "-" + _pad2(self.month) + "-" + _pad2(self.day) + "T" + _pad2(self.hour) + ":" + _pad2(self.minute) + ":" + _pad2(self.second)
+        if self.microsecond != 0:
+            base = base + "." + _pad6(self.microsecond)
+        match self.zone:
+            case Naive():
+                return base
+            case _:
+                return base + _offset_str(_zone_offset(self.zone))
+
+    def http_date(self) -> str:
+        """The IMF-fixdate rendering RFC 9110 section 5.6.7 requires for an
+        HTTP `Date` header (also `Last-Modified`/`If-Modified-Since`):
+        `Sun, 06 Nov 1994 08:49:37 GMT` -- weekday, day, month, year and
+        time, ALWAYS in GMT and always with a two-digit day/hour/minute/
+        second (never `_pad4`'s year field, never a `.ffffff` fraction --
+        IMF-fixdate has no sub-second field at all). A NAIVE receiver (the
+        ordinary case: `now()`'s result) is read as already being in the
+        UTC/GMT frame, exactly as isoformat() does; an AWARE receiver is
+        converted to UTC first (`astimezone(0)`), since IMF-fixdate has no
+        notion of a non-GMT offset. See gitea #305."""
+        utc: DateTime = self
+        if self.is_aware():
+            utc = self.astimezone(0)
+        return (_weekday_name(utc.weekday()) + ", " + _pad2(utc.day) + " " +
+                _month_name(utc.month) + " " + _pad4(utc.year) + " " +
+                _pad2(utc.hour) + ":" + _pad2(utc.minute) + ":" +
+                _pad2(utc.second) + " GMT")
+
+struct Date:
+    """A calendar date with no time of day and no zone (a TOML local date):
+    `year`, `month` 1..12, `day` 1..31."""
+    year: int
+    month: int
+    day: int
+
+    def isoformat(self) -> str:
+        """ISO 8601: YYYY-MM-DD."""
+        return _pad4(self.year) + "-" + _pad2(self.month) + "-" + _pad2(self.day)
+
+struct Time:
+    """A wall-clock time of day with no date and no zone (a TOML local
+    time): `hour` 0..23, `minute`, `second` 0..59, `microsecond`."""
+    hour: int
+    minute: int
+    second: int
+    microsecond: int
+
+    def isoformat(self) -> str:
+        """ISO 8601: HH:MM:SS, then a `.ffffff` field when non-zero."""
+        base: str = _pad2(self.hour) + ":" + _pad2(self.minute) + ":" + _pad2(self.second)
+        if self.microsecond != 0:
+            return base + "." + _pad6(self.microsecond)
+        return base
+
+# The validating constructors: a plain `Date(...)` is unchecked; these
+# refuse a field out of range with `ValueError(name, 1700)`, `name` the
+# refused field and 1700 the refinement code ("value outside its domain").
+# Python's bounds: year 1..9999, a real day of the month (leap years
+# included), hour 0..23, minute and second 0..59, microsecond 0..999999,
+# an offset of fewer than 24 hours.
+
+task _leap(year: int) -> bool:
+    """Whether `year` is a proleptic-Gregorian leap year."""
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+task _days_in(year: int, month: int) -> int:
+    """The days of `month` (1..12) in `year`."""
+    if month == 2:
+        if _leap(year):
+            return 29
+        return 28
+    if month == 4 or month == 6 or month == 9 or month == 11:
+        return 30
+    return 31
+
+task _bad_date(year: int, month: int, day: int) -> str:
+    """The first field of a calendar date out of range, or "" when valid."""
+    if year < 1 or year > 9999:
+        return "year"
+    if month < 1 or month > 12:
+        return "month"
+    if day < 1 or day > _days_in(year, month):
+        return "day"
+    return ""
+
+task _bad_time(hour: int, minute: int, second: int, microsecond: int) -> str:
+    """The first field of a time of day out of range, or "" when valid."""
+    if hour < 0 or hour > 23:
+        return "hour"
+    if minute < 0 or minute > 59:
+        return "minute"
+    if second < 0 or second > 59:
+        return "second"
+    if microsecond < 0 or microsecond > 999999:
+        return "microsecond"
+    return ""
+
+task date(year: int, month: int, day: int) -> Date ! ValueError:
+    """The `Date` of a calendar date. Fails `ValueError` naming the field
+    (`year` 1..9999, `month` 1..12, `day` within the month) that is out of
+    range."""
+    bad: str = _bad_date(year, month, day)
+    if bad != "":
+        fail ValueError(bad, 1700)
+    return Date(year, month, day)
+
+task time(hour: int, minute: int, second: int = 0, microsecond: int = 0) -> Time ! ValueError:
+    """The `Time` of a time of day. Fails `ValueError` naming the field
+    (`hour` 0..23, `minute` and `second` 0..59, `microsecond` 0..999999) that
+    is out of range."""
+    bad: str = _bad_time(hour, minute, second, microsecond)
+    if bad != "":
+        fail ValueError(bad, 1700)
+    return Time(hour, minute, second, microsecond)
+
+task datetime(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0, microsecond: int = 0, offset_minutes: int | None = None) -> DateTime ! ValueError:
+    """The `DateTime` with these wall-clock fields: NAIVE when `offset_minutes`
+    is None, else AWARE at that fixed offset (whole minutes east of UTC, fewer
+    than 1440 either way). Fails `ValueError` naming the field out of range
+    (those of `date` and `time`, then `offset_minutes`)."""
+    bad: str = _bad_date(year, month, day)
+    if bad == "":
+        bad = _bad_time(hour, minute, second, microsecond)
+    zone: Zone = Naive()
+    if offset_minutes is not None:
+        if bad == "" and (offset_minutes <= -1440 or offset_minutes >= 1440):
+            bad = "offset_minutes"
+        zone = Fixed(offset_minutes)
+    if bad != "":
+        fail ValueError(bad, 1700)
+    return DateTime(year, month, day, hour, minute, second, microsecond, zone)
+
+task _civil(us: int, zone: Zone) -> DateTime:
+    """The DateTime whose wall clock is `us` MICROSECONDS since the epoch, in
+    `zone`. The one constructor — every from*/at_offset*/in_zone funnels
+    through it."""
+    # Peel off the sub-second part with FLOOR ops, so a negative (pre-epoch) count
+    # still yields a [0, 999999] microsecond and the right second.
+    micros: int = us % 1000000               # [0, 999999]
+    seconds: int = us // 1000000
+    # Split into whole days + seconds-of-day (also floor), same discipline.
+    days: int = seconds // 86400
+    sod: int = seconds - days * 86400        # [0, 86399]
+    # civil_from_days, inlined.
+    z: int = days + 719468
+    era: int = z // 146097
+    doe: int = z - era * 146097              # [0, 146096]
+    yoe: int = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365  # [0,399]
+    y: int = yoe + era * 400
+    doy: int = doe - (365 * yoe + yoe // 4 - yoe // 100)   # [0, 365]
+    mp: int = (5 * doy + 2) // 153           # [0, 11]
+    day: int = doy - (153 * mp + 2) // 5 + 1  # [1, 31]
+    month: int = mp - 9
+    if mp < 10:
+        month = mp + 3
+    if month <= 2:
+        y = y + 1
+    return DateTime(y, month, day, sod // 3600, (sod // 60) % 60, sod % 60, micros, zone)
+
+task fromtimestamp(seconds: int) -> DateTime:
+    """The NAIVE UTC DateTime for a Unix timestamp (whole seconds since the
+    epoch; microsecond 0). fromtimestamp_us keeps sub-second precision.
+
+    Valid for proleptic-Gregorian year >= 1 (as Python's datetime is); a
+    timestamp before 0001-01-01 yields a non-positive year that isoformat's
+    four-digit padding does not render."""
+    return _civil(seconds * 1000000, Naive())
+
+task fromtimestamp_us(microseconds: int) -> DateTime:
+    """The NAIVE UTC DateTime for a Unix timestamp in MICROSECONDS since the
+    epoch (the sub-second counterpart to fromtimestamp)."""
+    return _civil(microseconds, Naive())
+
+task at_offset(seconds: int, offset_minutes: int) -> DateTime:
+    """The AWARE DateTime for the UTC instant `seconds` (whole seconds), rendered
+    at a fixed offset of `offset_minutes` east of UTC (330 for +05:30, -480 for
+    -08:00). Its wall-clock fields are the local time; isoformat carries the
+    `+HH:MM` suffix and timestamp() maps back to `seconds`."""
+    return at_offset_us(seconds * 1000000, offset_minutes)
+
+task at_offset_us(microseconds: int, offset_minutes: int) -> DateTime:
+    """The AWARE DateTime for the UTC instant `microseconds`, rendered at a fixed
+    offset (the sub-second counterpart to at_offset)."""
+    # The local wall clock is the UTC instant shifted by the offset; the zone
+    # records it so timestamp_us() can undo it.
+    return _civil(microseconds + offset_minutes * 60 * 1000000, Fixed(offset_minutes))
+
+task now() -> DateTime:
+    """The current NAIVE UTC date and time (to the microsecond), from the system
+    real-time clock. For a zoned value, `now().astimezone(offset_minutes)`."""
+    # The clock is nanoseconds; keep microsecond resolution (drop the last 3
+    # digits) — the DateTime does not carry sub-microsecond precision.
+    return fromtimestamp_us(_realtime_ns() // 1000)
+
+task monotonic_ns() -> int:
+    """The monotonic clock in nanoseconds, for TIMEOUTS and DEADLINES (gitea
+    #413). The origin is arbitrary (typically boot), so only differences mean
+    anything; the value never goes backwards and is immune to wall-clock steps
+    (NTP, a manual change) that `now()` is subject to. Needs no engine init."""
+    return _monotonic_ns()
+
+# Named IANA zones. velo_tz_offset / velo_tz_abbr read the OS zoneinfo database
+# through `@native` registry rows over velo/lang/tzlang.h (no libffi on the VM),
+# so DST and historical transitions AND the zone abbreviation match the system (and Python) exactly with no timezone data
+# shipped in velo. Source order (velo/tz.h): $TZDIR, /usr/share/zoneinfo, then
+# on Windows the system ICU (icu.dll), whose abbreviations fall back to the
+# numeric "+01" form where ICU has no tz-style name. velo_tz_offset returns
+# the offset in SECONDS east of UTC, or this sentinel for an unknown zone —
+# matching VELO_TZ_UNKNOWN.
+
+const _tz_unknown: int = 2147483647
+
+@native[module="datetime", name="tz_offset"]
+task _tz_offset(zone: str, utc_seconds: int) -> int
+
+@native[module="datetime", name="tz_abbr"]
+task _tz_abbr(zone: str, utc_seconds: int) -> str
+
+error struct TzError:
+    """A zone name the OS zoneinfo database does not have (or a system with no
+    zoneinfo at all): `zone` is the name asked for, `msg` says what went
+    wrong ("unknown time zone")."""
+    msg: str
+    zone: str
+
+task in_zone(seconds: int, zone: str) -> DateTime ! TzError:
+    """The AWARE DateTime for the UTC instant `seconds` in the named IANA zone
+    (e.g. "America/New_York", "Europe/London", "UTC"), with the correct DST offset
+    and abbreviation (tzname()) for that instant from the OS zoneinfo database.
+    Fails `TzError` for a zone the database does not have."""
+    off_sec: int = _tz_offset(zone, seconds)
+    if off_sec == _tz_unknown:
+        fail TzError("unknown time zone", zone)
+    # The aware offset is whole minutes (the wall-clock resolution); a sub-minute
+    # historical offset floors to the minute. The wall-clock shift MUST match the
+    # stored (floored) offset — shift by (off_sec // 60) whole minutes, not the
+    # raw seconds — so isoformat and timestamp() stay consistent and round-trip.
+    off_min: int = off_sec // 60
+    abbr: str = _tz_abbr(zone, seconds)
+    # Carry the zone NAME so `dt + duration` can re-resolve DST for a new instant.
+    return _civil(seconds * 1000000 + off_min * 60 * 1000000, Named(zone, abbr, off_min))
+
+task in_zone_us(microseconds: int, zone: str) -> DateTime ! TzError:
+    """The named-zone DateTime for a UTC instant in MICROSECONDS (the sub-second
+    counterpart to in_zone). The offset is fixed by the whole-second instant.
+    Fails `TzError` for a zone the database does not have."""
+    secs: int = microseconds // 1000000
+    off_sec: int = _tz_offset(zone, secs)
+    if off_sec == _tz_unknown:
+        fail TzError("unknown time zone", zone)
+    # Shift by whole MINUTES to match the stored (floored) offset — see in_zone.
+    off_min: int = off_sec // 60
+    abbr: str = _tz_abbr(zone, secs)
+    return _civil(microseconds + off_min * 60 * 1000000, Named(zone, abbr, off_min))
+
+# ---- daily wall-clock targets -------------------------------------------------
+#
+# `next_daily` is PURE (no clock read), so a test can ask it about any date.
+# A local time is turned into an instant with zoneinfo's fold=0: inside a
+# spring-forward gap the offset before the gap is used (02:30 in Berlin's gap
+# reads as 03:30 CEST), an ambiguous fall-back time is its first occurrence.
+
+const _day_us: int = 86400000000
+# The instants of years 1 to 9999 (the constructors' range), in epoch
+# microseconds: next_daily's search stays far from int overflow.
+const _min_us: int = -62135596800000000
+const _max_us: int = 253402300799999999
+
+task _offset_us_at(zone: Zone, utc_us: int) -> int:
+    """`zone`'s offset east of UTC at the instant `utc_us`, in microseconds,
+    floored to the minute as in_zone stores it; a name the zoneinfo
+    database does not have keeps its stored offset, as DateTime.add does."""
+    match zone:
+        case Fixed(m):
+            return m * 60000000
+        case Named(name, _, m):
+            off_sec = _tz_offset(name, utc_us // 1000000)
+            if off_sec == _tz_unknown:
+                return m * 60000000
+            return (off_sec // 60) * 60000000
+        case _:
+            return 0
+
+
+task _local_to_utc(zone: Zone, local_us: int) -> int:
+    """The instant whose wall clock in `zone` reads `local_us`, by fold=0.
+    The offsets a day either side bracket the instant in every zone (an
+    offset reaches 14 h)."""
+    before = _offset_us_at(zone, local_us - _day_us)
+    after = _offset_us_at(zone, local_us + _day_us)
+    u1 = local_us - before
+    if _offset_us_at(zone, u1) == before:
+        return u1
+    u2 = local_us - after
+    if _offset_us_at(zone, u2) == after:
+        return u2
+    return u1
+
+
+task next_daily(t_us: int, hour: int, minute: int, zone: Zone) -> int:
+    """The epoch microsecond of the next `hour:minute` on the wall clock in
+    `zone` strictly after the instant `t_us` (epoch microseconds). A time in
+    a spring-forward gap is read with the offset before the gap (02:30
+    becomes 03:30), an ambiguous fall-back time is its first occurrence.
+    Faults on an hour outside 0..23, a minute outside 0..59, or a `t_us`
+    outside years 1 to 9999."""
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        fault(f"next_daily: {hour}:{_pad2(minute)} is not a time of day")
+    if t_us < _min_us or t_us > _max_us:
+        fault(f"next_daily: {t_us} is outside years 1 to 9999")
+    local = t_us + _offset_us_at(zone, t_us)
+    mut target = (local // _day_us) * _day_us + (hour * 3600 + minute * 60) * 1000000
+    mut at = _local_to_utc(zone, target)
+    while at <= t_us:
+        target += _day_us
+        at = _local_to_utc(zone, target)
+    return at
+
+
+task wait_until(t_us: int) -> None:
+    """Parks until the wall clock reads the epoch microsecond `t_us` (at once
+    when it already has). It re-reads the clock at least every minute, so a
+    clock step or a suspend is noticed within a minute."""
+    while True:
+        now = _realtime_ns() // 1000
+        if now >= t_us:
+            return
+        mut wait = t_us - now
+        if wait > 60000000:
+            wait = 60000000
+        sleep((wait + 999) // 1000)
+
+
+task zone_named(name: str) -> Zone ! TzError:
+    """The named IANA zone `name` ("Europe/Berlin"), resolved once, for
+    next_daily; its abbreviation and offset are those in effect now. Fails
+    `TzError` for a zone the OS zoneinfo database does not have."""
+    secs = _realtime_ns() // 1000000000
+    off_sec = _tz_offset(name, secs)
+    if off_sec == _tz_unknown:
+        fail TzError("unknown time zone", name)
+    return Named(name, _tz_abbr(name, secs), off_sec // 60)

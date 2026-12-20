@@ -1,0 +1,728 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# landq_store: the merge queue's tickets (gitea #1569, docs/landq-design.md
+# section 2). A module of apps-velo/landq.velo, not a program.
+#
+# Every ticket is a directory `<state>/tickets/<N>/`: creating it is the
+# atomic claim of the number N. Inside, `ticket` (what was submitted, written
+# once) and `state` (rewritten whole), both `key value` lines that a shell
+# reads too. Every write goes through fs.write_file's atomic rename, so a
+# reader sees an old or a new file, never part of one. A submit or a cancel
+# holds `<state>/submit.lock/` (a directory, taken over when older than
+# `lock_stale_s`), and so does the daemon for every move it makes (`take`,
+# `move`): every read-modify-write of a state is under that one lock. An
+# old terminal ticket moves to `<state>/archive/`, and `<state>/next` keeps
+# the largest number archived, so no number is used twice. A ticket whose `state` file cannot be read is
+# skipped (state is written before ticket, so it is never a submit in
+# progress) rather than read as queued.
+"""landq_store: numbered tickets in files, idempotent submit."""
+
+import fs
+from datetime import fromtimestamp, now
+import time
+
+# A submit holds the lock for milliseconds; one older than this died.
+const lock_stale_s: int = 5
+# How many tries a contended lock gets, 50 ms apart: longer than it takes a
+# dead holder's lock to go stale, so a waiter always outlives one
+# (landq_selftest checks the two together).
+const lock_tries: int = 300
+# Tickets a batch takes at most when the queue is not under load, and
+# under load (sections 6.1 and 9.4, DEC-LANDQ-5).
+const batch_default: int = 3
+const batch_load_cap: int = 6
+# Landed tickets the ETA's mean is taken over.
+const eta_window: int = 10
+# A terminal ticket older than this (14 days) moves to the archive.
+const archive_age_s: int = 1209600
+# How long landq waits, beating, for its own stop (which signals the whole
+# process tree at once) after a child ends with a status that stop can
+# cause.
+const stop_grace_ms: int = 10000
+
+
+struct Ticket:
+    """What was submitted: the number, the lane's tag, its clone, the commits
+    in order (comma-separated), the issue (0 for none), the tier (`land` or
+    `full`) and the submit time (seconds since the epoch)."""
+    number: int
+    tag: str
+    clone: str
+    shas: str
+    issue: int
+    tier: str
+    submitted: int
+
+
+struct State:
+    """Where a ticket is: `state` (queued landing landed bounced superseded
+    cancelled), since when (epoch seconds), a note (why, or what was
+    resolved), the result (the landed head, or where the logs are) and the
+    measurements (section 9.1): seconds from submit to the batch's start and
+    from there to its end, -1 until known, the batch's tickets, and the full
+    hashes the daemon resolved the shas to ("" before it fetched)."""
+    state: str
+    at: int
+    note: str
+    result: str
+    wait_s: int
+    land_s: int
+    batch: str
+    shas: str
+
+
+struct Entry:
+    """One ticket and its state."""
+    ticket: Ticket
+    state: State
+
+
+struct Answer:
+    """A command's answer: its exit status and the line it prints."""
+    code: int
+    text: str
+
+
+task now_s() -> int:
+    """Seconds since the epoch."""
+    return now().timestamp()
+
+
+task stop_like(status: int) -> bool:
+    """A status a stop of landq can cause in a child: a death by a signal a
+    stop sends (HUP, INT, TERM, or the KILL after its grace), or verify.sh's
+    TERM, INT or HUP trap. A lost launcher or a command that could not start
+    (-1) and a bounded git whose clock ran out (-2) share HUP's and INT's
+    numbers, and so also wait."""
+    return status == -1 or status == -2 or status == -9 or status == -15 or status == 129 or status == 130 or status == 143
+
+
+task touch(path: str) -> None:
+    """Rewrites the heartbeat `path` ("" for none) with the time, best
+    effort."""
+    if path != "":
+        match fs.write_file(path, f"{now_s()}\n"):
+            case IoError(ep, code):
+                pass
+            case ok:
+                pass
+    return None
+
+
+task sleep_beating(beat: str, ms: int) -> None:
+    """Sleeps `ms`, touching `beat` every second meanwhile."""
+    mut left: int = ms
+    while left > 0:
+        time.sleep(1000)
+        left -= 1000
+        touch(beat)
+    return None
+
+
+task iso(t: int) -> str:
+    """Epoch seconds as UTC ISO 8601 with a `Z`."""
+    s: str = fromtimestamp(t).isoformat()
+    return s[0:19] + "Z"
+
+
+task days_from_civil(y: int, m: int, d: int) -> int:
+    """Days since 1970-01-01 of a proleptic Gregorian date."""
+    yy: int = y - 1 if m <= 2 else y
+    era: int = (yy if yy >= 0 else yy - 399) // 400
+    yoe: int = yy - era * 400
+    mp: int = m + 9 if m <= 2 else m - 3
+    doy: int = (153 * mp + 2) // 5 + d - 1
+    doe: int = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+task utc_s(v: str) -> int:
+    """`YYYY-MM-DDTHH:MM:SSZ` (as `iso` writes it) as epoch seconds; -1
+    for any other text."""
+    if len(v) != 20 or v[4:5] != "-" or v[7:8] != "-" or v[10:11] != "T" or v[13:14] != ":" or v[16:17] != ":" or v[19:20] != "Z":
+        return -1
+    y: int = int_of(v[0:4])
+    mo: int = int_of(v[5:7])
+    d: int = int_of(v[8:10])
+    hh: int = int_of(v[11:13])
+    mi: int = int_of(v[14:16])
+    se: int = int_of(v[17:19])
+    if y < 1970 or mo < 1 or mo > 12 or d < 1 or d > 31 or hh < 0 or hh > 23 or mi < 0 or mi > 59 or se < 0 or se > 60:
+        return -1
+    return days_from_civil(y, mo, d) * 86400 + hh * 3600 + mi * 60 + se
+
+
+task flat(v: str) -> str:
+    """`v` on one line: a value never holds a newline or a tab."""
+    return v.replace("\n", " ").replace("\t", " ")
+
+
+task int_of(s: str) -> int:
+    """`s` as an int, -1 when it is not one."""
+    match int(s.strip()):
+        case ValueError(m, c):
+            return -1
+        case n:
+            return n
+
+
+task field(text: str, key: str) -> str:
+    """The value of the `key value` line `key` in `text`, "" without one."""
+    for line in text.split("\n"):
+        if line == key:
+            return ""
+        if line.startswith(key + " "):
+            return line[len(key) + 1:]
+    return ""
+
+
+task ticket_text(t: Ticket) -> str:
+    """The `ticket` file of `t`."""
+    return (f"number {t.number}\ntag {flat(t.tag)}\nclone {flat(t.clone)}\n"
+            + f"shas {flat(t.shas)}\nissue {t.issue}\ntier {t.tier}\n"
+            + f"submitted {iso(t.submitted)}\nsubmitted_s {t.submitted}\n")
+
+
+task state_text(s: State) -> str:
+    """The `state` file of `s`."""
+    return (f"state {s.state}\nat {iso(s.at)}\nat_s {s.at}\n"
+            + f"note {flat(s.note)}\nresult {flat(s.result)}\n"
+            + f"wait_s {s.wait_s}\nland_s {s.land_s}\nbatch {flat(s.batch)}\n"
+            + f"shas {flat(s.shas)}\n")
+
+
+task ticket_of(text: str) -> Ticket:
+    """The ticket a `ticket` file holds; number -1 when it is not one."""
+    return Ticket(int_of(field(text, "number")), field(text, "tag"),
+                  field(text, "clone"), field(text, "shas"),
+                  max(0, int_of(field(text, "issue"))), field(text, "tier"),
+                  int_of(field(text, "submitted_s")))
+
+
+task state_of(text: str) -> State:
+    """The state a `state` file holds; its `state` is "" when the file is
+    not one."""
+    st: str = field(text, "state")
+    return State(st, int_of(field(text, "at_s")),
+                 field(text, "note"), field(text, "result"),
+                 int_of(field(text, "wait_s")), int_of(field(text, "land_s")),
+                 field(text, "batch"), field(text, "shas"))
+
+
+task tickets_dir(dir: str) -> str:
+    """Where the tickets live."""
+    return dir + "/tickets"
+
+
+task ticket_dir(dir: str, n: int) -> str:
+    """Ticket `n`'s directory."""
+    return f"{dir}/tickets/{n}"
+
+
+task is_live(s: str) -> bool:
+    """A state the queue still owns."""
+    return s == "queued" or s == "landing"
+
+
+task read_or_empty(p: str) -> str:
+    """The file `p`, "" when it cannot be read."""
+    match fs.read_file(p):
+        case IoError(ep, code):
+            return ""
+        case text:
+            return text
+
+
+task load(dir: str) -> List[Entry]:
+    """Every ticket, by number. A directory without a `ticket` file is a
+    submit in progress, one without a readable `state` a damaged ticket:
+    both are skipped."""
+    mut nums: List[int] = []
+    match fs.list_dir(tickets_dir(dir)):
+        case IoError(ep, code):
+            return []
+        case names:
+            for e in names:
+                n: int = int_of(e.name)
+                if n > 0 and e.kind == fs.FileType.DIR:
+                    nums.append(n)
+    nums.sort()
+    mut out: List[Entry] = []
+    for n in nums:
+        t: Ticket = ticket_of(read_or_empty(ticket_dir(dir, n) + "/ticket"))
+        if t.number == n:
+            s: State = state_of(read_or_empty(ticket_dir(dir, n) + "/state"))
+            if s.state != "":
+                out.append(Entry(t, s))
+    return out
+
+
+task fresh(st: str, at: int, note: str) -> State:
+    """A state with nothing measured yet."""
+    return State(st, at, note, "", -1, -1, "", "")
+
+
+task set_state(dir: str, n: int, s: State) -> None ! IoError:
+    """Rewrites ticket `n`'s state."""
+    fs.write_file(ticket_dir(dir, n) + "/state", state_text(s)) !
+    return None
+
+
+task lock_path(dir: str) -> str:
+    """The submit lock."""
+    return dir + "/submit.lock"
+
+
+task lock(dir: str) -> str:
+    """Takes the submit lock, taking over a stale one: "" once held, else
+    why not."""
+    mut tries: int = 0
+    while tries < lock_tries:
+        match fs.make_dir(lock_path(dir)):
+            case IoError(ep, code):
+                if fs.error_kind(IoError(ep, code)) != fs.ErrorKind.EXISTS:
+                    return f"landq: cannot make {lock_path(dir)} (code {code})"
+            case ok:
+                return ""
+        match fs.stat(lock_path(dir)):
+            case IoError(ep, code):
+                pass
+            case st:
+                if now_s() - st.modified_ns // 1000000000 > lock_stale_s:
+                    match fs.remove_dir(lock_path(dir)):
+                        case IoError(ep, code):
+                            pass
+                        case gone:
+                            pass
+        tries += 1
+        time.sleep(50)
+    return f"landq: {lock_path(dir)} stays held"
+
+
+task unlock(dir: str) -> None:
+    """Drops the submit lock."""
+    match fs.remove_dir(lock_path(dir)):
+        case IoError(ep, code):
+            return None
+        case ok:
+            return None
+
+
+task claim(dir: str, first: int) -> int ! IoError:
+    """Claims the lowest free number from `first` up by creating its
+    directory; the number."""
+    mut n: int = first
+    while True:
+        match fs.make_dir(ticket_dir(dir, n)):
+            case IoError(ep, code):
+                if fs.error_kind(IoError(ep, code)) != fs.ErrorKind.EXISTS:
+                    fail IoError(ep, code)
+            case ok:
+                return n
+        n += 1
+    return n
+
+
+task high_water(dir: str) -> int:
+    """The largest number the archive took (`<state>/next`), 0 for none."""
+    return max(0, int_of(read_or_empty(dir + "/next")))
+
+
+task archive_locked(dir: str, now: int) -> None ! IoError:
+    """Moves every terminal ticket older than `archive_age_s` to
+    `<state>/archive/<N>/`, raising the high-water mark first, so a claim
+    never reuses an archived number. Under the submit lock."""
+    for e in load(dir):
+        n: int = e.ticket.number
+        if not is_live(e.state.state) and now - e.state.at > archive_age_s:
+            if n > high_water(dir):
+                fs.write_file(dir + "/next", f"{n}\n") !
+            fs.make_dir(dir + "/archive", parents=True) !
+            fs.rename(ticket_dir(dir, n), f"{dir}/archive/{n}") !
+    return None
+
+
+struct Taken:
+    """What the daemon took: the batch's tickets, oldest first, each now
+    `landing` (none when the queue is empty), or why it could not look (""
+    when it could)."""
+    entries: List[Entry]
+    why: str
+
+
+task none_taken(why: str) -> Taken:
+    """No ticket taken."""
+    return Taken([], why)
+
+
+task newest_queued(entries: List[Entry], tag: str) -> int:
+    """The newest queued ticket of `tag`, -1 for none."""
+    mut n: int = -1
+    for e in entries:
+        if e.ticket.tag == tag and e.state.state == "queued":
+            n = e.ticket.number
+    return n
+
+
+task batch_size(queued: int, cap: int) -> int:
+    """How many tickets the next batch takes (docs section 9.4,
+    DEC-LANDQ-5, DEC-LANDQ-10): half the queue, rounded up, but at least two
+    when two or more are queued, at most `cap`."""
+    return min(cap, max(min(2, queued), (queued + 1) // 2))
+
+
+task percentile(xs: List[int], pct: int) -> int:
+    """The `pct`th percentile of `xs` by nearest rank, -1 for none."""
+    if len(xs) == 0:
+        return -1
+    s: List[int] = sorted(xs)
+    return s[max(1, (len(s) * pct + 99) // 100) - 1]
+
+
+task p90(xs: List[int]) -> int:
+    """The 90th percentile of `xs` (nearest rank), -1 for none."""
+    return percentile(xs, 90)
+
+
+task under_load(entries: List[Entry], now: int) -> bool:
+    """The queue is under load (docs section 9.4): the batches that ended
+    in the last hour spent more than 0.8 of it landing (each batch once,
+    its longest ticket's time, clipped to the hour), or the p90 wait is
+    past 30 minutes, over the tickets taken in the last day and the queued
+    ones' waits so far."""
+    mut waits: List[int] = []
+    mut batches: List[str] = []
+    mut spans: List[int] = []
+    hour: int = now - 3600
+    for e in entries:
+        s: State = e.state
+        if s.state == "queued":
+            waits.append(now - e.ticket.submitted)
+        elif s.wait_s >= 0 and s.at >= now - 86400:
+            waits.append(s.wait_s)
+        if s.land_s > 0 and s.at >= hour and s.batch != "":
+            span: int = min(s.land_s, s.at - hour)
+            mut i: int = 0
+            while i < len(batches) and batches[i] != s.batch:
+                i += 1
+            if i == len(batches):
+                batches.append(s.batch)
+                spans.append(span)
+            elif span > spans[i]:
+                spans[i] = span
+    mut busy: int = 0
+    for x in spans:
+        busy += x
+    return busy * 10 > 3600 * 8 or p90(waits) > 1800
+
+
+task take_locked(dir: str, now: int) -> Taken ! IoError:
+    """Archives the old tickets, then moves the next batch to `landing`: the
+    oldest queued tickets, as many as `batch_size` gives (cap
+    `batch_load_cap` under load, else `batch_default`), stopping before a
+    `full` ticket, which goes alone (DEC-LANDQ-3). A queued ticket with a
+    newer queued one of its tag (a submit died between its claim and its
+    supersede) is superseded instead. A `retried` note survives the take,
+    so a retry happens once."""
+    archive_locked(dir, now) !
+    entries: List[Entry] = load(dir)
+    mut queued: List[Entry] = []
+    for e in entries:
+        n: int = e.ticket.number
+        if e.state.state == "queued":
+            newer: int = newest_queued(entries, e.ticket.tag)
+            if newer != n:
+                set_state(dir, n, fresh("superseded", now, f"by ticket {newer}")) !
+            else:
+                queued.append(e)
+    cap: int = batch_load_cap if under_load(entries, now) else batch_default
+    k: int = batch_size(len(queued), cap)
+    mut picked: List[Entry] = []
+    for e in queued:
+        alone: bool = e.ticket.tier == "full"
+        if len(picked) < k and not (alone and len(picked) > 0):
+            picked.append(e)
+            if alone:
+                break
+        else:
+            break
+    mut nums: List[str] = []
+    for e in picked:
+        nums.append(f"{e.ticket.number}")
+    batch: str = ",".join(nums)
+    mut out: List[Entry] = []
+    for e in picked:
+        kept: str = e.state.note if e.state.note.startswith("retried") else ""
+        st: State = State("landing", now, kept, "", now - e.ticket.submitted, -1, batch, "")
+        set_state(dir, e.ticket.number, st) !
+        out.append(Entry(e.ticket, st))
+    return Taken(out, "")
+
+
+task take(dir: str) -> Taken:
+    """The daemon's take of the next batch, under the submit lock."""
+    why: str = lock(dir)
+    if why != "":
+        return none_taken(why)
+    mut t: Taken = none_taken("")
+    match take_locked(dir, now_s()):
+        case IoError(ep, code):
+            t = none_taken(f"landq: {ep}: code {code}")
+        case got:
+            t = got
+    unlock(dir)
+    return t
+
+
+task move(dir: str, n: int, was: str, s: State) -> str:
+    """Moves ticket `n` from the state `was` to `s` under the submit lock,
+    as every move the daemon makes is: "" once written, else why not (a
+    ticket no longer `was` is left alone)."""
+    why: str = lock(dir)
+    if why != "":
+        return why
+    mut out: str = f"landq: ticket {n} is not {was}"
+    for e in load(dir):
+        if e.ticket.number == n and e.state.state == was:
+            match set_state(dir, n, s):
+                case IoError(ep, code):
+                    out = f"landq: {ep}: code {code}"
+                case ok:
+                    out = ""
+    unlock(dir)
+    return out
+
+
+task position(entries: List[Entry], n: int) -> int:
+    """Ticket `n`'s place in line: 1 + the queued tickets numbered below it;
+    0 when it is not queued."""
+    mut ahead: int = 0
+    mut found: bool = False
+    for e in entries:
+        if e.ticket.number == n:
+            found = e.state.state == "queued"
+        elif e.state.state == "queued" and e.ticket.number < n:
+            ahead += 1
+    return ahead + 1 if found else 0
+
+
+task find(entries: List[Entry], key: str) -> int:
+    """The ticket `key` names: a number, or the newest ticket with that tag;
+    -1 when none does."""
+    n: int = int_of(key)
+    mut hit: int = -1
+    for i, e in enumerate(entries):
+        if e.ticket.number == n or (n < 0 and e.ticket.tag == key):
+            hit = i
+    return hit
+
+
+task position_line(entries: List[Entry], n: int) -> str:
+    """`ticket <N> <state>`, with the position for a queued one."""
+    for e in entries:
+        if e.ticket.number == n:
+            p: int = position(entries, n)
+            if p > 0:
+                return f"ticket {n} {e.state.state} position {p}"
+            return f"ticket {n} {e.state.state}"
+    return f"ticket {n} unknown"
+
+
+task ships(a: str, b: str) -> bool:
+    """Two comma lists name the same commits: each sha of one is a prefix
+    of the other's at the same place (a lane may abbreviate)."""
+    x: List[str] = a.split(",")
+    y: List[str] = b.split(",")
+    if len(x) != len(y):
+        return False
+    for i, s in enumerate(x):
+        t: str = y[i]
+        if s == "" or t == "" or not (s.startswith(t) or t.startswith(s)):
+            return False
+    return True
+
+
+task valid_shas(shas: str) -> bool:
+    """A comma list of 7-40 hex digits each."""
+    for s in shas.split(","):
+        if len(s) < 7 or len(s) > 40:
+            return False
+        for c in s:
+            if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "f")):
+                return False
+    return True
+
+
+task valid_tag(tag: str) -> bool:
+    """A tag of `a-z A-Z 0-9 . _ -`, 1-64 characters, starting with a
+    letter (an all-digit tag would read as a ticket number)."""
+    if len(tag) == 0 or len(tag) > 64:
+        return False
+    c0: str = tag[0:1]
+    if not ((c0 >= "a" and c0 <= "z") or (c0 >= "A" and c0 <= "Z")):
+        return False
+    for c in tag:
+        ok: bool = ((c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+                    or (c >= "0" and c <= "9") or c == "." or c == "_" or c == "-")
+        if not ok:
+            return False
+    return True
+
+
+task submit_locked(dir: str, t: Ticket) -> Answer ! IoError:
+    """The submit, under the lock: a no-op for a live ticket with the same
+    commits, a refusal for its tag landing with others, else a new ticket
+    that supersedes a queued one of the same tag."""
+    entries: List[Entry] = load(dir)
+    mut top: int = high_water(dir)
+    for e in entries:
+        top = max(top, e.ticket.number)
+        if is_live(e.state.state) and ships(e.ticket.shas, t.shas):
+            if e.ticket.tier != t.tier:
+                return Answer(3, f"ticket {e.ticket.number} ({e.ticket.tag}) holds these commits on the {e.ticket.tier} tier; cancel it to change the tier")
+            return Answer(0, position_line(entries, e.ticket.number) + f" (already submitted as {e.ticket.tag})")
+    for e in entries:
+        if e.ticket.tag == t.tag and e.state.state == "landing":
+            return Answer(3, f"ticket {e.ticket.number} ({t.tag}) is landing; submit again after it ends")
+    n: int = claim(dir, top + 1) !
+    mine: Ticket = Ticket(n, t.tag, t.clone, t.shas, t.issue, t.tier, t.submitted)
+    set_state(dir, n, fresh("queued", t.submitted, "")) !
+    fs.write_file(ticket_dir(dir, n) + "/ticket", ticket_text(mine)) !
+    for e in entries:
+        if e.ticket.tag == t.tag and e.state.state == "queued":
+            set_state(dir, e.ticket.number, fresh("superseded", t.submitted, f"by ticket {n}")) !
+    return Answer(0, position_line(load(dir), n))
+
+
+task submit(dir: str, t: Ticket) -> Answer:
+    """`landq submit`: checks the fields, takes the lock, submits."""
+    if not valid_tag(t.tag):
+        return Answer(2, f"landq: a tag is 1-64 of a-z A-Z 0-9 . _ -, a letter first (got '{t.tag}')")
+    if not valid_shas(t.shas):
+        return Answer(2, f"landq: shas are a comma list of 7-40 lowercase hex digits (got '{t.shas}')")
+    if t.tier != "land" and t.tier != "full":
+        return Answer(2, f"landq: the tier is land or full (got '{t.tier}')")
+    if not t.clone.startswith("/"):
+        return Answer(2, f"landq: the clone is an absolute path (got '{t.clone}')")
+    match fs.make_dir(tickets_dir(dir), parents=True):
+        case IoError(ep, code):
+            return Answer(1, f"landq: cannot make {tickets_dir(dir)} (code {code})")
+        case ok:
+            pass
+    why: str = lock(dir)
+    if why != "":
+        return Answer(1, why)
+    mut a: Answer = Answer(1, "")
+    match submit_locked(dir, t):
+        case IoError(ep, code):
+            a = Answer(1, f"landq: {ep}: code {code}")
+        case done:
+            a = done
+    unlock(dir)
+    return a
+
+
+task cancel_ticket(dir: str, key: str) -> Answer:
+    """`landq cancel`: a queued ticket only."""
+    if find(load(dir), key) < 0:
+        return Answer(1, f"landq: no ticket {key}")
+    why: str = lock(dir)
+    if why != "":
+        return Answer(1, why)
+    entries: List[Entry] = load(dir)
+    i: int = find(entries, key)
+    mut a: Answer = Answer(1, f"landq: no ticket {key}")
+    if i >= 0:
+        e: Entry = entries[i]
+        if e.state.state != "queued":
+            a = Answer(3, f"ticket {e.ticket.number} is {e.state.state}; only a queued ticket is cancelled")
+        else:
+            match set_state(dir, e.ticket.number, fresh("cancelled", now_s(), "")):
+                case IoError(ep, code):
+                    a = Answer(1, f"landq: {ep}: code {code}")
+                case ok:
+                    a = Answer(0, f"ticket {e.ticket.number} cancelled")
+    unlock(dir)
+    return a
+
+
+task eta_s(entries: List[Entry], n: int) -> int:
+    """Seconds until ticket `n` has landed: the mean landing time of the
+    last `eta_window` landed tickets times the batches up to and including
+    its own, as many as the quiet cap `batch_default` makes (a batch already
+    in flight is not counted); -1 when nothing has
+    landed yet or it is not queued."""
+    p: int = position(entries, n)
+    if p == 0:
+        return -1
+    mut times: List[int] = []
+    for e in entries:
+        if e.state.state == "landed":
+            if e.state.land_s > 0:
+                times.append(e.state.land_s)
+    if len(times) == 0:
+        return -1
+    recent: List[int] = times[max(0, len(times) - eta_window):]
+    mut sum: int = 0
+    for x in recent:
+        sum += x
+    batches: int = (p - 1) // batch_default + 1
+    return sum // len(recent) * batches
+
+
+task status(dir: str, key: str) -> Answer:
+    """`landq status`: the ticket's fields, its state and, queued, its
+    position and ETA."""
+    entries: List[Entry] = load(dir)
+    i: int = find(entries, key)
+    if i < 0:
+        return Answer(1, f"landq: no ticket {key}")
+    e: Entry = entries[i]
+    t: Ticket = e.ticket
+    mut out: str = (f"ticket {t.number}\ntag {t.tag}\nstate {e.state.state}\n"
+                    + f"since {iso(e.state.at)}\nclone {t.clone}\nshas {t.shas}\n"
+                    + f"issue {t.issue}\ntier {t.tier}\nsubmitted {iso(t.submitted)}\n")
+    p: int = position(entries, t.number)
+    if p > 0:
+        eta: int = eta_s(entries, t.number)
+        out += f"position {p}\neta " + (f"{(eta + 59) // 60} min" if eta >= 0 else "unknown") + "\n"
+    if e.state.note != "":
+        out += f"note {e.state.note}\n"
+    if e.state.result != "":
+        out += f"result {e.state.result}\n"
+    return Answer(0, out[0:len(out) - 1])
+
+
+task list_line(entries: List[Entry], e: Entry) -> str:
+    """One ticket as `list` prints it."""
+    p: int = position(entries, e.ticket.number)
+    where: str = f"#{p}" if p > 0 else "-"
+    return f"{e.ticket.number}\t{e.state.state}\t{where}\t{e.ticket.tag}\t{e.ticket.shas}\t{iso(e.ticket.submitted)}"
+
+
+task list_text(dir: str, all: bool) -> str:
+    """`landq list`: the live tickets (every one with `all`), oldest first."""
+    entries: List[Entry] = load(dir)
+    mut lines: List[str] = []
+    for e in entries:
+        if all or is_live(e.state.state):
+            lines.append(list_line(entries, e))
+    return "\n".join(lines)
+
+
+task write_flag(dir: str, rule: str, id: str, body: str, now: int) -> None:
+    """Writes the flag `<dir>/flags/<utc>-<rule>-<id>` for the orchestrator
+    (docs 9.3): `rule` and `id` lines, then `body` (`what` and the
+    numbers, `key value` lines)."""
+    stamp: str = iso(now).replace(":", "").replace("-", "")
+    match fs.make_dir(dir + "/flags", parents=True):
+        case IoError(ep, code):
+            pass
+        case ok:
+            pass
+    match fs.write_file(f"{dir}/flags/{stamp}-{rule}-{id}", f"rule {rule}\nid {id}\n" + body):
+        case IoError(ep, code):
+            print(f"landq: cannot write a flag: code {code}", file=stderr())
+        case ok:
+            pass
+    return None

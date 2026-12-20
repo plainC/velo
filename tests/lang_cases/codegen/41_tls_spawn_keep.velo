@@ -1,0 +1,816 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: a TLS session begun BEFORE
+# its Socket moves into a spawn stays the SPAWNER's
+# (velo_lang_socket_spawn_move hands it to the spawner's pool), freed exactly
+# once whether the spawner closes it, returns, faults or is cancelled holding
+# it, or a child handed the TlsConn closes it. The `tls_fault_` prefix puts every case
+# under codegen_parity_asan, where a leak is an LSan report and a double
+# free an ASan one. Each case takes the TLS fixture pair as arguments (the
+# client half needs only the CA) and connects to a listener nobody accepts
+# on: no handshake runs, so only the session's ownership is exercised. The
+# `tls_fault_result_` cases carry a session out of a parking callee, whose pool
+# would free it.
+
+# @case tls_fault_split_spawn_holder_returns
+"""The spawner RETURNS holding a session whose Socket it moved away and never
+closes it: its pool frees the session at its teardown."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import close_conn
+
+task worker(s: Socket) -> int:
+    """Owns the socket now."""
+    return 1
+
+task split(ca: str, port: int) -> int ! IoError:
+    """Begin a session, move its Socket away, then return holding it."""
+    ctx: TlsContext = client_context(ca)
+    defer:
+        close_context(ctx)
+    mut r: int = 0
+    s: Socket = connect("127.0.0.1", port) !
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            r = 0 - 1
+        case t:
+            with Domain() as d:
+                f = spawn worker(s) inside d
+                r = await f
+    return r
+
+task main() -> int:
+    """1: the holder returned; its session was freed with it."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 0
+    if not available():
+        return 0
+    mut r: int = 0
+    match listen(0):
+        case IoError(p, code):
+            r = 0 - 2
+        case l:
+            with Domain(isolate=True) as d:
+                _ = spawn split(argv[0], sock_port(l)) inside d
+            close(l)
+            r = 1
+    return r
+
+# @case tls_fault_split_spawn_holder_faults
+"""The spawner FAULTS holding a session whose Socket it moved away (no `defer`
+closes it): its pool frees the session at its teardown."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import close_conn
+
+task worker(s: Socket) -> int:
+    """Owns the socket now."""
+    return 1
+
+task split(ca: str, port: int) -> int ! IoError:
+    """Begin a session, move its Socket away, then fault holding it."""
+    ctx: TlsContext = client_context(ca)
+    defer:
+        close_context(ctx)
+    mut r: int = 0
+    s: Socket = connect("127.0.0.1", port) !
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            r = 0 - 1
+        case t:
+            with Domain() as d:
+                f = spawn worker(s) inside d
+                r = await f
+            xs: List[int] = []
+            r = xs[5]
+    return r
+
+task main() -> int:
+    """1: the holder faulted; its session was freed with it."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 0
+    if not available():
+        return 0
+    mut r: int = 0
+    match listen(0):
+        case IoError(p, code):
+            r = 0 - 2
+        case l:
+            with Domain(isolate=True) as d:
+                _ = spawn split(argv[0], sock_port(l)) inside d
+            close(l)
+            r = 1
+    return r
+
+# @case tls_fault_split_spawn_holder_cancelled
+"""The spawner is CANCELLED parked after moving the Socket away, still holding
+the session: its pool frees the session at its teardown."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import close_conn
+import time
+task worker(s: Socket) -> int:
+    """Owns the socket now."""
+    return 1
+
+task split(ca: str, port: int, started: Chan[int]) -> int ! IoError:
+    """Begin a session, move its Socket away, then park until cancelled."""
+    ctx: TlsContext = client_context(ca)
+    defer:
+        close_context(ctx)
+    mut r: int = 0
+    s: Socket = connect("127.0.0.1", port) !
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            r = 0 - 1
+        case t:
+            with Domain() as d:
+                f = spawn worker(s) inside d
+                r = await f
+            send(started, r)
+            time.sleep(5000)
+    return r
+
+task main() -> int:
+    """1: the holder was cancelled; its session was freed with it."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 0
+    if not available():
+        return 0
+    mut r: int = 0
+    match listen(0):
+        case IoError(p, code):
+            r = 0 - 2
+        case l:
+            started: Chan[int] = Chan()
+            with Domain() as d:
+                _ = spawn split(argv[0], sock_port(l), started) inside d
+                r = recv(started)
+                d.cancel()
+            close(l)
+    return r
+
+# @case tls_fault_split_spawn_child_closes
+"""A child handed BOTH the Socket and the TlsConn closes the session; the
+spawner then faults: its pool must not free the session a second time."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import close_conn
+
+task worker(s: Socket, t: TlsConn) -> int:
+    """Owns the socket now, and closes the session it was handed."""
+    close_conn(t)
+    return 1
+
+task split(ca: str, port: int) -> int ! IoError:
+    """Begin a session, hand it and its Socket to a child, then fault."""
+    ctx: TlsContext = client_context(ca)
+    defer:
+        close_context(ctx)
+    mut r: int = 0
+    s: Socket = connect("127.0.0.1", port) !
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            r = 0 - 1
+        case t:
+            with Domain() as d:
+                f = spawn worker(s, t) inside d
+                r = await f
+            xs: List[int] = []
+            r = xs[5]
+    return r
+
+task main() -> int:
+    """1: the child closed the session; the faulting holder freed nothing twice."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 0
+    if not available():
+        return 0
+    mut r: int = 0
+    match listen(0):
+        case IoError(p, code):
+            r = 0 - 2
+        case l:
+            with Domain(isolate=True) as d:
+                _ = spawn split(argv[0], sock_port(l)) inside d
+            close(l)
+            r = 1
+    return r
+
+# THE OWNER'S GIVE-UP EDGE. The DEFERRED gate holds the cancelled child past
+# its owner's cleanup budget, so under a shutdown deadline (the parity-asan
+# run's VELO_SHUTDOWN_DEADLINE_MS) the owner stops waiting with the child
+# live, and the child's cancel-time defer closes the session AFTER that. The
+# owner must have released nothing the child reaches: not the session, not
+# the Socket it rides. The deliberate leak is that owner's alone: every
+# `tls_giveup_` case names its abandoned owner `giveup_holder`, whose run_fn
+# is the template tests/system/lsan_giveup.supp suppresses and the gate
+# requires to fire. With no deadline the owner simply waits, so the parity
+# run is an ordinary join.
+# @case tls_giveup_child_closes_late
+"""1: the gated child closed the session after the reopen; nothing was freed
+under it."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import close_conn
+from velo.core import set_deferred_enabled
+import time
+@priority[DEFERRED]
+task giveup_kid(t: TlsConn) -> int:
+    """Arms its close, then parks; cancelled, it waits for the gate."""
+    defer:
+        close_conn(t)
+        print("kid closed")
+    time.sleep(10000)
+    return 1
+
+task giveup_holder(ca: str, port: int, go: Chan[int]) -> int ! IoError:
+    """Hands the child a session on its own Socket, then faults."""
+    ctx: TlsContext = client_context(ca)
+    defer:
+        close_context(ctx)
+    s: Socket = connect("127.0.0.1", port) !
+    xs: List[int] = [1, 2, 3]
+    mut r: int = 0
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            r = 0 - 1
+        case t:
+            with Domain() as g:
+                spawn giveup_kid(t) inside g
+                time.sleep(10)
+                set_deferred_enabled(False)
+                send(go, 1)
+                r = xs[99]
+    return r
+
+task giveup_opener(go: Chan[int]) -> int:
+    """Reopens the gate 300 ms after the holder faults, long after a 50 ms
+    budget is spent."""
+    k: int = recv(go)
+    time.sleep(300)
+    print("reopening")
+    set_deferred_enabled(True)
+    return 1
+
+task main() -> int:
+    """1 once the child has closed the session."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 0
+    if not available():
+        return 0
+    mut r: int = 0
+    go: Chan[int] = Chan(1)
+    match listen(0):
+        case IoError(p, code):
+            r = 0 - 2
+        case l:
+            with Domain(isolate=True) as d:
+                _ = spawn giveup_holder(argv[0], sock_port(l), go) inside d
+                spawn giveup_opener(go) inside d
+            close(l)
+            r = 1
+    return r
+
+# @case tls_fault_result_struct_keeps_session
+"""A TlsConn in a struct leaves a parking callee: the Socket it rides is the
+callee's, so it moves along with the session, and the caller's pool frees both.
+The read after the crossing is the use-after-free this pins, and nobody closes
+the session, so a leak is LSan's."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+struct S:
+    """A session and nothing else."""
+    t: TlsConn
+
+task helper(ctx: TlsContext, port: int) -> S ! IoError:
+    """Opens the Socket and begins the session here."""
+    s: Socket = connect("127.0.0.1", port) !
+    time.sleep(1ms)
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            fail IoError(m, 5)
+        case t:
+            return S(t)
+
+task main() -> int ! IoError:
+    """7: the session outlived the callee."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 7
+    if not available():
+        return 7
+    ctx: TlsContext = client_context(argv[0])
+    l = listen(0) !
+    mut r: int = 0
+    match helper(ctx, sock_port(l)):
+        case IoError(p, code):
+            return 1
+        case v:
+            r = 7 + bytes_transferred(v.t)
+    close(l)
+    close_context(ctx)
+    return r
+
+# @case tls_fault_result_session_on_another_socket
+"""The struct moves one Socket and the session rides another."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+struct S:
+    """A Socket and a session that does not ride it."""
+    o: Socket
+    t: TlsConn
+
+task helper(ctx: TlsContext, port: int) -> S ! IoError:
+    """Opens two Sockets."""
+    o: Socket = connect("127.0.0.1", port) !
+    s: Socket = connect("127.0.0.1", port) !
+    time.sleep(1ms)
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            fail IoError(m, 5)
+        case t:
+            return S(o, t)
+
+task main() -> int ! IoError:
+    """7: the session outlived the callee."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 7
+    if not available():
+        return 7
+    ctx: TlsContext = client_context(argv[0])
+    l = listen(0) !
+    mut r: int = 0
+    match helper(ctx, sock_port(l)):
+        case IoError(p, code):
+            return 1
+        case v:
+            r = 7 + bytes_transferred(v.t)
+    close(l)
+    close_context(ctx)
+    return r
+
+# @case tls_fault_result_generic_session_on_another_socket
+"""A generic Pair moves one Socket and its session rides another: both leave
+the parking callee, under the instantiation's own move."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+struct Pair[A, B]:
+    """A Socket and a session that does not ride it."""
+    o: A
+    t: B
+
+task helper(ctx: TlsContext, port: int) -> Pair[Socket, TlsConn] ! IoError:
+    """Opens two Sockets."""
+    o: Socket = connect("127.0.0.1", port) !
+    s: Socket = connect("127.0.0.1", port) !
+    time.sleep(1ms)
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            fail IoError(m, 5)
+        case t:
+            return Pair(o, t)
+
+task main() -> int ! IoError:
+    """7: the session outlived the callee."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 7
+    if not available():
+        return 7
+    ctx: TlsContext = client_context(argv[0])
+    l = listen(0) !
+    mut r: int = 0
+    match helper(ctx, sock_port(l)):
+        case IoError(p, code):
+            return 1
+        case v:
+            r = 7 + bytes_transferred(v.t)
+    close(l)
+    close_context(ctx)
+    return r
+
+# @case tls_fault_result_bare_conn_keeps_session
+"""A bare TlsConn ok half whose Socket the callee opened."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+task helper(ctx: TlsContext, port: int) -> TlsConn ! IoError:
+    """Opens the Socket and begins the session here."""
+    s: Socket = connect("127.0.0.1", port) !
+    time.sleep(1ms)
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            fail IoError(m, 5)
+        case t:
+            return t
+
+task main() -> int ! IoError:
+    """7: the session outlived the callee."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 7
+    if not available():
+        return 7
+    ctx: TlsContext = client_context(argv[0])
+    l = listen(0) !
+    mut r: int = 0
+    match helper(ctx, sock_port(l)):
+        case IoError(p, code):
+            return 1
+        case v:
+            r = 7 + bytes_transferred(v)
+    close(l)
+    close_context(ctx)
+    return r
+
+# @case tls_fault_result_kept_session_crosses
+"""The callee moved the Socket into a spawn, so it KEEPS the session, and then
+returns it: the keep goes to the caller."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+struct S:
+    """A session and nothing else."""
+    t: TlsConn
+
+task worker(s: Socket) -> int:
+    """Owns the socket now."""
+    return 1
+
+task helper(ctx: TlsContext, port: int) -> S ! IoError:
+    """Keeps the session of a Socket it gave away."""
+    s: Socket = connect("127.0.0.1", port) !
+    time.sleep(1ms)
+    mut c: TlsConn = None
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            fail IoError(m, 5)
+        case t:
+            c = t
+    mut n: int = 0
+    with Domain() as d:
+        f = spawn worker(s) inside d
+        n = await f
+    return S(c)
+
+task main() -> int ! IoError:
+    """7: the kept session outlived the callee."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 7
+    if not available():
+        return 7
+    ctx: TlsContext = client_context(argv[0])
+    l = listen(0) !
+    mut r: int = 0
+    match helper(ctx, sock_port(l)):
+        case IoError(p, code):
+            return 1
+        case v:
+            r = 7 + bytes_transferred(v.t)
+    close(l)
+    close_context(ctx)
+    return r
+
+# @case tls_fault_result_two_hops_and_close
+"""The session crosses two parking calls and the caller closes it: freed once."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+struct S:
+    """A session and nothing else."""
+    t: TlsConn
+
+task inner(ctx: TlsContext, port: int) -> S ! IoError:
+    """Opens the Socket and begins the session here."""
+    s: Socket = connect("127.0.0.1", port) !
+    time.sleep(1ms)
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            fail IoError(m, 5)
+        case t:
+            return S(t)
+
+task helper(ctx: TlsContext, port: int) -> S ! IoError:
+    """One more hop."""
+    time.sleep(1ms)
+    v: S = inner(ctx, port) !
+    return v
+
+task main() -> int ! IoError:
+    """7: the caller closed it."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 7
+    if not available():
+        return 7
+    ctx: TlsContext = client_context(argv[0])
+    l = listen(0) !
+    mut r: int = 0
+    match helper(ctx, sock_port(l)):
+        case IoError(p, code):
+            return 1
+        case v:
+            r = 7 + bytes_transferred(v.t)
+            close_conn(v.t)
+    close(l)
+    close_context(ctx)
+    return r
+
+# @case tls_fault_result_nobody_reads
+"""The caller's match ignores the session, so its pool frees it at the end."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+struct S:
+    """A session and nothing else."""
+    t: TlsConn
+
+task helper(ctx: TlsContext, port: int) -> S ! IoError:
+    """Opens the Socket and begins the session here."""
+    s: Socket = connect("127.0.0.1", port) !
+    time.sleep(1ms)
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            fail IoError(m, 5)
+        case t:
+            return S(t)
+
+task main() -> int ! IoError:
+    """7."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 7
+    if not available():
+        return 7
+    ctx: TlsContext = client_context(argv[0])
+    l = listen(0) !
+    mut r: int = 0
+    match helper(ctx, sock_port(l)):
+        case IoError(p, code):
+            return 1
+        case v:
+            r = 7
+    close(l)
+    close_context(ctx)
+    return r
+
+# @case tls_spawned_child_session_ends_with_it
+"""Only a call carries sessions out. A spawned child that returns a TlsContext
+leaves its session and Socket in its own pool, so its peer reads EOF as soon as
+the child ends, on both backends."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+task child(ca: str, port: int) -> TlsContext ! IoError:
+    """Begins a session and ends without closing it."""
+    ctx: TlsContext = client_context(ca)
+    s: Socket = connect("127.0.0.1", port) !
+    time.sleep(1ms)
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            fail IoError(m, 5)
+        case t:
+            return ctx
+
+task main() -> int ! IoError:
+    """7: EOF reached the peer before the parent ended."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 7
+    if not available():
+        return 7
+    mut n: int = 0
+    l = listen(0) !
+    with Domain() as d:
+        f = spawn child(argv[0], sock_port(l)) inside d
+        p = accept(l)!
+        v = await f
+        got = sock_read(p, 16, timeout=2000) !
+        n = len(got)
+        match v:
+            case IoError(m, c):
+                n = 1
+            case ctx:
+                close_context(ctx)
+        close(p)
+    close(l)
+    return 7 + n
+
+# @case tls_fault_spawned_socket_union_keeps_no_session
+"""A spawned `Socket ! E` whose E holds an @extern handle settles through the
+Socket's own holder: the child's other session ends with it, and nothing leaks."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+error struct E:
+    """Holds an @extern handle."""
+    c: TlsContext
+
+task child(ca: str, port: int) -> Socket ! E:
+    """A session on one Socket, another Socket as the result."""
+    ctx: TlsContext = client_context(ca)
+    defer:
+        close_context(ctx)
+    match connect("127.0.0.1", port):
+        case IoError(a, b):
+            fail E(ctx)
+        case s:
+            match connect("127.0.0.1", port):
+                case IoError(a2, b2):
+                    fail E(ctx)
+                case o:
+                    time.sleep(1ms)
+                    match connect_tls(ctx, s, "localhost"):
+                        case TlsError(m, dd):
+                            fail E(ctx)
+                        case t:
+                            return o
+
+task main() -> int ! IoError:
+    """7."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 7
+    if not available():
+        return 7
+    mut r: int = 0
+    l = listen(0) !
+    with Domain() as d:
+        f = spawn child(argv[0], sock_port(l)) inside d
+        v = await f
+        match v:
+            case E(c):
+                r = 1
+            case o:
+                r = 7
+    close(l)
+    return r
+
+# @case tls_socket_ok_with_a_tlsconn_error_declines
+"""A parking callee's `Socket ! E` with a TlsConn in E: the Socket's holder has
+no room for sessions, so `--emit-c` declines and the VM runs it."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+error struct TE:
+    """Carries a session."""
+    t: TlsConn
+
+task helper(ctx: TlsContext, port: int) -> Socket ! TE:
+    """Fails holding a session."""
+    match connect("127.0.0.1", port):
+        case IoError(a, b):
+            fail TE(None)
+        case k:
+            time.sleep(1ms)
+            match connect_tls(ctx, k, "localhost"):
+                case TlsError(m, dd):
+                    return k
+                case t:
+                    fail TE(t)
+
+task main() -> int ! IoError:
+    """0 with no fixture."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 0
+    ctx: TlsContext = client_context(argv[0])
+    l = listen(0) !
+    match helper(ctx, sock_port(l)):
+        case TE(t):
+            close_conn(t)
+        case s:
+            print(1)
+    close(l)
+    close_context(ctx)
+    return 0
+
+# @case tls_socket_ok_tlsconn_error_bound_declines
+"""The same call bound to a name in a task with another park: the gate, not a
+later pass, refuses it. Admitted, the session dies with the callee."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+error struct TE:
+    """Carries a session."""
+    t: TlsConn
+
+task helper(ctx: TlsContext, port: int) -> Socket ! TE:
+    """Fails holding a session."""
+    match connect("127.0.0.1", port):
+        case IoError(a, b):
+            fail TE(None)
+        case k:
+            time.sleep(1ms)
+            match connect_tls(ctx, k, "localhost"):
+                case TlsError(m, dd):
+                    return k
+                case t:
+                    fail TE(t)
+
+task main() -> int ! IoError:
+    """0 with no fixture."""
+    argv: List[str] = args()
+    if len(argv) < 1:
+        return 0
+    ctx: TlsContext = client_context(argv[0])
+    l = listen(0) !
+    time.sleep(1ms)
+    v = helper(ctx, sock_port(l))
+    match v:
+        case TE(t):
+            print(bytes_transferred(t))
+        case s:
+            print(1)
+    close(l)
+    close_context(ctx)
+    return 0
+
+# @case tls_socket_ok_with_a_closure_error_stays_native
+"""The twin: a function value in E holds no handle, so a program with sessions
+keeps the `Socket ! E` crossing."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, client_context, close_context, connect_tls
+from tls import bytes_transferred, close_conn
+import time
+error struct E:
+    """Holds a function value."""
+    f: () -> int
+
+task one() -> int:
+    """d"""
+    return 1
+
+task helper(port: int) -> Socket ! E:
+    """Parks, then fails."""
+    time.sleep(1ms)
+    fail E(one)
+
+task begin(ctx: TlsContext, port: int) -> int ! IoError:
+    """Makes this a program with sessions."""
+    s: Socket = connect("127.0.0.1", port) !
+    match connect_tls(ctx, s, "localhost"):
+        case TlsError(m, dd):
+            return 1
+        case t:
+            close_conn(t)
+            return 2
+
+task main() -> int ! IoError:
+    """7 with no fixture."""
+    argv: List[str] = args()
+    if len(argv) > 0:
+        ctx: TlsContext = client_context(argv[0])
+        l = listen(0) !
+        begin(ctx, sock_port(l)) !
+        close(l)
+        close_context(ctx)
+    r = helper(0)
+    match r:
+        case E(f):
+            return 6 + f()
+        case s:
+            return 0

@@ -1,0 +1,1728 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# the file API (docs/file-api-design.md), slice by slice; F1 (gitea #1358):
+# `open(p, "x")` and `perm=`; F2 (gitea #1356): `fs.seek`, `fs.tell` and the
+# end of input a regular file does not keep; F3: the IoError code kinds and
+# `fs.error_kind`; RW: the modes "r+" "w+" "x+" "a+", `fs.read_at` and
+# `fs.write_at`. tests/unit/test_lang_codegen_file_api.c pins
+# each stdout absolutely on both backends. Every path is RELATIVE, and each
+# case removes its own files first and last (`rm` through a shell: POSIX).
+# The `ls` expectations of 0o644 and 0o640 hold because the harness sets umask 022;
+# 0o600 holds under any.
+
+# @case open_x_creates_with_perm
+"""`"x"` creates a new file with the permission asked for, and refuses a path
+that exists; the umask can only narrow 0o600, so `ls` sees it exactly."""
+import subprocess
+
+task main() -> int ! IoError:
+    """Create, refuse, read back, show the mode."""
+    subprocess.run(["rm", "-f", "file_api_x.tmp"]) !
+    with open("file_api_x.tmp", "x", perm=0o600) ! as f:
+        write(f, "secret")
+    match open("file_api_x.tmp", "x"):
+        case IoError(p, code):
+            print("exists", p)
+        case g:
+            close(g)
+            print("created twice")
+    with open("file_api_x.tmp") ! as r:
+        print(read(r))
+    c = subprocess.run(["sh", "-c", "ls -l file_api_x.tmp | cut -c1-10"]) !
+    print(c.stdout.strip())
+    subprocess.run(["rm", "-f", "file_api_x.tmp"]) !
+    return 0
+
+# @case open_perm_only_at_create
+"""`perm=` is read only when the open creates: `"w"` over an existing file
+truncates it and keeps its mode, and `"a"` creates with the given one."""
+import subprocess
+
+task main() -> int ! IoError:
+    """Truncate keeps 0644; a new append file takes 0640."""
+    subprocess.run(["rm", "-f", "file_api_w.tmp", "file_api_a.tmp"]) !
+    with open("file_api_w.tmp", "x", perm=0o644) ! as f:
+        write(f, "long old text")
+    with open("file_api_w.tmp", "w", perm=0o600) ! as f:
+        write(f, "new")
+    with open("file_api_a.tmp", "a", perm=0o640) ! as f:
+        write(f, "one")
+    with open("file_api_w.tmp") ! as r:
+        print(read(r))
+    c = subprocess.run(["sh", "-c", "ls -l file_api_w.tmp file_api_a.tmp | cut -c1-10"]) !
+    print(c.stdout.strip())
+    subprocess.run(["rm", "-f", "file_api_w.tmp", "file_api_a.tmp"]) !
+    return 0
+
+# @case open_x_computed_mode_and_perm
+"""A mode and a permission from variables reach the runtime unchanged, in a
+helper, a method and a task spawned in a Domain: the checker's rewrite of
+`perm=` holds in every one."""
+import subprocess
+
+struct Store:
+    name: str
+
+    def save(self, text: str) -> int ! IoError:
+        """Create the store's file exclusively."""
+        with open(self.name, "x", perm=0o600) ! as f:
+            return write(f, text)
+
+task create(p: str, mode: str, bits: int) -> bool:
+    """True when the open created the file."""
+    match open(p, mode, perm=bits):
+        case IoError(q, code):
+            return False
+        case f:
+            close(f)
+            return True
+
+task worker(p: str) -> bool:
+    """The same open in a spawned task."""
+    return create(p, "x", 0o600)
+
+task main() -> int ! IoError:
+    """Each context once, then the refusal."""
+    subprocess.run(["rm", "-f", "file_api_c1.tmp", "file_api_c2.tmp", "file_api_c3.tmp"]) !
+    m: str = "x"
+    print(create("file_api_c1.tmp", m, 0o600))
+    print(create("file_api_c1.tmp", m, 0o600))
+    s = Store("file_api_c2.tmp")
+    print(s.save("abc") !)
+    mut made: bool = False
+    with Domain() as d:
+        h = spawn worker("file_api_c3.tmp") inside d
+        made = await h
+    print(made)
+    c = subprocess.run(["sh", "-c", "ls -l file_api_c1.tmp file_api_c2.tmp file_api_c3.tmp | cut -c1-10"]) !
+    print(c.stdout.strip())
+    subprocess.run(["rm", "-f", "file_api_c1.tmp", "file_api_c2.tmp", "file_api_c3.tmp"]) !
+    return 0
+
+# @case open_computed_perm_out_of_range_faults
+"""A computed permission outside 0o0..0o777 is a programmer error: a fault on
+both backends, before anything is created."""
+
+task main() -> int:
+    """A setuid bit asked for at run time."""
+    bits: int = 0o4755
+    match open("file_api_bad.tmp", "w", perm=bits):
+        case IoError(p, code):
+            return 1
+        case f:
+            close(f)
+            return 2
+
+# @case open_computed_bad_mode_faults
+"""A computed mode that is not a mode keeps the runtime fault (a literal one
+is a compile error)."""
+
+task main() -> int:
+    """"rx" built at run time."""
+    m: str = "r" + "x"
+    match open("file_api_bad.tmp", m):
+        case IoError(p, code):
+            return 1
+        case f:
+            close(f)
+            return 2
+
+# @case fs_seek_tell
+"""`fs.seek` moves a write File (an overwrite in place) and a read File (its
+buffer is dropped), and `fs.tell` follows every kind of read; past the end is
+allowed and reads nothing."""
+import fs
+import subprocess
+
+task main() -> int ! IoError:
+    """Overwrite a word, then read back from several positions."""
+    subprocess.run(["rm", "-f", "file_api_seek.tmp"]) !
+    w = open("file_api_seek.tmp", "w") !
+    write(w, "hello world\nsecond\n")
+    print(fs.tell(w))
+    fs.seek(w, 6) !
+    write(w, "WORLD")
+    print(fs.tell(w))
+    close(w)
+    f = open("file_api_seek.tmp") !
+    print(fs.tell(f))
+    first: str = readline(f)
+    print(first.strip(), fs.tell(f))
+    fs.seek(f, 0) !
+    head: str = read(f, 5)
+    print(head, fs.tell(f))
+    rest: str = read(f)
+    print(len(rest), fs.tell(f))
+    fs.seek(f, 12) !
+    for line in f:
+        print(line)
+    fs.seek(f, 100) !
+    print(fs.tell(f), read(f) == "")
+    close(f)
+    subprocess.run(["rm", "-f", "file_api_seek.tmp"]) !
+    return 0
+
+# @case fs_eof_not_sticky
+"""A regular file at its end reads again: what another File appends after
+`""` is seen by `readline`, `read(f, n)`, `read(f)` and `for line in f`."""
+import subprocess
+
+task grow(p: str, text: str) -> None ! IoError:
+    """Append `text` through a File of its own."""
+    with open(p, "a") ! as a:
+        write(a, text)
+    return None
+
+task main() -> int ! IoError:
+    """Read to the end four ways, growing the file in between."""
+    p: str = "file_api_follow.tmp"
+    subprocess.run(["rm", "-f", p]) !
+    grow(p, "one\n") !
+    f = open(p) !
+    a: str = readline(f)
+    b: str = readline(f)
+    print(a.strip(), b == "")
+    grow(p, "two\n") !
+    c: str = readline(f)
+    print(c.strip())
+    grow(p, "345") !
+    d: str = read(f, 2)
+    e: str = read(f, 9)
+    print(d, e, read(f, 1) == "")
+    grow(p, "\nsix\n") !
+    r: str = read(f)
+    print(len(r), read(f) == "")
+    grow(p, "seven\neight\n") !
+    for line in f:
+        print(line)
+    close(f)
+    subprocess.run(["rm", "-f", p]) !
+    return 0
+
+# @case fs_seek_contexts
+"""`fs.seek`/`fs.tell` in a method, a loop, a match arm, a `with` File block,
+a defer and a task spawned in a Domain."""
+import fs
+import subprocess
+
+struct Cursor:
+    step: int
+
+    def at(self, f: File, pos: int) -> str ! IoError:
+        """The byte at `pos`."""
+        fs.seek(f, pos * self.step) !
+        return read(f, 1)
+
+task tail(p: str, n: int) -> str ! IoError:
+    """The last `n` bytes of the file."""
+    with open(p) ! as f:
+        whole: str = read(f)
+        fs.seek(f, fs.tell(f) - n) !
+        return read(f)
+
+task worker(p: str) -> int ! IoError:
+    """The offset after one line, in a spawned task."""
+    f = open(p) !
+    defer:
+        print("defer", fs.tell(f))
+        close(f)
+    line: str = readline(f)
+    return fs.tell(f)
+
+task main() -> int ! IoError:
+    """Each context once."""
+    p: str = "file_api_ctx.tmp"
+    subprocess.run(["rm", "-f", p]) !
+    with open(p, "w") ! as w:
+        write(w, "abcdef\nxyz\n")
+    f = open(p) !
+    c = Cursor(1)
+    mut i: int = 5
+    mut acc: str = ""
+    while i >= 0:
+        b: str = c.at(f, i) !
+        acc = acc + b
+        i = i - 2
+    print(acc)
+    for pos in [1, 8]:
+        match fs.seek(f, pos):
+            case IoError(q, code):
+                print("io", code)
+            case _:
+                ch: str = read(f, 1)
+                print(ch, fs.tell(f))
+    print(tail(p, 4) !)
+    mut off: int = 0
+    with Domain() as d:
+        h = spawn worker(p) inside d
+        off = (await h) !
+    print(off)
+    close(f)
+    subprocess.run(["rm", "-f", p]) !
+    return 0
+
+# @case fs_seek_pipe_not_seekable
+"""A pipe has no position: `fs.seek` answers IoError 1410, and `fs.tell`
+counts the bytes read and written, past what the line and chunk readers
+dropped from their buffer (each write arrives after the last read)."""
+import fs
+
+task main() -> int ! IoError:
+    """Seek a pipe's reading end."""
+    r = pipe()
+    w = pipe_writer(r)
+    write(w, "ab\n")
+    l1: str = readline(r)
+    write(w, "cd\n")
+    l2: str = readline(r)
+    print(l1.strip(), l2.strip(), fs.tell(r), fs.tell(w))
+    write(w, "efgh")
+    x: str = read(r, 2)
+    y: str = read(r, 2)
+    print(x, y, fs.tell(r))
+    match fs.seek(r, 0):
+        case IoError(p, code):
+            print("io", code)
+        case _:
+            print("moved")
+    close(w)
+    close(r)
+    return 0
+
+# @case fs_seek_negative_faults
+"""A negative position is a programmer error."""
+import fs
+
+task main() -> int ! IoError:
+    """Seek before the start."""
+    r = pipe()
+    fs.seek(r, -1) !
+    return 0
+
+# @case fs_seek_append_faults
+"""An "a" File writes at its end whatever the offset says, so a seek on one
+is a programmer error, not an IoError. (The fault driver runs no park, so no
+`subprocess` here: the device needs no cleanup.)"""
+import fs
+
+task main() -> int ! IoError:
+    """Seek an append File."""
+    a = open("/dev/null", "a") !
+    print("before")
+    fs.seek(a, 0) !
+    return 0
+
+# @case fs_tell_closed_faults
+"""A closed File has no offset to tell."""
+import fs
+
+task main() -> int:
+    """Tell after close."""
+    r = pipe()
+    close(r)
+    return fs.tell(r)
+
+# @case fs_read_result_survives_reread
+"""A whole-file `read(f)` result stays what it was after a seek, a chunk read
+and a read of appended bytes: the buffer it was read into is never reused."""
+import fs
+import subprocess
+
+task main() -> int ! IoError:
+    """Keep the first read's string across every later read."""
+    p: str = "file_api_alias.tmp"
+    subprocess.run(["rm", "-f", p]) !
+    with open(p, "w") ! as w:
+        write(w, "first")
+    f = open(p) !
+    s: str = read(f)
+    fs.seek(f, 0) !
+    t: str = read(f, 2)
+    with open(p, "a") ! as a:
+        write(a, "SECOND")
+    u: str = read(f)
+    print(s, t, u)
+    v: str = read(f)
+    with open(p, "a") ! as a:
+        write(a, "3")
+    z: str = read(f)
+    print(s, u, v == "", z)
+    close(f)
+    subprocess.run(["rm", "-f", p]) !
+    return 0
+
+# @case fs_row_faulting_file_arg
+"""A File argument that faults before an `fs` call stops the call on both
+backends: the row never sees the missing File."""
+import fs
+
+task get(n: int) -> File:
+    """No File for 0."""
+    if n == 0:
+        fault("no file")
+    return stdin()
+
+task main() -> int:
+    """The call's argument faults."""
+    return fs.tell(get(0))
+
+# @case fs_error_kinds_open
+"""Each way an open fails has its own IoError code, and `fs.error_kind`
+names it; the kind crosses a spawn as the code does."""
+import fs
+import subprocess
+
+task why(p: str, m: str) -> str:
+    """The code and kind of opening `p` as `m`, or "opened"."""
+    match open(p, m):
+        case IoError(q, code):
+            return f"{code} {fs.error_kind(IoError(q, code))}"
+        case f:
+            close(f)
+            return "opened"
+
+task main() -> int ! IoError:
+    """Missing, missing parent, exists, a file as a directory, a directory,
+    no permission."""
+    subprocess.run(["rm", "-rf", "file_api_kind.tmp", "file_api_kind.d"]) !
+    with open("file_api_kind.tmp", "w") ! as w:
+        write(w, "x")
+    subprocess.run(["mkdir", "file_api_kind.d"]) !
+    print(why("file_api_kind_missing.tmp", "r"))
+    print(why("file_api_kind_missing/x.tmp", "w"))
+    print(why("file_api_kind.tmp", "x"))
+    print(why("file_api_kind.tmp/x", "r"))
+    print(why("file_api_kind.d", "w"))
+    print(why("file_api_kind.d", "r"))
+    subprocess.run(["chmod", "000", "file_api_kind.tmp"]) !
+    mut seen: str = ""
+    with Domain() as d:
+        h = spawn why("file_api_kind.tmp", "r") inside d
+        seen = await h
+    print(seen)
+    subprocess.run(["rm", "-rf", "file_api_kind.tmp", "file_api_kind.d"]) !
+    return 0
+
+# @case fs_error_kind_codes
+"""The whole code table: the kinds 1402..1410, 1412 and 1413, and OTHER for
+the rest."""
+import fs
+
+task main() -> int:
+    """One line per code."""
+    for c in [1400, 1401, 1402, 1403, 1404, 1405, 1406, 1407, 1408, 1409,
+              1410, 1411, 1412, 1413, 1500]:
+        k: fs.ErrorKind = fs.error_kind(IoError("p", c))
+        print(c, k, int(k))
+    return 0
+
+# @case fs_rw_modes
+"""The four read-write modes: a write after a read lands where the reads
+stopped (what the reader buffered ahead is given back), a read after a write
+sees it, "a+" reads from anywhere and appends every write."""
+import fs
+import subprocess
+
+task main() -> int ! IoError:
+    """Each mode once."""
+    p: str = "file_api_rw.tmp"
+    q: str = "file_api_rwx.tmp"
+    subprocess.run(["rm", "-f", p, q]) !
+    w = open(p, "w+") !
+    write(w, "0123456789")
+    fs.seek(w, 2) !
+    a: str = read(w, 3)
+    write(w, "XY")
+    fs.seek(w, 0) !
+    b: str = read(w)
+    print(a, b, fs.tell(w))
+    close(w)
+    with open(p, "w") ! as t:
+        write(t, "one\ntwo\nthree\n")
+    f = open(p, "r+") !
+    l: str = readline(f)
+    write(f, "TWO")
+    rest: str = read(f)
+    print(l.strip(), rest.strip(), fs.tell(f))
+    close(f)
+    g = open(p, "a+") !
+    h4: str = read(g, 4)
+    write(g, "END\n")
+    end: int = fs.tell(g)
+    fs.seek(g, 0) !
+    whole: str = read(g)
+    print(h4.strip(), end, whole == "one\nTWO\nthree\nEND\n")
+    close(g)
+    with open(q, "x+", perm=0o600) ! as x:
+        write(x, "new")
+        fs.seek(x, 1) !
+        back: str = read(x)
+        print(back)
+    match open(q, "x+"):
+        case IoError(e, code):
+            print("exists", code)
+        case y:
+            close(y)
+    match open("file_api_rw_missing.tmp", "r+"):
+        case IoError(e, code):
+            print("missing", code)
+        case z:
+            close(z)
+    c = subprocess.run(["sh", "-c", "ls -l file_api_rwx.tmp | cut -c1-10"]) !
+    print(c.stdout.strip())
+    subprocess.run(["rm", "-f", p, q]) !
+    return 0
+
+# @case fs_read_write_at
+"""`fs.read_at` and `fs.write_at` move nothing: the offset stays and a later
+read continues where it was, except that a `write_at` over bytes the reader
+buffered ahead is seen by that read. In a method, a match arm and a task
+spawned in a Domain."""
+import fs
+import subprocess
+
+struct Page:
+    size: int
+
+    def get(self, f: File, i: int) -> str ! IoError:
+        """Page `i`."""
+        return fs.read_at(f, i * self.size, self.size) !
+
+task patch(p: str) -> int ! IoError:
+    """Overwrite the first byte through a File of its own."""
+    with open(p, "r+") ! as f:
+        fs.write_at(f, 0, "O") !
+        return fs.tell(f)
+
+task main() -> int ! IoError:
+    """Positional reads and writes beside the stream ones."""
+    p: str = "file_api_at.tmp"
+    subprocess.run(["rm", "-f", p]) !
+    with open(p, "w") ! as t:
+        write(t, "one\ntwo\nthree\n")
+    f = open(p, "r+") !
+    first: str = readline(f)
+    fs.write_at(f, 4, "TWO") !
+    second: str = readline(f)
+    print(first.strip(), second.strip(), fs.tell(f))
+    pg = Page(4)
+    x: str = pg.get(f, 1) !
+    y: str = fs.read_at(f, 100, 5) !
+    print(x.strip(), y == "", fs.tell(f))
+    match fs.read_at(f, 8, 5):
+        case IoError(e, code):
+            print("io", code)
+        case z:
+            print(z.strip())
+    mut moved: int = -1
+    with Domain() as d:
+        h = spawn patch(p) inside d
+        moved = (await h) !
+    fs.seek(f, 0) !
+    all: str = read(f)
+    print(moved, all.strip().replace("\n", "|"))
+    close(f)
+    r = pipe()
+    w = pipe_writer(r)
+    write(w, "abc")
+    match fs.read_at(r, 0, 1):
+        case IoError(e, code):
+            print("pipe", code)
+        case v:
+            print("read", v)
+    close(w)
+    close(r)
+    subprocess.run(["rm", "-f", p]) !
+    return 0
+
+# @case fs_rw_as_stdout
+"""A read-write File is writable: it can be the task's stdout, and what is
+printed there is read back through it. stdout() itself has no position for
+`write_at`."""
+import fs
+import subprocess
+
+task main() -> int ! IoError:
+    """Print into a "w+" File, then read it back."""
+    p: str = "file_api_rwout.tmp"
+    subprocess.run(["rm", "-f", p]) !
+    out = stdout()
+    h = open(p, "w+") !
+    set_stdout(h)
+    print("captured")
+    set_stdout(out)
+    fs.seek(h, 0) !
+    back: str = read(h)
+    match fs.write_at(out, 0, "x"):
+        case IoError(e, code):
+            print(back.strip(), "stdout", code)
+        case _:
+            print("wrote")
+    close(h)
+    subprocess.run(["rm", "-f", p]) !
+    return 0
+
+# @case fs_read_at_count_faults
+"""A count below 1 is a programmer error, as for `read(f, n)`."""
+import fs
+
+task main() -> int ! IoError:
+    """read_at of nothing."""
+    f = open("/dev/null", "r") !
+    s: str = fs.read_at(f, 0, 0) !
+    return len(s)
+
+# @case fs_write_at_append_faults
+"""An "a+" File appends every write, so a positional write is a bug."""
+import fs
+
+task main() -> int ! IoError:
+    """write_at on an "a+" File."""
+    f = open("/dev/null", "a+") !
+    fs.write_at(f, 0, "x") !
+    return 0
+
+# @case fs_write_at_read_only_faults
+"""A positional write needs a File open for writing."""
+import fs
+
+task main() -> int ! IoError:
+    """write_at on an "r" File."""
+    f = open("/dev/null", "r") !
+    fs.write_at(f, 0, "x") !
+    return 0
+
+# @case fs_read_at_write_only_faults
+"""A positional read needs a File open for reading."""
+import fs
+
+task main() -> int ! IoError:
+    """read_at on a "w" File."""
+    f = open("/dev/null", "w") !
+    s: str = fs.read_at(f, 0, 1) !
+    return len(s)
+
+# @case fs_stat_kinds
+"""`fs.stat` of a file, a directory, a symlink followed and not, a missing
+path and a file used as a directory. The time and permission bits are set
+first, so each field printed is an absolute answer."""
+import fs
+import subprocess
+
+task show(p: str, follow: bool) -> None:
+    """One line per stat: the fields every platform agrees on."""
+    match fs.stat(p, follow=follow):
+        case IoError(q, c):
+            print(q, "io", c, fs.error_kind(IoError(q, c)))
+        case st:
+            if st.kind == fs.FileType.FILE:
+                print(p, st.kind, st.size, st.modified_ns, f"{st.perm:o}")
+            else:
+                print(p, st.kind)
+
+task main() -> int ! IoError:
+    """Plant the tree, stat each name, clean up."""
+    subprocess.run(["rm", "-rf", "fs_stat.tmp", "fs_stat.d", "fs_stat.ln"]) !
+    with open("fs_stat.tmp", "x", perm=0o640) ! as f:
+        write(f, "hello")
+    subprocess.run(["env", "TZ=UTC0", "touch", "-t", "202311142213.20",
+                    "fs_stat.tmp"]) !
+    subprocess.run(["mkdir", "fs_stat.d"]) !
+    subprocess.run(["ln", "-s", "fs_stat.tmp", "fs_stat.ln"]) !
+    show("fs_stat.tmp", True)
+    show("fs_stat.tmp", False)
+    show("fs_stat.d", True)
+    show("fs_stat.ln", True)
+    show("fs_stat.ln", False)
+    show("fs_stat.none", True)
+    show("fs_stat.tmp/x", True)
+    st = fs.stat("fs_stat.tmp") !
+    print(st.modified_ns // 1000000000, st.kind == fs.FileType.FILE)
+    subprocess.run(["rm", "-rf", "fs_stat.tmp", "fs_stat.d", "fs_stat.ln"]) !
+    return 0
+
+# @case fs_stat_file_kinds
+"""`fs.stat_file` of an open File sees what was written through it, a pipe
+end is OTHER, and the same Stat comes back from a helper task and a
+method."""
+import fs
+import subprocess
+
+struct Probe:
+    """Holds a path to stat."""
+    p: str
+
+    def size(self) -> int ! IoError:
+        """The size, through a method."""
+        st = fs.stat(self.p) !
+        return st.size
+
+task sized(f: File) -> int ! IoError:
+    """The size of what `f` names, in a helper."""
+    st = fs.stat_file(f) !
+    return st.size
+
+task main() -> int ! IoError:
+    """Write, stat the handle, stat a pipe."""
+    subprocess.run(["rm", "-f", "fs_stat_f.tmp"]) !
+    w = open("fs_stat_f.tmp", "w") !
+    write(w, "abc")
+    print(sized(w) !)
+    write(w, "defg")
+    st = fs.stat_file(w) !
+    print(st.kind, st.size)
+    close(w)
+    print(Probe("fs_stat_f.tmp").size() !)
+    r = pipe()
+    q = fs.stat_file(r) !
+    print(q.kind)
+    close(r)
+    subprocess.run(["rm", "-f", "fs_stat_f.tmp"]) !
+    return 0
+
+# @case fs_stat_file_closed_faults
+"""`fs.stat_file` of a closed File is a programmer error."""
+import fs
+
+task main() -> int ! IoError:
+    """stat_file after close."""
+    f = open("/dev/null", "r") !
+    close(f)
+    st = fs.stat_file(f) !
+    return st.size
+
+# @case fs_list_dir_kinds
+"""`fs.list_dir` sorts by name bytes (`Z.txt` before `b.txt`, `é.txt` after
+every ASCII name, which a case-folding or locale order would not), reports
+each entry's own kind (a link to a directory is SYMLINK), has no cap, and
+answers IoError for a missing directory and for a file."""
+import fs
+import subprocess
+
+task main() -> int ! IoError:
+    """Plant a tree, list it, clean up."""
+    subprocess.run(["rm", "-rf", "fs_ld.d"]) !
+    subprocess.run(["mkdir", "-p", "fs_ld.d/sub"]) !
+    with open("fs_ld.d/b.txt", "w") ! as f:
+        write(f, "b")
+    with open("fs_ld.d/A é.txt", "w") ! as g:
+        write(g, "a")
+    with open("fs_ld.d/Z.txt", "w") ! as z:
+        write(z, "z")
+    with open("fs_ld.d/é.txt", "w") ! as y:
+        write(y, "e")
+    subprocess.run(["ln", "-s", "sub", "fs_ld.d/link"]) !
+    es = fs.list_dir("fs_ld.d") !
+    for e in es:
+        print(e.name, e.kind)
+    i: int = 0
+    while i < 300:
+        h = open(f"fs_ld.d/sub/n{i:03}", "w") !
+        close(h)
+        i += 1
+    xs = fs.list_dir("fs_ld.d/sub") !
+    print(len(xs), xs[0].name, xs[299].name, xs[150].kind)
+    match fs.list_dir("fs_ld.none"):
+        case IoError(q, c):
+            print(q, "io", c, fs.error_kind(IoError(q, c)))
+        case ys:
+            print("found", len(ys))
+    match fs.list_dir("fs_ld.d/b.txt"):
+        case IoError(q, c):
+            print(q, "io", c, fs.error_kind(IoError(q, c)))
+        case ys:
+            print("found", len(ys))
+    subprocess.run(["mkdir", "fs_ld.e"]) !
+    zs = fs.list_dir("fs_ld.e") !
+    print("empty", len(zs))
+    subprocess.run(["rm", "-rf", "fs_ld.d", "fs_ld.e"]) !
+    return 0
+
+# @case fs_mutations
+"""`fs.make_dir` (with and without `parents=`), `copy_file` (its bytes and
+permission), `rename` (replacing `dst`), `remove_file` and `remove_dir`:
+what each does, and the IoError each failure answers, naming the path that
+failed. The tree is made and removed by fs itself."""
+import fs
+
+task main() -> int ! IoError:
+    """Make a tree, copy and move in it, take it down."""
+    fs.make_dir("fs_mut.d") !
+    match fs.make_dir("fs_mut.d"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("made twice")
+    fs.make_dir("fs_mut.d", parents=True) !
+    match fs.make_dir("fs_mut.d/a/b"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("made without its parent")
+    fs.make_dir("fs_mut.d/a//b/c/", parents=True) !
+    st = fs.stat("fs_mut.d/a/b/c") !
+    print("deep", st.kind)
+    with open("fs_mut.d/f", "w", perm=0o600) ! as f:
+        write(f, "hello")
+    fs.copy_file("fs_mut.d/f", "fs_mut.d/g") !
+    sg = fs.stat("fs_mut.d/g") !
+    print("copy", sg.size, oct(sg.perm))
+    with open("fs_mut.d/h", "w") ! as h:
+        write(h, "an older, longer content")
+    fs.rename("fs_mut.d/g", "fs_mut.d/h") !
+    with open("fs_mut.d/h") ! as r:
+        print("renamed", read(r))
+    match fs.stat("fs_mut.d/g"):
+        case IoError(q, c):
+            print("gone", q, c)
+        case _:
+            print("still there")
+    match fs.copy_file("fs_mut.d/h", "fs_mut.d/h"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("copied onto itself")
+    match fs.copy_file("fs_mut.d/a", "fs_mut.d/x"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("copied a directory")
+    match fs.copy_file("fs_mut.d/h", "fs_mut.d/no/x"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("copied into nothing")
+    match fs.rename("fs_mut.d/h", "fs_mut.d/no/x"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("renamed into nothing")
+    match fs.rename("fs_mut.d/none", "fs_mut.d/x"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("renamed nothing")
+    match fs.remove_dir("fs_mut.d/a"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("removed a full directory")
+    match fs.remove_dir("fs_mut.d/h"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("removed a file as a directory")
+    match fs.remove_file("fs_mut.d/a"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("removed a directory as a file")
+    fs.remove_file("fs_mut.d/h") !
+    match fs.remove_file("fs_mut.d/h"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("removed twice")
+    fs.remove_dir("fs_mut.d/a/b/c") !
+    fs.remove_dir("fs_mut.d/a/b/") !
+    fs.remove_dir("fs_mut.d/a") !
+    fs.remove_file("fs_mut.d/f") !
+    fs.remove_dir("fs_mut.d") !
+    match fs.stat("fs_mut.d"):
+        case IoError(q, c):
+            print("all gone", c)
+        case _:
+            print("left behind")
+    return 0
+
+# @case fs_make_dir_perm_faults
+"""A `perm` outside 0o0..0o777 is a programmer error."""
+import fs
+
+task main() -> int ! IoError:
+    """Make a directory with an impossible permission."""
+    p: int = 0o1000
+    fs.make_dir("fs_mut_never.d", perm=p) !
+    return 0
+
+# @case fs_whole_file
+"""`fs.read_file`, `write_file` (atomic and in place, with `perm=`) and
+`append_file`: the bytes round-trip, NULs and a file past one buffer
+included; a replaced file keeps its permission, a new one takes `perm`; and
+each failure answers its IoError, naming the path."""
+import fs
+
+task main() -> int ! IoError:
+    """Write, read back, append, replace, fail."""
+    fs.make_dir("fs_wf.d") !
+    fs.write_file("fs_wf.d/a", "one\x00two\n") !
+    a = fs.read_file("fs_wf.d/a") !
+    print(len(a), a[3:4] == "\x00", a[4:7])
+    fs.append_file("fs_wf.d/a", "three\n") !
+    fs.append_file("fs_wf.d/new", "made\n") !
+    b = fs.read_file("fs_wf.d/a") !
+    c = fs.read_file("fs_wf.d/new") !
+    print(len(b), c, end="")
+    mut big: str = ""
+    for i in range(20000):
+        big += "0123456789"
+    fs.write_file("fs_wf.d/big", big) !
+    got = fs.read_file("fs_wf.d/big") !
+    print("big", len(got), got == big)
+    fs.write_file("fs_wf.d/p", "x", perm=0o600) !
+    fs.write_file("fs_wf.d/p", "yy", perm=0o644) !
+    sp = fs.stat("fs_wf.d/p") !
+    p = fs.read_file("fs_wf.d/p") !
+    print("kept", oct(sp.perm), p)
+    fs.write_file("fs_wf.d/q", "z", perm=0o600, atomic=False) !
+    fs.write_file("fs_wf.d/q", "short") !
+    fs.write_file("fs_wf.d/q", "s", atomic=False) !
+    sq = fs.stat("fs_wf.d/q") !
+    q = fs.read_file("fs_wf.d/q") !
+    print("in place", oct(sq.perm), q)
+    fs.write_file("fs_wf.d/e", "") !
+    e = fs.read_file("fs_wf.d/e") !
+    print("empty", len(e))
+    match fs.read_file("fs_wf.d/none"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("read nothing")
+    match fs.read_file("fs_wf.d"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("read a directory")
+    match fs.write_file("fs_wf.d", "x"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("wrote a directory")
+    match fs.write_file("fs_wf.d", "x", atomic=False):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("wrote a directory in place")
+    match fs.append_file("fs_wf.d", "x"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("appended to a directory")
+    match fs.write_file("fs_wf.d/no/x", "x"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("wrote into nothing")
+    match fs.write_file("fs_wf.d/a/x", "x"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("wrote under a file")
+    match fs.write_file("fs_wf.d/a/", "x"):
+        case IoError(q, c):
+            print(q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("wrote a file as a directory")
+    left = fs.list_dir("fs_wf.d") !
+    for ent in left:
+        print("left", ent.name)
+        fs.remove_file("fs_wf.d/" + ent.name) !
+    fs.remove_dir("fs_wf.d") !
+    return 0
+
+# @case fs_write_file_perm_faults
+"""A `perm` outside 0o0..0o777 is a programmer error."""
+import fs
+
+task main() -> int ! IoError:
+    """Write a file with an impossible permission."""
+    p: int = -1
+    fs.write_file("fs_wf_never", "x", perm=p) !
+    return 0
+
+# F5b: a failed write to a File from `open` LATCHES on the File (gitea #1006,
+# DEC-FILE-10 (a)); `fs.sync` and `fs.close_checked` answer it, and `close`
+# or a `with` exit faults on one nothing answered. /dev/full takes the open
+# and fails every write (ENOSPC): these cases are Linux-only.
+
+# @case fs_latch_sync_close_checked
+"""A write to a full disk does not fault: `write` answers its length, later
+writes are dropped, `fs.sync` answers 1409 (NO_SPACE) once, and
+`fs.close_checked` answers the next one; the close after it is quiet."""
+import fs
+
+task main() -> int:
+    """Write, sync twice, write again, close checked."""
+    match open("/dev/full", "w"):
+        case IoError(bad, code):
+            print("open failed")
+            return 2
+        case f:
+            print(write(f, "hello"))
+            print("x", file=f)
+            match fs.sync(f):
+                case IoError(p, c):
+                    print("sync", c, fs.error_kind(IoError(p, c)))
+                case _:
+                    print("sync ok")
+            match fs.sync(f):
+                case IoError(p, c):
+                    print("sync again", c)
+                case _:
+                    print("sync again ok")
+            write(f, "more")
+            match fs.close_checked(f):
+                case IoError(p, c):
+                    print("close_checked", c)
+                case _:
+                    print("close_checked ok")
+            match fs.close_checked(f):
+                case IoError(p, c):
+                    print("twice", c)
+                case _:
+                    print("twice ok")
+            close(f)
+    match open("fs_latch_ok.tmp", "w"):
+        case IoError(bad, code):
+            print("open failed")
+            return 2
+        case g:
+            write(g, "fine\n")
+            match fs.sync(g):
+                case IoError(p, c):
+                    print("clean sync", c)
+                case _:
+                    print("clean sync ok")
+            match fs.close_checked(g):
+                case IoError(p, c):
+                    print("clean close", c)
+                case _:
+                    print("clean close ok")
+    match fs.read_file("fs_latch_ok.tmp"):
+        case IoError(p, c):
+            print("read", c)
+        case s:
+            print(s, end="")
+    match fs.remove_file("fs_latch_ok.tmp"):
+        case IoError(p, c):
+            print("remove", c)
+        case _:
+            pass
+    return 0
+
+# @case fs_latch_sync_closed_faults
+"""`fs.sync` of a closed File is a programmer error."""
+import fs
+
+task main() -> int ! IoError:
+    """Close, then sync."""
+    f = open("/dev/full", "w") !
+    close(f)
+    fs.sync(f) !
+    return 0
+
+# @case fs_latch_close_faults
+"""An explicit `close` with a latched write error nothing answered faults
+"write error" at the close, after the body ran on."""
+task main() -> int:
+    """Write to a full disk, go on, close."""
+    match open("/dev/full", "w"):
+        case IoError(bad, code):
+            return 2
+        case f:
+            write(f, "hello")
+            print("went on")
+            close(f)
+            print("not reached")
+    return 0
+
+# @case fs_latch_print_file_faults
+"""A failed `print(..., file=f)` latches as `write` does, and the close
+faults with the one message, "write error" (DEC-FILE-48)."""
+task main() -> int:
+    """Print to a full disk, close."""
+    match open("/dev/full", "w"):
+        case IoError(bad, code):
+            return 2
+        case f:
+            print("line", file=f)
+            print("went on")
+            close(f)
+    return 0
+
+# @case fs_latch_with_exit_faults
+"""A `with` exit is a close: it faults at the `with`'s resource, after the
+body ran to its end."""
+task main() -> int:
+    """Write in a with body on a full disk."""
+    match open("/dev/full", "w"):
+        case IoError(bad, code):
+            return 2
+        case g:
+            with g as h:
+                write(h, "x")
+                print("body done")
+    print("not reached")
+    return 0
+
+# @case fs_latch_method_with_exit_faults
+"""The same with-exit fault from a struct method's body, in a loop."""
+import fs
+
+struct Sink:
+    path: str
+
+    def put(self, s: str) -> int:
+        """Write `s` to the path through a with block."""
+        match open(self.path, "w"):
+            case IoError(bad, code):
+                return 2
+            case g:
+                with g as h:
+                    write(h, s)
+        return 0
+
+task main() -> int ! IoError:
+    """A clean sink twice, then a full one."""
+    ok = Sink("fs_latch_sink.tmp")
+    for i in range(2):
+        print(ok.put("x"))
+    fs.remove_file("fs_latch_sink.tmp") !
+    full = Sink("/dev/full")
+    print(full.put("y"))
+    return 0
+
+# @case fs_latch_domain_close_faults
+"""A close in a `with Domain()` body faults there too."""
+task bg() -> int:
+    """Background."""
+    return 1
+
+task main() -> int:
+    """Close a latched File while a child runs."""
+    mut r: int = 0
+    with Domain() as d:
+        t = spawn bg() inside d
+        match open("/dev/full", "w"):
+            case IoError(bad, code):
+                return 2
+            case g:
+                write(g, "a")
+                close(g)
+        r = await t
+    return r
+
+# @case fs_latch_body_fault_wins
+"""A fault in a `with` body keeps its own report: the with-exit's latched
+write error is logged, not faulted (DEC-FILE-47)."""
+task main() -> int:
+    """Latch, then index out of range."""
+    xs: List[int] = [1]
+    i: int = 5
+    match open("/dev/full", "w"):
+        case IoError(bad, code):
+            return 2
+        case g:
+            with g as h:
+                print("x", file=h)
+                print(xs[i])
+    return 0
+
+# @case fs_latch_cancel_logs
+"""A task cancelled inside a `with` body: its with-exit logs the latched
+write error and the cancel stays a cancel (DEC-FILE-49)."""
+task child() -> int:
+    """Latch, then park until cancelled."""
+    match open("/dev/full", "w"):
+        case IoError(bad, code):
+            return 2
+        case g:
+            with g as h:
+                print("x", file=h)
+                time.sleep(10000)
+    return 0
+
+task main() -> int:
+    """Cancel the child by a deadline."""
+    with Domain(50ms) as d:
+        h = spawn child() inside d
+    print("end")
+    return 0
+import time
+# @case fs_latch_cancel_parked_logs
+"""The same cancel when the child's cleanup parks before its with exit (an
+inner `with Domain()` joins its own cancelled child first): still logged,
+still a cancel."""
+task grand() -> int:
+    """Park until cancelled."""
+    time.sleep(10000)
+    return 0
+
+task child() -> int:
+    """Latch, then park in an inner Domain until cancelled."""
+    match open("/dev/full", "w"):
+        case IoError(bad, code):
+            return 2
+        case g:
+            with g as h:
+                print("x", file=h)
+                with Domain() as d2:
+                    k = spawn grand() inside d2
+                    time.sleep(10000)
+    return 0
+
+task main() -> int:
+    """Cancel the child by a deadline."""
+    with Domain(50ms) as d:
+        h = spawn child() inside d
+    print("end")
+    return 0
+import time
+# @case fs_latch_released_unclosed_logs
+"""A File the program never closes is closed at its pool's release, where
+no task can fault: an unanswered latched write error is logged."""
+task main() -> int:
+    """Latch and leave the File open."""
+    match open("/dev/full", "w"):
+        case IoError(bad, code):
+            return 2
+        case g:
+            write(g, "x")
+    print("end")
+    return 0
+
+# @case fs_tree_calls
+"""`fs.walk` (pre-order, sorted by name bytes, names relative to the top, a
+link listed and never entered), `fs.glob` (`*`, `?`, a set, `**`, hidden
+names, a trailing `/`, a literal pattern, no match) and `fs.remove_tree`
+(a link inside removed as itself, its target kept; a file, a link and a
+missing path refused). The pattern src/**/*.c in this docstring also pins
+the emitter's split of a comment delimiter run."""
+import fs
+import subprocess
+
+task main() -> int ! IoError:
+    """Plant a tree, walk it, glob in it, remove it."""
+    _ = fs.remove_tree("fs_tr.d")
+    _ = fs.remove_tree("fs_tr.out")
+    fs.make_dir("fs_tr.d/src/lang/deep", parents=True) !
+    fs.make_dir("fs_tr.d/.git") !
+    fs.make_dir("fs_tr.out") !
+    fs.write_file("fs_tr.out/keep", "keep") !
+    fs.write_file("fs_tr.d/src/a.c", "a") !
+    fs.write_file("fs_tr.d/src/b.h", "b") !
+    fs.write_file("fs_tr.d/src/lang/parser.c", "p") !
+    fs.write_file("fs_tr.d/src/lang/deep/x1.c", "x") !
+    fs.write_file("fs_tr.d/src/.hidden.c", "h") !
+    fs.write_file("fs_tr.d/.git/HEAD", "ref") !
+    fs.write_file("fs_tr.d/README", "r") !
+    subprocess.run(["ln", "-s", "../../fs_tr.out", "fs_tr.d/src/out"]) !
+    for e in fs.walk("fs_tr.d") !:
+        print(e.name, e.kind)
+    print(fs.glob("fs_tr.d/src/**/*.c") !)
+    print(fs.glob("fs_tr.d/src/*.[ch]") !)
+    print(fs.glob("fs_tr.d/src/lang/deep/x?.c") !)
+    print(fs.glob("fs_tr.d/*") !)
+    print(fs.glob("fs_tr.d/.*") !)
+    print(fs.glob("fs_tr.d/*/") !)
+    print(fs.glob("fs_tr.d/**/[!p]*.c") !)
+    print(fs.glob("fs_tr.d/README") !, fs.glob("fs_tr.d/NONE") !,
+          fs.glob("fs_tr.none/**/*.c") !)
+    print(fs.glob("fs_tr.d/*/../README") !, fs.glob("fs_tr.d/*/lang/*.c") !,
+          fs.glob("fs_tr.d/src/**") !, fs.glob("/") !)
+    _ = fs.remove_tree("fs_tr.sets")
+    fs.make_dir("fs_tr.sets") !
+    for n in ["a]b", "a[b", "b-", "c-", "x"]:
+        fs.write_file(f"fs_tr.sets/{n}", n) !
+    print(fs.glob("fs_tr.sets/a[]]b") !, fs.glob("fs_tr.sets/a[b") !,
+          fs.glob("fs_tr.sets/[a-]-") !, fs.glob("fs_tr.sets/[!bx]*") !,
+          fs.glob("fs_tr.sets/[b-c]?") !)
+    fs.remove_tree("fs_tr.sets") !
+    match fs.walk("fs_tr.none"):
+        case IoError(q, c):
+            print("walk", q, c)
+        case _:
+            print("walked a missing tree")
+    match fs.walk("fs_tr.d/README"):
+        case IoError(q, c):
+            print("walk", q, c)
+        case _:
+            print("walked a file")
+    match fs.remove_tree("fs_tr.d/README"):
+        case IoError(q, c):
+            print("remove_tree", q, c, fs.error_kind(IoError(q, c)))
+        case _:
+            print("removed a file")
+    match fs.remove_tree("fs_tr.d/src/out"):
+        case IoError(q, c):
+            print("remove_tree", q, c)
+        case _:
+            print("removed through a link")
+    match fs.remove_tree("fs_tr.none"):
+        case IoError(q, c):
+            print("remove_tree", q, c)
+        case _:
+            print("removed a missing tree")
+    fs.remove_tree("fs_tr.d") !
+    print(fs.glob("fs_tr.d") !, fs.read_file("fs_tr.out/keep") !)
+    fs.remove_tree("fs_tr.out") !
+    return 0
+
+# @case fs_lock_files
+"""`fs.try_lock`, `fs.lock` and `fs.unlock`: a lock belongs to the open
+File, so two Files on one path exclude each other; shared locks share, an
+exclusive one excludes both kinds; a conversion that finds the file busy
+leaves none held (the other File can then upgrade); `close` drops the
+lock; `lock` waits, parking, until a holder in another task releases."""
+import fs
+import time
+task holder(p: str, ready: Chan[int]) -> int ! IoError:
+    """Hold the lock for 200 ms, then release it."""
+    h = open(p, "w") !
+    fs.lock(h) !
+    send(ready, 1)
+    time.sleep(200ms)
+    print("holder releases")
+    fs.unlock(h) !
+    close(h)
+    return 1
+
+task main() -> int ! IoError:
+    """Two Files, then a waiter."""
+    a = open("fs_lk.lock", "w") !
+    b = open("fs_lk.lock", "w") !
+    print(fs.try_lock(a) !, fs.try_lock(b) !)
+    print(fs.try_lock(a) !)
+    fs.unlock(a) !
+    fs.unlock(a) !
+    print(fs.try_lock(b, shared=True) !, fs.try_lock(a, shared=True) !)
+    print(fs.try_lock(a) !)
+    print(fs.try_lock(b) !)
+    fs.unlock(b) !
+    print(fs.try_lock(a) !)
+    close(a)
+    print(fs.try_lock(b) !)
+    fs.unlock(b) !
+    ready: Chan[int] = Chan(1)
+    with Domain() as d:
+        fut = spawn holder("fs_lk.lock", ready) inside d
+        _ = recv(ready)
+        print(fs.try_lock(b, shared=True) !)
+        fs.lock(b) !
+        print("main took it")
+        k: int = (await fut) !
+    fs.unlock(b) !
+    close(b)
+    match fs.try_lock(stdout()):
+        case IoError(q, c):
+            print("stdout", c)
+        case v:
+            print("locked stdout", v)
+    match fs.try_lock(stdin()):
+        case IoError(q, c):
+            print("stdin", c)
+        case v:
+            print("locked stdin", v)
+    fs.remove_file("fs_lk.lock") !
+    print("holder", k)
+    return 0
+
+# @case fs_lock_closed_faults
+"""Locking a closed File is a programmer error."""
+import fs
+
+task main() -> int ! IoError:
+    """try_lock after close."""
+    f = open("fs_lk_closed.lock", "w") !
+    close(f)
+    fs.remove_file("fs_lk_closed.lock") !
+    _ = fs.try_lock(f) !
+    return 0
+
+# @case fs_map_files
+"""`fs.map_file` and `fs.unmap`: a mapped read inside the mapping, one
+that straddles its end and one past it answer as unmapped reads do; a
+writable mapping's `write_at` is seen by another File at once; mapping
+again picks up a new size; an empty file maps nothing; only a File from
+`open()` maps."""
+import fs
+
+task main() -> int ! IoError:
+    """Map, read, write, remap."""
+    fs.write_file("fs_map.bin", "0123456789") !
+    f = open("fs_map.bin", "r+") !
+    fs.map_file(f) !
+    print(fs.read_at(f, 2, 3) !, fs.read_at(f, 8, 5) !, fs.read_at(f, 20, 4) !)
+    fs.write_at(f, 0, "ab") !
+    print(fs.read_at(f, 0, 4) !)
+    fs.map_file(f, writable=True) !
+    fs.write_at(f, 4, "XY") !
+    g = open("fs_map.bin") !
+    print(read(g, 10))
+    close(g)
+    fs.write_at(f, 8, "QRST") !
+    print(fs.read_at(f, 6, 6) !)
+    fs.sync(f) !
+    fs.map_file(f) !
+    print(fs.read_at(f, 9, 3) !)
+    fs.unmap(f) !
+    fs.unmap(f) !
+    close(f)
+    fs.write_file("fs_map_empty.bin", "") !
+    e = open("fs_map_empty.bin") !
+    fs.map_file(e) !
+    print(len(fs.read_at(e, 0, 4) !))
+    close(e)
+    match fs.map_file(stdin()):
+        case IoError(q, c):
+            print("stdin", c)
+        case v:
+            print("mapped stdin", v)
+    fs.remove_file("fs_map.bin") !
+    fs.remove_file("fs_map_empty.bin") !
+    return 0
+
+# @case fs_map_truncated
+"""A file truncated under its mapping: a read or write inside the lost
+part answers IoError 1400 instead of crashing (SIGBUS caught), one in what
+is left still reads, and after `unmap` the descriptor path answers as for
+any short file. The lost part read is past the last kept page on any page
+size (4 KiB on x86-64 Linux, 16 KiB on Apple silicon): inside that page the
+lost bytes read as zeros. POSIX only: Windows refuses the truncation."""
+import fs
+
+task main() -> int ! IoError:
+    """Map, shrink, read."""
+    fs.write_file("fs_map_tr.bin", "x" * 100000) !
+    f = open("fs_map_tr.bin", "r+") !
+    fs.map_file(f, writable=True) !
+    t = open("fs_map_tr.bin", "w") !
+    write(t, "short")
+    close(t)
+    print(fs.read_at(f, 0, 5) !)
+    match fs.read_at(f, 80000, 10):
+        case IoError(q, c):
+            print("read", c, fs.error_kind(IoError(q, c)))
+        case v:
+            print("read", len(v))
+    match fs.write_at(f, 90000, "zz"):
+        case IoError(q, c):
+            print("write", c)
+        case v:
+            print("wrote")
+    fs.unmap(f) !
+    print(len(fs.read_at(f, 80000, 10) !))
+    close(f)
+    fs.remove_file("fs_map_tr.bin") !
+    return 0
+
+# @case fs_map_closed_faults
+"""Mapping a closed File is a programmer error."""
+import fs
+
+task main() -> int ! IoError:
+    """map_file after close."""
+    f = open("fs_map_closed.bin", "w") !
+    close(f)
+    fs.remove_file("fs_map_closed.bin") !
+    fs.map_file(f) !
+    return 0
+
+# @case path_fullmatch
+"""`path.fullmatch(pattern, name)`, glob's matcher in public: `*`, `?`, a
+set, a range, a negated set, `]` as a set's first member, an unclosed `[`,
+a hidden name taken only by a literal dot, `**` across components (never a
+hidden one), and the whole of `name` matched, per component."""
+import path
+
+task main() -> int:
+    """Print one row of answers per syntax."""
+    print(path.fullmatch("*.c", "a.c"), path.fullmatch("*.c", "a.h"),
+          path.fullmatch("*.c", "a.cc"), path.fullmatch("a?c", "abc"),
+          path.fullmatch("a?c", "ac"))
+    print(path.fullmatch("[ab]x", "bx"), path.fullmatch("[a-c]x", "dx"),
+          path.fullmatch("[!ab]x", "cx"), path.fullmatch("a[]]b", "a]b"),
+          path.fullmatch("a[b", "a[b"))
+    print(path.fullmatch("*", ".git"), path.fullmatch(".*", ".git"),
+          path.fullmatch("*", "a"), path.fullmatch("", ""))
+    print(path.fullmatch("src/**/*.c", "src/a/b/c.c"),
+          path.fullmatch("src/**/*.c", "src/c.c"),
+          path.fullmatch("src/**/*.c", "src/.h/c.c"),
+          path.fullmatch("src/*.c", "src/a/c.c"),
+          path.fullmatch("*.c", "src/c.c"),
+          path.fullmatch("src", "src/c.c"))
+    print(path.fullmatch("src/**", "src"),
+          path.fullmatch("src/*.c", str(path.joined("src", "a.c"))))
+    return 0
+
+# @case fs_temp_calls
+"""`fs.temp_dir` read from the session's environment, a trailing separator
+dropped; `fs.make_temp_dir` and `fs.make_temp_file` make a fresh entry
+under it (0o700, an empty 0o600 file), never the same one twice; a temp
+dir that does not exist answers NOT_FOUND."""
+import fs
+import os
+import path
+
+task setenv_ok(name: str, value: str) -> None:
+    """Set a variable whose name is valid."""
+    match os.setenv(name, value):
+        case ValueError(n, c):
+            print("setenv", n, c)
+        case _:
+            return None
+    return None
+
+task main() -> int ! IoError:
+    """Point the temp dir at a relative directory and make entries in it."""
+    _ = fs.remove_tree("fs_tmp.d")
+    fs.make_dir("fs_tmp.d") !
+    for name in ["TMPDIR", "TMP"]:
+        setenv_ok(name, "fs_tmp.d/")
+    print(fs.temp_dir())
+    d1: str = fs.make_temp_dir() !
+    d2: str = fs.make_temp_dir("job") !
+    f1: str = fs.make_temp_file() !
+    print(d1 != d2, len(path.name(path.make(d1))), path.name(path.make(d2))[0:4])
+    print(str(path.parent(path.make(d1))), str(path.parent(path.make(f1))))
+    sd: fs.Stat = fs.stat(d1) !
+    sf: fs.Stat = fs.stat(f1) !
+    print(sd.kind, sf.kind, sf.size)
+    if not path.is_windows():
+        print(f"0o{sd.perm:o} 0o{sf.perm:o}")
+    else:
+        print("0o700 0o600")
+    print(len(fs.list_dir("fs_tmp.d") !))
+    w = open(f1, "w") !
+    write(w, "made")
+    close(w)
+    print(fs.read_file(f1) !)
+    for name in ["TMPDIR", "TMP"]:
+        setenv_ok(name, "fs_tmp.none")
+    match fs.make_temp_file("x"):
+        case IoError(p, code):
+            print(p[0:11], code)
+        case _:
+            print("made")
+    fs.remove_tree("fs_tmp.d") !
+    return 0
+
+# @case path_home_absolute
+"""`path.home` from the session's environment ("" when it holds none
+and, on POSIX, the account's entry otherwise); `path.absolute` joins a
+relative path to the session's working directory, lexically, and keeps
+an absolute one, and follows `os.chdir`."""
+import fs
+import os
+import path
+
+task setenv_ok(name: str, value: str) -> None:
+    """Set a variable whose name is valid."""
+    match os.setenv(name, value):
+        case ValueError(n, c):
+            print("setenv", n, c)
+        case _:
+            return None
+    return None
+
+task main() -> int ! IoError:
+    """Set the home variables, then make paths absolute."""
+    setenv_ok("HOME", "/home/velo")
+    setenv_ok("USERPROFILE", "C:\\Users\\velo")
+    h: str = path.home()
+    print(h == "/home/velo" or h == "C:\\Users\\velo")
+    os.unsetenv("HOME")
+    os.unsetenv("USERPROFILE")
+    os.unsetenv("HOMEDRIVE")
+    print(path.is_windows() or len(path.home()) > 0)
+    cwd: str = os.getcwd() !
+    a: path.Path = path.absolute(path.make("sub/../x.txt"))
+    print(path.is_absolute(a), a == path.joined(cwd, "sub/../x.txt"))
+    b: path.Path = path.absolute(a)
+    print(b == a)
+    print(path.name(path.absolute(path.make("y"))))
+    _ = fs.remove_tree("path_abs.d")
+    fs.make_dir("path_abs.d") !
+    os.chdir("path_abs.d") !
+    moved: path.Path = path.absolute(path.make("y"))
+    here: str = os.getcwd() !
+    print(path.parent(moved) == path.make(here),
+          path.parent(moved) != path.make(cwd))
+    os.chdir("..") !
+    fs.remove_dir("path_abs.d") !
+    return 0
+
+# @case fs_temp_prefix_faults
+"""A temp prefix naming a directory is a programmer error."""
+import fs
+
+task main() -> int ! IoError:
+    """make_temp_dir with a separator in the prefix."""
+    d: str = fs.make_temp_dir("a/b") !
+    print(d)
+    return 0
+
+# @case fs_temp_prefix_nul_faults
+"""A temp prefix holding a NUL is a programmer error."""
+import fs
+
+task main() -> int ! IoError:
+    """make_temp_file with a NUL in the prefix."""
+    f: str = fs.make_temp_file("a\x00b") !
+    print(f)
+    return 0
+
+# @case fs_path_queries
+"""`fs.chmod` (a file, a directory, through a link to its target, a missing
+path), `fs.readlink` (a link's text as written, relative, dangling or to a
+directory; a file, a missing path and `l/` refused), `fs.disk_free` (a
+directory, a file, a missing path) and `fs.resolve` (`..` and links
+resolved against the cwd, a missing path and a dangling link refused)."""
+import fs
+import os
+import path
+import subprocess
+
+task code(r: None ! IoError) -> int:
+    """The IoError code of @p r, 0 for none."""
+    match r:
+        case IoError(p, c):
+            return c
+        case _:
+            return 0
+
+task link_of(p: str) -> str:
+    """readlink's text, or its IoError code."""
+    match fs.readlink(p):
+        case IoError(q, c):
+            return f"{q} {c}"
+        case t:
+            return t
+
+task resolved(p: str, cwd: str) -> str:
+    """resolve's answer with the cwd cut off, or its IoError code."""
+    match fs.resolve(p):
+        case IoError(q, c):
+            return f"{q} {c}"
+        case r:
+            s: str = str(r)
+            if s.startswith(cwd):
+                return "." + s[len(cwd):]
+            return s
+
+task main() -> int ! IoError:
+    """Plant files and links, then ask each call."""
+    _ = fs.remove_tree("fs_pq.d")
+    fs.make_dir("fs_pq.d/sub", parents=True) !
+    fs.write_file("fs_pq.d/f", "f") !
+    subprocess.run(["ln", "-s", "f", "fs_pq.d/lf"]) !
+    subprocess.run(["ln", "-s", "sub", "fs_pq.d/ld"]) !
+    subprocess.run(["ln", "-s", "../nowhere", "fs_pq.d/dang"]) !
+    fs.chmod("fs_pq.d/f", 0o600) !
+    fs.chmod("fs_pq.d/sub", 0o700) !
+    print(oct(fs.stat("fs_pq.d/f") !.perm), oct(fs.stat("fs_pq.d/sub") !.perm))
+    fs.chmod("fs_pq.d/lf", 0o640) !
+    print(oct(fs.stat("fs_pq.d/f") !.perm), fs.stat("fs_pq.d/lf", follow=False) !.kind)
+    fs.chmod("fs_pq.d/sub/", 0o750) !
+    print(oct(fs.stat("fs_pq.d/sub") !.perm), code(fs.chmod("fs_pq.d/none", 0o644)),
+          code(fs.chmod("fs_pq.d/f/", 0o644)))
+    print(link_of("fs_pq.d/lf"), link_of("fs_pq.d/ld"), link_of("fs_pq.d/dang"))
+    print(link_of("fs_pq.d/f"), link_of("fs_pq.d/none"), link_of("fs_pq.d/ld/"))
+    print(fs.disk_free("fs_pq.d") ! > 0, fs.disk_free("fs_pq.d/f") ! > 0)
+    match fs.disk_free("fs_pq.d/none"):
+        case IoError(q, c):
+            print("disk_free", q, c)
+        case n:
+            print("disk_free read")
+    cwd: str = os.getcwd() !
+    print(resolved("fs_pq.d/sub/../f", cwd), resolved("fs_pq.d/lf", cwd),
+          resolved("fs_pq.d/ld/", cwd), resolved("fs_pq.d", cwd))
+    print(resolved("fs_pq.d/none", cwd), resolved("fs_pq.d/dang", cwd))
+    print(path.is_absolute(fs.resolve(".") !), str(fs.resolve(".") !) == cwd)
+    fs.remove_tree("fs_pq.d") !
+    return 0
+
+# @case fs_chmod_perm_faults
+"""A chmod permission outside 0o0..0o7777 is a programmer error."""
+import fs
+
+task main() -> int ! IoError:
+    """chmod with a perm that is no permission."""
+    fs.chmod("fs_pq_fault.txt", 0o10000) !
+    return 0
+
+# @case fs_read_file_max_bytes
+"""docs/dos-census.md row F1 (gitea #1976): `read_file`'s `max_bytes`. A
+100-byte file reads whole at `max_bytes=100` (+1), with no cap (+100) and
+with the largest cap (+1000); at 99 it is IoError 1413 with the path,
+`ErrorKind.TOO_LARGE` (+10). A directory fails capped as it does uncapped,
+1407 (+10000: a read error is the same IoError on both paths)."""
+import fs
+
+task main() -> int ! IoError:
+    """11111."""
+    p: str = "file_api_cap.tmp"
+    fs.write_file(p, "z" * 100) !
+    mut r: int = 0
+    if len(fs.read_file(p, max_bytes=100) !) == 100:
+        r += 1
+    match fs.read_file(p, max_bytes=99):
+        case IoError(q, code):
+            if code == 1413 and q == p and fs.error_kind(IoError(q, code)) == fs.ErrorKind.TOO_LARGE:
+                r += 10
+        case data:
+            r += 1000
+    if len(fs.read_file(p) !) == 100:
+        r += 100
+    if len(fs.read_file(p, max_bytes=9223372036854775807) !) == 100:
+        r += 1000
+    fs.remove_file(p) !
+    d: str = "file_api_cap.d"
+    fs.make_dir(d) !
+    mut capped: int = 0
+    mut whole: int = 0
+    match fs.read_file(d, max_bytes=10):
+        case IoError(q1, c1):
+            capped = c1
+        case t1:
+            capped = -1
+    match fs.read_file(d):
+        case IoError(q2, c2):
+            whole = c2
+        case t2:
+            whole = -1
+    fs.remove_dir(d) !
+    if capped == 1407 and whole == 1407:
+        r += 10000
+    print(r)
+    return 0
+
+# @case fs_read_file_max_bytes_fifo
+"""Row F1 (gitea #1976), POSIX: a FIFO fed 200000 bytes by another process is
+read in place (no page cache to take it from), and `max_bytes=1000` stops it
+with IoError 1413, not an out-of-memory fault at the full buffer."""
+import fs
+import subprocess
+
+task main() -> int ! IoError:
+    """1413."""
+    subprocess.run(["sh", "-c", "rm -f velo_fifo_cap.tmp; mkfifo velo_fifo_cap.tmp; (head -c 200000 /dev/zero > velo_fifo_cap.tmp) > /dev/null 2>&1 &"]) !
+    mut code: int = 0
+    match fs.read_file("velo_fifo_cap.tmp", max_bytes=1000):
+        case IoError(p, c):
+            code = c
+        case data:
+            code = -len(data)
+    subprocess.run(["sh", "-c", "rm -f velo_fifo_cap.tmp"]) !
+    print(code)
+    return 0
+
+# @case fs_read_file_max_bytes_negative_faults
+"""gitea #1976: a negative `max_bytes` faults before the file is opened."""
+import fs
+
+task main() -> int ! IoError:
+    """Faults."""
+    d: str = fs.read_file("file_api_none.tmp", max_bytes=-1) !
+    return 0

@@ -1,0 +1,2690 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: the macro system (template,
+# procedural and item macros, hygiene) and recursive sum types.
+
+# @case macro_template_hygiene_coexist
+"""Macro system S2 hygiene (DEC-MACRO-5): the template's own local `tmp`
+(introduced by `swap`'s quotation) and the CALLER's unrelated local also
+named `tmp` must stay two distinct bindings on BOTH backends -- the
+`___X___` rename is invisible to the program's OBSERVABLE behaviour (the
+caller's `tmp` survives untouched), which is what a codegen-parity diff can
+actually see (unlike the emitted C's mangled name, which parity.sh does not
+inspect). See test_lang_typecheck.c's error_macro_would_be_capture case for
+the companion NEGATIVE pin (a FREE reference, not a template-bound name,
+colliding with a call-site local) and this slice's report for the manual
+teeth-check that neutered the rename and watched this exact program print
+the caller's `tmp` clobbered instead of preserved."""
+@macro
+task swap2(a: int, b: int) -> int:
+    """d"""
+    return @quote:
+        tmp = a
+        a = b
+        b = tmp
+
+
+task main() -> int:
+    """the caller's own `tmp` (a sentinel, 999) must read back unchanged
+    after @swap2 runs its own same-named local."""
+    mut tmp: int = 999
+    mut x: int = 1
+    mut y: int = 2
+    @swap2(x, y)
+    print(f"x={x} y={y} tmp={tmp}")
+    return 0
+
+# @case macro_template_hygiene_refine_binding
+"""gitea #404: a REFINEMENT pattern binding (`case Pos as hit:`) inside a
+`@quote` template is a template-bound name exactly like a capture, so
+hygiene must rename it; the caller's own `hit` (a sentinel, 999) must read
+back unchanged after the expansion binds its own same-named `hit`. Before
+the fix the binder collector/renamer matched PAT_CAPTURE only, so the
+template's `hit` was left alone and clashed with the caller's."""
+type Pos = int where self > 0
+
+
+@macro
+task add_pos(v: int, acc: int) -> int:
+    """d"""
+    return @quote:
+        match v:
+            case Pos as hit:
+                acc = acc + hit
+            case _:
+                acc = acc + 0
+
+
+task main() -> int:
+    """d"""
+    mut hit: int = 999
+    mut total: int = 0
+    @add_pos(5, total)
+    @add_pos(-3, total)
+    print(f"hit={hit} total={total}")
+    return 0
+
+# @case macro_procedural_branch_fold_away
+"""Macro system S3 (docs/macros-design.md DEC-MACRO-3/7/8/9): the
+PROCEDURAL tier's own fold-away pin — a macro whose body is ordinary
+compile-time velo, INSPECTING its own argument's structure and choosing a
+DIFFERENT emitted shape per call (the branch a template macro, S2, cannot
+take: a template only ever substitutes into one fixed shape). `double_expr`
+`match`es its `Expr` argument: an `Int` literal doubles via `e + e`, anything
+else via `e * 2`. Both call sites (`@double_expr(3)` sees an Int; `@double_
+expr(x)` sees an Ident) must expand to a REAL, DIFFERENT computation the two
+backends agree on byte-for-byte — DEC-MACRO-9's "no backend ever sees a
+macro/ast node" invariant has real teeth only if what it leaves behind (here,
+two structurally different expansions from ONE macro) runs identically on
+both."""
+from ast import *
+
+@macro
+task double_expr(e: Expr) -> Expr:
+    """d"""
+    match e:
+        case Int(text, pos):
+            return Binary(BinOp.ADD, e, e)
+        case _:
+            return Binary(BinOp.MUL, e, Int("2"))
+
+task main() -> int:
+    """@double_expr(3) sees an Int literal (doubles via +); @double_expr(x)
+    sees an Ident (doubles via *) -- 3+3=6, 7*2=14, sum 20."""
+    x: int = 7
+    a: int = @double_expr(3)
+    b: int = @double_expr(x)
+    print(f"a={a} b={b}")
+    return a + b
+
+# @case macro_procedural_stmt_block
+"""Macro system S3: a PROCEDURAL STATEMENT macro whose `ast.Stmt` result is a
+`Block` wrapping SEVERAL statements — the shape a procedural macro uses to
+splice more than one statement (see astvalue.c/ast.velo: `Stmt` has no
+"list of statements" member of its own beyond `Block`'s `List[Stmt]`, so this
+is the whole surface, not a workaround). Reifies to one nested VELO_AST_BLOCK
+statement; both backends already accept a bare nested block, so this needs
+no flattening logic in the expander. Macro codegen MC-S1's F2 correction:
+that nested block is NOT a lexical scope on any of the three consumers
+(the checker's `check_block`, the VM's function-scoped locals, the native
+backend's `lower_block_stmts_scoped` are all function-scoped, no
+save/restore), so a `Let` built inside IS readable by the macro's own later
+statements in that same block (pinned directly by
+macro_procedural_bind_once_read_twice, below) — it is only invisible to the
+CALLER's code after the invocation, and only because of its hygienically
+renamed, unlexable spelling (DEC-MACRO-5), never because the block scopes
+it away."""
+from ast import *
+
+@macro
+task print_twice(e: Expr) -> Stmt:
+    """d"""
+    call: Expr = Call(Ident("print"), [e])
+    stmt1: Stmt = ExprStmt(call)
+    stmt2: Stmt = ExprStmt(call)
+    body: List[Stmt] = [stmt1, stmt2]
+    return Block(body)
+
+task main() -> int:
+    """d"""
+    x: int = 3
+    @print_twice(x)
+    return 0
+
+# @case macro_with_task_flags
+"""gitea #574: a `With` a procedural macro produces sets SPAWNS_TASKS|MESSAGING
+on its task exactly like a hand-written `with Domain()`. The parser stamped
+task_flags on the tree it parsed, so a macro-spliced `With` was invisible;
+the checker now re-derives them on the final tree (velo_ast_task_flags_of).
+330: by_macro 3, by_hand 3, plain 0."""
+from ast import *
+
+@macro
+task scoped(e: Expr) -> Stmt:
+    """d"""
+    body: List[Stmt] = [ExprStmt(Call(Ident("print"), [e]))]
+    return With("d", False, Bool(False), False, Bool(False), body)
+
+task by_macro() -> int:
+    """d"""
+    @scoped(7)
+    return 0
+
+task by_hand() -> int:
+    """d"""
+    with Domain() as d:
+        print(7)
+    return 0
+
+task plain() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    return by_macro.__flags__ * 100 + by_hand.__flags__ * 10 + plain.__flags__
+
+# @case task_flags_final_tree
+"""gitea #574: task flags are derived on the FINAL tree, so the other two
+shapes the parser's stamp got wrong agree too: a `parallel for` (its desugar
+builds a Domain + spawns the parser never saw) now reports 3, and a task whose
+only `with Domain()` sits in a dead `@if` arm now reports 0. 30."""
+
+task pf() -> int:
+    """A parallel for desugars to a Domain + spawns the parser never saw."""
+    out: Array[I64] = parallel for i in range(3):
+        i + 1
+    return out[0]
+
+task dead() -> int:
+    """Its only Domain sits in a dead @if arm, folded away."""
+    @if 1 == 2:
+        with Domain() as d:
+            print(1)
+    return 0
+
+task main() -> int:
+    """m"""
+    return pf.__flags__ * 10 + dead.__flags__
+
+# @case macro_procedural_hygiene_coexist
+"""Macro system S3 hygiene (DEC-MACRO-5, reused from the template tier):
+`declare_tmp`'s CONSTRUCTED `Let("tmp", ...)` binder and the CALLER's
+unrelated local also named `tmp` must stay two distinct bindings on BOTH
+backends -- the same coexistence claim macro_template_hygiene_coexist pins
+for the template tier, now for a binder the macro's OWN CODE built (via
+`ast.Let`) rather than one cloned from a `@quote` template."""
+from ast import *
+
+@macro
+task declare_tmp(e: Expr) -> Stmt:
+    """d"""
+    return Let("tmp", True, False, Type("int", []), True, Int("99"))
+
+task main() -> int:
+    """main's own `tmp` (a sentinel, 1) must read back unchanged after
+    @declare_tmp runs its own same-named local."""
+    mut tmp: int = 1
+    @declare_tmp(0)
+    print(f"tmp={tmp}")
+    return tmp
+
+# @case macro_procedural_bind_once_read_twice
+"""Macro codegen MC-S1 (docs/macro-codegen-design.md DEC-MC-4, F2's
+corrected verdict): a PROCEDURAL statement macro that binds a
+SIDE-EFFECTING call ONCE (`Let(qa, side_effect())`) and reads it TWICE
+(two `ExprStmt` prints) in the SAME nested `Block`. `side_effect` prints
+"ran" and returns 42 -- if the block reified as a lexical scope that
+re-evaluated on every read (or if the binder were somehow invisible to the
+macro's own later statements), the output would show "ran" more than once,
+or fail to read back 42 at all. Exactly one "ran", then 42 printed twice.
+VM==native."""
+from ast import *
+
+task side_effect() -> int:
+    """d"""
+    print("ran")
+    return 42
+
+@macro
+task bind_once_read_twice() -> Stmt:
+    """d"""
+    call: Expr = Call(Ident("side_effect"), [])
+    binder: Stmt = Let("qa", False, True, Type("int", []), True, call)
+    read1: Stmt = ExprStmt(Call(Ident("print"), [Ident("qa")]))
+    read2: Stmt = ExprStmt(Call(Ident("print"), [Ident("qa")]))
+    body: List[Stmt] = [binder, read1, read2]
+    return Block(body)
+
+task main() -> int:
+    """d"""
+    @bind_once_read_twice()
+    return 0
+
+# @case macro_procedural_fail_caller_error
+"""Macro codegen MC-S1 (DEC-MC-2): a curated `Fail` lets a PROCEDURAL
+macro raise the CALLER's own declared error type. `fail_caller_error`
+takes `(err: StructDecl, cond: Expr)` and emits `If(cond, [Fail(err(
+"boom"))], [])` followed by `Return(1)` -- reified to the ordinary
+`VELO_AST_FAIL`/`VELO_AST_IF`/`VELO_AST_RETURN` kinds, checked and lowered
+by the EXISTING arms with no new backend or checker code. `err`'s `Ident`
+is exempt from macro free-reference hygiene because it is one of the
+invocation's own arguments (DEC-MC-5's argument-exemption rule). Called
+from a task declared `-> int ! MyErr`; the invocation IS the task's whole
+body (no trailing statement), which type-checks because the reified
+`Block` always terminates (a `Fail` in its `if`, a `Return` after) -- the
+same definite-return property `stmt_terminates` already gives a
+hand-written nested block. `main` matches the result and prints the
+message. VM==native; also run through `tools/parity-asan.sh` (a reified
+`fail` unwinds through arena-owned values, an ASan-visible class if the
+reify mishandled them)."""
+from ast import *
+
+error struct MyErr:
+    """d"""
+    msg: str
+
+@macro
+task fail_caller_error(err: StructDecl, cond: Expr) -> Stmt:
+    """d"""
+    call: Expr = Call(Ident(err.name), [Str("\"boom\"")])
+    fail_stmt: Stmt = Fail(call)
+    then_body: List[Stmt] = [fail_stmt]
+    if_stmt: Stmt = If(cond, then_body, [])
+    ret_stmt: Stmt = Return(True, Int("1"))
+    body: List[Stmt] = [if_stmt, ret_stmt]
+    return Block(body)
+
+task risky(bad: bool) -> int ! MyErr:
+    """d"""
+    @fail_caller_error(MyErr, bad)
+
+task main() -> int:
+    """d"""
+    match risky(True):
+        case MyErr(msg):
+            print(msg)
+            return 0
+        case v:
+            print(v)
+            return 1
+
+# @case macro_procedural_propagate_at_let_root
+"""Macro codegen MC-S1 (DEC-MC-3): a curated `Propagate` lets a
+PROCEDURAL macro consume a fallible `int ! ValueError` conversion. `convert`
+builds `Let(v, Propagate(Call(int, [s])), Return(v))` -- the `Propagate`
+sits at the `Let`'s init, the native root position `native_tryprop_root_ok`
+requires. Reified to `VELO_AST_TRYPROP`, checked and lowered by the
+EXISTING arms. `s` must be a RUNTIME expression, not a literal: `int(s)` of
+a compile-time-decidable STRING LITERAL is resolved to a plain `int` at
+check time (naming.md's own "a literal that can never parse is a compile
+error instead -- literal decidability"), which would type `Propagate`'s
+operand as `int`, not `int ! ValueError`, and reject it before it ever
+reaches the curated row. So `convert_it` takes a `str` PARAMETER and hands
+the macro that IDENTIFIER, exercised on a GOOD runtime string (parses,
+returns the int) and a BAD one (fails with `ValueError`, propagated to the
+caller) via two separate calls. VM==native; the codegen half additionally
+proves the ROOT-POSITION rule is not merely assumed -- assert_codegen (via
+codegen_compile_run_driver) hard-fails the whole test if the C backend
+DECLINES native lowering, and the C test file repeats that check
+explicitly via a second emit."""
+from ast import *
+
+@macro
+task convert(s: Expr) -> Stmt:
+    """d"""
+    call: Expr = Call(Ident("int"), [s])
+    prop: Expr = Propagate(call)
+    binder: Stmt = Let("v", False, True, Type("int", []), True, prop)
+    ret_stmt: Stmt = Return(True, Ident("v"))
+    body: List[Stmt] = [binder, ret_stmt]
+    return Block(body)
+
+task convert_it(s: str) -> int ! ValueError:
+    """d"""
+    @convert(s)
+
+task main() -> int:
+    """d"""
+    mut total: int = 0
+    match convert_it("42"):
+        case ValueError(t, c):
+            print("unexpected good-path failure")
+            return 1
+        case v:
+            total = total + v
+    match convert_it("nope"):
+        case ValueError(t, c):
+            print(t)
+        case v:
+            print("unexpected bad-path success")
+            return 1
+    return total
+
+# @case macro_procedural_two_invocations_one_scope
+"""Macro codegen MC-S1 (DEC-MC-4's second missing pin, found by the hygiene
+sweep): TWO invocations of the SAME binder-introducing macro in ONE scope.
+`macro_expand_seq` is program-wide and monotonic (typecheck.c), so the two
+invocations' constructed `qa` binders must mint two DIFFERENT
+`qa___X___<n>` names -- untested before this pin, since every prior
+hygiene case invoked its macro only once. Both invocations bind and read
+back their own distinct value inside their own reified `Block` (10 then
+20); VM==native. The absolute half (test_lang_codegen.c) greps the emitted
+C for the two DIFFERENT numeric suffixes directly, rather than trusting
+the differential to notice a silent redeclaration clobber."""
+from ast import *
+
+@macro
+task make_val(n: Expr) -> Stmt:
+    """d"""
+    binder: Stmt = Let("qa", False, True, Type("int", []), True, n)
+    read_stmt: Stmt = ExprStmt(Call(Ident("print"), [Ident("qa")]))
+    body: List[Stmt] = [binder, read_stmt]
+    return Block(body)
+
+task main() -> int:
+    """d"""
+    @make_val(10)
+    @make_val(20)
+    return 0
+
+# @case macro_reachable_struct_method_calls_task
+"""Macro system S3's reachability closure (review-caught): a struct method
+calling an ORDINARY top-level task by plain name — a common program shape
+with NOTHING macro-specific about it. Cloning every task UNCONDITIONALLY
+into the macro sub-program was tried first and is wrong (a different
+failure); cloning only the tasks REACHABLE from a `@macro` root's own body
+is the fix that shipped, but its first version seeded the reachability walk
+from macro roots ALONE — since `Widget` (and therefore `Widget.scaled`) is
+cloned into the sub-program UNCONDITIONALLY (every struct always is, so its
+methods type-check), but nothing walked `scaled`'s OWN call edges, `helper`
+was never marked reachable and the sub-program failed to type-check with
+'unknown function helper' for a program with nothing wrong in it. The fix
+seeds the walk from every struct method body too, not just macro roots."""
+from ast import *
+
+task helper(n: int) -> int:
+    """d"""
+    return n * 3
+
+struct Widget:
+    """d"""
+    v: int
+    def scaled(self) -> int:
+        """d"""
+        return helper(self.v)
+
+@macro
+task noop(e: Expr) -> Expr:
+    """d"""
+    return e
+
+task main() -> int:
+    """@noop(w.scaled()) must reach helper() through Widget's method: 2*3."""
+    w: Widget = Widget(2)
+    return @noop(w.scaled())
+
+# @case macro_reify_bounded_deep_tree
+"""Macro system S3's reify depth guard (independently review-caught), the
+POSITIVE half of error_macro_reify_too_deep (typecheck.velo): a tree well
+within VELO_ASTVALUE_REIFY_MAX_DEPTH (astvalue.c) must still reify, splice,
+and run VM==native. `deep` builds a left-leaning `Binary(ADD, ...)` chain
+100 levels deep (`1 + 1 + 1 + ... ` a hundred times, folding to 101) --
+comfortably bounded, so the depth guard must not reject valid, ordinary
+macro output on its way to catching a genuinely too-deep one."""
+from ast import *
+
+@macro
+task deep(e: Expr) -> Expr:
+    """d"""
+    mut acc: Expr = Int("1")
+    mut i: int = 0
+    while i < 100:
+        acc = Binary(BinOp.ADD, acc, Int("1"))
+        i = i + 1
+    return acc
+
+task main() -> int:
+    """1 + (one hundred more 1s) = 101."""
+    return @deep(0)
+
+# @case macro_expansion_recheck_no_effect_lint
+"""gitea #273 Blocker 2 (ASan-confirmed heap-use-after-free). The macro
+diagnostic-position fix's OWN pins (typecheck.velo's error_macro_expansion_*
+cases) all stop at a single velo_lang_typecheck_diags call, but the
+sanctioned pattern every case here runs is VM-then-codegen on ONE parsed
+tree (assert_codegen) -- a SECOND, separate typecheck_impl call over the
+SAME already-expanded AST. `noisy`'s body types cleanly (no compile error),
+but `n == 1` as a bare statement still trips the checker's "did you mean
+'=' rather than '=='?" NOTE (typecheck.c's VELO_AST_EXPR_STMT arm) -- and
+it trips it on BOTH checks, since a note is not sticky the way an error is
+and this program has no error to make the second check stop early.
+
+Before the fix, the FIRST check's macro expansion frame lived on a
+stack-local pool freed at THAT typecheck_impl call's own end; the SECOND
+check's note (node_fail_mod, reading the expanded node's `expanded_from`)
+then read freed memory. Reproduced under ASan against 8a441bb2 in a
+throwaway scratch copy (heap-use-after-free, READ in node_fail_mod) and
+confirmed clean against the fix, where a frame's lifetime is the PROGRAM's.
+
+This case's job is exactly that: run clean under ASan
+(asan_runtime_tier / codegen_parity_asan). Its VM/native ANSWER is pinned
+only as the ordinary differential and is unaffected by the fix either way
+-- a note never reaches stdout or the result value."""
+@macro
+task noisy() -> int:
+    """d"""
+    return @quote:
+        n: int = 1
+        n == 1
+        return n
+
+task main() -> int:
+    """d"""
+    @noisy()
+    return 0
+
+# @case macro_multiindex_reflects_and_walks
+"""Tensor macro TM-S2 (docs/tensor-macro-design.md DEC-TM-5): a multi-axis
+subscript `t[i, j]` used to reflect as `Opaque` (astvalue.c's INDEX arm sent
+any `items.count > 0` there); it now reflects as a curated `MultiIndex(base,
+indices)`. `axis_count` reflects its `Expr` argument, `match`es `MultiIndex`,
+reads `.base` (discarded here, just proving the field exists) and WALKS
+`.indices` with a plain `for` (proving it is a real `List[Expr]`, not an
+opaque handle), returning the axis count as a fresh `Int` literal. Run on a
+rank-2 `Tensor[F32, [3, 4]]` element read, the axis count is 2 -- if the INDEX
+arm still declined to `Opaque`, the `match` would fall to `case _` and this
+would return -1 instead. VM==native."""
+from ast import *
+
+@macro
+task axis_count(e: Expr) -> Expr:
+    """d"""
+    match e:
+        case MultiIndex(base, indices, pos):
+            mut n: int = 0
+            for ix in indices:
+                n = n + 1
+            return Int(str(n))
+        case _:
+            return Int(str(0 - 1))
+
+task main() -> int:
+    """t[1, 2] is a rank-2 MultiIndex -- axis_count reflects 2 axes."""
+    mut t = Tensor[F32, [3, 4]]()
+    mut i = 0
+    while i < 3:
+        mut j = 0
+        while j < 4:
+            t[i, j] = float(i * 10 + j)
+            j = j + 1
+        i = i + 1
+    return @axis_count(t[1, 2])
+
+# @case macro_multiindex_builds_and_splices
+"""Tensor macro TM-S2 (DEC-TM-5): the BUILD direction. `read2` takes three
+`Expr` arguments and constructs `MultiIndex(a, [i, j])` directly (no
+reflection involved -- `a`/`i`/`j` are spliced in as given), splicing it in
+place of the invocation. `reify_expr`'s MultiIndex arm turns this back into
+an ordinary rank-N INDEX node (`b` = first of `indices`, the rest into
+`items`) -- the SAME native/VM subscript arms every hand-written `t[i, j]`
+already goes through, so this needs no checker or backend change. `t` is
+filled with `i*10+j` at `(i, j)`; `@read2(t, 1, 2)` must read 12. VM==native;
+also run through `tools/parity-asan.sh`."""
+from ast import *
+
+@macro
+task read2(a: Expr, i: Expr, j: Expr) -> Expr:
+    """d"""
+    return MultiIndex(a, [i, j])
+
+task main() -> int:
+    """d"""
+    mut t = Tensor[F32, [3, 4]]()
+    mut i = 0
+    while i < 3:
+        mut j = 0
+        while j < 4:
+            t[i, j] = float(i * 10 + j)
+            j = j + 1
+        i = i + 1
+    return int(@read2(t, 1, 2))
+
+# @case macro_multiindex_round_trip
+"""Tensor macro TM-S2 (DEC-TM-5): REFLECT then REIFY the same `MultiIndex`
+value and confirm the result is an IDENTICAL subscript. `roundtrip` matches
+its argument as `MultiIndex(base, indices)` and immediately reconstructs
+`MultiIndex(base, indices)` from the very fields it just read out -- forcing
+reflect_expr and reify_expr on the same shape back to back, rather than a
+bare `return e` pass-through (which would exercise the SAME reify call but
+not prove the fields it used came from a real read of the reflected value).
+`t[1, 2]` read directly must equal `t[1, 2]` read through the round trip;
+VM==native holds for both, so any divergence between them (never mind
+against the direct read) would fail the differential."""
+from ast import *
+
+@macro
+task roundtrip(e: Expr) -> Expr:
+    """d"""
+    match e:
+        case MultiIndex(base, indices, pos):
+            return MultiIndex(base, indices)
+        case _:
+            return e
+
+task main() -> int:
+    """direct = t[1,2] read straight; via_rt = the same read through
+    @roundtrip. Equal -> 12 * 1000 + 1 = 12001; unequal -> -1."""
+    mut t = Tensor[F32, [3, 4]]()
+    mut i = 0
+    while i < 3:
+        mut j = 0
+        while j < 4:
+            t[i, j] = float(i * 10 + j)
+            j = j + 1
+        i = i + 1
+    direct: float = t[1, 2]
+    via_rt: float = @roundtrip(t[1, 2])
+    if direct == via_rt:
+        return int(direct) * 1000 + 1
+    return 0 - 1
+
+# @case macro_item_template_method
+"""Macro system S4 (docs/macros-design.md DEC-MACRO-6), TEMPLATE tier: a
+bare `@add_greet` decorator above `struct Point` -- not a known g_attrs
+name, so it falls through to the visible `@macro` task of that name, whose
+body is `return @quote: def ...` (the item-macro shape parse_meta_quote_block
+adds: a whole quoted METHOD, not a statement list). The macro takes no
+arguments (S4's v1 surface); its FIXED template method is injected onto
+`Point` via `derive_inject`, the same primitive `@derive` uses, so it is
+checked and lowered exactly like a hand-written method -- VM==native."""
+from ast import *
+
+@macro
+task add_greet(sd: StructDecl) -> List[TaskDecl]:
+    """d"""
+    return @quote:
+        def greet(self) -> str:
+            return "hi"
+
+@add_greet
+struct Point:
+    """d"""
+    x: int
+    y: int
+
+task main() -> int:
+    """The injected `greet` method runs like any hand-written one."""
+    p: Point = Point(1, 2)
+    print(p.greet())
+    return 0
+
+# @case macro_item_procedural_getters
+"""Macro system S4, PROCEDURAL tier: `derive_getters` receives the decorated
+struct reflected as a `StructDecl` value (name + fields, STRUCTURALLY --
+never a resolved type, since this band runs before Pass 1 even collects
+task signatures) and walks its `List[Field]` to construct one
+`get_<field>(self) -> <field type>` method per field, returned as a
+`List[TaskDecl]`. This is the `@derive` generalization the design names: the
+SAME synthesis `@derive[str]`/`@derive[iter]` perform in hardcoded C, here
+written in ordinary velo and run on the S3 sub-VM."""
+from ast import *
+
+@macro
+task derive_getters(sd: StructDecl) -> List[TaskDecl]:
+    """d"""
+    mut out: List[TaskDecl] = []
+    for f in sd.fields:
+        params: List[Param] = [Param("self", Type(sd.name, []))]
+        body: List[Stmt] = [Return(True, Attr(Ident("self"), f.name))]
+        m: TaskDecl = TaskDecl("get_" + f.name, params, True, f.type_ann, body)
+        out.append(m)
+    return out
+
+@derive_getters
+struct Vec2:
+    """d"""
+    x: int
+    y: int
+
+task main() -> int:
+    """An ASYMMETRIC combination (review-caught: v.get_x() + v.get_y() would
+    still pass 7 even if the two getters' field projections were swapped) --
+    pins WHICH field each getter reads, not just that two getters exist."""
+    v: Vec2 = Vec2(3, 4)
+    return v.get_x() * 10 + v.get_y()
+
+# @case macro_item_bracket_arg
+"""Macro hardening MHF-S4 (docs/macro-hardening-design.md DEC-MHF-4): a
+PROCEDURAL item macro's parameters past the leading `StructDecl` are bound
+from bracket arguments at the invocation (`@describe["widget: ", "!"]`),
+each reflected as an `ast.Expr` exactly as a procedural expression/statement
+macro's own `Expr` parameter is (macro_expand_procedural's reflect loop,
+mirrored). `describe`'s injected method embeds BOTH bracket literals in its
+body VERBATIM -- an asymmetric combination (review lesson from macro_item_
+procedural_getters above: swapping `prefix`/`suffix` in the body would still
+type-check, so the expected string pins WHICH literal lands where, not just
+that two were bound) -- and must run VM==native."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, prefix: Expr, suffix: Expr) -> List[TaskDecl]:
+    """d"""
+    params: List[Param] = [Param("self", Type(sd.name, []))]
+    inner = Binary(BinOp.ADD, Attr(Ident("self"), "name"), suffix)
+    body = Binary(BinOp.ADD, prefix, inner)
+    m = TaskDecl("describe", params, True, Type("str", []),
+                 [Return(True, body)])
+    return [m]
+
+@describe["widget: ", "!"]
+struct Widget:
+    """d"""
+    name: str
+
+task main() -> int:
+    """The injected `describe` embeds both bracket literals, in order."""
+    w: Widget = Widget("gizmo")
+    print(w.describe())
+    return 0
+
+# @case macro_item_bracket_arg_generic
+"""Macro hardening MHF-S4's open question, ANSWERED by a probe (CLAUDE.md's
+"lift the fence first" step), not guessed: a GENERIC struct decorated with a
+bracket-arg PROCEDURAL item macro needs no special-case guard. This mirrors
+MHF-S2's own established finding for the expression-macro tier
+(`macro_struct_fields_generic` above) at the ONE new axis MHF-S4 adds
+(bracket arguments) -- DEC-MHF-2's own posture ("this path must mirror
+whatever S4 does rather than add a second opinion") applied to the reverse
+direction. `Box[T]`'s ORIGINAL (uninstantiated) declaration reflects
+cleanly; the injected `describe` method itself is ordinary (non-generic)
+code that reads a `str` field, so nothing about `T` reaches it -- proven,
+not merely argued, by running this case VM==native and clean under
+`tools/parity-asan.sh`."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, prefix: Expr) -> List[TaskDecl]:
+    """d"""
+    params: List[Param] = [Param("self", Type(sd.name, []))]
+    body = Binary(BinOp.ADD, prefix, Attr(Ident("self"), "tag"))
+    m = TaskDecl("describe", params, True, Type("str", []),
+                 [Return(True, body)])
+    return [m]
+
+@describe["box: "]
+struct Box[T]:
+    """d"""
+    value: T
+    tag: str
+
+task main() -> int:
+    """d"""
+    b: Box[int] = Box(1, "one")
+    print(b.describe())
+    return 0
+
+# @case macro_item_bracket_default
+"""gitea #145 (docs/macros-design.md DEC-MACRO-11): a PROCEDURAL item
+macro's bracket parameter may declare a DEFAULT, and a bare `@describe`
+then means exactly `@describe[<the default>]` -- both go through the one
+`velo_ast_bind_call` binding rule and the ONE reflect call
+(macro_reflect_bound_args), so the omitted and the supplied case cannot
+diverge by construction.
+
+THE DEFAULT IS SURFACE SYNTAX, not a value: `prefix: Expr = "<"` reflects
+the tokens `"<"` into an `ast.Expr` exactly as a supplied bracket argument
+is reflected, which is why it is NOT type-checked against `Expr` (a `str`
+literal is not an `Expr` VALUE -- that exact diagnostic is what a scratch
+probe hit before this rule existed). The two structs below are ASYMMETRIC on
+purpose (`<`/`>` vs `[`/`]`, review lesson from macro_item_bracket_arg): a
+swap of omitted-for-supplied would still type-check, so the printed text
+pins WHICH prefix landed where."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, prefix: Expr = "<") -> List[TaskDecl]:
+    """d"""
+    params: List[Param] = [Param("self", Type(sd.name, []))]
+    body = Binary(BinOp.ADD, prefix, Attr(Ident("self"), "name"))
+    m = TaskDecl("describe", params, True, Type("str", []),
+                 [Return(True, body)])
+    return [m]
+
+@describe
+struct Omitted:
+    """d"""
+    name: str
+
+@describe["["]
+struct Supplied:
+    """d"""
+    name: str
+
+task main() -> int:
+    """The omitted bracket argument takes the default; the supplied one wins.
+
+    RETURNS AN ABSOLUTE CHECKSUM, one BIT per expected string, because the
+    differential alone cannot pin this: the binding rule
+    (`velo_ast_bind_call`) is ONE function BOTH backends consume, so a bug
+    in it produces the SAME wrong answer on each and `assert_codegen`/
+    `tools/parity.sh` still report agreement (MEASURED by the review that
+    asked for this: two of this slice's three neuters passed a full
+    `assert_codegen` suite). `assert_case_vm_int` asserts the golden VALUE,
+    so a missing bit names WHICH string moved."""
+    o: Omitted = Omitted("o")
+    s: Supplied = Supplied("s")
+    mut r: int = 0
+    if o.describe() == "<o":
+        r = r + 1
+    if s.describe() == "[s":
+        r = r + 2
+    print(o.describe())
+    print(s.describe())
+    return r
+
+# @case macro_item_bracket_keyword_vararg
+"""gitea #145 (DEC-MACRO-11): a bracket argument may be bound BY KEYWORD
+(`@join[sep="-"]`, the macro's own parameter name -- never renamed by
+hygiene, since it is not a binder inside any expansion), and the LAST
+bracket parameter may be VARIADIC (`*rest: Expr`), collecting the surplus
+positionals into a `List[Expr]` the macro body iterates. Variadic at 0, 1
+and 3 elements in one program -- 0 is the shape a hand-written `if
+len(rest) == 0` guard would hide, and 3 is the one a "take the first
+element" truncation would (this case's own teeth-check).
+
+A positional AND a keyword in the same bracket is macro_item_bracket_mixed_kw
+below; here the four structs print different text, so no two of them can be
+swapped silently. (Note `@join["-", "a"]` binds `sep` POSITIONALLY -- a
+leading defaulted parameter still takes the first positional, exactly as an
+ordinary call does, so `sep="/"` alongside positionals is "multiple values
+for parameter 'sep'", not a second macro-only order.)"""
+from ast import *
+
+@macro
+task join(sd: StructDecl, sep: Expr = "|", *rest: Expr) -> List[TaskDecl]:
+    """d"""
+    params: List[Param] = [Param("self", Type(sd.name, []))]
+    mut body: Expr = Attr(Ident("self"), "name")
+    for r in rest:
+        body = Binary(BinOp.ADD, Binary(BinOp.ADD, body, sep), r)
+    m = TaskDecl("tag", params, True, Type("str", []),
+                 [Return(True, body)])
+    return [m]
+
+@join
+struct None0:
+    """d"""
+    name: str
+
+@join["-", "a"]
+struct One:
+    """d"""
+    name: str
+
+@join["+", "a", "b", "c"]
+struct Three:
+    """d"""
+    name: str
+
+@join[sep="="]
+struct Kw:
+    """d"""
+    name: str
+
+task main() -> int:
+    """Variadic at 0/1/3 and a keyword-bound separator, each pinned as its
+    own BIT of an absolute checksum (see macro_item_bracket_default's main
+    for why a differential cannot pin a SHARED binding rule). Bit 4 is the
+    three-element arm: a binder that truncated the variadic to its first
+    element prints `c+a` and drops exactly that bit."""
+    a: None0 = None0("a")
+    b: One = One("b")
+    c: Three = Three("c")
+    d: Kw = Kw("d")
+    mut r: int = 0
+    if a.tag() == "a":
+        r = r + 1
+    if b.tag() == "b-a":
+        r = r + 2
+    if c.tag() == "c+a+b+c":
+        r = r + 4
+    if d.tag() == "d":
+        r = r + 8
+    print(a.tag())
+    print(b.tag())
+    print(c.tag())
+    print(d.tag())
+    return r
+
+# @case macro_item_bracket_mixed_kw
+"""gitea #145 (DEC-MACRO-11): the ORDER a bracket binds in is the ordinary
+call's order -- positionals left to right, then keywords by name, in ANY
+order relative to the parameter list. `@wrap["(", post=")"]` binds
+parameter 1 positionally and parameter 2 by name; `@wrap[post="}",
+pre="{"]` binds BOTH by name and in the WRONG order, which must still land
+pre-then-post. A binder that ignored the keyword NAME and took keywords
+positionally would print the reversed pair for the second struct, which is
+this case's teeth.
+
+`post` is also KEYWORD-ONLY (the bare `*` separator), the third parameter
+shape the ordinary rule brings along: it can be reached only by name, with
+no macro-specific spelling. `error_macro_item_bracket_kwonly_positional` in
+typecheck.velo is its refusal."""
+from ast import *
+
+@macro
+task wrap(sd: StructDecl, pre: Expr = "<", *,
+          post: Expr = ">") -> List[TaskDecl]:
+    """d"""
+    params: List[Param] = [Param("self", Type(sd.name, []))]
+    body = Binary(BinOp.ADD,
+                  Binary(BinOp.ADD, pre, Attr(Ident("self"), "name")),
+                  post)
+    m = TaskDecl("tag", params, True, Type("str", []),
+                 [Return(True, body)])
+    return [m]
+
+@wrap["(", post=")"]
+struct Half:
+    """d"""
+    name: str
+
+@wrap[post="}", pre="{"]
+struct Both:
+    """d"""
+    name: str
+
+task main() -> int:
+    """Positional-then-keyword, and two keywords given out of order, each
+    its own BIT of an absolute checksum (see macro_item_bracket_default's
+    main for why a differential cannot pin a SHARED binding rule). Bit 2 is
+    the out-of-order pair: a binder that ignored the keyword NAME and took
+    keywords positionally prints `}b{` and drops exactly that bit."""
+    h: Half = Half("h")
+    b: Both = Both("b")
+    mut r: int = 0
+    if h.tag() == "(h)":
+        r = r + 1
+    if b.tag() == "{b}":
+        r = r + 2
+    print(h.tag())
+    print(b.tag())
+    return r
+
+# @case macro_arg_default_keyword_vararg
+"""gitea #145 (DEC-MACRO-11): THE SAME binding rule at the OTHER TWO macro
+tiers, since the guard it replaced was shared. `sum3` is a PROCEDURAL
+expression macro (a default, a keyword, a variadic); `scale` is a TEMPLATE
+one, whose holes are filled from the SAME bound result
+(macro_hole_fill reads `velo_bind_result_t.fixed`, not the call's own
+argument list) -- so the template tier gained defaults and keyword binding
+for free, which the MHF-S4 design did not predict and this case pins. A
+template macro may NOT be variadic (a quotation fills each hole with one
+expression); that refusal is error_macro_template_vararg in
+typecheck.velo."""
+from ast import *
+
+@macro
+task sum3(a: Expr, b: Expr = 7, *rest: Expr) -> Expr:
+    """d"""
+    mut out: Expr = Binary(BinOp.ADD, a, b)
+    for r in rest:
+        out = Binary(BinOp.ADD, out, r)
+    return out
+
+@macro
+task scale(x: Expr, by: Expr = 100) -> Expr:
+    """d"""
+    return @quote(x * by)
+
+task main() -> int:
+    """Default, keyword and variadic at each of the two non-item tiers, each
+    its own BIT of an absolute checksum (see macro_item_bracket_default's
+    main for why a differential cannot pin a SHARED binding rule). Every
+    expected value is DISTINCT, so no two arms can be swapped and still sum
+    to 63."""
+    mut r: int = 0
+    if @sum3(1) == 8:
+        r = r + 1
+    if @sum3(1, 2) == 3:
+        r = r + 2
+    if @sum3(1, 2, 3, 4) == 10:
+        r = r + 4
+    if @sum3(b=10, a=1) == 11:
+        r = r + 8
+    if @scale(3) == 300:
+        r = r + 16
+    if @scale(3, by=5) == 15:
+        r = r + 32
+    print(@sum3(1))
+    print(@sum3(1, 2))
+    print(@sum3(1, 2, 3, 4))
+    print(@sum3(b=10, a=1))
+    print(@scale(3))
+    print(@scale(3, by=5))
+    return r
+
+# @case macro_item_compose_with_derive
+"""Macro system S4 composes with `@derive`: `Pair` carries both `@derive[str]`
+(hardcoded C synthesis) and `@add_greet` (a user-defined item macro) --
+synthesize_item_macros runs BEFORE synthesize_derived_methods in the
+pre-Pass-1 band precisely so an item-macro invocation is stripped from
+`metas` before `@derive`'s own `velo_lang_meta_derives` scan would otherwise
+reject it as an unknown attribute (the bug this ordering fixes). Both
+synthesized methods must coexist on the same struct and run VM==native."""
+from ast import *
+
+@macro
+task add_greet(sd: StructDecl) -> List[TaskDecl]:
+    """d"""
+    return @quote:
+        def greet(self) -> str:
+            return "hi"
+
+@derive[str]
+@add_greet
+struct Pair:
+    """d"""
+    a: int
+    b: int
+
+task main() -> int:
+    """Both @derive[str]'s __str__ and the item macro's greet() run."""
+    p: Pair = Pair(1, 2)
+    print(p.greet())
+    print(str(p))
+    return 0
+
+# @case macro_item_hygiene_private_helper
+"""Macro system S4 hygiene (DEC-MACRO-5, narrowed for item macros -- see
+macro_check_free_refs_decl's own doc in typecheck.c for the full argument):
+`add_hello`'s template calls `_private_helper`, a MODULE-PRIVATE task
+(naming.md's leading-`_` convention) declared in this SAME file. An item
+macro's injected code is re-homed onto the DECORATED STRUCT's module
+(item_macro_set_mod_ids) rather than the macro's own defining module --
+unlike an expression/statement macro's splice, which keeps the CALL SITE's
+module. Checked here: the common, expected shape (macro, helper and struct
+sharing one file) must resolve cleanly, not be spuriously rejected by a
+hygiene check that assumed the wrong module."""
+from ast import *
+
+task _private_helper() -> str:
+    """d"""
+    return "shared"
+
+@macro
+task add_hello(sd: StructDecl) -> List[TaskDecl]:
+    """d"""
+    return @quote:
+        def hello(self) -> str:
+            return _private_helper()
+
+@add_hello
+struct Widget:
+    """d"""
+    n: int
+
+task main() -> int:
+    """The injected method reaches the module-private helper beside it."""
+    w: Widget = Widget(1)
+    print(w.hello())
+    return 0
+
+# @case macro_item_task_inject_double
+"""TASK item macros (gitea #50 TM-S3, docs/tensor-macro-design.md DEC-TM-7):
+generalizes S4's struct-only item macros to a PROCEDURAL macro decorating a
+TASK. `inject_double`'s first parameter is `TaskDecl` -- the NEW reflect
+direction (a `TaskDecl` was output-only through S4) -- giving it the
+decorated task's `name`/`params: List[Param]`/`has_ret`/`ret_type`
+STRUCTURALLY (never a resolved type: this band runs before Pass 1, same
+posture `StructDecl.fields` already has). It builds a sibling
+`<name>_double` reusing the SAME parameter list and return type, whose body
+calls the ORIGINAL decorated task by name and doubles the result -- an
+ordinary fresh `Call`/`Binary`/`Return`, not a copy of the decorated task's
+own body (that would need to reflect STATEMENTS too, a separate, weaker
+claim this case does not need to make). The returned `List[TaskDecl]` is
+APPENDED as a fresh TOP-LEVEL sibling -- never replacing `foo` -- in the
+SAME pre-Pass-1 synthesis band synthesize_grad_tasks's own `_grad` sibling
+uses (typecheck.c's synthesize_item_macros_one_task). Both the original and
+the synthesized sibling must be independently callable, VM==native."""
+from ast import *
+
+@macro
+task inject_double(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut args: List[Expr] = []
+    for p in td.params:
+        args.append(Ident(p.name))
+    call: Expr = Call(Ident(td.name), args)
+    body: List[Stmt] = [Return(True, Binary(BinOp.MUL, call, Int("2")))]
+    sib: TaskDecl = TaskDecl(td.name + "_double", td.params, td.has_ret,
+                             td.ret_type, body)
+    return [sib]
+
+@inject_double
+task foo(x: int) -> int:
+    """d"""
+    return x + 1
+
+task main() -> int:
+    """foo(3) = 4; the injected foo_double(3) = 8 -- an asymmetric weighting
+    (review lesson from macro_item_procedural_getters above: 10 and 1 pin
+    WHICH result contributes what, not just that both ran) so a swapped
+    reflect field would show up as a different number: 4*10 + 8 = 48."""
+    return foo(3) * 10 + foo_double(3)
+
+# @case macro_item_task_mutable_param
+"""`Param.mutable` (gitea #50 TM-S3's ONE additive field on the curated
+`Param`, DEC-TM-7): reflecting a decorated task's parameters must tell a
+`mut` parameter apart from a plain one. `describe_params` counts how many
+of the decorated task's parameters are `mut`, encoding the count as the
+literal digit in its injected sibling's body -- so a wrong `mutable` read
+(stuck at False, or inverted) changes the printed digit, not just whether
+the case compiles. `combine` has one plain and one `mut` parameter, in that
+order, so the count also pins that `mutable` is read from the RIGHT
+element of `List[Param]`, not just read at all."""
+from ast import *
+
+@macro
+task describe_params(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut n_mut: int = 0
+    for p in td.params:
+        if p.mutable:
+            n_mut = n_mut + 1
+    body: List[Stmt] = [Return(True, Int(str(n_mut)))]
+    sib: TaskDecl = TaskDecl(td.name + "_mut_count", [], True,
+                             Type("int", []), body)
+    return [sib]
+
+@describe_params
+task combine(a: int, mut b: int) -> int:
+    """d"""
+    b = b + a
+    return b
+
+task main() -> int:
+    """`combine` has exactly ONE `mut` parameter (`b`) -- the injected
+    combine_mut_count() must return 1, not 0 or 2."""
+    return combine_mut_count()
+
+# @case macro_item_task_mutable_param_reify
+"""`Param.mutable`'s REIFY half (review-caught, Should-fix): the reflect
+side above (`macro_item_task_mutable_param`) only READS `p.mutable`; it
+never feeds a reflected `mut` Param back into a NEW TaskDecl's own
+`params`, so it cannot see astvalue.c's `reify_param_list_into` silently
+dropping the flag (`p->flag` stuck at False regardless of what the
+`List[Param]` value actually carries) -- that specific regression left
+every existing test green. `mirror`'s injected sibling reuses the
+decorated task's OWN `params` (including its `mut xs: List[int]`)
+UNCHANGED, so if reify loses `mutable`, `xs.append(9)` in the sibling's
+own body becomes a compile error ("cannot mutate 'xs': it is immutable"),
+not merely a wrong number."""
+from ast import *
+
+@macro
+task mirror(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    body: List[Stmt] = [
+        ExprStmt(Call(Attr(Ident("xs"), "append"), [Int("9")])),
+        Return(True, Call(Ident("len"), [Ident("xs")])),
+    ]
+    sib: TaskDecl = TaskDecl(td.name + "_m", td.params, td.has_ret,
+                             td.ret_type, body)
+    return [sib]
+
+@mirror
+task grow(mut xs: List[int]) -> int:
+    """d"""
+    xs.append(1)
+    return len(xs)
+
+task main() -> int:
+    """`grow([1,2])` appends once (len 2 -> 3); the injected `grow_m`
+    reuses the SAME `mut xs` parameter and appends its own literal (len 3
+    -> 4) -- an asymmetric combination (3*10 + 4 = 34) so a stuck-False
+    `mutable` (a compile error) and a correct one (34) are unmistakably
+    different outcomes, not adjacent numbers."""
+    return grow([1, 2]) * 10 + grow_m([1, 2, 3])
+
+# @case macro_item_task_keyword_only_reflect
+"""`Param.keyword_only` (gitea #50 TM-S7, docs/tensor-macro-design.md
+DEC-TM-9's field-closure step): reflecting a decorated task's parameters
+must tell a keyword-only parameter (one written after a bare `*,`
+separator) apart from an ordinary one. `count_kwonly` counts how many of
+the decorated task's parameters are keyword-only, encoding the count as
+its injected sibling's return value -- so a wrong `keyword_only` read
+(stuck at False) changes the printed digit, not just whether the case
+compiles. `combine_kw` has one plain and one keyword-only parameter, in
+that order, so the count also pins that `keyword_only` is read from the
+RIGHT element of `List[Param]`, and that the plain one reads False (a
+count of 2 would mean BOTH read True)."""
+from ast import *
+
+@macro
+task count_kwonly(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut n: int = 0
+    for p in td.params:
+        if p.keyword_only:
+            n = n + 1
+    body: List[Stmt] = [Return(True, Int(str(n)))]
+    sib: TaskDecl = TaskDecl(td.name + "_kwonly_count", [], True,
+                             Type("int", []), body)
+    return [sib]
+
+@count_kwonly
+task combine_kw(a: int, *, b: int) -> int:
+    """d"""
+    return a + b
+
+task main() -> int:
+    """`combine_kw` has exactly ONE keyword-only parameter (`b`) -- the
+    injected combine_kw_kwonly_count() must return 1, not 0 or 2."""
+    return combine_kw_kwonly_count()
+
+# @case macro_item_task_has_default_reflect
+"""`Param.has_default` (gitea #50 TM-S7, DEC-TM-9): reflecting a decorated
+task's parameters must tell a parameter carrying a `= <expr>` default apart
+from a required one. `count_defaulted` counts how many of the decorated
+task's parameters have a default, encoding the count as its injected
+sibling's return value -- so a wrong `has_default` read (stuck at False)
+changes the printed digit. `combine_def` has one required and one
+defaulted parameter, in that order, so the count also pins that
+`has_default` is read from the RIGHT element of `List[Param]`."""
+from ast import *
+
+@macro
+task count_defaulted(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut n: int = 0
+    for p in td.params:
+        if p.has_default:
+            n = n + 1
+    body: List[Stmt] = [Return(True, Int(str(n)))]
+    sib: TaskDecl = TaskDecl(td.name + "_default_count", [], True,
+                             Type("int", []), body)
+    return [sib]
+
+@count_defaulted
+task combine_def(a: int, b: int = 5) -> int:
+    """d"""
+    return a + b
+
+task main() -> int:
+    """`combine_def` has exactly ONE defaulted parameter (`b`) -- the
+    injected combine_def_default_count() must return 1, not 0 or 2."""
+    return combine_def_default_count()
+
+# @case macro_item_task_is_vararg_reflect
+"""`Param.is_vararg` (gitea #50 TM-S7, DEC-TM-9 -- an EXTENSION beyond the
+two Param fields the ruling itself named, closing the third shape the C
+`@grad` builtin's own combined refusal also covers: folding `*args`/
+`**kwargs` into one bool, the same way `grad_classify_params`'s own
+`aux != VELO_AST_PARAM_NORMAL` check does): reflecting a decorated task's
+parameters must tell a `*args`/`**kwargs` collector apart from an ordinary
+parameter. `count_vararg` counts how many of the decorated task's
+parameters are vararg/kwargs collectors, encoding the count as its
+injected sibling's return value. `combine_va` has one plain and one
+`*args` parameter, in that order, so the count also pins that `is_vararg`
+is read from the RIGHT element of `List[Param]`."""
+from ast import *
+
+@macro
+task count_vararg(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut n: int = 0
+    for p in td.params:
+        if p.is_vararg:
+            n = n + 1
+    body: List[Stmt] = [Return(True, Int(str(n)))]
+    sib: TaskDecl = TaskDecl(td.name + "_vararg_count", [], True,
+                             Type("int", []), body)
+    return [sib]
+
+@count_vararg
+task combine_va(a: int, *nums: int) -> int:
+    """d"""
+    mut total: int = a
+    for n in nums:
+        total = total + n
+    return total
+
+task main() -> int:
+    """`combine_va` has exactly ONE vararg parameter (`nums`, `*args`) --
+    the injected combine_va_vararg_count() must return 1, not 0 or 2."""
+    return combine_va_vararg_count()
+
+# @case macro_item_taskdecl_doc_reflect
+"""`TaskDecl.doc` (gitea #50 TM-S7, DEC-TM-9): reflecting a decorated
+task's OWN docstring must carry the RAW, triple-quoted lexeme verbatim
+(ast.velo's own doc: the same "quotes included" convention `Str.text`
+already uses). `describe_doc` compares `td.doc` against the EXACT expected
+lexeme (including its opening/closing triple quotes) and returns 1 only on
+an exact match -- a truncated, unquoted, or stale-cached read all land on
+0, not merely a not-equal string with no digit to distinguish them."""
+from ast import *
+
+@macro
+task describe_doc(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut n: int = 0
+    if td.doc == "\"\"\"the decorated task's own docstring\"\"\"":
+        n = 1
+    body: List[Stmt] = [Return(True, Int(str(n)))]
+    sib: TaskDecl = TaskDecl(td.name + "_doc_desc", [], True,
+                             Type("int", []), body)
+    return [sib]
+
+@describe_doc
+task documented_one(a: int) -> int:
+    """the decorated task's own docstring"""
+    return a
+
+task main() -> int:
+    """`documented_one`'s docstring reflects verbatim, quotes included --
+    the injected documented_one_doc_desc() must return 1, not 0."""
+    return documented_one_doc_desc()
+
+# @case macro_item_taskdecl_doc_reflect_empty
+"""`TaskDecl.doc`'s own declared default (gitea #50 TM-S7, DEC-TM-9): a
+task with NO docstring at all must reflect `doc` as an EMPTY string, not a
+stray sentinel or a stale value carried over from wherever the reflector's
+own local last held one. `describe_no_doc` returns 1 only when
+`td.doc == ""`. (A task with no docstring is a NOTE, not an error, so this
+case still compiles.)"""
+from ast import *
+
+@macro
+task describe_no_doc(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut n: int = 0
+    if td.doc == "":
+        n = 1
+    body: List[Stmt] = [Return(True, Int(str(n)))]
+    sib: TaskDecl = TaskDecl(td.name + "_no_doc_desc", [], True,
+                             Type("int", []), body)
+    return [sib]
+
+@describe_no_doc
+task undocumented_one(a: int) -> int:
+    return a
+
+task main() -> int:
+    """`undocumented_one` declares no docstring at all -- the injected
+    undocumented_one_no_doc_desc() must return 1, not 0."""
+    return undocumented_one_no_doc_desc()
+
+# @case macro_item_taskdecl_is_async_reflect
+"""`TaskDecl.is_async` (gitea #50 TM-S7, DEC-TM-9 review follow-up):
+reflecting a decorated task's own ASYNC marker closes the gap that let an
+async task with no parking construct slip past `@grad`'s refusal fence
+silently (`grad_async_task`'s own case has the full incident). `describe_
+async` reads `td.is_async` and encodes it as its injected sibling's return
+value -- decorating BOTH an async task and a plain one with the SAME
+macro pins that the flag is read correctly in EITHER direction, not just
+that it defaults to False."""
+from ast import *
+
+@macro
+task describe_async(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut n: int = 0
+    if td.is_async:
+        n = 1
+    body: List[Stmt] = [Return(True, Int(str(n)))]
+    sib: TaskDecl = TaskDecl(td.name + "_async_desc", [], True,
+                             Type("int", []), body)
+    return [sib]
+
+@describe_async
+async task loss_a(w: Tensor[F32, [2]]) -> float:
+    """d"""
+    a = w[0]
+    return a
+
+@describe_async
+task loss_s(w: Tensor[F32, [2]]) -> float:
+    """d"""
+    a = w[0]
+    return a
+
+task main() -> int:
+    """`loss_a` is async (is_async=True -> 1); `loss_s` is an ordinary
+    synchronous task (is_async=False -> 0). Combined asymmetric check:
+    loss_a_async_desc() * 10 + loss_s_async_desc() must be exactly 10, not
+    0 (both stuck False), 11 (both stuck True), or 1 (the two swapped)."""
+    return loss_a_async_desc() * 10 + loss_s_async_desc()
+
+# @case macro_item_task_reachable_from_another_macro
+"""REVIEW-CAUGHT BLOCKER (gitea #50 TM-S3): a top-level task could never
+legally carry a non-`g_attrs` decorator before this slice, so
+macro_build_subprogram's `macro_strip_unresolvable_decl_metas` call
+(typecheck.c) covered only STRUCT_DECL/ENUM_DECL clones -- complete at the
+time. Now a TASK can carry one too, and any such task reachable from a
+DIFFERENT procedural macro's own COMPILE-TIME CODE (an ordinary CALL its
+own body makes, executed on the sub-VM while the macro runs -- NOT merely
+an `Ident`/`Call` AST VALUE the macro CONSTRUCTS, which never runs and so
+never makes the callee reachable at all) is cloned into THAT macro's
+private sub-program with its item-macro decorator intact, where nothing
+ever expands it: the sub-program's own velo_lang_meta_derives then rejects
+it as an unknown attribute, failing a fully legal, decoupled program with
+the compile blamed on the wrong macro entirely. `helper` is decorated by
+`deco` (which contributes nothing of its own -- an empty `List[TaskDecl]`)
+and is genuinely CALLED from `relay`'s own body (`n: int = helper()`, pure
+and fuel-bounded, same as any other cross-macro call macro system S3
+already allows), so `relay`'s own sub-program clones `helper` complete
+with its `@deco` meta. Fixed by adding TASK_DECL to the same clone-time
+strip macro_strip_unresolvable_decl_metas's caller already applies to
+STRUCT_DECL/ENUM_DECL."""
+from ast import *
+
+@macro
+task deco(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    return []
+
+@deco
+task helper() -> int:
+    """d"""
+    return 1
+
+@macro
+task relay(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    n: int = helper()
+    body: List[Stmt] = [Return(True, Int(str(n)))]
+    sib: TaskDecl = TaskDecl(td.name + "_relay", [], True, Type("int", []),
+                             body)
+    return [sib]
+
+@relay
+task foo() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    return foo_relay()
+
+# @case macro_fallible_ok
+"""Macro hardening MHF-S1 (docs/macro-hardening-design.md DEC-MHF-5): a
+PROCEDURAL macro declared `-> Expr ! MacroError` that never actually reaches
+its `fail` arm must still fold away and run VM==native -- the fallible
+signature must not, by itself, change how a SUCCESSFUL expansion behaves.
+`safe_div` fails only when its divisor argument is the literal `0`; both
+call sites below divide by a nonzero literal, so `fail` is never taken."""
+from ast import *
+
+@macro
+task safe_div(a: Expr, b: Expr) -> Expr ! MacroError:
+    """d"""
+    match b:
+        case Int(text, pos):
+            if text == "0":
+                fail MacroError("safe_div: divisor is a literal zero")
+        case _:
+            pass
+    return Binary(BinOp.FLOORDIV, a, b)
+
+task main() -> int:
+    """@safe_div(x, 2) and @safe_div(20, 4) both divide by a nonzero literal
+    -- 10/2=5, 20/4=5, sum 10."""
+    x: int = 10
+    a: int = @safe_div(x, 2)
+    b: int = @safe_div(20, 4)
+    print(f"a={a} b={b}")
+    return a + b
+
+# @case macro_struct_fields
+"""Macro hardening MHF-S2 (docs/macro-hardening-design.md DEC-MHF-1/2): a
+PROCEDURAL macro takes an `ast.StructDecl` PARAMETER whose invocation
+argument NAMES a struct (`@field_names(Kayttaja)`); the OUTER checker
+resolves the name and reflects the struct into the invocation's own value
+pools BEFORE the sub-VM ever runs, so the macro body sees the SAME
+`StructDecl` shape an item macro's sole parameter already gets, walking its
+`List[Field]` to read each field's name AND declared type -- the field-count/
+per-field-expression shape docs/macro-hardening-design.md's slice ladder
+names as THE query_as-unblocking capability. Must fold away and run
+VM==native."""
+from ast import *
+
+@macro
+task field_names(row: StructDecl) -> Expr:
+    """Builds a list literal of "name:type" strings for row's fields, in
+    source order."""
+    mut names: List[str] = []
+    for f in row.fields:
+        names.append(f.name + ":" + f.type_ann.name)
+    mut lst: List[Expr] = []
+    mut i: int = 0
+    while i < len(names):
+        lst.append(Str("\"" + names[i] + "\""))
+        i = i + 1
+    return ListLit(lst)
+
+struct Kayttaja:
+    """A user."""
+    id: int
+    nimi: str
+    email: str
+
+task main() -> int:
+    """id:int, nimi:str, email:str, in source order."""
+    fields = @field_names(Kayttaja)
+    for f in fields:
+        print(f)
+    return 0
+
+# @case macro_struct_fields_generic
+"""MHF-S2's generics behavior, established (not guessed) by a throwaway
+build (CLAUDE.md's "lift the fence first" step): S4's item-macro decorator
+admits a GENERIC struct's declaration today with no special-case refusal
+(`@some_macro struct Box[T]: ...` reflects `Box`'s fields, `T` included,
+and runs clean) -- DEC-MHF-2 says this path must mirror whatever S4 does
+rather than add a second opinion, so a bare-name reference to a generic
+struct's ORIGINAL (uninstantiated) declaration is ADMITTED, not refused.
+`value`'s `type_ann.name` reflects as the literal type-parameter spelling
+`T`, exactly as syntactically written -- never a resolved type, since
+`Field.type_ann` is documented syntactic-only regardless of whether the
+struct is generic."""
+from ast import *
+
+@macro
+task field_names(row: StructDecl) -> Expr:
+    """Builds a list literal of "name:type" strings for row's fields, in
+    source order."""
+    mut names: List[str] = []
+    for f in row.fields:
+        names.append(f.name + ":" + f.type_ann.name)
+    mut lst: List[Expr] = []
+    mut i: int = 0
+    while i < len(names):
+        lst.append(Str("\"" + names[i] + "\""))
+        i = i + 1
+    return ListLit(lst)
+
+struct Box[T]:
+    """A generic box."""
+    value: T
+    tag: int
+
+task main() -> int:
+    """value:T, tag:int -- the type-parameter name reflects syntactically."""
+    fields = @field_names(Box)
+    for f in fields:
+        print(f)
+    return 0
+
+# @case macro_struct_fields_nullable_arg
+"""Macro hardening MHF-S3 (docs/macro-hardening-design.md DEC-MHF-3): verifies
+the `query_as` prerequisite -- a field annotated `str | None` reflects through
+the SAME `ast.reflect_type` an MHF-S2 macro already walks, as
+`Type(name="str", args=[], nullable=True)`: a procedural macro must be able to
+DISTINGUISH a NULL-able field from a plain one by reading `type_ann.nullable`
+as well as `type_ann.name` (the held type), which a macro reading only field
+*names* and type names (as `macro_struct_fields` above does) never exercises.
+Must fold away and run VM==native."""
+from ast import *
+
+@macro
+task describe_fields(row: StructDecl) -> Expr:
+    """Builds "name:PLAIN(t)" for an ordinary field and
+    "name:NULLABLE(t)" for a `t | None` field, reading the flag off
+    `type_ann.nullable` and the held type off `type_ann.name`."""
+    mut parts: List[str] = []
+    for f in row.fields:
+        mut kind: str = "PLAIN"
+        inner: str = f.type_ann.name
+        if f.type_ann.nullable:
+            kind = "NULLABLE"
+        parts.append(f.name + ":" + kind + "(" + inner + ")")
+    mut lst: List[Expr] = []
+    mut i: int = 0
+    while i < len(parts):
+        lst.append(Str("\"" + parts[i] + "\""))
+        i = i + 1
+    return ListLit(lst)
+
+struct Kayttaja:
+    """A user row with two NULL-able columns of DIFFERENT held types --
+    deliberately two, and deliberately not both `str`: a macro that read
+    the wrong flag, or one that hardcoded a held-type STRING
+    instead of reading `type_ann.name`, would get `age` wrong even
+    where it happened to get `sahkoposti` right, so the absolute check
+    below (not just the VM==native differential) has something to catch."""
+    id: int
+    nimi: str
+    sahkoposti: str | None
+    age: int | None
+
+task main() -> int:
+    """Returns 1 iff EVERY reflected description matches its expected
+    literal exactly (id:PLAIN(int), nimi:PLAIN(str),
+    sahkoposti:NULLABLE(str), age:NULLABLE(int)), else 0 -- an ABSOLUTE
+    check (assert_case_vm_int) alongside the VM==native differential above:
+    the differential alone cannot tell a correct reflection from one that
+    reads the wrong field or hardcodes a held-type name that happens to
+    match, since both backends would agree on the SAME wrong text."""
+    fields = @describe_fields(Kayttaja)
+    for f in fields:
+        print(f)
+    expect: List[str] = ["id:PLAIN(int)", "nimi:PLAIN(str)",
+                          "sahkoposti:NULLABLE(str)", "age:NULLABLE(int)"]
+    if len(fields) != len(expect):
+        return 0
+    mut i: int = 0
+    while i < len(fields):
+        if fields[i] != expect[i]:
+            return 0
+        i = i + 1
+    return 1
+
+# @case macro_dead_generic_never_instantiated
+"""The `query_as` shape IN MINIATURE (typecheck.c's dead-generic-struct drop):
+a macro whose only reference to a generic struct with methods is an
+`ast.Call`/`ast.Ident` VALUE describing a `Holder(...)` constructor call -- it
+never runs one. `macro_build_subprogram` clones every non-task declaration
+into the macro sub-program, so `Holder` reaches it with zero instantiations
+anywhere in its scope; the sub-program must still build (the drop, not the
+"defines methods but is never used at a concrete instantiation" error). The
+one call site passes `0`, never taking the constructing branch, so nothing
+instantiates `Holder[T]` in the WHOLE merged program either. Must fold away
+and run VM==native; the emitted C must carry NO instantiation of `Holder`
+(the absence half of "dead => not emitted", checked by the C test)."""
+from ast import Expr, Int, Ident, Call, Bool, Str
+
+struct Holder[T]:
+    """A generic with a method, never instantiated."""
+    present: bool
+    value: T
+
+    def value_or(self, default: T) -> T:
+        """The held value if present, else `default`."""
+        if self.present:
+            return self.value
+        return default
+
+@macro
+task maybe_holder(flag: Expr) -> Expr:
+    """d"""
+    match flag:
+        case Int(text, pos):
+            if text == "1":
+                args: List[Expr] = [Bool(False), Str("\"\"")]
+                return Call(Ident("Holder"), args)
+            return Int("0")
+        case _:
+            return Int("0")
+
+task main() -> int:
+    """The only call passes 0, so the Holder-constructing branch is never
+    taken. Returns 0."""
+    a: int = @maybe_holder(0)
+    print(a)
+    return a
+
+# Backlog: "An out-of-range index into a List[Tuple[...]] SEGFAULTS natively
+# where the VM faults cleanly", found reviewing LG-S2. A heterogeneous-tuple
+# element rides its container slot as an arena-minted CELL (the sum/protocol
+# element's own precedent, DEC-LG-7); the FALLIBLE get() that reads it
+# (a list/dict index, or pop()) bounds/key-checks first, latching *velo__err
+# and returning 0 on failure -- but the plain slot-read wrap derefs that slot
+# UNCONDITIONALLY as the tuple's minted-pointer type, so a 0 slot is a NULL
+# deref. lower_tuple_slot_read_guarded (codegen.c) hoists the fallible get()
+# into a fresh statement-scoped temp (the same arg-sequencing mechanism call
+# arguments already hoist through) so *velo__err can be tested AFTER it runs,
+# without evaluating it twice, and only dereferences the slot once the read
+# is confirmed to have succeeded -- a faulted read yields a zero tuple that is
+# never observed, because the statement's own fault edge leaves first. Each
+# pin below is a differential (assert_codegen compiles and RUNS the emitted
+# C, diffing it against the VM) over one of the three call sites that shared
+# the unconditional-deref shape: a list index, a dict index, and list.pop().
+# @case native_tuple_list_oob_index_faults
+"""m"""
+task main() -> int:
+    """An out-of-range index into a List[Tuple[...]] must fault cleanly on
+    BOTH backends -- "before" prints, then the read faults ("after" never
+    prints). Pre-fix this segfaulted natively (rc=139) while the VM raised
+    "index out of range" (rc=1); assert_codegen's diff catches either an
+    unguarded crash (native never reaches the driver's result line at all)
+    or a wrong VALUE surviving the guard (the zero tuple leaking past the
+    fault). A 3-tuple, not the backlog's 2-tuple, so the pin is not
+    arity-specific."""
+    xs: List[Tuple[int, str, bool]] = [(1, "a", True)]
+    print("before")
+    t: Tuple[int, str, bool] = xs[5]
+    print("after")
+    return t[0]
+
+# @case native_tuple_dict_missing_key_faults
+"""m"""
+task main() -> int:
+    """The SAME 0-slot hazard, one container kind over: `d[k]` on a MISSING
+    key latches *velo__err and returns 0 exactly like an out-of-range list
+    index does, and lower_slot_read_open's plain CT_TUPLE arm cannot tell
+    the two call sites apart -- both need lower_tuple_slot_read_guarded."""
+    d: Dict[str, Tuple[int, str]] = {"k": (1, "a")}
+    print("before")
+    t: Tuple[int, str] = d["missing"]
+    print("after")
+    return t[0]
+
+# @case native_tuple_list_pop_empty_faults
+"""m"""
+task main() -> int:
+    """A third fallible get() sharing the same shape: xs.pop() on an EMPTY
+    list latches *velo__err and returns 0 (cgobj.h's velo_cglist_i64_pop),
+    which the plain open/close pair would deref unconditionally exactly as
+    the index-read arm did."""
+    mut xs: List[Tuple[int, str]] = []
+    print("before")
+    t: Tuple[int, str] = xs.pop()
+    print("after")
+    return t[0]
+
+# Review finding on this fix's FIRST version (a statement-scoped temp via
+# cg_arg_temp_new): the temp's DECLARATION is emitted only by
+# lower_native_stmt, so a guarded read reached from a NON-statement
+# expression position -- an async `while`/`if` condition, a `match`
+# scrutinee, a `spawn` argument, all of which lower OUTSIDE that window --
+# referenced an undeclared identifier: uncompilable C for a program that
+# lowered and ran fine before the fix (proven with a real repro, `GENERATED C
+# DID NOT COMPILE` on the broken version vs `PARITY ok` on HEAD~1). The
+# shipped fix (velo_cg_slot_guard, cgobj.h) needs no temp and so has no
+# such window to fall outside of; this case is the pin that a fault-free
+# CT_TUPLE list-index read in an async loop CONDITION still lowers and RUNS
+# correctly (an in-range read, so the loop actually completes) rather than
+# either declining or producing unreferenceable C.
+# @case native_tuple_list_index_in_async_while_cond
+"""m"""
+task worker(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """d"""
+    mut xs: List[Tuple[int, str]] = [(0, "a")]
+    mut i: int = 0
+    with Domain() as d:
+        while xs[0][0] < 3:
+            h = spawn worker(1) inside d
+            r: int = await h
+            i = i + r
+            xs[0] = (i, "a")
+    print(f"done i={i}")
+    return i
+
+# @case query_as_expands
+"""Macro codegen MC-S2 (gitea #39 dogfood closer, docs/macro-codegen-
+design.md): `@query_as`'s compile-time SQL + struct-field validation
+succeeds for a well-formed SELECT whose columns match the struct's fields
+(by name, in order) and whose one `$1` matches this macro's one trailing
+argument, and the macro's `Stmt` result -- spliced as `hae`'s WHOLE body --
+GENERATES the full fetch-and-map body (DEC-MC-7: a STATEMENT macro now, not
+an expression one) -- checked by inspecting the EMITTED C text for the
+SQL literal and the PQexecParams symbol's call site, which needs no
+compile+link step against libpq to prove the expansion succeeded and
+produced the right shape. `tools/parity.sh`/`tools/parity-asan.sh` on
+`examples/query_as_demo.velo` (and, for the FULL generated body up to a
+live TUPLES_OK result, `query_as_full_body` below) are the full
+runtime-compiled proof this unit case complements.
+
+This case doubles as the regression pin for a SEPARATE, more severe find
+from the same dogfood: compiling `query_as`'s own compile-time body (which
+calls `sqlparse.parse_select`, itself calling `_Lexer`/`_Parser` STRUCT
+METHODS) used to SEGFAULT `compiler.c`'s VM bytecode compiler (an
+ATTR-callee CALL node's `aux` field is overloaded between "an ordinary
+struct method's receiver index" and "a tensor builtin call kind", and a
+struct count past 40 -- routine once a program imports `ast`, whose ~39
+curated structs alone reach it -- can put the former inside the latter's
+small enum range) and separately made `codegen_gate.c` wrongly DECLINE
+native lowering for the same reason. See compiler.c's, codegen.c's and
+codegen_gate.c's own comments on the fix (a defensive callee-NAME
+re-check) for the full finding."""
+from queryas import query_as
+import pq
+
+error struct DbError:
+    """d"""
+    msg: str
+
+struct Kayttaja:
+    """A user."""
+    id: int
+    nimi: str
+
+task hae(conn: pq.Conn, id: int) -> Kayttaja ! DbError | ValueError:
+    """Expands to the full generated fetch-and-map body: `id` (int,
+    propagated through `ValueError`) and `nimi` (str)."""
+    @query_as(Kayttaja, DbError, conn,
+        "SELECT id, nimi FROM kayttajat WHERE id = $1", id)
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case query_as_full_body
+"""Macro codegen MC-S2 (docs/macro-codegen-design.md §4/§7): `@query_as`'s
+GENERATED body, run end to end against a connection that never reaches a
+live server (`pq.connect_raw("... port=1")`, deterministic on every box, no
+PostgreSQL required -- the same idiom `examples/query_as_demo.velo` and
+`tests/system/scripts/pq_connect_fail.velo` use). Every generated
+statement UP TO the `None` check runs for real here (`qa_res`'s
+construction, the `None` comparison, the `fail err(...)` it takes);
+everything AFTER it -- the status/ntuples checks, and EVERY row of the v1
+type table (`str`, `int` propagated through `ValueError`, `float`,
+`str | None` / `int | None` / `float | None`, each mapped through
+`pq.is_null`), plus
+`pq.clear` on the success path -- is exercised only by CONSTRUCTION here
+(reaching a live TUPLES_OK result needs a real server, named as residue in
+the slice's own report). VM==native on the `None`-result path both sides
+actually take. `tools/parity.sh` and `tools/parity-asan.sh`, run by hand
+against this exact program (this harness's own `codegen_compile_run_driver`
+does not link `-lpq`, see its own comment), prove the WHOLE generated
+body -- every row of the type table above, all in the ONE straight-line
+emission this shape produces -- COMPILES and the `None`-result path both
+sides actually take AGREES; they do NOT exercise, and so cannot prove
+anything about, a live TUPLES_OK result or the `pq.clear` calls that only
+run on that path (review-caught, MC-S2: the original wording here
+overclaimed exactly this)."""
+from queryas import query_as
+import pq
+
+error struct DbError:
+    """d"""
+    msg: str
+
+struct Kayttaja:
+    """A user -- `email`/`age`/`weight` are NULL-able columns, one of each
+    v1-mapped scalar type (`str`/`int`/`float`) alongside their plain
+    counterparts `nimi`/`id`/`score` -- every row of the type table in ONE
+    struct."""
+    id: int
+    nimi: str
+    email: str | None
+    score: float
+    age: int | None
+    weight: float | None
+
+task hae_kayttaja(conn: pq.Conn, id: int) -> Kayttaja ! DbError | ValueError:
+    """d"""
+    @query_as(Kayttaja, DbError, conn,
+        "SELECT id, nimi, email, score, age, weight FROM kayttajat WHERE id = $1", id)
+
+task main() -> int:
+    """`port=1` never accepts a connection -- deterministic on every box."""
+    conn: pq.Conn = pq.connect_raw("host=127.0.0.1 port=1", connect_timeout=1000)
+    match hae_kayttaja(conn, 1):
+        case DbError(msg):
+            print("no result")
+        case ValueError(msg2, code):
+            print(f"unexpected parse error: {msg2}")
+        case k:
+            print(f"unexpectedly fetched {k.nimi}")
+    if conn != None:
+        pq.finish(conn)
+    return 0
+
+# gitea #69 JL-S1: the analysis cycle guard. A List[<sum>] field reachable
+# from a member of that same sum used to SIGSEGV the compiler at emit time —
+# sum_decl_boundary_copyable_rec / protocol_decl_boundary_copyable_rec /
+# cgproto_type_boundary_copyable_rec now thread the same path/depth
+# cycle-guard stack struct_decl_boundary_copyable_rec already used across the
+# sum -> variant -> List[<sum>] -> sum edge, so the walk terminates: the
+# recursive type LOWERS (no spawn/await involved, so nothing crosses a
+# boundary and there is nothing yet for the guard to decline). Crossing a
+# spawn/await boundary WITH such a value now lowers too (gitea #69 JL-S3
+# threads the map-shared deep copy that makes such a crossing safe — see
+# test_codegen_admits_recursive_sum_crossing).
+# @case recursive_sum_list_field
+"""m"""
+type Expr = Num | Call
+
+struct Num:
+    """A numeric literal."""
+    v: int
+
+struct Call:
+    """A call node whose args recurse back into Expr — the exact JL-S1 crash
+    shape (docs/json-lowering-design.md p1): Call is an Expr variant and also
+    holds a List[Expr]."""
+    args: List[Expr]
+
+task main() -> int:
+    """Build a Call, walk it with a for + match, sum the leaves (+100 per
+    nested Call). Num(1) + Num(2) = 3."""
+    args: List[Expr] = [Num(1), Num(2)]
+    c = Call(args)
+    mut total: int = 0
+    for e in c.args:
+        match e:
+            case Num(v):
+                total = total + v
+            case Call(_):
+                total = total + 100
+    return total
+
+# The WRAPPER shape: the recursive edge is reached through an intermediate
+# struct (ArgList) that is not itself a variant of Expr — Call no longer holds
+# the List[Expr] directly, ArgList does. Proves the guard fires on the SUM
+# NODE regardless of how many non-sum structs sit between the variant and the
+# re-entering list field.
+# @case recursive_sum_wrapper_field
+"""m"""
+type Expr = Num | Call
+
+struct Num:
+    """A numeric literal."""
+    v: int
+
+struct ArgList:
+    """A wrapper struct holding the List[Expr] one level away from Call."""
+    items: List[Expr]
+
+struct Call:
+    """A call node whose args recurse back into Expr through ArgList."""
+    args: ArgList
+
+task main() -> int:
+    """Build a Call through the wrapper and walk it the same way. 1 + 2 = 3."""
+    items: List[Expr] = [Num(1), Num(2)]
+    c = Call(ArgList(items))
+    mut total: int = 0
+    for e in c.args.items:
+        match e:
+            case Num(v):
+                total = total + v
+            case Call(_):
+                total = total + 100
+    return total
+
+# A recursive PROTOCOL list: Group.kids: List[Node] where Group itself
+# satisfies protocol Node. protocol_decl_boundary_copyable_rec pushes the
+# PROTOCOL decl (not a struct) onto the shared path, and Group — a GENERIC-
+# capable satisfier position in general — recurses through
+# struct_decl_boundary_copyable_insts_rec on that same stack.
+# @case recursive_protocol_list_field
+"""m"""
+protocol Node:
+    def label(self) -> int
+
+struct Leaf:
+    """A leaf node."""
+    v: int
+
+    def label(self) -> int:
+        """Its own value."""
+        return self.v
+
+struct Group:
+    """A group node whose children recurse back into Node — Group satisfies
+    Node AND holds a List[Node]."""
+    kids: List[Node]
+
+    def label(self) -> int:
+        """A group's own tag label."""
+        return 0
+
+task main() -> int:
+    """Build a Group of Leafs and sum their dispatched labels. 1 + 2 = 3."""
+    kids: List[Node] = [Leaf(1), Leaf(2)]
+    g = Group(kids)
+    mut total: int = 0
+    for k in g.kids:
+        total = total + k.label()
+    return total
+
+# A CYCLIC value built and walked with a visited guard IN VELO, no spawn (the
+# p2 shape from docs/json-lowering-design.md). Velo structs are by-reference
+# arena objects, so `c.args.append(c)` builds a genuine cycle through the
+# mutable owner — this proves the single-task recursive/cyclic case already
+# works (the VM shares the object; native never copies it because nothing
+# crosses a boundary), independent of the analysis-walk fix above.
+# @case recursive_sum_cycle_guarded_walk
+"""m"""
+type Expr = Num | Call
+
+struct Num:
+    """A numeric literal."""
+    v: int
+
+struct Call:
+    """A call node whose args recurse back into Expr; a struct field is
+    mutated through a `mut`-bound owner (fields carry no mutability of their
+    own)."""
+    name: str
+    args: List[Expr]
+
+task count_reachable(root: Expr) -> int:
+    """Count nodes reachable from root, guarded by identity (== on a sum is
+    reference identity) so a cycle terminates instead of looping forever."""
+    mut seen: List[Expr] = []
+    mut stack: List[Expr] = [root]
+    mut n: int = 0
+    while len(stack) > 0:
+        cur = stack[len(stack) - 1]
+        stack = stack[0:len(stack) - 1]
+        mut already: bool = False
+        for s in seen:
+            if s == cur:
+                already = True
+        if already:
+            continue
+        seen.append(cur)
+        n = n + 1
+        match cur:
+            case Num(_):
+                pass
+            case Call(_, kids):
+                for k in kids:
+                    stack.append(k)
+    return n
+
+task main() -> int:
+    """Build c.args.append(c) — a cycle through the mutable owner — and count
+    reachable nodes with the guard: c itself and the Num inside it, so 2."""
+    mut c = Call("f", [Num(1)])
+    c.args.append(c)
+    return count_reachable(c)
+
+# gitea #69 JL-S3: the map-threaded cgproto copy. JL-S1 declined every shape
+# below at the boundary (named "cannot yet share/terminate"); JL-S3 threads
+# the SAME src->copy map struct graph-nodes already use across the cgproto
+# edge (velo_cgproto_copy__rec / velo_cglist_proto_dup__rec), so every one of
+# these now LOWERS, CROSSES, and matches the VM — see
+# test_codegen_admits_recursive_sum_crossing.
+
+# The sum-typed spawn ARGUMENT whose variant recurses via List[Expr] — the
+# re-entry closes AT the sum node (sum_decl_boundary_copyable_rec's own
+# path_contains self-check).
+# @case recursive_sum_crosses_spawn_arg
+"""m"""
+type Expr = Num | Call
+
+struct Num:
+    """A numeric literal."""
+    v: int
+
+struct Call:
+    """A call node whose args recurse back into Expr."""
+    args: List[Expr]
+
+task use_expr(e: Expr) -> int:
+    """d"""
+    match e:
+        case Num(v):
+            return v
+        case Call(_):
+            return 100
+    return -1
+
+task main() -> int:
+    """A non-cyclic Call([Num(1)]) crosses a spawn arg typed as the SUM.
+    100 (the Call branch)."""
+    args: List[Expr] = [Num(1)]
+    c = Call(args)
+    mut r: int = 0
+    with Domain() as g:
+        f = spawn use_expr(c) inside g
+        r = await f
+    return r
+
+# A Chan[List[Expr]] element — the list-of-cgproto crossing form
+# (velo_cglist_proto_dup) hits the same re-entry through Expr's own Call
+# variant.
+# @case recursive_sum_crosses_chan_elem
+"""m"""
+type Expr = Num | Call
+
+struct Num:
+    """A numeric literal."""
+    v: int
+
+struct Call:
+    """A call node whose args recurse back into Expr."""
+    args: List[Expr]
+
+task producer(ch: Chan[List[Expr]]) -> None:
+    """d"""
+    xs: List[Expr] = [Num(1), Num(2)]
+    send(ch, xs)
+
+task main() -> int:
+    """A List[Expr] of two Nums crosses a channel. 1 + 2 = 3."""
+    ch: Chan[List[Expr]] = Chan()
+    with Domain() as g:
+        spawn producer(ch) inside g
+        lst: List[Expr] = recv(ch)
+    mut total: int = 0
+    for e in lst:
+        match e:
+            case Num(v):
+                total = total + v
+            case Call(_):
+                total = total + 100
+    return total
+
+# The boundary VALUE typed as the VARIANT STRUCT directly (`Call`, not
+# `Expr`) — the re-entry closes one hop later, through the variant's own
+# List[Expr] field, never touching the sum node itself
+# (struct_decl_boundary_copyable_rec's path_contains self-check, one level
+# up from the sum's own).
+# @case recursive_sum_struct_arg_crosses
+"""m"""
+type Expr = Num | Call
+
+struct Num:
+    """A numeric literal."""
+    v: int
+
+struct Call:
+    """A call node whose args recurse back into Expr."""
+    args: List[Expr]
+
+task use_call(c: Call) -> int:
+    """d"""
+    return len(c.args)
+
+task main() -> int:
+    """d"""
+    args: List[Expr] = [Num(1)]
+    c = Call(args)
+    mut r: int = 0
+    with Domain() as g:
+        f = spawn use_call(c) inside g
+        r = await f
+    return r
+
+# p4c (docs/json-lowering-design.md): the SAME object appears TWICE in a
+# List[<sum>] crossing a spawn — the pre-JL-S3 divergence (native lost the
+# sharing the VM keeps; parity.sh exit 5). The map-threaded copy records the
+# shared Num ONCE, so both slots deref to the SAME copy and `==` (sum
+# identity) answers True on both backends.
+# @case recursive_sum_sharing_crosses
+"""m"""
+type Expr = Num | Call
+
+struct Num:
+    """A numeric literal."""
+    v: int
+
+struct Call:
+    """A call node whose args recurse back into Expr."""
+    args: List[Expr]
+
+task use_call(c: Call) -> int:
+    """1 if the two slots still share identity, else 0."""
+    n0 = c.args[0]
+    n1 = c.args[1]
+    if n0 == n1:
+        return 1
+    return 0
+
+task main() -> int:
+    """The SAME Num appears twice; sharing must survive the spawn. 1."""
+    n: Expr = Num(1)
+    args: List[Expr] = [n, n]
+    c = Call(args)
+    mut r: int = 0
+    with Domain() as g:
+        f = spawn use_call(c) inside g
+        r = await f
+    return r
+
+# The THREE-HOP loop that closes through an ORDINARY struct field, not a
+# variant match: A.xs: List[S] (the cgproto edge) -> variant C -> C.a: A (a
+# plain struct field back to the entry struct A). This is the analysis edge
+# case that needed path_cgproto_edge's whole-span scan pre-JL-S3 (declined);
+# JL-S3 admits it because both edge kinds are now map-threaded uniformly. Not
+# actually cyclic at the VALUE level (leaf's own A is a distinct instance),
+# so this pins the ANALYSIS shape crossing correctly, not termination.
+# @case struct_cycle_via_plain_field_crosses
+"""m"""
+type S = C | N
+
+struct N:
+    """A leaf."""
+    v: int
+
+struct C:
+    """A node wrapping another A."""
+    a: A
+
+struct A:
+    """A holder of a List[S]."""
+    xs: List[S]
+
+task make() -> A:
+    """d"""
+    leaf_xs: List[S] = [N(7)]
+    leaf = A(leaf_xs)
+    xs: List[S] = [N(5), C(leaf)]
+    return A(xs)
+
+task main() -> int:
+    """N(5) + C(leaf) (counted as 1000). 5 + 1000 = 1005."""
+    mut total: int = 0
+    with Domain() as g:
+        f = spawn make() inside g
+        r: A = await f
+        for e in r.xs:
+            match e:
+                case N(v):
+                    total = total + v
+                case C(_):
+                    total = total + 1000
+    return total
+
+# A recursive, genuinely CYCLIC protocol crossing: A satisfies P AND holds a
+# List[P] that (after `a.kids.append(p)`) contains itself. Exercises
+# protocol_decl_boundary_copyable_rec's re-entry (assume-copyable) AND the
+# map-threaded copy actually terminating the runtime cycle.
+# @case proto_selfsat_cycle_crosses
+"""m"""
+protocol P:
+    """p"""
+    def tag(self) -> int
+
+struct A:
+    """a"""
+    kids: List[P]
+
+    def tag(self) -> int:
+        """d"""
+        return len(self.kids)
+
+task child(a: A) -> int:
+    """d"""
+    return a.tag()
+
+task main() -> int:
+    """a.kids == [a] after the cycle is built; tag() = len(kids) = 1."""
+    mut empty: List[P] = []
+    mut a = A(empty)
+    p: P = a
+    a.kids.append(p)
+    mut r: int = 0
+    with Domain() as g:
+        f = spawn child(a) inside g
+        r = await f
+    return r
+
+# Protocol re-entry via a DIFFERENT satisfier: Holder (the crossing value)
+# has no cycle of its own; the protocol's OWN self-check
+# (protocol_decl_boundary_copyable_rec's path_contains) fires one satisfier
+# over, when Ring's `kids: List[P]` field steps back into P while P is
+# already on the path from Holder's field.
+# @case proto_reentry_via_other_satisfier_crosses
+"""m"""
+protocol P:
+    """p"""
+    def tag(self) -> int
+
+struct Leaf:
+    """l"""
+    v: int
+
+    def tag(self) -> int:
+        """d"""
+        return self.v
+
+struct Ring:
+    """r"""
+    kids: List[P]
+
+    def tag(self) -> int:
+        """d"""
+        return len(self.kids)
+
+struct Holder:
+    """h"""
+    items: List[P]
+
+task use_h(h: Holder) -> int:
+    """d"""
+    return len(h.items)
+
+task main() -> int:
+    """d"""
+    items: List[P] = [Leaf(1)]
+    h = Holder(items)
+    mut r: int = 0
+    with Domain() as g:
+        f = spawn use_h(h) inside g
+        r = await f
+    return r
+
+# p2 (docs/json-lowering-design.md) verbatim: a Call whose args contains
+# itself, built INSIDE a spawned CHILD and crossed back to the owner on
+# AWAIT — the direction JL-S1 could not admit at all. The map-threaded copy
+# turns the cycle into a copy of the same shape; count_reachable's guarded
+# walk (== is sum identity) proves it terminates and the copy IS a cycle
+# (root and the Num inside it: 2 — matching recursive_sum_cycle_guarded_walk,
+# the single-task form of the same shape).
+# @case recursive_sum_cycle_crosses_spawn_and_back
+"""m"""
+type Expr = Num | Call
+
+struct Num:
+    """A numeric literal."""
+    v: int
+
+struct Call:
+    """A call node whose args recurse back into Expr."""
+    name: str
+    args: List[Expr]
+
+task make_cycle() -> Expr:
+    """Build a Call whose args contains itself — a cycle."""
+    mut c = Call("f", [Num(1)])
+    c.args.append(c)
+    return c
+
+task count_reachable(root: Expr) -> int:
+    """Count nodes reachable from root, guarded by identity so a cycle
+    terminates instead of looping forever."""
+    mut seen: List[Expr] = []
+    mut stack: List[Expr] = [root]
+    mut n: int = 0
+    while len(stack) > 0:
+        cur = stack[len(stack) - 1]
+        stack = stack[0:len(stack) - 1]
+        mut already: bool = False
+        for s in seen:
+            if s == cur:
+                already = True
+        if already:
+            continue
+        seen.append(cur)
+        n = n + 1
+        match cur:
+            case Num(_):
+                pass
+            case Call(_, kids):
+                for k in kids:
+                    stack.append(k)
+    return n
+
+task main() -> int:
+    """d"""
+    mut total: int = 0
+    with Domain() as g:
+        f = spawn make_cycle() inside g
+        e: Expr = await f
+        total = count_reachable(e)
+    return total
+
+# A BARE cgproto field (JEntry{key, value: Json}-shaped, DEC-JL-4) crossing
+# an AWAIT — the child's arena dies once it fulfills, so an un-threaded field
+# copy would hand the owner a dangling `.value`; review-measured: a plain
+# diff cannot see that class HERE (the copy's own re-mint of the destination
+# cell hides it), only tools/parity-asan.sh does (a heap-use-after-free) —
+# the diff-visible pin for the arm itself is struct_reached_via_struct_and_
+# sum_edge_crosses, which DIVERGEs if the bare-field arm is disabled.
+# @case bare_cgproto_field_crosses_await
+"""m"""
+type Json = Num | Call
+
+struct Num:
+    """A numeric literal."""
+    v: int
+
+struct Call:
+    """A call node whose args recurse back into Json."""
+    args: List[Json]
+
+struct JEntry:
+    """A key/value pair whose value is a bare sum field."""
+    key: str
+    value: Json
+
+task make_entry() -> JEntry:
+    """d"""
+    return JEntry("k", Num(42))
+
+task main() -> int:
+    """The owner reads .value only AFTER the child (and its arena) is gone.
+    42."""
+    mut r: int = 0
+    with Domain() as g:
+        f = spawn make_entry() inside g
+        e: JEntry = await f
+        match e.value:
+            case Num(v):
+                r = v
+            case Call(_):
+                r = -1
+    return r
+
+# A struct reached BOTH through an ordinary struct edge (Wrapper.direct) AND
+# a sum edge (Wrapper.via_sum, MySum admitting Shared) — the map key is the
+# obj pointer, so it must copy exactly ONCE regardless of which edge finds it
+# first, and `==` (sum identity) on the two paths must still agree.
+# @case struct_reached_via_struct_and_sum_edge_crosses
+"""m"""
+struct Shared:
+    """The node reached two ways."""
+    v: int
+
+struct Other:
+    """The sum's other variant."""
+    w: int
+
+type MySum = Shared | Other
+
+struct Wrapper:
+    """Holds the same Shared instance through both edge kinds."""
+    direct: Shared
+    via_sum: MySum
+
+task check(w: Wrapper) -> int:
+    """1 if the two paths to the same node still agree after the copy."""
+    e: MySum = w.direct
+    if e == w.via_sum:
+        return 1
+    return 0
+
+task main() -> int:
+    """d"""
+    s = Shared(7)
+    wr = Wrapper(s, s)
+    mut r: int = 0
+    with Domain() as g:
+        f = spawn check(wr) inside g
+        r = await f
+    return r
+
+# REVIEW FINDING (JL-S3, gitea #69): a BARE List[<sum>] crossing with NO
+# enclosing struct field ANYWHERE in the program — struct_is_ref_target's
+# field-based disjunct never fires (nothing ever carries `Shape`/`Circle`/
+# `Rect` in a struct field), so a flat variant reached only this way still
+# lost its identity across a spawn until struct_is_cgproto_variant closed
+# the gap: every sum VARIANT (Circle here) is now a graph node regardless of
+# whether a struct field ever names its sum. The SAME Circle object appears
+# twice; sharing must survive the spawn.
+# @case recursive_sum_bare_list_sharing_crosses
+"""m"""
+type Shape = Circle | Rect
+
+struct Circle:
+    """A circle variant — reached ONLY via the bare List[Shape] below, never
+    through a struct field."""
+    r: int
+
+struct Rect:
+    """The sum's other variant."""
+    w: int
+    h: int
+
+task use_list(xs: List[Shape]) -> int:
+    """1 if the two slots still share identity, else 0."""
+    a = xs[0]
+    b = xs[1]
+    if a == b:
+        return 1
+    return 0
+
+task main() -> int:
+    """d"""
+    c: Shape = Circle(5)
+    xs: List[Shape] = [c, c]
+    mut r: int = 0
+    with Domain() as g:
+        f = spawn use_list(xs) inside g
+        r = await f
+    return r
+
+# The same review finding, over a Chan[List[<sum>]] instead of a spawn arg —
+# the OTHER bare-crossing form struct_is_boundary_container_elem's own
+# struct-only scan does not see either.
+# @case recursive_sum_chan_sharing_crosses
+"""m"""
+type Shape = Circle | Rect
+
+struct Circle:
+    """A circle variant — reached ONLY via the bare Chan[List[Shape]]
+    below, never through a struct field."""
+    r: int
+
+struct Rect:
+    """The sum's other variant."""
+    w: int
+    h: int
+
+task producer(ch: Chan[List[Shape]]) -> None:
+    """d"""
+    c: Shape = Circle(5)
+    xs: List[Shape] = [c, c]
+    send(ch, xs)
+
+task main() -> int:
+    """1 if the two slots still share identity after crossing the channel."""
+    ch: Chan[List[Shape]] = Chan()
+    mut r: int = 0
+    with Domain() as g:
+        spawn producer(ch) inside g
+        xs: List[Shape] = recv(ch)
+        a = xs[0]
+        b = xs[1]
+        if a == b:
+            r = 1
+    return r
+
+# gitea #730: a macro quoting `defer:` spliced into a plain block (not a defer
+# body) arms the defer; it runs at the enclosing block's exit on both backends.
+# @case macro_quoted_defer_outside_defer
+"""m"""
+@macro
+task inner() -> int:
+    """d"""
+    return @quote:
+        defer:
+            print(2)
+
+task main() -> int:
+    """d"""
+    @inner()
+    print(1)
+    return 0
+
+# gitea #730 review: a procedural item macro that reflects and reifies a body
+# holding a `with` inside a `defer:` keeps it accepted (the with's close-defer
+# lives in its own block; only a defer at the defer body's TOP level is refused).
+# @case macro_reified_with_in_defer_body
+"""m"""
+from ast import *
+
+@macro
+task _twin(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    sib: TaskDecl = TaskDecl(td.name + "_sib", td.params, td.has_ret,
+                             td.ret_type, td.body, td.doc)
+    return [sib]
+
+@_twin
+task w() -> int ! IoError:
+    """d"""
+    with open("velo_mrw.txt", "w") ! as f:
+        write(f, "hi")
+    g: File = open("velo_mrw.txt") !
+    defer:
+        with g as h:
+            print(len(read(h)))
+    print(1)
+    return 0
+
+task main() -> int:
+    """d"""
+    match w_sib():
+        case IoError(p, c):
+            return 0 - c
+        case v:
+            return v
+
+# gitea #730: only a defer at the defer body's OWN top level is refused; a
+# quoted `if` block holding a defer, spliced into a defer body, arms and runs
+# at that block's exit on both backends.
+# @case macro_quoted_nested_defer_in_defer_body
+"""m"""
+@macro
+task inner() -> int:
+    """d"""
+    return @quote:
+        if True:
+            defer:
+                print(2)
+            print(4)
+
+task main() -> int:
+    """d"""
+    defer:
+        print(1)
+        @inner()
+        print(3)
+    return 0
+
+# gitea #635: the macro bridge lays the curated `ast` structs out by the `ast`
+# module's OWN names, never a search of the program -- a user `type Type`,
+# `enum Pattern` and `enum UnOp` (all names an `ast` field's type uses) must
+# change nothing: both an item macro (reflecting `Param.type_ann: Type`) and
+# an expression macro expand exactly as without them.
+# @case macro_bridge_user_shadows_ast_names
+"""m"""
+from ast import TaskDecl, Expr, Stmt, Call, Ident, Return, Binary, BinOp, Int
+
+struct TA:
+    """a"""
+    x: int
+
+struct TB:
+    """b"""
+    y: int
+
+type Type = TA | TB
+
+enum Pattern:
+    """a user enum named like ast.Pattern"""
+    P = 0
+    Q = 1
+
+enum UnOp:
+    """a user enum named like ast.UnOp"""
+    U = 0
+
+@macro
+task inject_double(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut args: List[Expr] = []
+    for p in td.params:
+        args.append(Ident(p.name))
+    call: Expr = Call(Ident(td.name), args)
+    body: List[Stmt] = [Return(True, Binary(BinOp.MUL, call, Int("2")))]
+    sib: TaskDecl = TaskDecl(td.name + "_double", td.params, td.has_ret,
+                             td.ret_type, body)
+    return [sib]
+
+@macro
+task twice(a: Expr) -> Expr:
+    """d"""
+    return Binary(BinOp.ADD, a, a)
+
+@inject_double
+task foo(x: int) -> int:
+    """d"""
+    return x + 1
+
+task main() -> int:
+    """foo_double(4) = 10, @twice(x) = 6, Pattern.Q = 1: 10*10 + 6 + 1."""
+    t: Type = TA(1)
+    q: Pattern = Pattern.Q
+    x: int = 3
+    match t:
+        case TA(v):
+            print(v)
+        case TB(w):
+            print(w)
+    return foo_double(4) * 10 + @twice(x) + int(q)
+
+# gitea #751: a macro-built float literal may carry one leading `-` (as an int
+# literal's text always could), and a negative zero keeps its sign natively.
+# @case macro_float_literal_negative
+"""m"""
+from ast import *
+
+@macro
+task neg() -> Expr:
+    """d"""
+    return Float("-2.5")
+
+@macro
+task negz() -> Expr:
+    """d"""
+    return Float("-0.0")
+
+task main() -> int:
+    """Prints -2.5, 3.5, 6.25, -0 (negative zero), then a unary minus on
+    each macro literal."""
+    a: float = @neg()
+    z: float = @negz()
+    b: float = 1.0 - @neg()
+    c: float = @neg() * @neg()
+    print(a)
+    print(b)
+    print(c)
+    print(z)
+    print(-@neg())
+    print(-@negz())
+    return 0
+
+# gitea #445: the curated `Ident.builtin` carries the #442 pin through a
+# reflect/reify round trip.
+# @case macro_ident_builtin_pin_survives
+"""A macro receives an argument holding a front-end-synthesised builtin
+`str(n)` (the f-string's hole) and rebuilds it through reflect + reify.
+`main` has a LOCAL `str` (an int), so if the round trip dropped the pin the
+reified `str(n)` would be captured by it (a type error / a different
+answer); with `Ident.builtin` carried it still calls the builtin on both
+backends."""
+from ast import *
+
+@macro
+task keep(e: Expr) -> Expr:
+    """d"""
+    return Binary(BinOp.ADD, e, Str("\"!\""))
+
+task main() -> int:
+    """f"{n}" -> "42", plus "!" -> "42!" (length 3)."""
+    str = 5
+    n: int = 42
+    s: str = @keep(f"{n}")
+    print(s)
+    return len(s) + str
+
+# @case macro_ident_builtin_field_read
+"""A macro reads `Ident.builtin`: the synthesised `str` callee of an
+f-string hole is pinned (True), a user-written call's callee is not
+(False)."""
+from ast import *
+
+task _pin_state(e: Expr) -> int:
+    """1 = a pinned builtin callee, 0 = an unpinned callee, 7 = no call found
+    (an f-string hole desugars to a concatenation, so look through Binary)."""
+    match e:
+        case Call(callee, args, kwargs, pos):
+            match callee:
+                case Ident(name, ipos, builtin):
+                    if builtin:
+                        return 1
+                    return 0
+                case _:
+                    return 7
+        case Binary(op, lhs, rhs, pos):
+            l: int = _pin_state(lhs)
+            if l != 7:
+                return l
+            return _pin_state(rhs)
+        case _:
+            return 7
+
+@macro
+task pinned(e: Expr) -> Expr:
+    """d"""
+    return Int(str(_pin_state(e)))
+
+task main() -> int:
+    """pinned(f"{n}") = 1; pinned(g(n)) = 0 (a user call is not pinned);
+    exit code 10."""
+    n: int = 3
+    a: int = @pinned(f"{n}")
+    b: int = @pinned(g(n))
+    return a * 10 + b
+
+task g(x: int) -> str:
+    """d"""
+    return "g"

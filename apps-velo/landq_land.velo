@@ -1,0 +1,702 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# landq_land: one landing in the queue's own worktree (gitea #1569,
+# docs/landq-design.md section 3). A module of apps-velo/landq.velo.
+#
+# The worktree is never the main repo's work tree: it is reset to the
+# remote's master, the ticket's commits are picked onto it, the ladder runs
+# there, and only a green ladder pushes. A conflict on a generated or
+# append-only file is resolved at the pick (docs section 5). The ladder's
+# output streams to a log file; git's answers are small. Every command
+# runs through `command`, which also drops the GIT_* variables a caller's
+# git hook exports, so a git run here never reaches the caller's
+# repository.
+"""landq_land: prepare, verify and push one ticket in the landing worktree."""
+
+import fs
+import subprocess
+from landq_resolve import Merged, Regen, Renumbering, RowTable, keep_both, merge_rows, regen_label, regen_row, regen_table
+from landq_resolve import directive_list, row_table_of, row_tables
+from landq_resolve import renumbered, renumbering, rewrite_added
+from landq_store import Ticket, now_s, sleep_beating, stop_grace_ms, stop_like, touch
+
+# Chunks a streamed log is written in.
+const _chunk: int = 65536
+# How long one read of a ladder's stream waits before the other's turn.
+const _poll_ms: int = 100
+# VELO_ERROR_SOCKET_READ_TIMEOUT: a bounded read that saw nothing.
+const _read_timed_out: int = 1504
+# The bound on one network git call (a fetch, the push).
+const net_ms: int = 300000
+
+
+struct Config:
+    """The daemon's settings: the state directory, the landing worktree,
+    the remote it lands on and the mirror pushed after it ("" for none), the
+    ladder's argv (run in the worktree), its ctest width (0: the ladder's
+    own default), the poll period, whether to stop when the queue is empty,
+    the executor's name, the build and the regeneration runner (each an
+    argv run in the worktree; the runner gets a table row's seconds and
+    command) that resolve a generated file's conflict,
+    the ladder-stats TSV the daemon measures after each batch and the
+    directory it writes the weekly capacity report into ("" for neither,
+    docs 9.3, 9.5)."""
+    state: str
+    worktree: str
+    remote: str
+    mirror: str
+    ladder: List[str]
+    ctest_j: int
+    poll_s: int
+    once: bool
+    executor: str
+    build: List[str]
+    regen: List[str]
+    stats: str
+    reports: str
+
+
+struct Prepared:
+    """A ticket stacked onto the worktree: the head it was stacked on, the
+    picked head, the full hashes picked, the notes (empty picks), and why it
+    stopped ("" when ready; `retry: ...` when git itself failed, else the
+    bounce reason)."""
+    base: str
+    head: str
+    shas: str
+    notes: str
+    why: str
+
+
+task repo_vars() -> List[str]:
+    """The GIT_* variables naming a repository, which a command landq runs
+    in a worktree must not inherit."""
+    return ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX",
+            "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+            "GIT_QUARANTINE_PATH"]
+
+
+task git(wt: str, args: List[str]) -> subprocess.Completed:
+    """`git args...` in `wt`, with no hook (a landing worktree of the main
+    repo shares its pre-commit hook, which a `cherry-pick --continue` or an
+    amend would run unbounded); a start failure is status -1 with its
+    text."""
+    mut argv: List[str] = ["git", "-c", "core.hooksPath=/dev/null"]
+    for a in args:
+        argv.append(a)
+    match subprocess.run(argv, cwd=wt, unset_env=repo_vars()):
+        case IoError(ep, code):
+            return subprocess.Completed(subprocess.Exited(-1), "",
+                                        f"{ep}: code {code}")
+        case done:
+            return done
+
+
+task exit_code(e: subprocess.Exit) -> int:
+    """`e`'s exit code, the negative number of the signal that ended it, or
+    -2 when its time ran out."""
+    match e:
+        case subprocess.Exited(code):
+            return code
+        case subprocess.Signaled(signal):
+            return -signal
+        case subprocess.TimedOut():
+            return -2
+    return -1
+
+
+task status_code(c: subprocess.Completed) -> int:
+    """`c`'s exit code, as `exit_code` gives it."""
+    return exit_code(c.status)
+
+
+task git_ok(wt: str, args: List[str]) -> bool:
+    """`git` that must succeed."""
+    return subprocess.ok(git(wt, args))
+
+
+task git_line(wt: str, args: List[str]) -> str:
+    """The first line `git` prints, "" when it fails."""
+    c: subprocess.Completed = git(wt, args)
+    if not subprocess.ok(c):
+        return ""
+    return c.stdout.split("\n")[0].strip()
+
+
+task git_status(wt: str, args: List[str]) -> int:
+    """`git`'s exit status, for a bounded run (`bounded_git`)."""
+    return status_code(git(wt, args))
+
+
+task beat_path(cfg: Config) -> str:
+    """The daemon's heartbeat file."""
+    return cfg.state + "/daemon.lock/beat"
+
+
+task bounded_git(wt: str, args: List[str], ms: int, beat: str) -> int:
+    """`git` given about `ms` (in whole seconds), rewriting the heartbeat
+    `beat` each second meanwhile: its exit status, -2 when the clock ran out (the Domain's
+    cancel ends the git process)."""
+    mut r: int = -2
+    mut left: int = ms
+    with Domain() as d:
+        h = spawn git_status(wt, args) inside d
+        mut waiting: bool = True
+        while waiting:
+            select:
+                case x = await h:
+                    r = x
+                    waiting = False
+                timeout 1000ms:
+                    left -= 1000
+                    touch(beat)
+                    waiting = left > 0
+        # Ends a git still running; a no-op once it finished.
+        d.cancel()
+    return r
+
+
+task stop_grace(cfg: Config, status: int) -> int:
+    """`status`, after waiting `stop_grace_ms` (beating) when a stop can
+    have caused it. A stop signals the daemon's whole tree, and a child can
+    die first: the stop cancels this wait, so no failure is recorded."""
+    if stop_like(status):
+        sleep_beating(beat_path(cfg), stop_grace_ms)
+    return status
+
+
+task append_log(log: str, text: str) -> None:
+    """Appends `text` to `log`, best effort (a log is never the verdict)."""
+    match fs.append_file(log, text):
+        case IoError(ep, code):
+            pass
+        case ok:
+            pass
+    return None
+
+
+task _read_some(s: Socket, log: str) -> int:
+    """One read of `s` waiting at most `_poll_ms`, appended to `log`: 1 when
+    it read (a failed append drops the chunk: the stream is drained all the
+    same, so the child never blocks on a full pipe), 0 when nothing came
+    yet, -1 at the stream's end or failure."""
+    match sock_read(s, _chunk, timeout=_poll_ms):
+        case IoError(ep, code):
+            return 0 if code == _read_timed_out else -1
+        case chunk:
+            if len(chunk) == 0:
+                return -1
+            append_log(log, chunk)
+            return 1
+    return -1
+
+
+task run_logged(dir: str, env: Dict[str, str], argv: List[str], log: str,
+               beat: str) -> int:
+    """Runs `argv` in `dir` with `env` added to this process's environment
+    (less repo_vars()), with its stdout and stderr appended to `log` as they come
+    (never held whole), rewriting the file `beat` about once a second (""
+    for none) so a long run keeps its owner's heartbeat; its exit status, -1
+    when it could not start. The two streams are read in turn, each read
+    bounded: a Process's streams cannot move into tasks of their own
+    (#1573)."""
+    # A fresh list: `argv` is often a Config field and the Process keeps a part
+    # of it; passed as is, the caller would decline natively (a result alias).
+    match subprocess.start(argv[:], cwd=dir, env=env, unset_env=repo_vars()):
+        case IoError(ep, code):
+            append_log(log, f"landq: cannot start {argv[0]} ({ep}): code {code}\n")
+            return -1
+        case p:
+            close(p.stdin)
+            mut out_open: bool = True
+            mut err_open: bool = True
+            mut beaten: int = 0
+            while out_open or err_open:
+                if out_open and _read_some(p.stdout, log) < 0:
+                    out_open = False
+                if err_open and _read_some(p.stderr, log) < 0:
+                    err_open = False
+                if now_s() != beaten:
+                    beaten = now_s()
+                    touch(beat)
+            close(p.stdout)
+            close(p.stderr)
+            match subprocess.wait(p):
+                case IoError(ep, code):
+                    return -1
+                case st:
+                    return exit_code(st)
+    return -1
+
+
+task tail_lines(text: str, n: int) -> str:
+    """The last `n` lines of `text`."""
+    lines: List[str] = text.rstrip("\n").split("\n")
+    return "\n".join(lines[max(0, len(lines) - n):])
+
+
+task log_tail(log: str) -> str:
+    """The last 4 KiB of `log`, "" when it cannot be read."""
+    match fs.stat(log):
+        case IoError(ep, code):
+            return ""
+        case st:
+            match open(log):
+                case IoError(ep, code):
+                    return ""
+                case f:
+                    mut tail: str = ""
+                    match fs.seek(f, max(0, st.size - 4096)):
+                        case IoError(ep2, code2):
+                            tail = ""
+                        case ok:
+                            tail = read(f)
+                    close(f)
+                    return tail
+    return ""
+
+
+task green(log: str, tier: str) -> bool:
+    """The ladder's verdict: its last three lines name ALL GREEN, or LAND
+    GREEN for the land tier."""
+    tail: str = tail_lines(log_tail(log), 3)
+    if "verify: ALL GREEN" in tail:
+        return True
+    return tier == "land" and "verify: LAND GREEN" in tail
+
+
+task drop_refs(wt: str) -> None:
+    """Deletes the `refs/landq/` a ticket's fetch made."""
+    listed: str = git(wt, ["for-each-ref", "--format=%(refname)", "refs/landq/"]).stdout
+    for r in listed.split("\n"):
+        if r != "":
+            git(wt, ["update-ref", "-d", r])
+    return None
+
+
+task fetch(cfg: Config) -> bool:
+    """Fetches the remote, bounded and beating."""
+    return bounded_git(cfg.worktree, ["fetch", "-q", cfg.remote], net_ms, beat_path(cfg)) == 0
+
+
+task reset(cfg: Config) -> str:
+    """The worktree at the remote's master, clean but for ignored files
+    (the build stays warm), no pick in progress and no ticket's refs left;
+    the base commit, "" when git failed. `cherry-pick --quit` comes first: a
+    crash mid-pick leaves a sequencer that a hard reset does not clear."""
+    wt: str = cfg.worktree
+    remote: str = cfg.remote
+    git(wt, ["cherry-pick", "--quit"])
+    drop_refs(wt)
+    if not fetch(cfg):
+        return ""
+    if not git_ok(wt, ["reset", "-q", "--hard", f"{remote}/master"]):
+        return ""
+    if not git_ok(wt, ["clean", "-fdq"]):
+        return ""
+    return git_line(wt, ["rev-parse", "HEAD"])
+
+
+# The REGENERATE table, read from the tree landq stacks a ticket onto.
+const regen_table_path: str = "tools/landq_regen.tsv"
+# The ROW TABLE list, read from the same tree.
+const row_tables_path: str = "tools/landq_rows.tsv"
+
+
+struct Picked:
+    """How one pick went: "" when it applied, `empty` when the same change
+    was already there (skipped), else `conflict <files>`; the conflicts it
+    resolved, as notes; and the regeneration table's rows whose generated
+    files it took as ours, which the picks' end regenerates."""
+    result: str
+    notes: List[str]
+    regen: List[int]
+
+
+task is_naming_file(path: str) -> bool:
+    """Whether `path` holds naming rows: docs/lang/naming.md or a
+    docs/lang/naming-rulings*.md."""
+    if path == "docs/lang/naming.md":
+        return True
+    return path.startswith("docs/lang/naming-rulings") and path.endswith(".md") and path.find("/", len("docs/lang/")) < 0
+
+
+task append_resolver(path: str) -> str:
+    """How an append-only file's conflict is resolved: `theirs` above ours
+    (NEWS.md, prepend mode), `ours` first (the naming files' rows ascend:
+    naming.md and every naming-rulings*.md), "" for a file that is not one."""
+    if path == "NEWS.md":
+        return "theirs"
+    if is_naming_file(path):
+        return "ours"
+    return ""
+
+
+task resolve_file(wt: str, path: str, table: List[Regen], rows: List[RowTable]) -> str:
+    """Resolves the conflicted `path` in the worktree and stages it: `kept`
+    (an append file, both sides), `rows` (a row table of `rows`, merged row
+    by row), `ours` (a file a row of `table` generates, regenerated later),
+    else why it cannot be (no resolver, an edit; `retry: ...` when git
+    itself failed)."""
+    if regen_row(table, path) >= 0:
+        if git_ok(wt, ["cat-file", "-e", "HEAD:" + path]):
+            return "ours" if git_ok(wt, ["checkout", "-q", "HEAD", "--", path]) else "retry: git cannot take ours"
+        return "ours" if git_ok(wt, ["rm", "-q", "-f", "--", path]) else "retry: git cannot take ours"
+    order: str = append_resolver(path)
+    row: int = row_table_of(rows, path)
+    if order == "" and row < 0:
+        return "no resolver"
+    # One conflict style whatever the user's config: zdiff3 shows the base
+    # and moves the lines both sides added alike out of the hunk. A row
+    # table takes diff3: zdiff3 trims ours and theirs but not the base, so
+    # its sections would no longer line up for a row-by-row merge.
+    style: str = "--conflict=zdiff3" if row < 0 else "--conflict=diff3"
+    if not git_ok(wt, ["checkout", "-q", style, "--", path]):
+        return "git cannot show its base"
+    match fs.read_file(wt + "/" + path):
+        case IoError(ep, code):
+            return f"unreadable (code {code})"
+        case text:
+            m: Merged = keep_both(text, order == "theirs") if row < 0 else merge_rows(text, directive_list(rows[row].directives))
+            if m.why != "":
+                return m.why
+            # In place: the file keeps its mode.
+            match fs.write_file(wt + "/" + path, m.text, atomic=False):
+                case IoError(ep, code):
+                    return f"unwritable (code {code})"
+                case ok:
+                    pass
+    if not git_ok(wt, ["add", "--", path]):
+        return "retry: git cannot stage it"
+    return "kept" if row < 0 else "rows"
+
+
+task pick(wt: str, sha: str, table: List[Regen], rows: List[RowTable]) -> Picked:
+    """Picks `sha` onto the worktree. A conflict only in files a resolver
+    knows (docs section 5; `table` names the generated ones, `rows` the
+    row tables) is resolved and the pick goes on; one in any other file,
+    or that a resolver refuses, aborts the pick and names the files it
+    could not resolve."""
+    if git_ok(wt, ["cherry-pick", sha]):
+        return Picked("", [], [])
+    unmerged: str = git(wt, ["diff", "--name-only", "--diff-filter=U"]).stdout.strip()
+    if unmerged == "":
+        # Nothing unmerged and the pick stopped: an empty pick.
+        if git_ok(wt, ["cherry-pick", "--skip"]):
+            return Picked("empty", [], [])
+        git(wt, ["cherry-pick", "--abort"])
+        return Picked("conflict (pick stopped)", [], [])
+    mut notes: List[str] = []
+    mut bad: List[str] = []
+    mut regen: List[int] = []
+    for path in unmerged.split("\n"):
+        how: str = resolve_file(wt, path, table, rows)
+        if how == "kept":
+            notes.append(f"resolved {path} keep-both")
+        elif how == "rows":
+            notes.append(f"resolved {path} row-merge")
+        elif how == "ours":
+            row: int = regen_row(table, path)
+            if not (row in regen):
+                regen.append(row)
+            notes.append(f"resolved {path} master's side")
+        elif how == "no resolver":
+            bad.append(path)
+        elif how.startswith("retry:"):
+            git(wt, ["cherry-pick", "--abort"])
+            return Picked(how, [], [])
+        else:
+            bad.append(f"{path} ({how})")
+    if len(bad) > 0:
+        git(wt, ["cherry-pick", "--abort"])
+        return Picked("conflict " + ",".join(bad), [], [])
+    if git_ok(wt, ["diff", "--cached", "--quiet"]):
+        # Resolved to nothing beyond HEAD: an empty pick after all.
+        if git_ok(wt, ["cherry-pick", "--skip"]):
+            return Picked("empty", notes, regen)
+        git(wt, ["cherry-pick", "--abort"])
+        return Picked("retry: git cannot skip a pick resolved to nothing", [], [])
+    if not git_ok(wt, ["-c", "core.editor=true", "cherry-pick", "--continue"]):
+        git(wt, ["cherry-pick", "--abort"])
+        return Picked("retry: git cannot continue after resolving", [], [])
+    return Picked("", notes, regen)
+
+
+task show(wt: str, rev: str, path: str) -> str:
+    """`path` as commit `rev` has it, "" when it has none."""
+    c: subprocess.Completed = git(wt, ["show", f"{rev}:{path}"])
+    return c.stdout if subprocess.ok(c) else ""
+
+
+struct Settled:
+    """What settling a ticket's picks did: its notes, the paths it wrote
+    (to stage and amend), and why it failed ("" when it did not; a
+    `retry: ...` for git itself, else the bounce reason)."""
+    notes: List[str]
+    paths: List[str]
+    why: str
+
+
+task naming_files(wt: str, rev: str) -> List[str]:
+    """The naming files commit `rev` has: naming.md first, then every
+    naming-rulings*.md in git's path order."""
+    mut out: List[str] = []
+    listed: str = git(wt, ["ls-tree", "--name-only", rev, "docs/lang/"]).stdout.strip()
+    for path in listed.split("\n"):
+        if path == "docs/lang/naming.md":
+            out.insert(0, path)
+        elif is_naming_file(path):
+            out.append(path)
+    return out
+
+
+task renumber(wt: str, base: str, table: List[Regen]) -> Settled:
+    """Renumbers the naming rows (naming.md and every naming-rulings*.md,
+    counted as one list) the ticket's picks added when one
+    collides with a row the remote's master took meanwhile, and every
+    reference to them in the lines the picks added to any text file, code
+    included, but a file a row of `table` generates (docs section 5)."""
+    mut files: List[str] = naming_files(wt, base)
+    for n in naming_files(wt, "HEAD"):
+        if not (n in files):
+            files.append(n)
+    mut was: str = ""
+    mut now_text: str = ""
+    for n in files:
+        was += show(wt, base, n)
+        now_text += show(wt, "HEAD", n)
+    r: Renumbering = renumbering(was, now_text)
+    mut out: Settled = Settled([], [], "")
+    if len(r.old) == 0:
+        return out
+    # numstat says `-` for a binary file, which is never rewritten.
+    changed: str = git(wt, ["diff", "--numstat", "--no-renames", "--diff-filter=AM", base, "HEAD"]).stdout.strip()
+    for row in changed.split("\n"):
+        cells: List[str] = row.split("\t")
+        path: str = cells[2] if len(cells) == 3 and cells[0] != "-" else ""
+        if path != "" and regen_row(table, path) < 0:
+            now: str = show(wt, "HEAD", path)
+            text: str = rewrite_added(show(wt, base, path), now, r)
+            if text != now:
+                match fs.write_file(wt + "/" + path, text, atomic=False):
+                    case IoError(ep, code):
+                        return Settled([], [], f"conflict {path} (cannot renumber: code {code})")
+                    case ok:
+                        out.paths.append(path)
+    n: int = len(out.paths)
+    out.notes.append(f"renumbered {renumbered(r)} in {n} file" + ("" if n == 1 else "s"))
+    return out
+
+
+task regen_failure(status: int) -> str:
+    """Why a generator failed, as a bounce names it (the runner exits 137
+    when its memory cage stopped the generator, 124 when its clock ran
+    out)."""
+    if status == 137:
+        return "its regeneration ran out of memory"
+    if status == 124:
+        return "its regeneration ran out of time"
+    return f"its regeneration failed: exit {status}"
+
+
+task regenerate(cfg: Config, table: List[Regen], rows: List[int], log: str) -> Settled:
+    """Builds the worktree once (its build directory must be configured),
+    then runs the generator of each row of `table` that `rows` names, in
+    the table's order, through the regeneration runner (the memory cage and
+    the row's clock); their output goes to `log`. Each note says how long
+    its row took: the time is the landing's, outside the ladder's."""
+    beat: str = beat_path(cfg)
+    mut labels: List[str] = []
+    mut chosen: List[Regen] = []
+    mut i: int = 0
+    while i < len(table):
+        if i in rows:
+            chosen.append(table[i])
+            labels.append(regen_label(table[i]))
+        i += 1
+    if stop_grace(cfg, run_logged(cfg.worktree, {}, cfg.build, log, beat)) != 0:
+        return Settled([], [], "conflict " + ",".join(labels) + " (the build for its regeneration failed)")
+    mut out: Settled = Settled([], [], "")
+    for r in chosen:
+        t0: int = now_s()
+        mut argv: List[str] = cfg.regen[:]
+        argv.append(str(r.secs))
+        argv.append(r.command)
+        status: int = stop_grace(cfg, run_logged(cfg.worktree, {}, argv, log, beat))
+        if status != 0:
+            return Settled([], [], f"conflict {regen_label(r)} ({regen_failure(status)})")
+        out.notes.append(f"regenerated {regen_label(r)} in {now_s() - t0} s")
+        out.paths.append(regen_label(r))
+    return out
+
+
+task settle_picks(cfg: Config, base: str, table: List[Regen], regen: List[int], log: str) -> Settled:
+    """After a ticket's picks: renumbers colliding naming rows, regenerates
+    the files of the rows of `table` that `regen` names (a conflict took
+    master's side of them), and amends only what those wrote into the
+    ticket's last pick (a stray file a build leaves is never committed). A
+    generator that changed a tracked file outside its row bounces: the
+    ladder would run on a tree the commit does not hold."""
+    wt: str = cfg.worktree
+    mut out: Settled = renumber(wt, base, table)
+    if out.why != "":
+        return out
+    if len(regen) > 0:
+        g: Settled = regenerate(cfg, table, regen, log)
+        if g.why != "":
+            return g
+        out.notes += g.notes
+        out.paths += g.paths
+    if len(out.paths) == 0:
+        return out
+    mut add: List[str] = ["add", "-A", "--"]
+    add += out.paths
+    if not git_ok(wt, add):
+        return Settled([], [], "retry: git cannot stage the resolution")
+    if len(regen) > 0:
+        stray: str = git(wt, ["diff", "--name-only"]).stdout.strip()
+        if stray != "":
+            return Settled([], [], "conflict " + ",".join(out.paths) + " (its regeneration changed "
+                           + ",".join(stray.split("\n")) + ")")
+    if git_ok(wt, ["diff", "--cached", "--quiet"]):
+        return out
+    if not git_ok(wt, ["commit", "-q", "--amend", "--no-edit"]):
+        return Settled([], [], "retry: git cannot amend the resolution into the last pick")
+    return out
+
+
+task resolve(wt: str, n: int, remote: str, sha: str) -> str:
+    """The full hash of the commit `sha` (as the lane wrote it, perhaps
+    abbreviated) among ticket `n`'s fetched branches; a commit already on
+    the remote's master resolves too (its pick is empty). `fetch: <why>`
+    when it is ambiguous or no branch holds it."""
+    ahead: str = git(wt, ["rev-list", f"--glob=refs/landq/{n}/*", "--not", f"refs/remotes/{remote}/master"]).stdout
+    mut hits: List[str] = []
+    for c in ahead.split("\n"):
+        if c != "" and c.startswith(sha):
+            hits.append(c)
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        return f"fetch: {sha} is ambiguous in the clone"
+    c: str = git_line(wt, ["rev-parse", "--verify", "--quiet", sha + "^{commit}"])
+    if c != "" and git_ok(wt, ["merge-base", "--is-ancestor", c, f"refs/remotes/{remote}/master"]):
+        return c
+    return f"fetch: no branch of the clone holds {sha}"
+
+
+task note_of(notes: List[str]) -> str:
+    """Notes joined for a ticket's state."""
+    return "; ".join(notes)
+
+
+task undo(cfg: Config, under: str) -> None:
+    """The worktree back at `under`, with no pick in progress and clean but
+    for ignored files."""
+    wt: str = cfg.worktree
+    git(wt, ["cherry-pick", "--quit"])
+    git(wt, ["reset", "-q", "--hard", under])
+    git(wt, ["clean", "-fdq"])
+    return None
+
+
+task stack(cfg: Config, t: Ticket, under: str, log: str) -> Prepared:
+    """Steps 2-4 of a landing (docs section 3.2) for ticket `t` onto the
+    worktree's HEAD `under` (the remote's master, or the batch's tickets
+    before it): fetch the clone's branches into `refs/landq/<N>/`, resolve
+    every sha to its full hash, pick them in order, resolving what section
+    5 knows against `under` (a regeneration's output goes to `log`). A
+    failure leaves the worktree back at `under`."""
+    wt: str = cfg.worktree
+    got: int = stop_grace(cfg, bounded_git(wt, ["fetch", "-q", "--no-tags", t.clone,
+                                                f"+refs/heads/*:refs/landq/{t.number}/*"], net_ms, beat_path(cfg)))
+    if got != 0:
+        undo(cfg, under)
+        return Prepared(under, "", "", "", "fetch: the clone's branches cannot be fetched")
+    mut full: List[str] = []
+    for sha in t.shas.split(","):
+        r: str = resolve(wt, t.number, cfg.remote, sha)
+        if r.startswith("fetch:"):
+            undo(cfg, under)
+            return Prepared(under, "", "", "", r)
+        full.append(r)
+    shas: str = ",".join(full)
+    # The table as the tree under the ticket has it: a ticket never
+    # changes its own resolution.
+    table: List[Regen] = regen_table(show(wt, under, regen_table_path))
+    rows: List[RowTable] = row_tables(show(wt, under, row_tables_path))
+    mut notes: List[str] = []
+    mut regen: List[int] = []
+    for sha in full:
+        p: Picked = pick(wt, sha, table, rows)
+        notes += p.notes
+        for row in p.regen:
+            if not (row in regen):
+                regen.append(row)
+        if p.result == "empty":
+            notes.append(f"empty: {sha[0:10]} already on master")
+        elif p.result != "":
+            undo(cfg, under)
+            return Prepared(under, "", shas, note_of(notes), p.result)
+    head: str = git_line(wt, ["rev-parse", "HEAD"])
+    if head == under:
+        undo(cfg, under)
+        return Prepared(under, "", shas, note_of(notes), "empty: every commit already on master")
+    settled: Settled = settle_picks(cfg, under, table, regen, log)
+    if settled.why != "":
+        undo(cfg, under)
+        return Prepared(under, "", shas, note_of(notes), settled.why)
+    notes += settled.notes
+    return Prepared(under, git_line(wt, ["rev-parse", "HEAD"]), shas, note_of(notes), "")
+
+
+task ladder_env(base: str, cfg: Config) -> Dict[str, str]:
+    """The landing ladder's environment entries."""
+    mut env: Dict[str, str] = {"VELO_LAND_BASE": base,
+                               "VELO_LADDER_CONTEXT": "landing"}
+    if cfg.ctest_j > 0:
+        env["VELO_VERIFY_CTEST_J"] = str(cfg.ctest_j)
+    return env
+
+
+task ladder_argv(cfg: Config, tier: str) -> List[str]:
+    """The ladder's argv: the configured command and its tier flag."""
+    mut argv: List[str] = []
+    for a in cfg.ladder:
+        argv.append(a)
+    argv.append("--full" if tier == "full" else "--land")
+    return argv
+
+
+task failure_files(wt: str) -> List[str]:
+    """The files a red ladder leaves in the worktree's build directory."""
+    mut out: List[str] = []
+    match fs.list_dir(wt + "/build"):
+        case IoError(ep, code):
+            pass
+        case names:
+            for e in names:
+                if e.name.startswith("verify-failed."):
+                    out.append(wt + "/build/" + e.name)
+    for name in ["LastTest.log", "LastTestsFailed.log"]:
+        out.append(wt + "/build/Testing/Temporary/" + name)
+    return out
+
+
+task verify(cfg: Config, base: str, tier: str, log: str) -> int:
+    """Step 5: the ladder in the worktree, its output streamed to `log`; its
+    exit status, or 1 when it exited 0 without its green line (step 6). The
+    failure files an earlier ladder left in the (kept) build directory go
+    first, so a red one's files are its own."""
+    for p in failure_files(cfg.worktree):
+        match fs.remove_file(p):
+            case IoError(ep, code):
+                pass
+            case ok:
+                pass
+    status: int = stop_grace(cfg, run_logged(cfg.worktree, ladder_env(base, cfg), ladder_argv(cfg, tier),
+                                             log, beat_path(cfg)))
+    if status == 0 and not green(log, tier):
+        return 1
+    return status

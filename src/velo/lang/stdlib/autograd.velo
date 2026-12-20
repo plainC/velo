@@ -1,0 +1,3041 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `autograd` standard-library module: `@grad`, reverse-mode automatic
+# differentiation RE-EXPRESSED AS A STDLIB MACRO (tensor macro epic, gitea
+# #50, DEC-50-META, docs/tensor-macro-design.md). This is the flagship
+# dogfood the epic exists to prove: a WHOLE COMPILER PASS
+# (`synthesize_grad_tasks`, ~1200 lines of `typecheck.c`) written instead in
+# ordinary velo, over the curated `ast` module, oracle-checked BIT-FOR-BIT
+# against its C original -- then, TM-S7 (DEC-TM-9), the C original DELETED
+# and the `@grad` NAME HANDED TO THIS MACRO. The module is still called
+# `autograd` (naming.md R30, unchanged -- only the DECORATOR was ever
+# `@grad`'s to give up); the exported macro TASK is named `grad`, so a
+# caller writes `from autograd import grad` then `@grad`. Everywhere below
+# that still says "TM-S5"/"TM-S6" (and every `grad_*`-prefixed helper/type
+# name mirroring the deleted C function names) is HISTORY, kept because the
+# mechanism it explains is unchanged by the rename -- only the name at the
+# call site and in this module's own diagnostic text moved.
+#
+# SCOPE (DEC-TM-8(a) + TM-S6): the FULL `@grad` op set -- an `Ident` alias, a
+# `+ - *` of two tracked `Ident`s, an `Index` read of one element of a
+# rank-1 tracked tensor, an `Int`/`Float` literal, and (TM-S6) the three
+# named kernels `relu()`, `sum()` and `matmul()`/`matmul_accel()`. TM-S5
+# shipped the ELEMENTWISE subset and refused the kernels BY NAME; TM-S6 adds
+# them, mirroring `grad_parse_kernel_call`/`grad_emit_relu`/`grad_emit_sum`/
+# `grad_emit_matmul` op for op: relu's VJP is a masked scatter unrolled over
+# the operand's flat indices (`if x[j] > 0.0: dx[j] += dy[j]`, the mask read
+# from the forward local -- "the tape is the locals"), sum's is the scalar
+# adjoint broadcast into every element, and matmul's rides the zero-copy
+# transpose view (`dA += dC.matmul(B.transpose())`, `dB +=
+# A.transpose().matmul(dC)`), with `matmul_accel`'s spelling inherited by
+# both adjoint products (DEC-T7-4). Every fence the builtin enforces applies
+# UNCHANGED EXCEPT THE EXTENT CEILING, which gitea #113 (classifier C7)
+# removed: the FIRST Tensor parameter is differentiated
+# (rank 1 or 2, float-storage dtype, every extent a bare literal integer --
+# ANY literal integer the language itself admits); any further Tensor
+# parameters (up to 3)
+# ride the forward pass as untracked CONSTANTS, needed only for their shape;
+# the body is straight-line three-address code (a `Let`, or a bare `name =
+# ...` first-occurrence `Assign` -- a reassignment is refused); at most 32
+# instructions; the last statement is `return <name>`, naming a SCALAR local
+# the body computed (never a bare parameter, never a Tensor).
+#
+# GITEA #115 (classifier slice C9) widens the op set past TM-S6's, closing
+# `docs/classifier-app-design.md`'s G5: tensor-tensor `/`, a tensor<->scalar
+# BROADCAST (`t OP s` / `s OP t`, all four operators -- gitea #116 made both
+# legal velo), the four elementwise transcendental kernels `exp()`/`log()`/
+# `sigmoid()`/`tanh()` (gitea #117's exact mirrors of `relu()`), and
+# `transpose()` (T4's zero-copy view, the FORWARD direction of what
+# `_ag_emit_matmul` already builds for its own two adjoint products). Every
+# VJP is documented at its own emitter (`_ag_emit_div`/`_ag_emit_exp`/
+# `_ag_emit_log`/`_ag_emit_sigmoid`/`_ag_emit_tanh`/`_ag_emit_transpose`/
+# `_ag_emit_broadcast_*`) and in `docs/tensor-macro-design.md`'s VJP table.
+# ONE fence rides along with the broadcast forms: the SCALAR operand of a
+# broadcast is never itself differentiated (velo tracks no adjoint for a
+# scalar the way it does for a tensor parameter), so a scalar DERIVED from
+# tracked data within the body (`n = w.sum(); z = w / n`) is refused by
+# name (`_ag_scalar_broadcast_source_ok`) rather than silently dropping a
+# real gradient contribution -- the "refuse, the honest option" this
+# slice's own design brief names. Two body-local shapes carry no such risk
+# and are ACCEPTED, not merely tolerated: a scalar bound from a bare
+# LITERAL (`c = 2.0; z = w * c`, no gradient to drop) and a scalar bound as
+# a plain ALIAS of a PARAMETER (`d = lr; z = w + d`, exactly that parameter,
+# unchanged) -- one lookup past the alias, not a chased chain. See
+# `_ag_scalar_broadcast_source_ok`'s own doc for the exact rule and
+# `grad_broadcast_literal_local_exact`/`grad_body_scalar_derived`
+# (tests/lang_cases/codegen/ / meta.velo) for the accepted and refused
+# pins.
+#
+# THE MECHANISM (mirrors `synthesize_grad_tasks` exactly for the ops this
+# slice admits -- see that function's own banner comment in `typecheck.c`
+# for the full argument, which this module's structure follows step for
+# step): classify the decorated task's parameters (the one differentiated
+# Tensor, any Tensor constants, any scalar parameters); walk `td.body` into
+# an ordered instruction list, refusing anything outside the fence BY NAME;
+# mark which instructions are BACKWARD-REACHABLE from the returned value
+# (`_ag_mark_needed` -- an unreached instruction gets no adjoint, exactly
+# `grad_mark_needed`'s reachability walk); build the sibling's body as the
+# FORWARD statements verbatim (reused as ordinary velo VALUES -- unlike the
+# C builtin, which must `velo_ast_clone` a node it owns exactly once, a
+# `Stmt`/`Expr` VALUE here has no single-owner constraint, so the same
+# reflected value can be embedded in the sibling's body with no clone at
+# all), then an internal `mut` adjoint accumulator per NEEDED instruction
+# (a `Tensor[...]()` zero, or `0.0`/`1.0` for a scalar -- `1.0` exactly at
+# the returned value, seeding `d(loss)/d(loss) = 1`), then the REVERSE sweep
+# (last instruction to first) emitting each op's VJP, then the OUT-PARAMETER
+# copy-out (`_ag_index_loop` inside `_ag_wrap_loops`, gitea #113's loop form
+# of what `grad_copy_element` unrolled), then `return <loss>`.
+#
+# THE VJPs ARE LOOPS, NOT AN UNROLL (gitea #113, classifier C7,
+# docs/classifier-app-design.md G3). Through TM-S6 the three per-element
+# sites -- relu's masked scatter, sum's broadcast, and the out-parameter
+# copy-out -- emitted one statement PER ELEMENT, so the synthesized sibling
+# grew with the differentiated tensor. That, and nothing about
+# differentiation, is where the old "every extent in [1, 32], at most 256
+# elements" fence came from: it was a bound on the EMITTED PROGRAM. Measured
+# before the change, a 16x16 `matmul`/`relu`/`sum` loss emitted 633 KB of C
+# in 0.40 s; the classifier's own 1000x64 weight matrix is 250x that tensor.
+# Each of those three sites is now ONE loop nest (`_ag_wrap_loops`), one
+# `for` per axis, outermost axis first -- so the sibling's size is O(1) in
+# the extents, the ceiling is gone, and the emitted statements are the same
+# ones in the same order, which is why no pinned gradient moved (that
+# argument in full: `_ag_wrap_loops`' own doc). The ops whose VJP was
+# ALREADY one whole-tensor expression (`+ - *`, alias, and matmul's two
+# transposed products) are untouched -- they never unrolled.
+#
+# RUN-TIME EXTENTS, SINCE GITEA #173 (DEC-TM-16), and that closes what #113
+# left: the loop BOUNDS were compile-time literals (`Int(str(dims[axis]))`),
+# so a dynamically shaped `Tensor[F32]`/`Tensor[F32, [_, 3]]` parameter was
+# refused by name. Now each extent is either a literal (unchanged, and the
+# emitted sibling is byte-identical -- measured) or `_`, read at RUN time
+# off the value whose shape it is: `len(v)` at axis 0, `len(v[0])` at axis 1
+# (`_ag_extent_expr`, the loop bounds' read; the adjoint zero-constructor
+# and the broadcast dispatch read axis 1 as `len(v.transpose())` through
+# `_ag_extent_expr_any`, which an empty axis 0 cannot fault). The RANK is still static at every spelling
+# (DEC-T-DYN-1), and shape AGREEMENT is still the LANGUAGE's rule and not
+# this macro's -- a compile error where both extents are constants, a
+# positioned run-time fault where either is not. NO NEW SURFACE WAS NEEDED:
+# `len()` and the gitea #119 row view already read an extent, which is
+# exactly what DEC-T-DYN-3 and DEC-T-VIEW-6 predicted when each declined to
+# add a `.shape`/`.extent(k)` accessor. See `_AgShape`'s own doc for how a
+# shape knows which value to ask, and docs/tensor-macro-design.md section 13
+# for the fence-lift findings and the cross-oracle pins.
+#
+# THE OUT-PARAMETER, NOT A TUPLE: identical to `@grad`'s own reasoning
+# (`grad_build_sibling`'s banner in `typecheck.c` has the argument in full --
+# a `Tensor` is refused inside a `Tuple`, T3) -- `<name>_grad(<same params>,
+# <tparam>_grad: Tensor[<dtype>, <shape>]) -> float`, an ordinary trailing
+# `mut` parameter the caller passes an already-allocated tensor into and
+# reads back afterward (Tensor parameters alias the caller's storage). The
+# differentiated parameter's own adjoint during the reverse sweep is STILL
+# an ordinary internal local (never the out-parameter itself) for exactly
+# the reason `grad_build_sibling`'s banner gives: composing a whole-tensor
+# `+`/`-` directly onto a `mut` PARAMETER would REBIND it to a freshly
+# allocated tensor rather than mutate the caller's storage, silently
+# detaching the two on the very first contribution. Confirmed empirically in
+# this slice's own scratch probes before a single VJP was written (the
+# design doc's own "widen a gate, probe first" doctrine, applied here to a
+# mechanism instead of a gate): a `mut` OUT-PARAMETER receiving element-by-
+# element writes via `Index`/`MultiIndex` on its LHS DOES alias the caller's
+# storage correctly on both backends; a whole-tensor rebind would not.
+#
+# NAME COLLISIONS, HANDLED EXPLICITLY (NOT BY MACRO HYGIENE): DEC-MACRO-5's
+# binder-renaming protects a STATEMENT macro's own locals against the
+# CALLER's surrounding scope at the splice site (`@elementwise`'s `ew_fo`/
+# `ew_k`) -- but `@grad` is an ITEM macro that builds a whole FRESH
+# top-level sibling task, and a scratch probe (this slice, before any VJP
+# code was written) proved that posture does NOT extend to an item macro's
+# own introduced locals: two `Let`s of the same literal name inside one
+# reified sibling body -- one from the forward pass verbatim, one minted by
+# this module -- compile with NO diagnostic at all, and the LATER `Let`
+# silently wins every subsequent read. So every name this module mints (the
+# out-parameter, the differentiated parameter's internal adjoint, and every
+# needed instruction's own adjoint) is checked BEFORE minting against every
+# name already bound in the decorated task (`_ag_name_is_bound`, mirroring
+# `grad_name_is_bound`/`grad_check_out_name`'s posture exactly) and refused
+# by name on collision, rather than trusted to a hygiene guarantee this
+# slice measured does not apply here.
+#
+# HISTORY -- WHAT TM-S5/S6 COULD NOT CHECK WITHOUT A `.c` CHANGE, CLOSED BY
+# TM-S7 (gitea #50, DEC-TM-9) BEFORE the C builtin was deleted, kept here
+# because the review argument for why the gap was narrow and safe in the
+# meantime is still the argument for why closing it could not change any
+# already-shipped gradient: through TM-S6, the curated `ast.Param` (gitea
+# #50 TM-S3) carried `name`/`type_ann`/`mutable` only -- no flag for
+# "keyword-only", "`*`/`**` catch-all", or "has a default value". The C
+# builtin refused all three shapes by name (`grad_kwonly_param`'s own
+# pinned case, now re-pointed at this macro); this macro could not
+# structurally tell them apart from an ordinary positional parameter at
+# all -- reflecting one such parameter yielded a `Param` indistinguishable
+# from a plain one, and reusing it verbatim in the sibling's parameter list
+# (as every admitted parameter is) reified it back as an ordinary
+# positional parameter, silently changing the calling convention for that
+# one parameter rather than refusing. This was narrow -- REVIEW-VERIFIED
+# (TM-S5), not merely reasoned: a keyword-only or defaulted parameter was
+# admitted at EVERY role this fence has, INCLUDING the differentiated
+# Tensor itself (`task loss(*, w: Tensor[F32, [2]])` compiled under this
+# macro, with a CORRECT gradient, back when the C builtin still refused it
+# by name) -- so the earlier claim that it "can only be a scalar constant"
+# was wrong on its own terms. What actually held, checked for scalar and
+# Tensor, defaulted and keyword-only: never a WRONG gradient, because
+# nothing about a parameter's calling convention enters the VJP math --
+# only its NAME and its Tensor-vs-scalar TYPE do, and both survived the
+# lossy round-trip intact. The visible cost was exactly the one already
+# named: the sibling's `<name>_grad` silently dropped the `*`/default a
+# keyword-only or defaulted forward parameter had, changing how a CALLER
+# must invoke it, never what it computed.
+#
+# TM-S7 closed it: `Param.keyword_only`/`has_default`/`is_vararg` (ast.velo,
+# the same additive-field mechanism `Param.mutable` used in TM-S3) let
+# `_ag_classify_params` refuse the shape BY NAME, with the exact wording
+# `grad_classify_params`'s own single combined check used, DOWN TO THE
+# MACRO NAME NOW THAT THIS MODULE OWNS `@grad` (no wording gap remains --
+# the two implementations' refusal texts were only ever going to differ
+# by macro name, and there is now exactly one macro). `is_vararg` folds
+# `*args`/`**kwargs` into one bool, mirroring the C check's own
+# `aux != VELO_AST_PARAM_NORMAL` fold -- neither side needs to say which
+# collector, only that it is not an ordinary parameter.
+#
+# A REVIEW-CAUGHT FOLLOW-UP after TM-S7's first cut shipped: the reflection
+# surface previously had no way to tell an ASYNC task from a synchronous
+# one (`TaskDecl` carried no such flag), and the earlier text here claimed
+# this was harmless because "the C builtin had the identical blind spot for
+# the identical reason" -- THAT CLAIM WAS FALSE. The C builtin refused an
+# async task UNCONDITIONALLY, by reading `decl->flag` directly
+# (`grad_synthesize_one`, before the body was ever walked); this macro had
+# no such field to read, so an async task whose body happened to contain no
+# parking construct (e.g. `async task loss(w: Tensor[F32, [2]]) -> float:
+# a = w[0]; return a`) was silently ADMITTED and produced a real,
+# synthesized `_grad` sibling -- a genuine permissiveness gap, not a shared
+# one. `TaskDecl.is_async` (ast.velo, the same mechanism again) closes it:
+# `grad` (below) now refuses `td.is_async` unconditionally, before the body
+# is ever walked, with the C builtin's exact text.
+#
+# A SECOND gap TM-S5 found, review-caught, and TM-S7 also closed: the
+# curated `ast.TaskDecl` had no `doc` field at all (the same rough edge
+# `examples/macro_item.velo`'s own header names for a STRUCT-decorating item
+# macro's injected methods), so the synthesized `<name>_grad` sibling always
+# printed a "no docstring" NOTE to stderr at compile time -- visible on every
+# `@grad`-decorated program, including `examples/autograd_basic.velo`.
+# `TaskDecl.doc` (ast.velo) now carries a real, triple-quote-delimited
+# docstring straight through to the synthesized sibling -- see the `grad`
+# task below, where the sibling `TaskDecl` is constructed, for where it is
+# set.
+"""autograd: `@grad`, reverse-mode automatic differentiation as a
+compile-time item macro (tensor macro epic, gitea #50, DEC-TM-9) -- the
+C builtin this macro re-expresses over the curated `ast` module was
+retired once the macro reached full parity (TM-S7); this module now OWNS
+the `@grad` name. Covers the FULL op set (alias, `+ - * /`, a tensor<->scalar
+broadcast in either order, a rank-1 tensor element read, literals, and
+`relu()`/`sum()`/`matmul()`/`matmul_accel()`/`exp()`/`log()`/`sigmoid()`/
+`tanh()`/`transpose()` -- gitea #115, classifier slice C9, widened the set
+past TM-S6's).
+Decorating `task loss(w: Tensor[<dtype>, <shape>], ...) -> float`
+synthesizes a sibling `task loss_grad(w, ..., w_grad: Tensor[<dtype>,
+<shape>]) -> float` that runs the same forward computation, a reverse
+sweep accumulating the gradient of the returned scalar with respect to
+`w`, writes it element-by-element into the trailing `mut` out-parameter,
+and returns the loss. See this module's own header for the full
+mechanism and the fences.
+
+Import as `from autograd import grad`.
+
+@author Velo"""
+
+from ast import *
+
+
+struct _AgShape:
+    """One tracked value's shape: the dtype NAME (e.g. "F32"), its extents
+    per axis (`dims`, row-major, 1 or 2 of them), the extent EXPRESSIONS
+    (`extents`, an `ast.Type.extents` value reused to build a matching
+    `Tensor[<dtype>, <shape>]` annotation or zero-constructor without
+    re-deriving them from `dims`), and `owner`. Unused (`dims`/`extents`
+    both empty, `owner` "") for a scalar value.
+
+    `dims[axis]` IS -1 WHERE THE ANNOTATION LEFT THE AXIS DYNAMIC (gitea
+    #173, DEC-TM-16) -- the `_` of `Tensor[F32, [_, 3]]`, and both axes of a
+    bare `Tensor[F32]` (DEC-T-DYN-2). That is the language's own
+    `VELO_LT_ARRAY_DYNAMIC` sentinel read at the macro's altitude, and it is
+    stored in `dims` rather than in a parallel list for the property T4
+    reserved it for: every reader that only wants the RANK (`len(dims)`, by
+    far the commonest read here) keeps working untouched, and a reader that
+    needs the VALUE has to ask, which is exactly the set of sites #173
+    changed. `extents` is normalized to ONE entry per axis -- `Ident("_")`
+    at a dynamic one -- so a bare `Tensor[F32]` and an explicit
+    `Tensor[F32, [_, _]]` are the same `_AgShape` and neither spelling needs
+    a second arm downstream.
+
+    `owner` NAMES THE VALUE THIS SHAPE DESCRIBES, and it is what makes a
+    dynamic extent readable at RUN time: the sibling reads axis 0 as
+    `len(<owner>)` and axis 1 as `len(<owner>[0])` in a loop bound
+    (`_ag_extent_expr`) or `len(<owner>.transpose())` elsewhere
+    (`_ag_extent_expr_any`), the same spellings a hand-written velo program uses -- DEC-T-DYN-3 and
+    DEC-T-VIEW-6 both ruled that a `.shape`/`.extent(k)` accessor is not
+    needed, and this consumer did not need one either (measured: the whole
+    synthesized sibling shape was probed by hand on both backends before a
+    line of this was written, and needed no new surface at all). A value's
+    own name is always in scope where its shape is read, because every
+    forward instruction is spliced into the sibling verbatim and ahead of
+    everything this module mints -- so a shape carried out of
+    `_ag_classify_rhs` is re-owned by the instruction that produced it
+    (`_ag_shape_owned`) rather than by whichever operand it was copied
+    from, which keeps the rule "read the extent off the value itself"
+    true at every site instead of only at a parameter."""
+    dtype: str
+    dims: List[int]
+    extents: List[Expr]
+    owner: str
+
+
+struct _AgTracked:
+    """One DIFFERENTIATED Tensor parameter -- its name and its shape. Since
+    gitea #114 (classifier C8, DEC-TM-14) EVERY Tensor parameter is one of
+    these unless `@grad[constants=[...]]` named it, and the synthesized sibling
+    takes one `<name>_grad` out-parameter per entry of this list, in
+    parameter order."""
+    name: str
+    shape: _AgShape
+
+
+struct _AgConst:
+    """A Tensor parameter `@grad[constants=[...]]` marked CONSTANT -- ridden
+    through the forward pass unchanged, exactly like a scalar parameter,
+    and given no adjoint, no gradient and no out-parameter (mirrors the
+    retired C builtin's `grad_const_t`). Until gitea #114 this was not a
+    choice the author made: every Tensor parameter PAST THE FIRST was one
+    of these, silently."""
+    name: str
+    shape: _AgShape
+
+
+struct _AgClassified:
+    """The decorated task's parameters, classified (mirrors the retired C
+    builtin's `grad_plan_t`'s param half): every differentiated Tensor
+    parameter, in DECLARATION order, and the ones marked constant."""
+    tracked: List[_AgTracked]
+    consts: List[_AgConst]
+
+
+struct _AgInstr:
+    """One forward-pass instruction, classified from a `Let`/first-occurrence
+    `Assign` (mirrors the C builtin's `grad_instr_t`, widened past it by
+    gitea #115/classifier C9). `op` is one of "alias"/"add"/"sub"/"mul"/
+    "div"/"index"/"literal"/"relu"/"sum"/"mean"/"sum_axis"/"mean_axis"/
+    "matmul"/"exp"/"log"/"sigmoid"/"tanh"/"erf"/"gelu"/"sqrt"/"log2"/
+    "log10"/"log1p"/"expm1"/"exp2"/"sin"/"cos"/"transpose"/"add_ts"/
+    "sub_ts"/"sub_st"/"mul_ts"/"div_ts"/"div_st"
+    (the last six are the tensor<->scalar BROADCAST forms -- gitea #116 made
+    `t OP s` and `s OP t` legal velo for all four operators; ADD and MUL
+    commute, so both source orders normalize to the ONE "*_ts" op, but SUB
+    and DIV do not, hence the separate "*_st" forms). `a_name`/`b_name` are
+    valid per `op` (both for add/sub/mul/div/matmul, `a_name` only for
+    alias/index/relu/sum/exp/log/sigmoid/tanh/transpose/the six broadcast
+    ops -- where it ALWAYS names the TENSOR operand, whichever order the
+    source wrote it in -- neither for literal); `index_expr` is valid only
+    for `op == "index"`; `scalar_expr` is valid only for the six broadcast
+    ops (the scalar operand's own expression: a literal, or an `Ident` naming
+    an ordinary scalar parameter -- never a body-local instruction, refused
+    at classification time, see `_ag_classify_rhs`'s broadcast arm) and
+    `sum_axis`/`mean_axis` (the axis literal).
+    `src` is the ORIGINAL statement, embedded verbatim (as a VALUE -- see
+    this module's header for why this needs no clone, unlike the C
+    builtin's `velo_ast_clone`) into the sibling's forward pass. `is_accel`
+    is valid only for `op == "matmul"` (the forward call was spelled
+    `matmul_accel`, whose two synthesized adjoint calls inherit the SAME
+    spelling -- DEC-T7-4). `operand_shape` is valid only for `op ==
+    "relu"`/`"sum"`/`"mean"`/`"sum_axis"`/`"mean_axis"`: the RECEIVER's
+    shape, over which relu's masked scatter and sum's broadcast reverse
+    sweeps unroll (distinct from `shape`, which
+    for a `sum` is unused -- `is_tensor` is false, a full reduction is a
+    scalar; mirrors the C builtin's own `grad_instr_t.operand_shape`)."""
+    name: str
+    is_tensor: bool
+    shape: _AgShape
+    op: str
+    a_name: str
+    b_name: str
+    index_expr: Expr
+    src: Stmt
+    needed: bool
+    is_accel: bool
+    operand_shape: _AgShape
+    scalar_expr: Expr
+
+
+struct _AgPlan:
+    """`_ag_walk_body`'s result: the ordered instruction list AND the index
+    (into that same list) of the instruction the body's 'return' names --
+    NOT necessarily the LAST instruction (a body may bind a local AFTER the
+    one it returns, e.g. a dead store that never reaches the return; see
+    `autograd_unreached_instr_no_adjoint`'s own case). Threading `ret_idx`
+    explicitly, rather than assuming `_ag_mark_needed` can re-derive it as
+    `len(instrs) - 1`, is the fix for exactly that bug: `grad_mark_needed`
+    (the C original) seeds reachability from `plan->ret_instr`, a stored
+    index found by NAME during the body walk, never from the list's own
+    length -- an assumption a first draft of this module got wrong and
+    this case caught (14, not 1: a mis-seeded reverse sweep left a REAL
+    contribution's adjoint uninitialised and marked a DEAD instruction's
+    adjoint needed instead)."""
+    instrs: List[_AgInstr]
+    ret_idx: int
+
+
+struct _AgLookup:
+    """The result of resolving a name against the classified parameters and
+    the instructions seen so far: is it a KNOWN tensor-shaped value (the
+    differentiated parameter, a constant, or a prior tensor-typed
+    instruction)? `is_tensor` is False for both a scalar value and an
+    unresolved name -- mirrors `grad_lookup_shape`'s own contract exactly,
+    where the caller only ever needs "is this name a tensor, and if so what
+    shape" as one combined answer."""
+    is_tensor: bool
+    shape: _AgShape
+
+
+@macro
+task _ag_is_float_dtype(name: str) -> bool:
+    """The float-storage dtype class (`velo/lang/dtype.h`'s
+    `VELO_DTYPE_CLASS_FLOAT`): F16/BF16/F32/F64. A macro cannot call the
+    checker's own `velo_dtype_is_float` (no type-system access before
+    Pass 1 -- see this module's header), so the four names are listed
+    directly; an unrecognised dtype NAME is left for Pass 2 to report on
+    its own terms, exactly as the C builtin does."""
+    return (name == "F64" or name == "F32" or name == "F16" or
+            name == "BF16")
+
+
+@macro
+task _ag_digits_to_int(text: str) -> int:
+    """Parse `text` (a validated `ast.Int` node's own RAW digit text -- an
+    `Int` literal is guaranteed decimal digits by the language's own
+    contract for the ordinary case this fence admits) into an `int`,
+    without the runtime `int(s)` builtin's `! ValueError` fallibility
+    (`docs/lang/README.md`'s conversions section: `int(s)` on a runtime
+    `str` -- which this `text` is, bound from a `match` pattern rather
+    than written as a literal token -- is fallible; a hand-written parser
+    over already-fenced text avoids threading a second error type through
+    every caller). Mirrors the C builtin's own `strtoll(digits, NULL,
+    10)` read: garbage in, garbage out for a non-decimal spelling (a hex/
+    octal/binary-prefixed or underscore-grouped extent), which the C
+    original does not handle correctly either -- both rely on the
+    fence's own range check to catch the result either way, so no
+    correctness claim rests on this function's behaviour past decimal
+    digits."""
+    mut n: int = 0
+    mut i: int = 0
+    total: int = len(text)
+    while i < total:
+        n = n * 10 + (ord(text[i]) - ord("0"))
+        i = i + 1
+    return n
+
+
+@macro
+task _ag_shape_is_dynamic(shape: _AgShape) -> bool:
+    """Does `shape` leave ANY axis to run time (gitea #173, DEC-TM-16)? The
+    one test that decides whether a synthesized sibling will emit a `len()`
+    call at all -- read by `_ag_synthesize` for the free-name check that
+    rides with it, the same way `_ag_binds_free_name("range")` rides with
+    the loop nests."""
+    for d in shape.dims:
+        if d < 0:
+            return True
+    return False
+
+
+@macro
+task _ag_shape_owned(shape: _AgShape, name: str) -> _AgShape:
+    """`shape`, re-OWNED by `name` (gitea #173, DEC-TM-16) -- see
+    `_AgShape`'s own doc for why every tensor-producing instruction re-owns
+    the shape it carries out rather than inheriting its operand's owner. A
+    no-op for a literal shape, which never reads its owner; free, since an
+    `_AgShape` is a value."""
+    return _AgShape(shape.dtype, shape.dims, shape.extents, name)
+
+
+@macro
+task _ag_bcast_dim(a: int, b: int) -> int:
+    """One axis of the SINGLETON-AXIS BROADCAST shape (gitea #174,
+    DEC-T-BCAST) at this macro's altitude -- the mirror of typecheck.c's
+    `tensor_bcast_axis`, with `-1` standing for the language's own
+    `VELO_LT_ARRAY_DYNAMIC` sentinel (`_AgShape.dims`' own spelling, gitea
+    #173). An extent of exactly 1 STRETCHES to the other side's; two equal
+    extents pass; `_` against a literal 1 stays `_` (the run-time extent is
+    the answer, because the 1 is what stretches) while `_` against a literal
+    k > 1 takes k. Returns `-2` -- a value no shape can hold -- when the pair
+    has no broadcast shape at all, which `_ag_bcast_shape` turns into a
+    MacroError so that `@grad` names its own site rather than leaving the
+    checker to report a synthesized statement."""
+    if a == b:
+        return a
+    if a < 0:
+        if b == 1:
+            return -1
+        return b
+    if b < 0:
+        if a == 1:
+            return -1
+        return a
+    if a == 1:
+        return b
+    if b == 1:
+        return a
+    return -2
+
+
+@macro
+task _ag_bcast_shape(a: _AgShape, b: _AgShape, name: str,
+                     opname: str) -> _AgShape ! MacroError:
+    """The result shape of a two-tensor elementwise `a <op> b` (gitea #174,
+    DEC-T-BCAST) -- `_ag_bcast_dim` per axis, owned by `name` the way every
+    tensor-producing instruction owns the shape it carries out
+    (`_ag_shape_owned`'s own account). Before #174 this was the LEFT
+    operand's shape, which is only right while the two agree.
+
+    The extents are REBUILT from the dims (`_ag_extent_ann`) rather than
+    copied from either operand, exactly as `matmul`'s and `transpose`'s
+    manufactured shapes already are: an axis the broadcast leaves dynamic
+    has to say `_`, and an axis one side fixed has to say that literal,
+    whichever operand it came from."""
+    if len(a.dims) != len(b.dims):
+        fail MacroError(
+            f"a '@grad' body's '{opname}' needs the same rank on both " +
+            "sides")
+    mut dims: List[int] = []
+    mut ax: int = 0
+    while ax < len(a.dims):
+        d: int = _ag_bcast_dim(a.dims[ax], b.dims[ax])
+        if d == -2:
+            fail MacroError(
+                f"a '@grad' body's '{opname}' needs the same shape on " +
+                "both sides, or an extent of 1 to broadcast")
+        dims.append(d)
+        ax = ax + 1
+    mut ext: List[Expr] = []
+    for d2 in dims:
+        ext.append(_ag_extent_ann(d2))
+    return _AgShape(a.dtype, dims, ext, name)
+
+
+@macro
+task _ag_extent_ann(d: int) -> Expr:
+    """One axis of a MANUFACTURED shape's annotation bracket (gitea #173):
+    the literal `d`, or `_` where `d` is the dynamic sentinel. Two shapes
+    are manufactured rather than copied -- `matmul`'s result and
+    `transpose`'s -- and both must be able to say `_` at an axis whose
+    extent only the run time knows."""
+    if d < 0:
+        return Ident("_")
+    return Int(str(d))
+
+
+@macro
+task _ag_extent_expr(shape: _AgShape, axis: int) -> Expr:
+    """`shape`'s extent at `axis` as an EXPRESSION the synthesized sibling
+    can evaluate (gitea #173, DEC-TM-16): the compile-time literal where the
+    annotation fixed it, and otherwise a run-time read off the value itself
+    -- `len(<owner>)` at axis 0, `len(<owner>[0])` at axis 1 (the row view
+    gitea #119 shipped; `axis` is 0 or 1, the rank cap being 2).
+
+    The loop bounds (`_ag_wrap_loops`) read it; the zero-constructor's
+    run-time arguments (`_ag_tensor_zero`) and the broadcast dispatch read
+    `_ag_extent_expr_any`, which agrees with `len(v[0])` whenever a row
+    exists, so the loop that walks a tensor and the constructor that
+    allocates it cannot come to disagree about its extent. On the literal
+    path it returns exactly the `Int(str(...))`
+    those two sites built inline before #173, which is why every pinned
+    gradient of a literal-shaped `@grad` is byte-identical across this
+    slice.
+
+    A LOOP BOUND ONLY: axis 0 may be EMPTY (a run-time extent of 0), and
+    then row 0 does not exist. `_ag_wrap_loops` nests the axis-1 loop
+    inside the axis-0 one, so its `len(v[0])` runs only when a row does; a
+    read outside such a loop goes through `_ag_extent_expr_any`. The bound
+    stays a plain `len` so the loop keeps rewinding its arena (a method
+    call in it would be an unknown callee to the rewind analysis)."""
+    if shape.dims[axis] >= 0:
+        return Int(str(shape.dims[axis]))
+    if axis == 0:
+        return Call(Ident("len"), [Ident(shape.owner)])
+    return Call(Ident("len"), [Index(Ident(shape.owner), Int("0"))])
+
+
+@macro
+task _ag_extent_expr_any(shape: _AgShape, axis: int) -> Expr:
+    """`_ag_extent_expr` for a read that no axis-0 loop guards (the
+    zero-constructor, the broadcast dispatch): axis 1 is
+    `len(<owner>.transpose())`, a zero-copy view an empty axis 0 cannot
+    make fault."""
+    if shape.dims[axis] >= 0 or axis == 0:
+        return _ag_extent_expr(shape, axis)
+    view: Expr = _ag_method_call(Ident(shape.owner), "transpose", [])
+    return Call(Ident("len"), [view])
+
+
+@macro
+task _ag_parse_shape(pname: str, t: Type) -> _AgShape ! MacroError:
+    """Resolve a Tensor-typed parameter's annotation `t` into an `_AgShape`:
+    rank 1 or 2, each extent either a literal integer or `_` -- shared by the
+    differentiated parameter and every non-differentiated Tensor CONSTANT
+    beside it (mirrors the C builtin's `grad_parse_tensor_shape`, shared the
+    same way). Every refusal is distinct, matching the C builtin's own
+    message for the shape it covers (T6-1 discipline: one fact, one
+    message).
+
+    gitea #113 (classifier C7) REMOVED the two SIZE fences this function
+    used to carry -- every extent in [1, 32] and at most 256 elements in
+    total. Neither was ever a property of differentiation: both existed
+    only because every adjoint was UNROLLED per element, so a large extent
+    meant a large EMITTED PROGRAM (measured before this slice: a 16x16
+    `matmul`/`relu`/`sum` loss emitted 633 KB of C, and the classifier's own
+    1000x64 weight matrix would have been ~250x that). The reverse sweep is
+    emitted as LOOPS now (`_ag_wrap_loops`), so the emitted program's size
+    no longer depends on the extents at all and there is nothing left for a
+    macro-side cap to protect. What still bounds an extent is the LANGUAGE's
+    own rule, which is now the only copy of that fact: the checker refuses a
+    Tensor extent outside [1, 268435456] at the annotation itself, with its
+    own message, whether or not `@grad` is involved.
+
+    GITEA #173 (DEC-TM-16) REMOVED THE LAST ONE -- the requirement that every
+    extent be a LITERAL. A `_` axis (and both axes of a bare `Tensor[F32]`,
+    DEC-T-DYN-2) resolves to the dynamic sentinel -1 in `dims`, and the
+    extent is read off the ARGUMENT VALUE at run time wherever the sibling
+    needs it (`_ag_extent_expr`). What that lift did NOT change is the rest
+    of the shape contract, and each of these is still a refusal here rather
+    than a fault later: the RANK is static at every spelling (DEC-T-DYN-1),
+    so a rank-3 annotation is refused by name as before; and an extent that
+    is neither a literal nor `_` -- a const-generic DIMENSION VARIABLE `N`,
+    say -- is refused with its own message, because the macro would have to
+    resolve a name it cannot see (the reflected `Type` carries the
+    identifier, never the binding). Shape AGREEMENT between operands was
+    never this macro's business and still is not: it is the language's own
+    rule, a compile error where both extents are constants and a positioned
+    run-time fault where either is not (DEC-T-DYN's second sentence,
+    inherited by the emitted sibling unchanged)."""
+    mut ext: List[Expr] = t.extents
+    if len(t.extents) == 0:
+        # A BARE `Tensor[F32]` IS `Tensor[F32, [_, _]]` (gitea #112,
+        # DEC-T-DYN-2) -- rank 2, both extents run-time. Normalized to the
+        # explicit spelling right here, so that every site downstream (the
+        # rank checks, the out-parameter annotation, the zero-constructor)
+        # sees ONE representation and no bare-vs-explicit arm.
+        ext = [Ident("_"), Ident("_")]
+    if len(ext) < 1 or len(ext) > 2:
+        fail MacroError(
+            f"'@grad' differentiates a rank-1 or rank-2 Tensor only; " +
+            f"'{pname}' is neither")
+    mut dtype_name: str = ""
+    if len(t.args) > 0:
+        dtype_name = t.args[0].name
+    mut dims: List[int] = []
+    for e in ext:
+        match e:
+            case Int(text, pos):
+                # No range check here on purpose (gitea #113): the extent's
+                # own legal range is the LANGUAGE's fact, reported by the
+                # checker against the annotation that carries it. A second
+                # copy here could only disagree.
+                n: int = _ag_digits_to_int(text)
+                dims.append(n)
+            case Ident(nm, pos, builtin):
+                # `_` -- the ONE non-literal extent this macro admits (gitea
+                # #173). Any other bare name is a const-generic dimension
+                # VARIABLE, refused with the SAME message the catch-all
+                # below uses rather than a message of its own, deliberately:
+                # `@grad` already refuses a generic task outright ("cannot
+                # decorate a generic task", `grad_generic_task`), and a
+                # dimension variable can only be bound by one, so no program
+                # that reaches here can carry one. A second message for a
+                # shape nothing can write would be a message no case could
+                # pin -- one fact, one message (T6-1).
+                if nm != "_":
+                    fail MacroError(
+                        f"'@grad' requires a Tensor parameter whose " +
+                        f"extent is a literal integer or '_'; '{pname}' " +
+                        f"is not")
+                dims.append(-1)
+            case _:
+                fail MacroError(
+                    f"'@grad' requires a Tensor parameter whose " +
+                    f"extent is a literal integer or '_'; '{pname}' is not")
+    return _AgShape(dtype_name, dims, ext, pname)
+
+
+@macro
+task _ag_name_in(names: List[str], name: str) -> bool:
+    """Is `name` one of `names`? The one membership test the constant
+    marking needs (gitea #114, classifier C8)."""
+    for n in names:
+        if n == name:
+            return True
+    return False
+
+
+@macro
+task _ag_classify_params(td: TaskDecl,
+                         const_names: List[str]) -> _AgClassified ! MacroError:
+    """Classify `td`'s parameters (gitea #114, classifier C8, DEC-TM-14):
+    EVERY Tensor parameter is differentiated unless `const_names` (the
+    `@grad[constants=[...]]` list, empty for a bare `@grad`) named it,
+    in which case it rides the forward pass as a constant; a scalar
+    `float`/`int` parameter rides unchanged; anything else (a `str`, a
+    struct, ...) is refused.
+
+    UNTIL #114 THE RULE WAS POSITIONAL AND SILENT: the FIRST Tensor
+    parameter was differentiated and every further one rode as a constant
+    whether the author wanted its gradient or not, so an MLP's `w2`/`b2`
+    -- or a logistic regression's bias -- simply had no gradient and no
+    diagnostic said so. A missing derivative is the one class of wrongness
+    this macro cannot make visible downstream (the sibling still compiles,
+    still runs, and still returns the loss), which is why the default is
+    now "differentiate everything" and the exception must be WRITTEN.
+
+    A `const_names` entry that is not a parameter of `td`, or that names a
+    non-Tensor parameter, is refused by name -- a typo there would
+    otherwise silently differentiate the very tensor the author meant to
+    hold constant. So is marking EVERY Tensor parameter constant, which
+    leaves nothing to differentiate.
+
+    gitea #50 TM-S7 (DEC-TM-9): every parameter is ALSO refused, by the SAME
+    single combined check `grad_classify_params` itself used, when it is
+    keyword-only, carries a default, or is `*args`/`**kwargs` -- reachable
+    thanks to `Param.keyword_only`/`has_default`/`is_vararg` (ast.velo).
+    This closes the one numerically-harmless but structurally real
+    permissiveness gap TM-S5/S6's own census left open (this module's
+    header has the full argument this superseded): before these fields
+    existed, such a parameter reflected indistinguishably from an ordinary
+    one and was silently admitted, dropping its `*`/default/collector
+    calling convention in the synthesized sibling rather than refusing.
+
+    THE `GRAD_MAX_CONSTS` CAP IS GONE (gitea #114), for the same reason
+    #113's extent ceiling was: it was a property of the C builtin's
+    fixed-size `grad_const_t` table, never of differentiation, and the
+    shape this slice exists for is outside it -- an MLP loss
+    `loss(x, w1, b1, w2, b2, y)` declares SIX Tensor parameters. Nothing
+    here is fixed-size; the lists grow."""
+    mut tracked: List[_AgTracked] = []
+    mut consts: List[_AgConst] = []
+    for cn in const_names:
+        mut found: bool = False
+        for cp in td.params:
+            if cp.name == cn:
+                found = True
+                if cp.type_ann.name != "Tensor":
+                    fail MacroError(
+                        f"'@grad' '{td.name}': '{cn}' is not a " +
+                        f"Tensor parameter, so it is not differentiated " +
+                        f"and cannot be held constant")
+        if not found:
+            fail MacroError(
+                f"'@grad' '{td.name}': '{cn}' is not a parameter " +
+                f"of '{td.name}'")
+    for p in td.params:
+        if p.keyword_only or p.has_default or p.is_vararg:
+            fail MacroError(
+                f"'@grad' task '{td.name}': parameter '{p.name}' must " +
+                f"be an ordinary positional parameter with no default (no " +
+                f"'*args'/'**kwargs'/keyword-only/default in this slice)")
+        t: Type = p.type_ann
+        if t.name == "Tensor":
+            shp: _AgShape = _ag_parse_shape(p.name, t)!
+            if _ag_name_in(const_names, p.name):
+                consts.append(_AgConst(p.name, shp))
+            else:
+                if not _ag_is_float_dtype(shp.dtype):
+                    fail MacroError(
+                        f"'@grad' requires a float-storage Tensor " +
+                        f"(F16/BF16/F32/F64); parameter '{p.name}' is " +
+                        f"'{shp.dtype}'")
+                tracked.append(_AgTracked(p.name, shp))
+        elif t.name == "float" or t.name == "int":
+            pass
+        else:
+            fail MacroError(
+                f"'@grad' '{td.name}': parameter '{p.name}' must be " +
+                f"a Tensor or a scalar 'float'/'int'")
+    if len(tracked) == 0:
+        if len(consts) > 0:
+            fail MacroError(
+                f"'@grad' '{td.name}': every Tensor parameter is " +
+                f"marked constant, so there is nothing to differentiate")
+        fail MacroError(
+            f"'@grad' requires at least one Tensor parameter to " +
+            f"differentiate; task '{td.name}' declares none")
+    return _AgClassified(tracked, consts)
+
+
+@macro
+task _ag_lookup_shape(cl: _AgClassified, instrs: List[_AgInstr],
+                      name: str) -> _AgLookup:
+    """Is `name` a KNOWN tensor-shaped value (the differentiated parameter,
+    a constant, or a prior tensor-typed instruction)? Mirrors
+    `grad_lookup_shape`'s own contract exactly, including its "false for a
+    scalar or unresolved name" posture."""
+    empty: _AgShape = _AgShape("", [], [], "")
+    for tp in cl.tracked:
+        if tp.name == name:
+            return _AgLookup(True, tp.shape)
+    for c in cl.consts:
+        if c.name == name:
+            return _AgLookup(True, c.shape)
+    for ins in instrs:
+        if ins.name == name:
+            if ins.is_tensor:
+                return _AgLookup(True, ins.shape)
+            return _AgLookup(False, empty)
+    return _AgLookup(False, empty)
+
+
+@macro
+task _ag_is_instr_name(instrs: List[_AgInstr], name: str) -> bool:
+    """Is `name` a BODY-LOCAL instruction (the LHS of an earlier `Let`/
+    `Assign` in the decorated task), as opposed to one of `td`'s own
+    parameters? The base membership test `_ag_scalar_broadcast_source_ok`
+    (below) is built from -- see that task's own doc for why a plain
+    "is it body-local at all" answer is not yet the whole rule gitea #115
+    (classifier C9) needs."""
+    for ins in instrs:
+        if ins.name == name:
+            return True
+    return False
+
+
+@macro
+task _ag_scalar_broadcast_source_ok(instrs: List[_AgInstr], name: str) -> bool:
+    """Is `name` SAFE to use as the SCALAR operand of a tensor<->scalar
+    broadcast (`t + s`, `s * t`, ...)? Gitea #115 (classifier C9), REFINED
+    by a review finding: this module has no adjoint slot for a scalar the
+    way it does for a tracked Tensor, so admitting a scalar that is itself
+    DERIVED from tracked data within the body (e.g. `n = w.sum(); z = w /
+    n`) would silently drop a real gradient contribution rather than
+    compute it -- refused. But two body-local shapes carry no such risk,
+    because neither can ever be "derived from tracked data": a scalar bound
+    from a bare LITERAL (`c = 2.0; z = w * c`) has no gradient at all, and a
+    scalar bound as a plain ALIAS of a PARAMETER (`d = lr; z = w + d`) is
+    exactly that parameter, unchanged. Both are therefore ACCEPTED, not
+    merely tolerated: `grad_broadcast_literal_local_exact` pins both with
+    an exact gradient.
+
+    Not body-local at all (a task parameter, `lr`/`n`) is trivially SAFE --
+    such a name is never in `instrs`. ONE LOOKUP past that: an ALIAS is safe
+    only if its OWN right-hand-side name is not itself body-local (i.e. is
+    a parameter) -- a chain of two or more aliases back to a literal or a
+    parameter is NOT chased, and is refused as a body-local value like any
+    other (a documented, deliberately narrow reading, not a bug: nothing
+    in the dream or this slice's own cases needs more than one hop).
+    Everything else bound within the body -- an arithmetic result, an
+    index read, a kernel call, or an alias of ANOTHER instruction -- MIGHT
+    be derived from a tracked tensor and is refused. `grad_body_scalar_
+    derived` (`n = w.sum(); z = w / n`) pins the refusal; a review-planted
+    neuter of `_ag_is_instr_name` (forcing it to always answer False) makes
+    this whole function answer True unconditionally and that case is
+    exactly what catches it (the top-level membership check below is the
+    neuter's target, same as the alias-target check)."""
+    if not _ag_is_instr_name(instrs, name):
+        return True
+    for ins in instrs:
+        if ins.name == name:
+            if ins.op == "literal":
+                return True
+            if ins.op == "alias":
+                return not _ag_is_instr_name(instrs, ins.a_name)
+            return False
+    return True
+
+
+@macro
+task _ag_name_is_bound(td: TaskDecl, instrs: List[_AgInstr],
+                       name: str) -> bool:
+    """Is `name` already bound -- a parameter of `td`, or the LHS of an
+    earlier instruction? Mirrors `grad_name_is_bound`'s own contract
+    exactly, and is the ONE check this module relies on instead of macro
+    hygiene for its own minted names (see this module's header)."""
+    for p in td.params:
+        if p.name == name:
+            return True
+    for ins in instrs:
+        if ins.name == name:
+            return True
+    return False
+
+
+@macro
+task _ag_stmt_binds(st: Stmt, name: str) -> bool:
+    """Does statement `st` bind `name` anywhere inside it -- as a `Let`, as a
+    plain `name = ...` `Assign` target, or as a `for` loop's own variable --
+    recursing through every block a curated `ast.Stmt` can carry (gitea #113,
+    classifier C7)?
+
+    This is deliberately MORE general than the fence around it: `_ag_walk_body`
+    already refuses a loop, a branch and every other nested block outright, so
+    only the top level of an admitted body can bind anything today. The walk
+    recurses anyway so that the ONE caller below (`_ag_binds_range`) stays
+    correct on its own terms rather than on the current strictness of a
+    different function -- widening the body fence must not silently reopen a
+    hygiene hole somewhere else."""
+    match st:
+        case Let(lname, mutable, has_type, type_ann, has_init, init, pos):
+            return lname == name
+        case Assign(target, op, value, pos):
+            match target:
+                case Ident(tn, pos, builtin):
+                    return tn == name
+                case _:
+                    return False
+        case If(cond, then_body, else_body, pos):
+            for s1 in then_body:
+                if _ag_stmt_binds(s1, name):
+                    return True
+            for s2 in else_body:
+                if _ag_stmt_binds(s2, name):
+                    return True
+            return False
+        case While(cond2, wbody, has_label, label, _, pos):
+            for s3 in wbody:
+                if _ag_stmt_binds(s3, name):
+                    return True
+            return False
+        case For(var_name, has_vtype, var_type, iterable, fbody, has_flabel,
+                 flabel, _, pos):
+            if var_name == name:
+                return True
+            for s4 in fbody:
+                if _ag_stmt_binds(s4, name):
+                    return True
+            return False
+        case Block(bbody, pos):
+            for s5 in bbody:
+                if _ag_stmt_binds(s5, name):
+                    return True
+            return False
+        case _:
+            return False
+
+
+@macro
+task _ag_binds_free_name(td: TaskDecl, nm: str) -> bool:
+    """Does `td` bind the name `nm` -- as a parameter, or anywhere in its
+    body (gitea #113, classifier C7; generalized past its one name by gitea
+    #173)?
+
+    WHY A FREE NAME GETS A CHECK OF ITS OWN. The reverse sweep's loop nests
+    were the FIRST thing this macro emitted that references a FREE identifier
+    it did not mint: `for ag_i__0 in range(<extent>)`. Every other name in a
+    synthesized sibling is either the decorated task's own (spliced verbatim)
+    or minted here and collision-checked. A procedural item macro's renamer is
+    purely TEXTUAL, so a decorated body that binds its own `range` renames the
+    emitted call's callee along with it -- MEASURED at that slice's HEAD:
+    `error: 'range___X___0' is not a function`, which is loud but names a
+    mangled identifier the author never wrote and points at the `@grad` line
+    rather than at the binding that caused it. Refusing by name turns that
+    into one sentence the author can act on. The minted LOOP VARIABLES need
+    no such treatment -- they are checked by the ordinary `_ag_name_is_bound`
+    path beside every adjoint local.
+
+    GITEA #173 ADDED THE SECOND SUCH NAME, `len`, which a RUN-TIME extent is
+    read through (`_ag_extent_expr`), and so took the one name out of this
+    function and into its callers. The `len` check is asked only where a
+    dynamic extent actually reaches the sibling (`_ag_shape_is_dynamic`):
+    a fully literal `@grad` emits no `len()` at all, and refusing its author's
+    own `len` binding would be a refusal about nothing -- the same
+    "over-refusing costs an honest diagnostic" trade the loop-variable check
+    makes, read in the other direction because here there is a whole class of
+    programs the emitted code demonstrably cannot collide with."""
+    for p in td.params:
+        if p.name == nm:
+            return True
+    for st in td.body:
+        if _ag_stmt_binds(st, nm):
+            return True
+    return False
+
+
+@macro
+task _ag_out_name(tparam_name: str) -> str:
+    """The gradient out-parameter's minted name: `<tparam>_grad` (mirrors
+    `grad_check_out_name`'s own minted spelling)."""
+    return tparam_name + "_grad"
+
+
+@macro
+task _ag_broadcast_op(opname: str, tensor_first: bool) -> str:
+    """Normalize a tensor<->scalar broadcast's `opname` ("add"/"sub"/"mul"/
+    "div") plus which SOURCE ORDER it was written in (`tensor_first`: `t OP
+    s` if True, `s OP t` if False) into one of the six `_AgInstr.op` values
+    `_ag_classify_rhs`'s broadcast arm produces (gitea #115, classifier C9).
+    ADD and MUL COMMUTE -- `t + s` and `s + t` (likewise `*`) contribute the
+    identical VJP (`dt += dy` / `dt += dy * s`), so both orders normalize to
+    the SAME "_ts" op and there is no "add_st"/"mul_st" to emit. SUB and DIV
+    do not commute (`t - s` accumulates `+dy`, `s - t` accumulates `-dy`;
+    similarly for `/`), so each keeps its own order-tagged op."""
+    if opname == "add" or opname == "mul":
+        return opname + "_ts"
+    if tensor_first:
+        return opname + "_ts"
+    return opname + "_st"
+
+
+@macro
+task _ag_const_len_arg_ok(cl: _AgClassified, instrs: List[_AgInstr],
+                          e: Expr) -> bool:
+    """Is `e` an admitted `len(...)` ARGUMENT (gitea #185, DEC-TM-17): a
+    bare named tensor (`len(x)`, a SHAPE read of axis 0), or that same
+    tensor's own row view at index 0 (`len(x[0])`, axis 1) -- exactly the
+    two spellings `_ag_extent_expr` itself emits, and nothing wider (an
+    arbitrary index, or a non-zero one, is not a shape read and is
+    refused). Either way the base name must resolve to a KNOWN
+    tensor-shaped value (`_ag_lookup_shape`) -- `len()` of a scalar or an
+    unresolved name is not a shape read at all, so it is refused here
+    too, falling through to the ordinary 'may not call' message.
+
+    `len(<base>[0])` ALSO REQUIRES `base` BE RANK 2 (gitea #186 review
+    finding on #185): for a RANK-1 base, `x[0]` is a single ELEMENT (a
+    scalar), not the row view axis 1 reads through -- `_ag_extent_expr`
+    itself never emits `len(v[0])` for a rank-1 `v`, so admitting it here
+    would accept a shape the macro's own emitter never produces. Before
+    this check the mistake was still caught, but only downstream by the
+    GENERIC checker, on a message this module does not own ("len() cannot
+    take float") -- adding the rank test here makes the macro refuse it by
+    NAME, with its own catch-all, like every other shape this function
+    tells apart."""
+    match e:
+        case Ident(tn, pos, builtin):
+            lk: _AgLookup = _ag_lookup_shape(cl, instrs, tn)
+            return lk.is_tensor
+        case Index(base, index, pos):
+            mut bn: str = ""
+            mut base_ok: bool = False
+            match base:
+                case Ident(bn2, pos, builtin):
+                    bn = bn2
+                    base_ok = True
+                case _:
+                    base_ok = False
+            if not base_ok:
+                return False
+            mut idx_zero: bool = False
+            match index:
+                case Int(itxt, pos):
+                    idx_zero = _ag_digits_to_int(itxt) == 0
+                case _:
+                    idx_zero = False
+            if not idx_zero:
+                return False
+            lk2: _AgLookup = _ag_lookup_shape(cl, instrs, bn)
+            if not lk2.is_tensor:
+                return False
+            return len(lk2.shape.dims) >= 2
+        case _:
+            return False
+
+
+@macro
+task _ag_const_call_arg_ok(cl: _AgClassified, instrs: List[_AgInstr],
+                           e: Expr) -> bool:
+    """Is `e` an admitted operand INSIDE a `float(...)`/`int(...)` constant
+    call (gitea #185, DEC-TM-17) -- a bare `Int`/`Float` literal
+    (`float(3)`), or itself an admitted constant call
+    (`_ag_const_call_ok`, the recursive case: `float(len(x))`,
+    `float(int(len(x)))`)? Nothing else: an ordinary local or parameter
+    name is NOT admitted through a nested cast by this rule (`float(lr)`,
+    an ordinary scalar parameter, stays refused by name like any other
+    non-kernel call), which keeps the admitted set exactly the one
+    DEC-TM-17 lists rather than any expression that happens to be free of
+    tracked data."""
+    match e:
+        case Int(t1, pos):
+            return True
+        case Float(t2, pos):
+            return True
+        case Call(c2, a2, _, pos):
+            return _ag_const_call_ok(cl, instrs, e)
+        case _:
+            return False
+
+
+@macro
+task _ag_const_call_ok(cl: _AgClassified, instrs: List[_AgInstr],
+                       e: Expr) -> bool:
+    """Is `e` an admitted NON-DIFFERENTIABLE scalar constant call (gitea
+    #185, DEC-TM-17): `len(<tensor>)`/`len(<tensor>[0])`
+    (`_ag_const_len_arg_ok`) or `float(...)`/`int(...)` wrapping one
+    admitted operand, nested arbitrarily deep
+    (`_ag_const_call_arg_ok`)? Anything else -- a bare scalar `Ident`, a
+    method call, a different free function -- is NOT admitted: this
+    predicate only recognises the exact recursive shape DEC-TM-17 names,
+    never a general 'harmless call' rule. See this module's header and
+    docs/tensor-macro-design.md's DEC-TM-17 for why reading a tracked
+    tensor's own extent through `len()` is not a differentiable use of it
+    (there is no adjoint of a shape to drop)."""
+    match e:
+        case Call(callee, args, ckwargs, pos):
+            # gitea #323 S3: a keyword argument on `len()`/`float()`/
+            # `int()` used to force the WHOLE call to `Opaque` (not
+            # admitted); `Call.kwargs` is curated now, so it is checked
+            # explicitly instead, the same posture `_ag_classify_rhs`'s own
+            # Call arm takes for the same reason.
+            if len(ckwargs) != 0:
+                return False
+            match callee:
+                case Ident(fname, pos, builtin):
+                    if len(args) != 1:
+                        return False
+                    if fname == "len":
+                        return _ag_const_len_arg_ok(cl, instrs, args[0])
+                    if fname == "float" or fname == "int":
+                        return _ag_const_call_arg_ok(cl, instrs, args[0])
+                    return False
+                case _:
+                    return False
+        case _:
+            return False
+
+
+@macro
+task _ag_classify_axis_reduce(cl: _AgClassified, instrs: List[_AgInstr],
+                              name: str, src: Stmt, callee: Expr, nargs: int,
+                              axis_arg: Expr,
+                              catch_all: str) -> _AgInstr ! MacroError:
+    """Classify `<t>.sum(axis=k)` / `<t>.mean(axis=k)`: a named tracked
+    rank-2 receiver, no positional argument, `k` the literal 0 or 1. The
+    result is a rank-1 tensor of the kept extent; `operand_shape` is the
+    receiver's and `scalar_expr` the axis literal the reverse sweep reads."""
+    empty: _AgShape = _AgShape("", [], [], "")
+    mut mname: str = ""
+    mut recv_name: str = ""
+    match callee:
+        case Attr(base, an, pos):
+            mname = an
+            match base:
+                case Ident(rn, pos, builtin):
+                    recv_name = rn
+                case _:
+                    fail MacroError(catch_all)
+        case _:
+            fail MacroError(catch_all)
+    if (mname != "sum" and mname != "mean") or nargs != 0 or recv_name == "":
+        fail MacroError(catch_all)
+    mut axis: int = -1
+    match axis_arg:
+        case Int(text, pos):
+            if text == "0":
+                axis = 0
+            elif text == "1":
+                axis = 1
+        case _:
+            axis = -1
+    if axis < 0:
+        fail MacroError(
+            f"'@grad' body's '{mname}(axis=)' takes the integer literal 0 " +
+            "or 1")
+    rlk: _AgLookup = _ag_lookup_shape(cl, instrs, recv_name)
+    if not rlk.is_tensor or len(rlk.shape.dims) != 2:
+        fail MacroError(
+            f"'@grad' body's '{mname}(axis=)' receiver '{recv_name}' must " +
+            "be a tracked rank-2 Tensor")
+    keep: int = 1 - axis
+    r_shape: _AgShape = _AgShape(rlk.shape.dtype, [rlk.shape.dims[keep]],
+                                 [rlk.shape.extents[keep]], name)
+    return _AgInstr(name, True, r_shape, mname + "_axis", recv_name, "",
+                    Int("0"), src, False, False, rlk.shape, Int(str(axis)))
+
+
+@macro
+task _ag_classify_rhs(cl: _AgClassified, instrs: List[_AgInstr], name: str,
+                      rhs: Expr, src: Stmt) -> _AgInstr ! MacroError:
+    """Classify one binding's initializer into an `_AgInstr` (mirrors
+    `grad_parse_rhs`/`grad_parse_kernel_call`, the FULL op set). Every
+    admitted shape is exactly the three-address form this module's header
+    describes; a `Call` is one of the three named kernels (`relu()`/`sum()`
+    on a tracked tensor receiver with no args; `matmul()`/`matmul_accel()` on
+    two tracked rank-2 tensors), each refused BY NAME when mis-shaped; a
+    `Propagate` (postfix '!') its own, a non-kernel call/method its own, and
+    every other curated `ast.Expr` shape falls to one final catch-all,
+    exactly mirroring the C builtin's own `tc_fail`s."""
+    empty: _AgShape = _AgShape("", [], [], "")
+    catch_all: str = (
+        f"a '@grad' body's local '{name}' must be initialized from " +
+        "a single named operation")
+    match rhs:
+        case Ident(a_name, pos, builtin):
+            lk: _AgLookup = _ag_lookup_shape(cl, instrs, a_name)
+            return _AgInstr(name, lk.is_tensor,
+                          _ag_shape_owned(lk.shape, name), "alias", a_name,
+                          "", Int("0"), src, False, False, empty, Int("0"))
+        case Int(text, pos):
+            return _AgInstr(name, False, empty, "literal", "", "", Int("0"),
+                          src, False, False, empty, Int("0"))
+        case Float(text, pos):
+            return _AgInstr(name, False, empty, "literal", "", "", Int("0"),
+                          src, False, False, empty, Int("0"))
+        case Index(base, index, pos):
+            mut base_name: str = ""
+            mut base_ok: bool = False
+            match base:
+                case Ident(bn, pos, builtin):
+                    base_name = bn
+                    base_ok = True
+                case _:
+                    base_ok = False
+            if not base_ok:
+                fail MacroError(
+                    "a '@grad' body's tensor index must read one " +
+                    "element of a named rank-1 tensor ('name[i]')")
+            mut idx_ok: bool = False
+            match index:
+                case Ident(iname, pos, builtin):
+                    idx_ok = True
+                case Int(itext, pos):
+                    idx_ok = True
+                case _:
+                    idx_ok = False
+            if not idx_ok:
+                fail MacroError(
+                    "'@grad' tensor index must be a simple index " +
+                    "variable or an integer literal, not computed")
+            base_lk: _AgLookup = _ag_lookup_shape(cl, instrs, base_name)
+            base_bad: bool = (not base_lk.is_tensor or
+                             len(base_lk.shape.dims) != 1)
+            if base_bad:
+                fail MacroError(
+                    f"a '@grad' body's tensor index base " +
+                    f"'{base_name}' must be a tracked rank-1 Tensor")
+            return _AgInstr(name, False, empty, "index", base_name, "",
+                          index, src, False, False, empty, Int("0"))
+        case Binary(op, lhs, rhs2, pos):
+            # gitea #115 (classifier C9): `/` on two tracked tensors, and a
+            # tensor<->scalar BROADCAST (`t OP s` / `s OP t`, either operand
+            # order, all four operators -- gitea #116 made both legal velo).
+            # `both_ident` is the pre-#115 shape (two bare `Ident`s); the
+            # broadcast forms below additionally admit a bare `Int`/`Float`
+            # LITERAL on the scalar side, which `both_ident` cannot express.
+            mut a_name: str = ""
+            mut b_name: str = ""
+            mut both_ident: bool = False
+            match lhs:
+                case Ident(ln, pos, builtin):
+                    match rhs2:
+                        case Ident(rn, pos, builtin):
+                            a_name = ln
+                            b_name = rn
+                            both_ident = True
+                        case _:
+                            pass
+                case _:
+                    pass
+            op_ok: bool = (op == BinOp.ADD or op == BinOp.SUB or
+                          op == BinOp.MUL or op == BinOp.DIV)
+            derived_scalar_msg: str = (
+                "a '@grad' body's tensor-scalar broadcast may not use a " +
+                "value derived from tracked data as the scalar operand " +
+                "(a literal, a task parameter, a body-local bound from a " +
+                "literal, or a body-local aliasing a parameter only -- " +
+                "see this module's header on scalar tracking)")
+            if both_ident and op_ok:
+                mut opname: str = "add"
+                if op == BinOp.SUB:
+                    opname = "sub"
+                elif op == BinOp.MUL:
+                    opname = "mul"
+                elif op == BinOp.DIV:
+                    opname = "div"
+                a_lk: _AgLookup = _ag_lookup_shape(cl, instrs, a_name)
+                b_lk: _AgLookup = _ag_lookup_shape(cl, instrs, b_name)
+                if a_lk.is_tensor and b_lk.is_tensor:
+                    # Two tracked tensors -- the pre-#115 path for
+                    # add/sub/mul, joined by tensor/tensor `/` (#115) and
+                    # since gitea #174 by the SINGLETON-AXIS BROADCAST: the
+                    # result shape is the per-axis stretch of the two, not
+                    # the left operand's, and the reverse sweep reduces a
+                    # stretched operand's adjoint over the axes it stretched
+                    # on (`_ag_emit_bcast_accum`).
+                    res: _AgShape = _ag_bcast_shape(a_lk.shape, b_lk.shape,
+                                                    name, opname)!
+                    return _AgInstr(name, True, res, opname,
+                                  a_name, b_name, Int("0"), src, False, False,
+                                  empty, Int("0"))
+                if a_lk.is_tensor:
+                    # `t OP s`: `a_name` is the tensor, `b_name` the scalar.
+                    if not _ag_scalar_broadcast_source_ok(instrs, b_name):
+                        fail MacroError(derived_scalar_msg)
+                    bop: str = _ag_broadcast_op(opname, True)
+                    return _AgInstr(name, True,
+                                  _ag_shape_owned(a_lk.shape, name), bop,
+                                  a_name, "", Int("0"), src, False, False,
+                                  empty, Ident(b_name))
+                if b_lk.is_tensor:
+                    # `s OP t`: `b_name` is the tensor, `a_name` the scalar.
+                    if not _ag_scalar_broadcast_source_ok(instrs, a_name):
+                        fail MacroError(derived_scalar_msg)
+                    bop2: str = _ag_broadcast_op(opname, False)
+                    return _AgInstr(name, True,
+                                  _ag_shape_owned(b_lk.shape, name), bop2,
+                                  b_name, "", Int("0"), src, False, False,
+                                  empty, Ident(a_name))
+                # Neither side is a tracked tensor -- ordinary SCALAR
+                # arithmetic between two named locals (e.g. `diff = pred -
+                # y`), unchanged since before #115.
+                return _AgInstr(name, False, empty, opname, a_name, b_name,
+                              Int("0"), src, False, False, empty, Int("0"))
+            # `t OP <literal>` / `<literal> OP t`: the scalar side is a bare
+            # `Int`/`Float` rather than an `Ident` -- a literal is never
+            # "derived", so no refusal check is needed on that side.
+            if op_ok:
+                mut lit_ok: bool = False
+                match rhs2:
+                    case Int(lt1, pos):
+                        lit_ok = True
+                    case Float(lt2, pos):
+                        lit_ok = True
+                    case _:
+                        lit_ok = False
+                mut lhs_ident_name: str = ""
+                mut lhs_is_ident: bool = False
+                match lhs:
+                    case Ident(lln, pos, builtin):
+                        lhs_ident_name = lln
+                        lhs_is_ident = True
+                    case _:
+                        lhs_is_ident = False
+                if lit_ok and lhs_is_ident:
+                    lhs_lk: _AgLookup = _ag_lookup_shape(cl, instrs,
+                                                         lhs_ident_name)
+                    mut opname3: str = "add"
+                    if op == BinOp.SUB:
+                        opname3 = "sub"
+                    elif op == BinOp.MUL:
+                        opname3 = "mul"
+                    elif op == BinOp.DIV:
+                        opname3 = "div"
+                    if lhs_lk.is_tensor:
+                        bop3: str = _ag_broadcast_op(opname3, True)
+                        return _AgInstr(name, True,
+                                      _ag_shape_owned(lhs_lk.shape, name),
+                                      bop3, lhs_ident_name, "", Int("0"), src,
+                                      False, False, empty, rhs2)
+                    # gitea #186 (DEC-TM-18): `<scalar Ident> OP <literal>`
+                    # (e.g. section 1.4's own `s / 4.0`) -- ordinary scalar
+                    # arithmetic, the SAME op set the "neither side is a
+                    # tracked tensor" `both_ident` arm above admits, widened
+                    # past bare `Ident`s to a literal on one side. `a_name`
+                    # is the scalar Ident, `b_name` is "" (the empty-name
+                    # convention every accumulator here already treats as
+                    # "no adjoint, no-op" -- `_ag_find_adjoint(cl, instrs,
+                    # "")` matches no tracked parameter and no instruction,
+                    # since neither is ever named ""), and the literal's own
+                    # expression rides in `scalar_expr` for the "mul"/"div"
+                    # reverse emitters that read the OTHER operand's VALUE
+                    # rather than only its name (`_ag_operand_val`); "add"/
+                    # "sub" need no change at all, since their contribution
+                    # is `dy` alone, never scaled by the other operand.
+                    return _AgInstr(name, False, empty, opname3,
+                                  lhs_ident_name, "", Int("0"), src, False,
+                                  False, empty, rhs2)
+                mut lit_ok2: bool = False
+                match lhs:
+                    case Int(lt3, pos):
+                        lit_ok2 = True
+                    case Float(lt4, pos):
+                        lit_ok2 = True
+                    case _:
+                        lit_ok2 = False
+                mut rhs_ident_name: str = ""
+                mut rhs_is_ident: bool = False
+                match rhs2:
+                    case Ident(rrn, pos, builtin):
+                        rhs_ident_name = rrn
+                        rhs_is_ident = True
+                    case _:
+                        rhs_is_ident = False
+                if lit_ok2 and rhs_is_ident:
+                    rhs_lk: _AgLookup = _ag_lookup_shape(cl, instrs,
+                                                         rhs_ident_name)
+                    mut opname4: str = "add"
+                    if op == BinOp.SUB:
+                        opname4 = "sub"
+                    elif op == BinOp.MUL:
+                        opname4 = "mul"
+                    elif op == BinOp.DIV:
+                        opname4 = "div"
+                    if rhs_lk.is_tensor:
+                        bop4: str = _ag_broadcast_op(opname4, False)
+                        return _AgInstr(name, True,
+                                      _ag_shape_owned(rhs_lk.shape, name),
+                                      bop4, rhs_ident_name, "", Int("0"), src,
+                                      False, False, empty, lhs)
+                    # gitea #186 (DEC-TM-18): `<literal> OP <scalar Ident>`
+                    # (e.g. section 1.4's own `m = 0.0 - s`) -- the mirror
+                    # of the arm immediately above, with the operand order
+                    # reversed: `a_name` is "" (the literal side), `b_name`
+                    # is the scalar Ident, and the literal rides in
+                    # `scalar_expr`. See that arm's own comment for why this
+                    # is safe and shares the ordinary scalar "add"/"sub"/
+                    # "mul"/"div" reverse-emit code unchanged.
+                    return _AgInstr(name, False, empty, opname4, "",
+                                  rhs_ident_name, Int("0"), src, False,
+                                  False, empty, lhs)
+            fail MacroError(catch_all)
+        case Call(callee, args, ckwargs, pos):
+            # gitea #323 S3: `Call.kwargs` is now curated (previously ANY
+            # keyword argument made the WHOLE call reflect as `Opaque`,
+            # which fell to this match's final `case _:` -- the SAME
+            # `catch_all` message below). None of the kernels this arm
+            # recognises (`relu()`/`sum()`/`matmul()`/.../`len()`) accepts
+            # a keyword argument, so a kwarg'd call (e.g. `w.sum(axis=0)`,
+            # gitea #118's own axis-reduction refusal fixture) must still
+            # be refused exactly as it always was -- checked FIRST, before
+            # any kernel-specific arm below gets a chance to misclassify it
+            # by reading only the now-separate positional `args`.
+            if len(ckwargs) == 1 and ckwargs[0].name == "axis":
+                return _ag_classify_axis_reduce(cl, instrs, name, src, callee,
+                                                len(args), ckwargs[0].value,
+                                                catch_all)
+            if len(ckwargs) != 0:
+                fail MacroError(catch_all)
+            match callee:
+                case Attr(base2, mname, pos):
+                    mut recv_name: str = ""
+                    mut recv_ok: bool = False
+                    match base2:
+                        case Ident(rn, pos, builtin):
+                            recv_name = rn
+                            recv_ok = True
+                        case _:
+                            recv_ok = False
+                    is_unaryfn: bool = _ag_is_unaryfn_name(mname)
+                    if (mname == "relu" or mname == "sum" or
+                            mname == "mean" or is_unaryfn):
+                        # relu()/sum()/exp()/log()/sigmoid()/tanh(): one
+                        # named tensor receiver, no args (mirrors
+                        # grad_parse_kernel_call's relu/sum arm; the four
+                        # transcendentals join it unchanged in shape --
+                        # gitea #117 made them exact structural mirrors of
+                        # relu() at the language level, and gitea #115
+                        # (classifier C9) is where they get a VJP here).
+                        if not recv_ok or len(args) != 0:
+                            fail MacroError(
+                                f"a '@grad' body's '{mname}()' must be " +
+                                "called on a single named tensor with no " +
+                                "arguments")
+                        rlk: _AgLookup = _ag_lookup_shape(cl, instrs,
+                                                          recv_name)
+                        if not rlk.is_tensor:
+                            fail MacroError(
+                                f"'@grad' body's '{mname}()' receiver " +
+                                f"'{recv_name}' must be a tracked Tensor (a " +
+                                "parameter or an earlier binding)")
+                        if mname == "relu":
+                            # relu preserves its operand's shape; its own
+                            # adjoint is a tensor of that same shape, and the
+                            # reverse sweep unrolls the masked scatter over it.
+                            return _AgInstr(name, True,
+                                          _ag_shape_owned(rlk.shape, name),
+                                          "relu", recv_name, "", Int("0"),
+                                          src, False, False, rlk.shape,
+                                          Int("0"))
+                        if is_unaryfn:
+                            # exp/log/sigmoid/tanh: elementwise, SAME shape
+                            # as the receiver -- `operand_shape` is unused
+                            # (each VJP is a whole-tensor expression via
+                            # `_ag_emit_accum_expr`, not a loop; see
+                            # `_ag_emit_exp` et al.).
+                            return _AgInstr(name, True,
+                                          _ag_shape_owned(rlk.shape, name),
+                                          mname, recv_name, "", Int("0"), src,
+                                          False, False, empty, Int("0"))
+                        # sum and mean reduce to a SCALAR (`is_tensor`
+                        # false); the reverse sweep broadcasts the scalar
+                        # adjoint over the operand's shape, kept in
+                        # `operand_shape` (mean also divides it by the
+                        # element count).
+                        return _AgInstr(name, False, empty, mname, recv_name,
+                                      "", Int("0"), src, False, False,
+                                      rlk.shape, Int("0"))
+                    if mname == "transpose":
+                        # transpose(): one named tracked tensor receiver, no
+                        # args (T4's zero-copy view, gitea #115/C9's own
+                        # VJP -- `_ag_emit_matmul` already builds one of
+                        # these internally for its two adjoint products;
+                        # this is the FORWARD direction, admitted for the
+                        # first time). The result's shape REVERSES the
+                        # receiver's extents (rank 1 is unchanged -- a
+                        # transposed vector has the same shape).
+                        if not recv_ok or len(args) != 0:
+                            fail MacroError(
+                                "a '@grad' body's 'transpose()' must be " +
+                                "called on a single named tensor with no " +
+                                "arguments")
+                        tlk: _AgLookup = _ag_lookup_shape(cl, instrs,
+                                                          recv_name)
+                        if not tlk.is_tensor:
+                            fail MacroError(
+                                f"'@grad' body's 'transpose()' receiver " +
+                                f"'{recv_name}' must be a tracked Tensor " +
+                                "(a parameter or an earlier binding)")
+                        mut t_dims: List[int] = tlk.shape.dims
+                        mut t_extents: List[Expr] = tlk.shape.extents
+                        if len(tlk.shape.dims) == 2:
+                            t_dims = [tlk.shape.dims[1], tlk.shape.dims[0]]
+                            t_extents = [tlk.shape.extents[1],
+                                        tlk.shape.extents[0]]
+                        t_shape: _AgShape = _AgShape(tlk.shape.dtype,
+                                                    t_dims, t_extents, name)
+                        return _AgInstr(name, True, t_shape, "transpose",
+                                      recv_name, "", Int("0"), src, False,
+                                      False, empty, Int("0"))
+                    if mname == "matmul" or mname == "matmul_accel":
+                        # matmul()/matmul_accel(): one named rank-2 tensor
+                        # receiver, one named rank-2 tensor argument (mirrors
+                        # grad_parse_kernel_call's matmul arm exactly,
+                        # including DEC-T7-4's `is_accel` spelling inheritance).
+                        mut arg_name: str = ""
+                        mut arg_ok: bool = False
+                        if len(args) == 1:
+                            match args[0]:
+                                case Ident(an, pos, builtin):
+                                    arg_name = an
+                                    arg_ok = True
+                                case _:
+                                    arg_ok = False
+                        if not recv_ok or not arg_ok:
+                            fail MacroError(
+                                f"a '@grad' body's '{mname}()' must be " +
+                                "called on a single named tensor with one " +
+                                "named tensor argument")
+                        alk: _AgLookup = _ag_lookup_shape(cl, instrs,
+                                                          recv_name)
+                        a_bad: bool = (not alk.is_tensor or
+                                      len(alk.shape.dims) != 2)
+                        if a_bad:
+                            fail MacroError(
+                                f"'@grad' body's '{mname}()' left " +
+                                f"operand '{recv_name}' must be a tracked " +
+                                "rank-2 Tensor")
+                        blk: _AgLookup = _ag_lookup_shape(cl, instrs, arg_name)
+                        b_bad: bool = (not blk.is_tensor or
+                                      len(blk.shape.dims) != 2)
+                        if b_bad:
+                            fail MacroError(
+                                f"'@grad' body's '{mname}()' right " +
+                                f"operand '{arg_name}' must be a tracked " +
+                                "rank-2 Tensor")
+                        is_accel: bool = mname == "matmul_accel"
+                        # The ONE shape this macro MANUFACTURES rather than
+                        # copies (mirrors grad_parse_kernel_call): the result
+                        # combines the receiver's rows with the argument's
+                        # columns, so its extents are freshly built from the
+                        # two resolved dims (grad_shape_list's own
+                        # construction) -- a literal where that axis is fixed
+                        # and `_` where it is not (`_ag_extent_ann`, gitea
+                        # #173). The result is OWNED BY THIS INSTRUCTION, so a
+                        # dynamic axis is read back off the product itself
+                        # (`len(<name>)`) rather than chased through the
+                        # operand it came from.
+                        d0: int = alk.shape.dims[0]
+                        d1: int = blk.shape.dims[1]
+                        mm_extents: List[Expr] = [_ag_extent_ann(d0),
+                                                 _ag_extent_ann(d1)]
+                        mm_shape: _AgShape = _AgShape(alk.shape.dtype,
+                                                     [d0, d1], mm_extents,
+                                                     name)
+                        return _AgInstr(name, True, mm_shape, "matmul",
+                                      recv_name, arg_name, Int("0"), src,
+                                      False, is_accel, empty, Int("0"))
+                case Ident(fname, pos, builtin):
+                    # gitea #185 (DEC-TM-17): a NON-DIFFERENTIABLE scalar
+                    # constant call -- `len(<tensor>)`/`len(<tensor>[0])`
+                    # (exactly the shape reads #173's own `_ag_extent_expr`
+                    # emits) and `float(...)`/`int(...)` wrapping one such
+                    # admitted operand, nested arbitrarily deep. This is what
+                    # `docs/classifier-app-design.md` section 1.4's own
+                    # `n = float(len(x))` needs to compile verbatim. Bound
+                    # with `op == "literal"` -- the SAME bucket a bare `Int`/
+                    # `Float` literal gets above -- since both share every
+                    # property that matters here: no adjoint to compute
+                    # (`_ag_mark_needed` never propagates past a "literal"
+                    # instruction), and `_ag_scalar_broadcast_source_ok`
+                    # already treats a "literal"-classified local as a safe
+                    # scalar broadcast source, which is exactly right for
+                    # `t * n` too -- reading a tracked tensor's own SHAPE is
+                    # not a differentiable use of it, so there is no
+                    # gradient contribution this classification could ever
+                    # drop.
+                    if _ag_const_call_ok(cl, instrs, rhs):
+                        return _AgInstr(name, False, empty, "literal", "",
+                                      "", Int("0"), src, False, False, empty,
+                                      Int("0"))
+                case _:
+                    pass
+            fail MacroError(
+                "'@grad' body may not call another task or method " +
+                "(v1: '+ - * / <scalar>', indexing, literals, 'relu()', " +
+                "'sum()', 'matmul()', 'matmul_accel()', 'exp()', 'log()', " +
+                "'sigmoid()', 'tanh()', 'transpose()', and 'len()'/" +
+                "'float()'/'int()' of one admitted operand (gitea #185) " +
+                "only)")
+        case Propagate(value, pos):
+            fail MacroError(
+                "'@grad' body may not contain a fallible operation " +
+                "(postfix '!')")
+        case _:
+            fail MacroError(catch_all)
+
+
+@macro
+task _ag_stmt_refusal(st: Stmt) -> str:
+    """The phrase naming statement kind `st` for a fence refusal (T6-1: a
+    message a test can pin), for every `ast.Stmt` shape a real source
+    construct still reflects to (mirrors `grad_stmt_refusal`'s per-kind
+    grouping as far as the curated `ast` surface can tell shapes apart --
+    everything ELSE (a loop's own park/match/defer/break/continue/yield, a
+    destructuring assignment, a 'with' block, a comprehension, ...) is not a
+    curated `ast.Stmt` shape at all and reflects as `Opaque`, so it is
+    refused by ONE shared message at the call site instead of a per-kind
+    one -- seeing SEVEN previously-distinct C messages fold into one is the
+    expected, documented cost of a velo-authored macro working from a
+    coarser reflection surface than the C AST it re-expresses, not a bug in
+    this module)."""
+    match st:
+        case While(cond, body, has_label, label, _, pos):
+            return "a loop ('while'/'for')"
+        case For(var_name, has_type, var_type, iterable, body, has_label,
+                 label, _, pos):
+            return "a loop ('while'/'for')"
+        case If(cond, then_body, else_body, pos):
+            return "a branch ('if'/'elif'/'else')"
+        case Fail(value, pos):
+            return "a fallible operation ('fail')"
+        case ExprStmt(value, pos):
+            return "a call statement"
+        case Pass(pos):
+            return "'pass'"
+        case Block(body, pos):
+            return "a destructuring assignment or a 'with <file>' block"
+        case _:
+            return "this statement shape (not curated by the 'ast' module)"
+
+
+@macro
+task _ag_walk_body(cl: _AgClassified, td: TaskDecl) -> _AgPlan ! MacroError:
+    """Walk `td.body` into an ordered `List[_AgInstr]` plus the RETURNED
+    value's own index (mirrors `grad_parse_body`): every statement but the
+    last must be a `Let`, or a first-occurrence bare `Assign` to a plain
+    `Ident` target, in the fence's admitted three-address form; the last
+    must be `return <name>`, naming a SCALAR local the body computed --
+    which may be ANY earlier instruction, not necessarily the most
+    recently bound one (see `_AgPlan`'s own doc)."""
+    mut instrs: List[_AgInstr] = []
+    mut ret_name: str = ""
+    mut ret_idx: int = -1
+    mut have_ret: bool = False
+    n: int = len(td.body)
+    mut i: int = 0
+    for st in td.body:
+        is_last: bool = i == n - 1
+        i = i + 1
+        match st:
+            case Return(has_value, value, pos):
+                if not is_last:
+                    fail MacroError(
+                        "a '@grad' body's 'return' must be its last " +
+                        "statement")
+                mut rname: str = ""
+                mut is_ident: bool = False
+                match value:
+                    case Ident(vn, pos, builtin):
+                        rname = vn
+                        is_ident = True
+                    case _:
+                        is_ident = False
+                if not is_ident:
+                    fail MacroError(
+                        "a '@grad' body must end with 'return " +
+                        "<name>', naming a computed scalar local")
+                mut found_idx: int = -1
+                mut ret_is_tensor: bool = False
+                mut fi: int = 0
+                for ins in instrs:
+                    if ins.name == rname:
+                        found_idx = fi
+                        ret_is_tensor = ins.is_tensor
+                    fi = fi + 1
+                if found_idx < 0 or ret_is_tensor:
+                    fail MacroError(
+                        "a '@grad' body must return a scalar local, " +
+                        "not a parameter or a Tensor")
+                ret_name = rname
+                ret_idx = found_idx
+                have_ret = True
+            case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+                if is_last:
+                    fail MacroError(
+                        "a '@grad' body must end with 'return <name>'")
+                if not has_init:
+                    fail MacroError(
+                        f"a '@grad' body's local '{name}' needs an " +
+                        "initializer")
+                if _ag_name_is_bound(td, instrs, name):
+                    fail MacroError(
+                        "'@grad' body may not contain a reassignment " +
+                        f"(each name is bound once): '{name}' is already " +
+                        "bound")
+                if len(instrs) >= 32:
+                    fail MacroError(
+                        "a '@grad' body may bind at most 32 locals " +
+                        "in this slice")
+                instrs.append(_ag_classify_rhs(cl, instrs, name, init, st)!)
+            case Assign(target, op, value, pos):
+                if is_last:
+                    fail MacroError(
+                        "a '@grad' body must end with 'return <name>'")
+                mut tname: str = ""
+                mut target_ident: bool = False
+                match target:
+                    case Ident(tn, pos, builtin):
+                        tname = tn
+                        target_ident = True
+                    case _:
+                        target_ident = False
+                if not target_ident:
+                    fail MacroError(
+                        "'@grad' body may not contain an indexed or " +
+                        "attribute store (only a named local's own first " +
+                        "binding is admitted)")
+                if op != AssignOp.SET:
+                    fail MacroError(
+                        "'@grad' body may not contain a reassignment " +
+                        f"(each name is bound once): '{tname}' is " +
+                        "already bound")
+                if _ag_name_is_bound(td, instrs, tname):
+                    fail MacroError(
+                        "'@grad' body may not contain a reassignment " +
+                        f"(each name is bound once): '{tname}' is " +
+                        "already bound")
+                if len(instrs) >= 32:
+                    fail MacroError(
+                        "a '@grad' body may bind at most 32 locals " +
+                        "in this slice")
+                instrs.append(_ag_classify_rhs(cl, instrs, tname, value, st)!)
+            case _:
+                if is_last:
+                    fail MacroError(
+                        "a '@grad' body must end with 'return <name>'")
+                fail MacroError(
+                    "'@grad' body may not contain " +
+                    _ag_stmt_refusal(st))
+    if not have_ret:
+        fail MacroError(
+            "a '@grad' body must end with 'return <name>'")
+    return _AgPlan(instrs, ret_idx)
+
+
+@macro
+task _ag_mark_needed(instrs: List[_AgInstr], ret_idx: int) -> List[_AgInstr]:
+    """Mark which instructions' adjoints the reverse sweep actually needs:
+    reachable BACKWARD from the returned value at `ret_idx` (mirrors
+    `grad_mark_needed` exactly -- seeded from the STORED index the body
+    walk found by NAME, never assumed to be the list's own last element;
+    see `_AgPlan`'s doc for why that distinction is load-bearing). Returns a
+    FRESH list (velo values have no in-place mutation through a plain --
+    non-`mut` -- parameter), each element's `needed` flag set."""
+    n: int = len(instrs)
+    mut needed: List[bool] = []
+    mut i: int = 0
+    while i < n:
+        needed.append(False)
+        i = i + 1
+    if ret_idx >= 0 and ret_idx < n:
+        needed[ret_idx] = True
+    mut k: int = n - 1
+    while k >= 0:
+        if needed[k] and instrs[k].op != "literal":
+            ins: _AgInstr = instrs[k]
+            mut j: int = 0
+            while j < k:
+                if instrs[j].name == ins.a_name:
+                    needed[j] = True
+                j = j + 1
+            if (ins.op == "add" or ins.op == "sub" or ins.op == "mul" or
+               ins.op == "div" or ins.op == "matmul"):
+                mut j2: int = 0
+                while j2 < k:
+                    if instrs[j2].name == ins.b_name:
+                        needed[j2] = True
+                    j2 = j2 + 1
+        k = k - 1
+    mut out: List[_AgInstr] = []
+    mut m: int = 0
+    while m < n:
+        ins2: _AgInstr = instrs[m]
+        out.append(_AgInstr(ins2.name, ins2.is_tensor, ins2.shape, ins2.op,
+                           ins2.a_name, ins2.b_name, ins2.index_expr,
+                           ins2.src, needed[m], ins2.is_accel,
+                           ins2.operand_shape, ins2.scalar_expr))
+        m = m + 1
+    return out
+
+
+@macro
+task _ag_adjoint_name(name: str) -> str:
+    """The adjoint local's minted name for source name `name` -- a fixed
+    prefix, collision-checked explicitly by every caller against the
+    decorated task's own names before it is ever minted (see this module's
+    header for why this is a check, not a hygiene guarantee)."""
+    return "ag_d__" + name
+
+
+@macro
+task _ag_find_adjoint(cl: _AgClassified, instrs: List[_AgInstr],
+                      name: str) -> str:
+    """The adjoint IDENT lexeme for a value named `name`, or "" when `name`
+    is untracked (a non-differentiated constant, or an unresolved name) or
+    DEAD (a tracked instruction the reachability pass skipped) -- mirrors
+    `grad_target_adjoint`'s own contract exactly, including that the
+    differentiated parameter's adjoint is unconditional (it is ALWAYS
+    minted -- the final copy-out reads it whether or not anything
+    contributed)."""
+    for tp in cl.tracked:
+        if tp.name == name:
+            return _ag_adjoint_name(name)
+    for ins in instrs:
+        if ins.name == name:
+            if ins.needed:
+                return _ag_adjoint_name(name)
+            return ""
+    return ""
+
+
+@macro
+task _ag_emit_accum(body: List[Stmt], cl: _AgClassified, instrs: List[_AgInstr],
+                    dest: str, d_name: str, op: BinOp,
+                    scale: str) -> List[Stmt]:
+    """Append `<adjoint of dest> = <adjoint of dest> <op> (<d_name>[ *
+    <scale>])` to `body` -- the ADD/SUB/ALIAS VJP shape, and (with `scale`
+    non-empty) the MUL one. A no-op when `dest` is untracked or dead
+    (mirrors `grad_emit_accum` exactly, including its silent no-op arm)."""
+    adj: str = _ag_find_adjoint(cl, instrs, dest)
+    if adj == "":
+        return body
+    mut rhs: Expr = Ident(d_name)
+    if scale != "":
+        rhs = Binary(BinOp.MUL, rhs, Ident(scale))
+    sum_expr: Expr = Binary(op, Ident(adj), rhs)
+    mut out: List[Stmt] = []
+    for s in body:
+        out.append(s)
+    out.append(Assign(Ident(adj), AssignOp.SET, sum_expr))
+    return out
+
+
+@macro
+task _ag_bcast_mode(d: int) -> int:
+    """Does an ADJOINT axis of extent `d` need REDUCING when the
+    contribution is accumulated into it (gitea #174, DEC-T-BCAST)?
+    `0` = never, `1` = always, `2` = only the run time knows.
+
+    THE TEST IS THE ADJOINT'S OWN EXTENT, NOT A COMPARISON WITH THE
+    RESULT'S, and that is what makes it total. An extent of exactly 1 may
+    have stretched; reducing it is correct EITHER WAY, because a reduction
+    over an axis whose contribution is also 1 element long is the identity.
+    An extent of 2 or more cannot have stretched (only a 1 does), so it is
+    never reduced. `_` is the only undecidable case, and it is decided at
+    run time by exactly this question -- `len(<owner>) == 1` -- rather than
+    by comparing two shapes, which is one fewer thing for the emitted test
+    to get wrong."""
+    if d == 1:
+        return 1
+    if d > 1:
+        return 0
+    return 2
+
+
+@macro
+task _ag_bcast_arm(adj: str, shp: _AgShape, cname: str, tname: str,
+                   sub: bool, r0: bool, r1: bool) -> List[Stmt]:
+    """ONE arm of the broadcast-aware adjoint accumulation (gitea #174,
+    DEC-T-BCAST): `<adj> = <adj> +- <c>` where nothing reduced, and
+    otherwise a SUM over each stretched axis written into the adjoint's own
+    (small) elements.
+
+    `cname` names the contribution, already bound to a local by
+    `_ag_emit_bcast_accum`; `tname` names its `transpose()` view, bound
+    beside it wherever axis 0 might reduce. Binding both OUTSIDE the arms is
+    what keeps a whole-tensor contribution (`dy * b`, a kernel call) from
+    being recomputed once per loop iteration.
+
+    THE REDUCTION IS `sum()` OVER A ROW VIEW, and it is the ruling's
+    `sum(axis=)` in the one spelling a macro can build: the curated `ast`
+    `Call` has no keyword argument, so `c.sum(axis=0)` cannot be reified at
+    all, while `c.transpose()[j].sum()` is the same numbers by the same
+    kernel -- `velo_tensor_sum_f` accumulates one binary64 accumulator along
+    the view and the adjoint element narrows once at its store, which is the
+    accumulate-then-narrow-once rule DEC-T-BCAST names. Axis 1 needs no
+    transpose (`c[i]` IS the row). Both are zero-copy views (gitea #119's
+    C6), so the reduction moves no data it does not read.
+
+    `r0`/`r1` say which axes this arm reduces; `r1` is read only at rank 2."""
+    mut op: BinOp = BinOp.ADD
+    if sub:
+        op = BinOp.SUB
+    if len(shp.dims) == 1:
+        if not r0:
+            return [Assign(Ident(adj), AssignOp.SET,
+                           Binary(op, Ident(adj), Ident(cname)))]
+        cell: Expr = Index(Ident(adj), Int("0"))
+        total: Expr = _ag_method_call(Ident(cname), "sum", [])
+        return [Assign(Index(Ident(adj), Int("0")), AssignOp.SET,
+                       Binary(op, cell, total))]
+    if not r0 and not r1:
+        return [Assign(Ident(adj), AssignOp.SET,
+                       Binary(op, Ident(adj), Ident(cname)))]
+    if r0 and r1:
+        # Both axes stretched: the adjoint is a single element and the
+        # contribution's FULL reduce is its whole contribution.
+        cell2: Expr = MultiIndex(Ident(adj), [Int("0"), Int("0")])
+        all2: Expr = _ag_method_call(Ident(cname), "sum", [])
+        return [Assign(MultiIndex(Ident(adj), [Int("0"), Int("0")]),
+                       AssignOp.SET, Binary(op, cell2, all2))]
+    if r0:
+        # Axis 0 stretched: the adjoint is `[1, k]`; column j of the
+        # contribution is row j of its transpose.
+        jv: str = _ag_loop_var(1)
+        cell3: Expr = MultiIndex(Ident(adj), [Int("0"), Ident(jv)])
+        col: Expr = _ag_method_call(Index(Ident(tname), Ident(jv)), "sum", [])
+        store3: Stmt = Assign(MultiIndex(Ident(adj), [Int("0"), Ident(jv)]),
+                              AssignOp.SET, Binary(op, cell3, col))
+        return [For(jv, False, Type("", []),
+                    Call(Ident("range"), [_ag_extent_expr(shp, 1)]),
+                    [store3], False, "")]
+    # Axis 1 stretched: the adjoint is `[n, 1]`; row i of the contribution
+    # reduces straight onto it.
+    iv: str = _ag_loop_var(0)
+    cell4: Expr = MultiIndex(Ident(adj), [Ident(iv), Int("0")])
+    row: Expr = _ag_method_call(Index(Ident(cname), Ident(iv)), "sum", [])
+    store4: Stmt = Assign(MultiIndex(Ident(adj), [Ident(iv), Int("0")]),
+                          AssignOp.SET, Binary(op, cell4, row))
+    return [For(iv, False, Type("", []),
+                Call(Ident("range"), [_ag_extent_expr(shp, 0)]),
+                [store4], False, "")]
+
+
+@macro
+task _ag_bcast_is_one(shp: _AgShape, axis: int) -> Expr:
+    """`len(<owner>) == 1` (axis 0) or `len(<owner>.transpose()) == 1`
+    (axis 1) --
+    the RUN-TIME half of `_ag_bcast_mode`, asked of the adjoint's own owner
+    through `_ag_extent_expr_any`, the read every zero-constructor makes,
+    so a dispatch and the tensor it sizes cannot come to disagree about
+    what an extent is."""
+    return Binary(BinOp.EQ, _ag_extent_expr_any(shp, axis), Int("1"))
+
+
+@macro
+task _ag_bcast_dispatch(adj: str, shp: _AgShape, cname: str, tname: str,
+                        sub: bool) -> List[Stmt]:
+    """The arm `_ag_bcast_arm` builds, selected per axis -- at COMPILE time
+    where the adjoint's extent is a literal, and at RUN time where the
+    annotation left it `_` (gitea #174, DEC-T-BCAST).
+
+    A rank-2 adjoint with both axes dynamic gets all four arms, nested; one
+    dynamic axis gets two; none gets exactly the single statement this
+    module emitted before #174, which is why every pinned gradient of a
+    statically-shaped `@grad` is byte-identical across this slice."""
+    m0: int = _ag_bcast_mode(shp.dims[0])
+    if len(shp.dims) == 1:
+        if m0 != 2:
+            return _ag_bcast_arm(adj, shp, cname, tname, sub, m0 == 1, False)
+        return [If(_ag_bcast_is_one(shp, 0),
+                   _ag_bcast_arm(adj, shp, cname, tname, sub, True, False),
+                   _ag_bcast_arm(adj, shp, cname, tname, sub, False, False))]
+    m1: int = _ag_bcast_mode(shp.dims[1])
+    if m0 != 2 and m1 != 2:
+        return _ag_bcast_arm(adj, shp, cname, tname, sub, m0 == 1, m1 == 1)
+    if m0 != 2:
+        return [If(_ag_bcast_is_one(shp, 1),
+                   _ag_bcast_arm(adj, shp, cname, tname, sub, m0 == 1, True),
+                   _ag_bcast_arm(adj, shp, cname, tname, sub, m0 == 1, False))]
+    if m1 != 2:
+        return [If(_ag_bcast_is_one(shp, 0),
+                   _ag_bcast_arm(adj, shp, cname, tname, sub, True, m1 == 1),
+                   _ag_bcast_arm(adj, shp, cname, tname, sub, False, m1 == 1))]
+    inner_t: Stmt = If(_ag_bcast_is_one(shp, 1),
+                       _ag_bcast_arm(adj, shp, cname, tname, sub, True, True),
+                       _ag_bcast_arm(adj, shp, cname, tname, sub, True, False))
+    inner_f: Stmt = If(_ag_bcast_is_one(shp, 1),
+                       _ag_bcast_arm(adj, shp, cname, tname, sub, False, True),
+                       _ag_bcast_arm(adj, shp, cname, tname, sub, False,
+                                     False))
+    return [If(_ag_bcast_is_one(shp, 0), [inner_t], [inner_f])]
+
+
+@macro
+task _ag_bcast_temp(iname: str, role: str, transposed: bool) -> str:
+    """The minted name for one broadcast-aware accumulation's bound
+    contribution (`ag_bc__<instruction>_<role>`) or for its transpose view
+    (`ag_bt__...`). Unique per (instruction, operand role), because an
+    instruction contributes to at most one adjoint per role and `a * a`
+    contributes twice under two different roles. Collision-checked against
+    the decorated task's own names in `_ag_synthesize`, exactly like every
+    other name this module mints (this module's header: an item macro's
+    introduced locals get no hygiene guarantee)."""
+    if transposed:
+        return "ag_bt__" + iname + "_" + role
+    return "ag_bc__" + iname + "_" + role
+
+
+@macro
+task _ag_emit_bcast_accum(body: List[Stmt], cl: _AgClassified,
+                          instrs: List[_AgInstr], dest: str, contrib: Expr,
+                          sub: bool, iname: str, role: str) -> List[Stmt]:
+    """Append `<adjoint of dest> = <adjoint of dest> +- <contrib>`, REDUCED
+    over whichever axes `dest` stretched on (gitea #174, DEC-T-BCAST) -- the
+    broadcast-aware replacement for `_ag_emit_accum`/`_ag_emit_accum_expr`
+    at the four two-tensor elementwise ops. A no-op when `dest` is untracked
+    or dead, exactly as they are.
+
+    `contrib` always has the OPERATION'S OWN result shape (each of the four
+    contributions is an elementwise expression over `dy` and the other
+    operand, and a stretched other operand stretches inside it too), so the
+    only question is how much of it belongs to THIS operand's adjoint --
+    which `_ag_bcast_mode` answers per axis off the adjoint's own extents.
+
+    NOTHING IS BOUND AND THE STATEMENT IS EXACTLY THE PRE-#174 ONE when no
+    axis reduces or can reduce: a fully static, non-stretching operand emits
+    the identical `adj = adj + dy` it always did. A contribution that MIGHT
+    reduce is bound to a local first (with its transpose view beside it
+    where axis 0 is in question), because otherwise a whole-tensor kernel
+    call would be recomputed once per loop iteration."""
+    adj: str = _ag_find_adjoint(cl, instrs, dest)
+    if adj == "":
+        return body
+    lk: _AgLookup = _ag_lookup_shape(cl, instrs, dest)
+    shp: _AgShape = lk.shape
+    # A SCALAR destination has no axes and therefore nothing to reduce --
+    # `c = a + b` between two ordinary floats is an admitted `@grad` shape
+    # (`_ag_classify_rhs`'s "neither side is a tracked tensor" arm) and its
+    # VJP is the same plain accumulate it was before #174.
+    mut any_reduce: bool = False
+    if lk.is_tensor:
+        for d in shp.dims:
+            if _ag_bcast_mode(d) != 0:
+                any_reduce = True
+    mut out: List[Stmt] = []
+    for s in body:
+        out.append(s)
+    if not any_reduce:
+        mut op: BinOp = BinOp.ADD
+        if sub:
+            op = BinOp.SUB
+        out.append(Assign(Ident(adj), AssignOp.SET,
+                          Binary(op, Ident(adj), contrib)))
+        return out
+    cname: str = _ag_bcast_temp(iname, role, False)
+    tname: str = _ag_bcast_temp(iname, role, True)
+    out.append(Let(cname, False, False, Type("", []), True, contrib))
+    if len(shp.dims) == 2 and _ag_bcast_mode(shp.dims[0]) != 0:
+        out.append(Let(tname, False, False, Type("", []), True,
+                       _ag_method_call(Ident(cname), "transpose", [])))
+    for st in _ag_bcast_dispatch(adj, shp, cname, tname, sub):
+        out.append(st)
+    return out
+
+
+@macro
+task _ag_emit_scatter(body: List[Stmt], cl: _AgClassified,
+                      instrs: List[_AgInstr], ins: _AgInstr,
+                      d_name: str) -> List[Stmt]:
+    """Append `<adjoint of the indexed tensor>[<idx>] = <adjoint>[<idx>] +
+    <d_name>` -- the scatter-add VJP for reading one element out of a
+    tracked rank-1 tensor (mirrors `grad_emit_scatter`). A no-op when the
+    base tensor is untracked or dead."""
+    adj: str = _ag_find_adjoint(cl, instrs, ins.a_name)
+    if adj == "":
+        return body
+    read: Expr = Index(Ident(adj), ins.index_expr)
+    sum_expr: Expr = Binary(BinOp.ADD, read, Ident(d_name))
+    target: Expr = Index(Ident(adj), ins.index_expr)
+    mut out: List[Stmt] = []
+    for s in body:
+        out.append(s)
+    out.append(Assign(target, AssignOp.SET, sum_expr))
+    return out
+
+
+@macro
+task _ag_emit_accum_expr(body: List[Stmt], cl: _AgClassified,
+                         instrs: List[_AgInstr], dest: str,
+                         rhs: Expr) -> List[Stmt]:
+    """Append `<adjoint of dest> = <adjoint of dest> + <rhs>` for a PREBUILT
+    expression `rhs` -- the general form `_ag_emit_accum`'s `ident[* scale]`
+    shape specialises: matmul's adjoint contribution is a whole EXPRESSION
+    (`dC.matmul(B.transpose())`), not a single named value, so it needs its
+    own accumulate-into-adjoint helper (mirrors `grad_emit_accum_expr`). A
+    no-op when `dest` is untracked or dead."""
+    adj: str = _ag_find_adjoint(cl, instrs, dest)
+    if adj == "":
+        return body
+    sum_expr: Expr = Binary(BinOp.ADD, Ident(adj), rhs)
+    mut out: List[Stmt] = []
+    for s in body:
+        out.append(s)
+    out.append(Assign(Ident(adj), AssignOp.SET, sum_expr))
+    return out
+
+
+@macro
+task _ag_emit_accum_expr_sub(body: List[Stmt], cl: _AgClassified,
+                             instrs: List[_AgInstr], dest: str,
+                             rhs: Expr) -> List[Stmt]:
+    """Append `<adjoint of dest> = <adjoint of dest> - <rhs>` for a PREBUILT
+    expression `rhs` -- the SUBTRACTING sibling of `_ag_emit_accum_expr`
+    (gitea #115, classifier C9), needed by the two VJP contributions whose
+    sign flips: `s - t`'s `dt -= dy` and `s / t`'s `dt -= dy * y / t` (`t /
+    s`'s own `db -= dy * y / b` reuses it too). A no-op when `dest` is
+    untracked or dead."""
+    adj: str = _ag_find_adjoint(cl, instrs, dest)
+    if adj == "":
+        return body
+    diff_expr: Expr = Binary(BinOp.SUB, Ident(adj), rhs)
+    mut out: List[Stmt] = []
+    for s in body:
+        out.append(s)
+    out.append(Assign(Ident(adj), AssignOp.SET, diff_expr))
+    return out
+
+
+@macro
+task _ag_method_call(recv: Expr, mname: str, args: List[Expr]) -> Expr:
+    """`<recv>.<mname>(<args...>)` -- a method call is `Call(Attr(recv,
+    mname), args)`, the exact shape a real `a.matmul(b)`/`b.transpose()`
+    reflects to (mirrors `grad_method_call`)."""
+    return Call(Attr(recv, mname), args)
+
+
+@macro
+task _ag_operand_val(op_name: str, scalar_expr: Expr) -> Expr:
+    """The VALUE-expression for a scalar-scalar `mul`/`div` instruction's
+    named operand `op_name` (gitea #186, DEC-TM-18): `Ident(op_name)` when
+    the operand is a genuine bound name, or `scalar_expr` -- the LITERAL
+    `_ag_classify_rhs`'s scalar-literal arm stashed there -- when `op_name`
+    is "", the empty-name convention that arm (and every other op here)
+    uses for "this operand has no adjoint and no name at all". Only `mul`
+    and `div`'s reverse emitters call this: their OWN contribution reads
+    the OTHER operand's VALUE (`dt += dy * s`, `da += dy / b`), not merely
+    its destination name, so a literal operand has to reach that expression
+    somehow -- `add`/`sub` never need it, since their contribution is `dy`
+    alone. Mirrors the tensor<->scalar broadcast ops' own `ins.scalar_expr`
+    read (`_ag_emit_broadcast_mul` et al.), generalized to the scalar-
+    scalar case. `_ag_classify_rhs`'s literal arm admits at most ONE
+    literal operand per instruction (the other side is always the Ident
+    the arm matched on), so `a_name`/`b_name` are never BOTH "" for one
+    instruction and this is unambiguous."""
+    if op_name == "":
+        return scalar_expr
+    return Ident(op_name)
+
+
+@macro
+task _ag_emit_relu(body: List[Stmt], cl: _AgClassified,
+                   instrs: List[_AgInstr], ins: _AgInstr,
+                   d_name: str) -> List[Stmt]:
+    """Emit relu's VJP: `if x[i] > 0.0: dx[i] = dx[i] + dy[i]`, over a LOOP
+    NEST spanning the operand's shape (gitea #113, classifier C7) -- the mask
+    reads the FORWARD local `x` (`ins.a_name`), still in scope ("the tape is
+    the locals"), against a strict `> 0.0` (so the boundary at exactly zero
+    contributes nothing, matching the forward kernel's own convention).
+    `d_name` (relu's own adjoint) is a tensor of the operand's shape, indexed
+    per element. A no-op (checked ONCE, before anything is built) when the
+    operand is untracked or dead (mirrors `grad_emit_relu`).
+
+    Through TM-S6 this was UNROLLED over the operand's flat indices, one
+    `If` statement per element, which is where the extent ceiling
+    `_ag_parse_shape` used to carry came from. The emitted statements are
+    the same ones in the same order (`_ag_wrap_loops`' own doc has the
+    bit-exactness argument); there are now O(1) of them instead of O(n)."""
+    adj: str = _ag_find_adjoint(cl, instrs, ins.a_name)
+    if adj == "":
+        return body
+    xi: Expr = _ag_index_loop(ins.a_name, ins.operand_shape)
+    cond: Expr = Binary(BinOp.GT, xi, Float("0.0"))
+    dyi: Expr = _ag_index_loop(d_name, ins.operand_shape)
+    cur: Expr = _ag_index_loop(adj, ins.operand_shape)
+    sum_expr: Expr = Binary(BinOp.ADD, cur, dyi)
+    target: Expr = _ag_index_loop(adj, ins.operand_shape)
+    assign: Stmt = Assign(target, AssignOp.SET, sum_expr)
+    mut out: List[Stmt] = []
+    for s in body:
+        out.append(s)
+    out.append(_ag_wrap_loops(ins.operand_shape, [If(cond, [assign], [])]))
+    return out
+
+
+@macro
+task _ag_emit_sum(body: List[Stmt], cl: _AgClassified,
+                  instrs: List[_AgInstr], ins: _AgInstr,
+                  d_name: str) -> List[Stmt]:
+    """Emit sum's VJP: `dt[i] = dt[i] + ds` at EVERY element of the reduced
+    tensor -- the reduction's SCALAR adjoint `ds` (`d_name`) broadcasts into
+    every element, over the same LOOP NEST relu's mask uses (gitea #113,
+    classifier C7; a tensor-scalar broadcast that would do it in one whole-
+    tensor expression is legal velo since gitea #116, but `@grad`'s own op
+    set does not admit it until #115 -- and emitting one here would change
+    this VJP's accumulation from a read-modify-write per element into a
+    fresh tensor, which is a numerics change, not a spelling one). A no-op
+    when the operand is untracked or dead (mirrors `grad_emit_sum`).
+
+    Through TM-S6 this was UNROLLED, one statement per element -- see
+    `_ag_emit_relu` and `_ag_wrap_loops` for the same account."""
+    adj: str = _ag_find_adjoint(cl, instrs, ins.a_name)
+    if adj == "":
+        return body
+    cur: Expr = _ag_index_loop(adj, ins.operand_shape)
+    sum_expr: Expr = Binary(BinOp.ADD, cur, Ident(d_name))
+    target: Expr = _ag_index_loop(adj, ins.operand_shape)
+    store: Stmt = Assign(target, AssignOp.SET, sum_expr)
+    mut out: List[Stmt] = []
+    for s in body:
+        out.append(s)
+    out.append(_ag_wrap_loops(ins.operand_shape, [store]))
+    return out
+
+
+@macro
+task _ag_emit_mean(body: List[Stmt], cl: _AgClassified,
+                   instrs: List[_AgInstr], ins: _AgInstr,
+                   d_name: str) -> List[Stmt]:
+    """Emit mean's VJP: `dt[i] += ds / n` at every element, `n` the element
+    count as a float (run-time extents read as `_ag_extent_expr_any` does):
+    sum's loop nest with the adjoint divided once. A no-op when the operand
+    is untracked or dead."""
+    adj: str = _ag_find_adjoint(cl, instrs, ins.a_name)
+    if adj == "":
+        return body
+    mut count: Expr = _ag_extent_expr_any(ins.operand_shape, 0)
+    if len(ins.operand_shape.dims) == 2:
+        count = Binary(BinOp.MUL, count,
+                       _ag_extent_expr_any(ins.operand_shape, 1))
+    share: Expr = Binary(BinOp.DIV, Ident(d_name),
+                         Call(Ident("float"), [count]))
+    cur: Expr = _ag_index_loop(adj, ins.operand_shape)
+    sum_expr: Expr = Binary(BinOp.ADD, cur, share)
+    target: Expr = _ag_index_loop(adj, ins.operand_shape)
+    store: Stmt = Assign(target, AssignOp.SET, sum_expr)
+    mut out: List[Stmt] = []
+    for s in body:
+        out.append(s)
+    out.append(_ag_wrap_loops(ins.operand_shape, [store]))
+    return out
+
+
+@macro
+task _ag_emit_reduce_axis(body: List[Stmt], cl: _AgClassified,
+                          instrs: List[_AgInstr], ins: _AgInstr,
+                          d_name: str) -> List[Stmt]:
+    """Emit the VJP of `sum(axis=k)` / `mean(axis=k)`: the rank-1 adjoint
+    broadcasts along the reduced axis over the operand's loop nest
+    (`dx[i, j] += dy[<kept axis>]`), divided by the reduced extent for
+    `mean`. A no-op when the operand is untracked or dead."""
+    adj: str = _ag_find_adjoint(cl, instrs, ins.a_name)
+    if adj == "":
+        return body
+    axis: int = 0
+    match ins.scalar_expr:
+        case Int(text, pos):
+            if text == "1":
+                axis = 1
+        case _:
+            axis = 0
+    keep: int = 1 - axis
+    mut share: Expr = Index(Ident(d_name), Ident(_ag_loop_var(keep)))
+    if ins.op == "mean_axis":
+        share = Binary(BinOp.DIV, share,
+                       Call(Ident("float"),
+                            [_ag_extent_expr_any(ins.operand_shape, axis)]))
+    cur: Expr = _ag_index_loop(adj, ins.operand_shape)
+    sum_expr: Expr = Binary(BinOp.ADD, cur, share)
+    target: Expr = _ag_index_loop(adj, ins.operand_shape)
+    store: Stmt = Assign(target, AssignOp.SET, sum_expr)
+    mut out: List[Stmt] = []
+    for s in body:
+        out.append(s)
+    out.append(_ag_wrap_loops(ins.operand_shape, [store]))
+    return out
+
+
+@macro
+task _ag_is_unaryfn_name(mname: str) -> bool:
+    """Is `mname` an elementwise tensor kernel `@grad` differentiates by a
+    whole-tensor VJP: the four of classifier C9 and the rows below."""
+    return (mname == "exp" or mname == "log" or mname == "sigmoid" or
+            mname == "tanh" or _ag_is_libm_vjp_name(mname))
+
+
+@macro
+task _ag_is_libm_vjp_name(mname: str) -> bool:
+    """The rows whose VJP `_ag_emit_libm_row` writes."""
+    return (mname == "erf" or mname == "gelu" or mname == "sqrt" or
+            mname == "log2" or mname == "log10" or mname == "log1p" or
+            mname == "expm1" or mname == "exp2" or mname == "sin" or
+            mname == "cos")
+
+
+@macro
+task _ag_emit_libm_row(body: List[Stmt], cl: _AgClassified,
+                       instrs: List[_AgInstr], ins: _AgInstr,
+                       d_name: str) -> List[Stmt]:
+    """Emit the VJP of the elementwise rows `erf`, `gelu` (exact), `sqrt`,
+    `log2`, `log10`, `log1p`, `expm1`, `exp2`, `sin` and `cos`, each one
+    whole-tensor expression accumulated like `_ag_emit_exp`'s (`x` the
+    forward operand, `y` the row's own output, `dy` the incoming adjoint):
+    erf' = 2/sqrt(pi) exp(-x^2); gelu' = Phi(x) + x phi(x); sqrt' = 1/(2y);
+    log2' = 1/(x ln 2); log10' = 1/(x ln 10); log1p' = 1/(1 + x);
+    expm1' = y + 1; exp2' = y ln 2; sin' = cos; cos' = -sin. The constants
+    are binary64 literals."""
+    x: Expr = Ident(ins.a_name)
+    y: Expr = Ident(ins.name)
+    dy: Expr = Ident(d_name)
+    xx: Expr = Binary(BinOp.MUL, x, x)
+    neg_xx: Expr = Binary(BinOp.SUB, Float("0.0"), xx)
+    if ins.op == "erf":
+        e: Expr = _ag_method_call(neg_xx, "exp", [])
+        k: Expr = Binary(BinOp.MUL, Float("1.1283791670955126"), e)
+        return _ag_emit_accum_expr(body, cl, instrs, ins.a_name,
+                                   Binary(BinOp.MUL, dy, k))
+    if ins.op == "gelu":
+        z: Expr = Binary(BinOp.MUL, x, Float("0.7071067811865476"))
+        cdf: Expr = Binary(BinOp.MUL, Float("0.5"),
+                           Binary(BinOp.ADD, Float("1.0"),
+                                  _ag_method_call(z, "erf", [])))
+        half_neg: Expr = Binary(BinOp.MUL, neg_xx, Float("0.5"))
+        pdf: Expr = Binary(BinOp.MUL, _ag_method_call(half_neg, "exp", []),
+                           Float("0.3989422804014327"))
+        slope: Expr = Binary(BinOp.ADD, cdf, Binary(BinOp.MUL, x, pdf))
+        return _ag_emit_accum_expr(body, cl, instrs, ins.a_name,
+                                   Binary(BinOp.MUL, dy, slope))
+    if ins.op == "sqrt":
+        return _ag_emit_accum_expr(
+            body, cl, instrs, ins.a_name,
+            Binary(BinOp.DIV, dy, Binary(BinOp.MUL, y, Float("2.0"))))
+    if ins.op == "log2":
+        return _ag_emit_accum_expr(
+            body, cl, instrs, ins.a_name,
+            Binary(BinOp.DIV, dy,
+                   Binary(BinOp.MUL, x, Float("0.6931471805599453"))))
+    if ins.op == "log10":
+        return _ag_emit_accum_expr(
+            body, cl, instrs, ins.a_name,
+            Binary(BinOp.DIV, dy,
+                   Binary(BinOp.MUL, x, Float("2.302585092994046"))))
+    if ins.op == "log1p":
+        return _ag_emit_accum_expr(
+            body, cl, instrs, ins.a_name,
+            Binary(BinOp.DIV, dy, Binary(BinOp.ADD, x, Float("1.0"))))
+    if ins.op == "expm1":
+        return _ag_emit_accum_expr(
+            body, cl, instrs, ins.a_name,
+            Binary(BinOp.MUL, dy, Binary(BinOp.ADD, y, Float("1.0"))))
+    if ins.op == "exp2":
+        return _ag_emit_accum_expr(
+            body, cl, instrs, ins.a_name,
+            Binary(BinOp.MUL, dy,
+                   Binary(BinOp.MUL, y, Float("0.6931471805599453"))))
+    if ins.op == "sin":
+        return _ag_emit_accum_expr(
+            body, cl, instrs, ins.a_name,
+            Binary(BinOp.MUL, dy, _ag_method_call(x, "cos", [])))
+    return _ag_emit_accum_expr_sub(
+        body, cl, instrs, ins.a_name,
+        Binary(BinOp.MUL, dy, _ag_method_call(x, "sin", [])))
+
+
+@macro
+task _ag_emit_matmul(body: List[Stmt], cl: _AgClassified,
+                     instrs: List[_AgInstr], ins: _AgInstr,
+                     d_name: str) -> List[Stmt]:
+    """Emit matmul's VJP by riding the zero-copy transpose view (mirrors
+    `grad_emit_matmul`, DEC-T7-4): `dA += dC.matmul(B.transpose())`,
+    `dB += A.transpose().matmul(dC)`, each a single whole-tensor EXPRESSION
+    accumulated through `_ag_emit_accum_expr`. `matmul_accel` in ->
+    `matmul_accel` out for BOTH transposed-operand products (never
+    `transpose()`, a view with no accelerated spelling to inherit); a dead or
+    untracked operand costs only the small expression built and dropped. The
+    two accumulations are sequential, so aliasing the operands (`p.matmul(p)`)
+    adds both contributions into the SAME adjoint correctly by construction --
+    the second statement's read sees the first's write."""
+    mut mn: str = "matmul"
+    if ins.is_accel:
+        mn = "matmul_accel"
+    bT: Expr = _ag_method_call(Ident(ins.b_name), "transpose", [])
+    dA: Expr = _ag_method_call(Ident(d_name), mn, [bT])
+    b1: List[Stmt] = _ag_emit_accum_expr(body, cl, instrs, ins.a_name, dA)
+    aT: Expr = _ag_method_call(Ident(ins.a_name), "transpose", [])
+    dB: Expr = _ag_method_call(aT, mn, [Ident(d_name)])
+    return _ag_emit_accum_expr(b1, cl, instrs, ins.b_name, dB)
+
+
+@macro
+task _ag_emit_div(body: List[Stmt], cl: _AgClassified,
+                  instrs: List[_AgInstr], ins: _AgInstr,
+                  d_name: str) -> List[Stmt]:
+    """Emit `a / b`'s VJP for two SAME-shape tracked tensors (gitea #115,
+    classifier C9): `da += dy / b`; `db -= dy * y / b` (`y` = the
+    division's own output, `ins.name`, reused from the tape rather than
+    recomputing `a / b^2` -- `d(a/b)/db = -a/b^2 = -(a/b)/b = -y/b`, one
+    fewer temporary than the `a`-based form). Both contributions are
+    whole-tensor EXPRESSIONS (elementwise `/`/`*` are ordinary builtin
+    tensor operators, gitea #116), exactly like matmul's own two adjoint
+    products (`_ag_emit_matmul`) -- no loop needed, since neither statement
+    is a read-modify-write across elements.
+
+    Also carries the scalar-scalar `s / <literal>` / `<literal> / s` case
+    (gitea #186, DEC-TM-18): `ins.b_name` reads through `_ag_operand_val`
+    rather than a bare `Ident`, since a literal divisor has no name at all
+    -- `da`/`db`'s formulas are unchanged either way, and `_ag_emit_bcast_
+    accum`'s own dest lookup already no-ops the adjoint update for whichever
+    side (`a_name`/`b_name`) is a literal (`""`, no adjoint to accumulate
+    into)."""
+    da: Expr = Binary(BinOp.DIV, Ident(d_name),
+                      _ag_operand_val(ins.b_name, ins.scalar_expr))
+    b1: List[Stmt] = _ag_emit_bcast_accum(body, cl, instrs, ins.a_name, da,
+                                          False, ins.name, "a")
+    dy_y: Expr = Binary(BinOp.MUL, Ident(d_name), Ident(ins.name))
+    db: Expr = Binary(BinOp.DIV, dy_y,
+                      _ag_operand_val(ins.b_name, ins.scalar_expr))
+    return _ag_emit_bcast_accum(b1, cl, instrs, ins.b_name, db, True,
+                                ins.name, "b")
+
+
+@macro
+task _ag_emit_exp(body: List[Stmt], cl: _AgClassified,
+                  instrs: List[_AgInstr], ins: _AgInstr,
+                  d_name: str) -> List[Stmt]:
+    """Emit `exp(x)`'s VJP (gitea #115, classifier C9): `dx += dy * y` (`y`
+    = `exp`'s own output, `ins.name`, reused from the tape -- `d(exp(x))/dx
+    = exp(x) = y`). A single whole-tensor expression, like `_ag_emit_div`;
+    no loop needed."""
+    contrib: Expr = Binary(BinOp.MUL, Ident(d_name), Ident(ins.name))
+    return _ag_emit_accum_expr(body, cl, instrs, ins.a_name, contrib)
+
+
+@macro
+task _ag_emit_log(body: List[Stmt], cl: _AgClassified,
+                  instrs: List[_AgInstr], ins: _AgInstr,
+                  d_name: str) -> List[Stmt]:
+    """Emit `log(x)`'s VJP (gitea #115, classifier C9): `dx += dy / x`
+    (`ins.a_name`, the FORWARD operand -- "the tape is the locals"; `d(log
+    (x))/dx = 1/x`)."""
+    contrib: Expr = Binary(BinOp.DIV, Ident(d_name), Ident(ins.a_name))
+    return _ag_emit_accum_expr(body, cl, instrs, ins.a_name, contrib)
+
+
+@macro
+task _ag_emit_sigmoid(body: List[Stmt], cl: _AgClassified,
+                      instrs: List[_AgInstr], ins: _AgInstr,
+                      d_name: str) -> List[Stmt]:
+    """Emit `sigmoid(x)`'s VJP (gitea #115, classifier C9): `dx += dy * y *
+    (1 - y)` (`y` = sigmoid's own output, `ins.name`, reused from the tape
+    -- `d(sigmoid(x))/dx = sigmoid(x) * (1 - sigmoid(x))`). `1.0 - y` is a
+    scalar<->tensor broadcast SUBTRACTION, legal velo since gitea #116 --
+    an ordinary expression the checker type-checks at the splice site like
+    hand-written code, not a shape `_ag_classify_rhs` needs to recognise
+    (only the FORWARD pass's own instructions go through that classifier;
+    this is emitted, not read, code)."""
+    y: Expr = Ident(ins.name)
+    one_minus_y: Expr = Binary(BinOp.SUB, Float("1.0"), y)
+    y_one_minus_y: Expr = Binary(BinOp.MUL, y, one_minus_y)
+    contrib: Expr = Binary(BinOp.MUL, Ident(d_name), y_one_minus_y)
+    return _ag_emit_accum_expr(body, cl, instrs, ins.a_name, contrib)
+
+
+@macro
+task _ag_emit_tanh(body: List[Stmt], cl: _AgClassified,
+                   instrs: List[_AgInstr], ins: _AgInstr,
+                   d_name: str) -> List[Stmt]:
+    """Emit `tanh(x)`'s VJP (gitea #115, classifier C9): `dx += dy * (1 -
+    y * y)` (`y` = tanh's own output, `ins.name` -- `d(tanh(x))/dx = 1 -
+    tanh(x)^2`)."""
+    y: Expr = Ident(ins.name)
+    y_sq: Expr = Binary(BinOp.MUL, y, y)
+    one_minus_y_sq: Expr = Binary(BinOp.SUB, Float("1.0"), y_sq)
+    contrib: Expr = Binary(BinOp.MUL, Ident(d_name), one_minus_y_sq)
+    return _ag_emit_accum_expr(body, cl, instrs, ins.a_name, contrib)
+
+
+@macro
+task _ag_emit_transpose(body: List[Stmt], cl: _AgClassified,
+                        instrs: List[_AgInstr], ins: _AgInstr,
+                        d_name: str) -> List[Stmt]:
+    """Emit `x.transpose()`'s VJP (gitea #115, classifier C9): `dx +=
+    transpose(dy)` -- transposing the incoming adjoint undoes the forward
+    view exactly (the same zero-copy view `_ag_emit_matmul`'s own two
+    adjoint products already build internally; this is the FORWARD
+    direction, admitted for the first time)."""
+    t_dy: Expr = _ag_method_call(Ident(d_name), "transpose", [])
+    return _ag_emit_accum_expr(body, cl, instrs, ins.a_name, t_dy)
+
+
+@macro
+task _ag_emit_broadcast_add(body: List[Stmt], cl: _AgClassified,
+                            instrs: List[_AgInstr], ins: _AgInstr,
+                            d_name: str) -> List[Stmt]:
+    """`t + s` / `s + t` VJP (gitea #115, classifier C9): `dt += dy` -- ADD
+    commutes, so both source orders share this ONE emitter (`_ag_classify_
+    rhs` already normalized both onto the "add_ts" op). The scalar operand
+    (`ins.scalar_expr`) gets no gradient by construction (see this module's
+    header and `_ag_classify_rhs`'s broadcast arm on scalar tracking)."""
+    return _ag_emit_accum(body, cl, instrs, ins.a_name, d_name, BinOp.ADD, "")
+
+
+@macro
+task _ag_emit_broadcast_sub_ts(body: List[Stmt], cl: _AgClassified,
+                               instrs: List[_AgInstr], ins: _AgInstr,
+                               d_name: str) -> List[Stmt]:
+    """`t - s` VJP (gitea #115, classifier C9): `dt += dy`."""
+    return _ag_emit_accum(body, cl, instrs, ins.a_name, d_name, BinOp.ADD, "")
+
+
+@macro
+task _ag_emit_broadcast_sub_st(body: List[Stmt], cl: _AgClassified,
+                               instrs: List[_AgInstr], ins: _AgInstr,
+                               d_name: str) -> List[Stmt]:
+    """`s - t` VJP (gitea #115, classifier C9): `dt -= dy` -- the sign flips
+    against `t - s` because `t` is the SUBTRAHEND here."""
+    return _ag_emit_accum(body, cl, instrs, ins.a_name, d_name, BinOp.SUB, "")
+
+
+@macro
+task _ag_emit_broadcast_mul(body: List[Stmt], cl: _AgClassified,
+                            instrs: List[_AgInstr], ins: _AgInstr,
+                            d_name: str) -> List[Stmt]:
+    """`t * s` / `s * t` VJP (gitea #115, classifier C9): `dt += dy * s` --
+    MUL commutes, so both source orders share this ONE emitter, exactly
+    like `_ag_emit_broadcast_add`. `ins.scalar_expr` is the scalar `s`'s
+    own expression (a literal or a parameter `Ident`)."""
+    scaled: Expr = Binary(BinOp.MUL, Ident(d_name), ins.scalar_expr)
+    return _ag_emit_accum_expr(body, cl, instrs, ins.a_name, scaled)
+
+
+@macro
+task _ag_emit_broadcast_div_ts(body: List[Stmt], cl: _AgClassified,
+                               instrs: List[_AgInstr], ins: _AgInstr,
+                               d_name: str) -> List[Stmt]:
+    """`t / s` VJP (gitea #115, classifier C9): `dt += dy / s`."""
+    scaled: Expr = Binary(BinOp.DIV, Ident(d_name), ins.scalar_expr)
+    return _ag_emit_accum_expr(body, cl, instrs, ins.a_name, scaled)
+
+
+@macro
+task _ag_emit_broadcast_div_st(body: List[Stmt], cl: _AgClassified,
+                               instrs: List[_AgInstr], ins: _AgInstr,
+                               d_name: str) -> List[Stmt]:
+    """`s / t` VJP (gitea #115, classifier C9): `dt -= dy * y / t` (`y` =
+    the division's own output, `ins.name`, reused from the tape -- `d(s/t)
+    /dt = -s/t^2 = -(s/t)/t = -y/t`, the same fewer-temporaries form
+    `_ag_emit_div` uses for its own scalar-in-denominator contribution).
+    `ins.a_name` is the TENSOR `t` (never `ins.scalar_expr`, which is the
+    scalar `s` and does not appear in this derivative at all)."""
+    dy_y: Expr = Binary(BinOp.MUL, Ident(d_name), Ident(ins.name))
+    scaled: Expr = Binary(BinOp.DIV, dy_y, Ident(ins.a_name))
+    return _ag_emit_accum_expr_sub(body, cl, instrs, ins.a_name, scaled)
+
+
+@macro
+task _ag_emit_reverse_instr(body: List[Stmt], cl: _AgClassified,
+                            instrs: List[_AgInstr], ins: _AgInstr,
+                            d_name: str) -> List[Stmt]:
+    """Build the reverse-sweep statement(s) for NEEDED instruction `ins`
+    (whose own adjoint, `d_name`, is fully accumulated by now -- every
+    consumer of its value appears LATER in forward order, hence EARLIER in
+    this reverse walk). One dispatch per admitted op (mirrors
+    `grad_emit_reverse_instr`)."""
+    if ins.op == "alias":
+        return _ag_emit_accum(body, cl, instrs, ins.a_name, d_name,
+                              BinOp.ADD, "")
+    if ins.op == "add":
+        # THE FOUR TWO-TENSOR ELEMENTWISE OPS GO THROUGH THE BROADCAST-AWARE
+        # ACCUMULATOR (gitea #174, DEC-T-BCAST): each contribution has the
+        # OPERATION's shape, and an operand that stretched to reach it takes
+        # only the SUM over the axes it stretched on. A non-stretching
+        # operand emits the identical statement it did before #174.
+        b1: List[Stmt] = _ag_emit_bcast_accum(body, cl, instrs, ins.a_name,
+                                              Ident(d_name), False, ins.name,
+                                              "a")
+        return _ag_emit_bcast_accum(b1, cl, instrs, ins.b_name,
+                                    Ident(d_name), False, ins.name, "b")
+    if ins.op == "sub":
+        b2: List[Stmt] = _ag_emit_bcast_accum(body, cl, instrs, ins.a_name,
+                                              Ident(d_name), False, ins.name,
+                                              "a")
+        return _ag_emit_bcast_accum(b2, cl, instrs, ins.b_name,
+                                    Ident(d_name), True, ins.name, "b")
+    if ins.op == "mul":
+        # gitea #186 (DEC-TM-18): each contribution reads through
+        # `_ag_operand_val` rather than a bare `Ident`, so a scalar-scalar
+        # `s * <literal>` / `<literal> * s` instruction's literal side (no
+        # name at all, `a_name`/`b_name` == "") supplies its own value
+        # instead of an invalid `Ident("")` -- unchanged for every
+        # pre-existing shape, where both names are always real.
+        ca: Expr = Binary(BinOp.MUL, Ident(d_name),
+                          _ag_operand_val(ins.b_name, ins.scalar_expr))
+        b3: List[Stmt] = _ag_emit_bcast_accum(body, cl, instrs, ins.a_name,
+                                              ca, False, ins.name, "a")
+        cb: Expr = Binary(BinOp.MUL, Ident(d_name),
+                          _ag_operand_val(ins.a_name, ins.scalar_expr))
+        return _ag_emit_bcast_accum(b3, cl, instrs, ins.b_name, cb, False,
+                                    ins.name, "b")
+    if ins.op == "index":
+        return _ag_emit_scatter(body, cl, instrs, ins, d_name)
+    if ins.op == "relu":
+        return _ag_emit_relu(body, cl, instrs, ins, d_name)
+    if ins.op == "sum":
+        return _ag_emit_sum(body, cl, instrs, ins, d_name)
+    if ins.op == "mean":
+        return _ag_emit_mean(body, cl, instrs, ins, d_name)
+    if ins.op == "sum_axis" or ins.op == "mean_axis":
+        return _ag_emit_reduce_axis(body, cl, instrs, ins, d_name)
+    if ins.op == "matmul":
+        return _ag_emit_matmul(body, cl, instrs, ins, d_name)
+    if ins.op == "div":
+        return _ag_emit_div(body, cl, instrs, ins, d_name)
+    if ins.op == "exp":
+        return _ag_emit_exp(body, cl, instrs, ins, d_name)
+    if ins.op == "log":
+        return _ag_emit_log(body, cl, instrs, ins, d_name)
+    if ins.op == "sigmoid":
+        return _ag_emit_sigmoid(body, cl, instrs, ins, d_name)
+    if ins.op == "tanh":
+        return _ag_emit_tanh(body, cl, instrs, ins, d_name)
+    if _ag_is_libm_vjp_name(ins.op):
+        return _ag_emit_libm_row(body, cl, instrs, ins, d_name)
+    if ins.op == "transpose":
+        return _ag_emit_transpose(body, cl, instrs, ins, d_name)
+    if ins.op == "add_ts":
+        return _ag_emit_broadcast_add(body, cl, instrs, ins, d_name)
+    if ins.op == "sub_ts":
+        return _ag_emit_broadcast_sub_ts(body, cl, instrs, ins, d_name)
+    if ins.op == "sub_st":
+        return _ag_emit_broadcast_sub_st(body, cl, instrs, ins, d_name)
+    if ins.op == "mul_ts":
+        return _ag_emit_broadcast_mul(body, cl, instrs, ins, d_name)
+    if ins.op == "div_ts":
+        return _ag_emit_broadcast_div_ts(body, cl, instrs, ins, d_name)
+    if ins.op == "div_st":
+        return _ag_emit_broadcast_div_st(body, cl, instrs, ins, d_name)
+    return body
+
+
+@macro
+task _ag_loop_var(axis: int) -> str:
+    """The reverse sweep's minted loop-variable name for tensor `axis`
+    (gitea #113, classifier C7) -- a fixed prefix per axis, collision-checked
+    against the decorated task's own names before it is ever minted, exactly
+    like every adjoint local (`_ag_adjoint_name`; see this module's header
+    for why that is a CHECK here and not a hygiene guarantee). Two sibling
+    loop nests may reuse the same name: a `for` variable is loop-scoped, so
+    the second nest's binding is fresh, verified on BOTH backends by this
+    slice's own scratch probe before any emitter code was written."""
+    return "ag_i__" + str(axis)
+
+
+@macro
+task _ag_index_loop(base_name: str, shape: _AgShape) -> Expr:
+    """`<base_name>[ag_i__0]` (rank 1) or `<base_name>[ag_i__0, ag_i__1]`
+    (rank 2) -- one element of a tensor shaped `shape`, addressed by the
+    loop variables `_ag_wrap_loops` binds around it. The gitea #113
+    replacement for `_ag_index_lit`, which built the SAME subscript from a
+    compile-time FLAT index and so had to be re-emitted once per element.
+    `shape.dims` has 1 or 2 elements (the rank cap, unchanged by #113)."""
+    if len(shape.dims) == 1:
+        return Index(Ident(base_name), Ident(_ag_loop_var(0)))
+    return MultiIndex(Ident(base_name),
+                      [Ident(_ag_loop_var(0)), Ident(_ag_loop_var(1))])
+
+
+@macro
+task _ag_wrap_loops(shape: _AgShape, inner: List[Stmt]) -> Stmt:
+    """Wrap `inner` in one `for ag_i__<axis> in range(<extent>)` per axis of
+    `shape`, OUTERMOST AXIS FIRST -- so the loop nest visits the elements in
+    row-major order, the LAST axis varying fastest (gitea #113, classifier
+    C7).
+
+    THAT ORDER IS THE WHOLE BIT-EXACTNESS ARGUMENT, and it is why this slice
+    did not have to choose between the loop form and the pinned numbers the
+    tensor-macro epic's cross-oracles record (docs/classifier-app-design.md's
+    own open question for C7, answered here rather than discovered): the
+    order is EXACTLY the flat order `_ag_index_lit` decomposed, so each of
+    the three sites this replaces performs the identical sequence of
+    floating-point operations. It holds for a stronger reason than "same
+    order" alone, though -- every statement these nests carry touches ONE
+    element and reads only that same element's current value, so no
+    iteration's rounding is visible to any other iteration at all, and the
+    per-element result would be unchanged even under a different traversal.
+    The accumulations that genuinely DO depend on order (a `matmul`'s inner
+    product, a `sum`'s reduction) are whole-tensor KERNEL calls in both the
+    forward pass and the VJP, untouched by this slice. So DEC-T6-3's
+    "accumulation order is part of the contract" is honoured with no pinned
+    number changed -- verified, not argued: every `grad_*_exact`/`_fd` and
+    `autograd_*` case passes UNCHANGED across this slice.
+
+    `inner` is a whole statement LIST rather than a single statement so that
+    a VJP needing more than one statement per element needs no second
+    wrapper; the caller gets back one `Stmt` (the outermost loop) to append
+    to the sibling's body."""
+    mut nest: List[Stmt] = inner
+    mut ax: int = len(shape.dims) - 1
+    while ax >= 0:
+        bound: Expr = _ag_extent_expr(shape, ax)
+        loop: Stmt = For(_ag_loop_var(ax), False, Type("", []),
+                         Call(Ident("range"), [bound]), nest, False, "")
+        nest = [loop]
+        ax = ax - 1
+    return nest[0]
+
+
+@macro
+task _ag_tensor_zero(shape: _AgShape) -> Expr:
+    """`Tensor[<dtype>, <shape>](<run-time extents>)` -- the zero-filled
+    constructor call (mirrors `grad_tensor_zero`). Built as a `MultiIndex`
+    callee -- the exact shape a real `Tensor[F32, [2, 3]]()` reflects to
+    (DEC-TM-6/DEC-TM-5), confirmed by this slice's own scratch probe before
+    any VJP code was written.
+
+    ONE ARGUMENT PER DYNAMIC AXIS, IN AXIS ORDER (gitea #173, DEC-TM-16),
+    which is the constructor rule the language already has
+    (`check_block_ctor_extents`, gitea #112): `Tensor[F32, [_, _]](len(x),
+    len(x[0]))` allocates an adjoint shaped like `x`, and
+    `Tensor[F32, [_, 3]](len(x))` supplies only the one axis the annotation
+    left open. A fully literal shape supplies none, so the emitted call is
+    character-for-character the pre-#173 one."""
+    mut args: List[Expr] = []
+    mut ax: int = 0
+    while ax < len(shape.dims):
+        if shape.dims[ax] < 0:
+            args.append(_ag_extent_expr_any(shape, ax))
+        ax = ax + 1
+    return Call(MultiIndex(Ident("Tensor"),
+                           [Ident(shape.dtype), ListLit(shape.extents)]),
+               args)
+
+
+@macro
+task _ag_tensor_type(shape: _AgShape) -> Type:
+    """`Tensor[<dtype>, <shape>]` as a TYPE ANNOTATION (mirrors
+    `grad_tensor_type`)."""
+    return Type("Tensor", [Type(shape.dtype, [])], shape.extents)
+
+
+@macro
+task _ag_const_names(td: TaskDecl, names: Expr) -> List[str] ! MacroError:
+    """The `@grad[constants=[a, b]]` bracket argument as a list of
+    parameter NAMES (gitea #114, classifier C8; re-spelled from the interim
+    `@grad_const[[a, b]]` by gitea #145). The argument is one bracketed LIST
+    of bare identifiers: an item-macro bracket argument arrives as a
+    reflected `ast.Expr` and is never resolved, so `[w, b]` reflects as a
+    `ListLit` of `Ident`s naming nothing (verified by a scratch probe
+    before this surface was designed) -- which is exactly what a list of
+    parameter names needs to be. A bare `@grad` reaches here too, with
+    `grad`'s own DEFAULT `[]` reflected the same way (an empty `ListLit`),
+    so there is one path, not a "no constants" shortcut beside it.
+    Anything else is refused by name; the names themselves are checked
+    against the decorated task's own parameters in
+    `_ag_classify_params`."""
+    mut out: List[str] = []
+    match names:
+        case ListLit(elems, pos):
+            for e in elems:
+                match e:
+                    case Ident(nm, pos, builtin):
+                        out.append(nm)
+                    case _:
+                        fail MacroError(
+                            f"'@grad' '{td.name}': every element of " +
+                            "the 'constants' list must be a parameter NAME")
+        case _:
+            fail MacroError(
+                f"'@grad' '{td.name}': 'constants' must be a list of " +
+                "parameter names, e.g. '@grad[constants=[x, y]]'")
+    return out
+
+
+@macro
+task _ag_synthesize(td: TaskDecl,
+                    const_names: List[str]) -> List[TaskDecl] ! MacroError:
+    """Synthesize `<name>_grad` for a `@grad`-decorated task
+    `td`, differentiating every Tensor parameter `const_names` did not
+    name -- the whole transform (gitea #114,
+    classifier C8). This module's own header has the full account: the
+    fences, the VJP shapes, the out-parameter contract, and the two TM-S3
+    reflection gaps TM-S7 closed."""
+    if td.is_async:
+        fail MacroError(f"'@grad' does not support an async task " +
+                       f"('{td.name}')")
+    ret_ok: bool = (td.has_ret and td.ret_type.name == "float" and
+                   len(td.ret_type.args) == 0 and
+                   len(td.ret_type.extents) == 0)
+    if not ret_ok:
+        fail MacroError(
+            f"'@grad' requires a task returning 'float' (a scalar " +
+            f"loss); '{td.name}' does not")
+    if len(td.body) == 0:
+        fail MacroError(
+            f"'@grad' requires a task with a body; '{td.name}' has " +
+            "none ('@extern'/'@native')")
+    cl: _AgClassified = _ag_classify_params(td, const_names)!
+    plan: _AgPlan = _ag_walk_body(cl, td)!
+    ret_idx: int = plan.ret_idx
+    instrs: List[_AgInstr] = _ag_mark_needed(plan.instrs, ret_idx)
+
+    # ONE out-parameter and ONE internal adjoint per DIFFERENTIATED
+    # parameter, both minted in parameter order (gitea #114) -- each name
+    # checked before it is minted, exactly as the single-parameter version
+    # checked its one (this module's header: an item macro's introduced
+    # names get no hygiene guarantee, MEASURED). Two MINTED names cannot
+    # collide with each other, which is why nothing here checks for that:
+    # both spellings are injective in the parameter's own name
+    # (`<p>_grad`, `ag_d__<p>`) and a task's parameter names are already
+    # unique. A `loss(w, w_grad)` or a `loss(w, ag_d__w)` is caught by
+    # `_ag_name_is_bound` against the decorated task instead.
+    mut out_names: List[str] = []
+    for tp in cl.tracked:
+        on: str = _ag_out_name(tp.name)
+        if _ag_name_is_bound(td, instrs, on):
+            fail MacroError(
+                f"'@grad' '{td.name}': gradient parameter " +
+                f"'{on}' is already bound")
+        out_names.append(on)
+    mut adj_names: List[str] = []
+    for tp2 in cl.tracked:
+        an: str = _ag_adjoint_name(tp2.name)
+        an_bad: bool = (_ag_name_is_bound(td, instrs, an) or
+                       _ag_name_in(out_names, an))
+        if an_bad:
+            fail MacroError(
+                f"'@grad' '{td.name}': adjoint local '{an}' is " +
+                "already bound")
+        adj_names.append(an)
+    for ins in instrs:
+        if ins.needed:
+            adj: str = _ag_adjoint_name(ins.name)
+            adj_bad: bool = (_ag_name_is_bound(td, instrs, adj) or
+                            _ag_name_in(out_names, adj))
+            if adj_bad:
+                fail MacroError(
+                    f"'@grad' '{td.name}': adjoint local '{adj}' is " +
+                    "already bound")
+
+    # The reverse sweep's minted LOOP VARIABLES (gitea #113, classifier C7),
+    # checked exactly like every other name this module mints and for the
+    # same reason (this module's header: an item macro's introduced locals
+    # get no hygiene guarantee, MEASURED). The check spans one axis per
+    # tensor rank any emitted nest will span -- EVERY differentiated
+    # parameter's own rank (each one's copy-out loops) and every needed
+    # `relu`/`sum` operand's. It is deliberately CONSERVATIVE about which
+    # nests are actually emitted (a `relu`/`sum` over a DEAD operand emits
+    # none, and is counted here anyway): over-refusing a name nothing would
+    # have shadowed costs one honest diagnostic, while under-checking would
+    # let a loop variable silently shadow a forward local the mask itself
+    # reads.
+    mut loop_rank: int = 0
+    for tp3 in cl.tracked:
+        tr: int = len(tp3.shape.dims)
+        if tr > loop_rank:
+            loop_rank = tr
+    for ins2 in instrs:
+        if ins2.needed and (ins2.op == "relu" or ins2.op == "sum" or
+                            ins2.op == "mean" or ins2.op == "sum_axis" or
+                            ins2.op == "mean_axis"):
+            opr: int = len(ins2.operand_shape.dims)
+            if opr > loop_rank:
+                loop_rank = opr
+        # ...and every tensor instruction's OWN rank, since gitea #174: a
+        # broadcast-aware adjoint accumulation reduces over the adjoint's
+        # own axes with the same loop variables (`_ag_bcast_arm`), and the
+        # adjoint of an intermediate has that instruction's shape.
+        if ins2.needed and ins2.is_tensor:
+            inr: int = len(ins2.shape.dims)
+            if inr > loop_rank:
+                loop_rank = inr
+    mut lax: int = 0
+    while lax < loop_rank:
+        lv: str = _ag_loop_var(lax)
+        lv_bad: bool = (_ag_name_is_bound(td, instrs, lv) or
+                       _ag_name_in(out_names, lv))
+        if lv_bad:
+            fail MacroError(
+                f"'@grad' '{td.name}': loop variable '{lv}' is " +
+                "already bound")
+        lax = lax + 1
+    # ...and the one FREE name those loops call (see `_ag_binds_range` for
+    # why this is a check rather than something hygiene covers).
+    if _ag_binds_free_name(td, "range"):
+        fail MacroError(
+            f"'@grad' '{td.name}': may not bind a parameter or local " +
+            "named 'range' -- the synthesized reverse sweep emits " +
+            "'for ... in range(...)' loops that call it")
+    # ...and `len`, the one further free name a RUN-TIME extent is read
+    # through (gitea #173, DEC-TM-16) -- asked only when some shape actually
+    # is dynamic, for the reason `_ag_binds_free_name`'s own doc gives.
+    mut needs_len: bool = False
+    for tp4 in cl.tracked:
+        if _ag_shape_is_dynamic(tp4.shape):
+            needs_len = True
+    for ins6 in instrs:
+        if ins6.needed:
+            if ins6.is_tensor and _ag_shape_is_dynamic(ins6.shape):
+                needs_len = True
+            if _ag_shape_is_dynamic(ins6.operand_shape):
+                needs_len = True
+    if needs_len and _ag_binds_free_name(td, "len"):
+        fail MacroError(
+            f"'@grad' '{td.name}': may not bind a parameter or local " +
+            "named 'len' -- a Tensor parameter here has a run-time extent, " +
+            "and the synthesized sibling reads it with 'len(...)'")
+    # ...and `float`, which a `mean` reverse sweep calls on the element count.
+    mut needs_float: bool = False
+    for ins8 in instrs:
+        if ins8.needed and (ins8.op == "mean" or ins8.op == "mean_axis"):
+            needs_float = True
+    if needs_float and _ag_binds_free_name(td, "float"):
+        fail MacroError(
+            f"'@grad' '{td.name}': may not bind a parameter or local " +
+            "named 'float' -- a 'mean' reverse sweep calls it on the " +
+            "element count")
+    # ...and the two names a BROADCAST-AWARE adjoint accumulation binds
+    # (gitea #174, DEC-T-BCAST). Conservative in the same way `loop_rank`
+    # above is: asked for EVERY instruction and both operand roles, not only
+    # for the ones that will actually reduce, because over-refusing a name
+    # nothing would have shadowed costs one honest diagnostic while
+    # under-checking would let a bound contribution silently shadow a
+    # forward local the reverse sweep still reads.
+    for ins7 in instrs:
+        for role in ["a", "b"]:
+            for tr2 in [False, True]:
+                bn: str = _ag_bcast_temp(ins7.name, role, tr2)
+                bn_bad: bool = (_ag_name_is_bound(td, instrs, bn) or
+                               _ag_name_in(out_names, bn))
+                if bn_bad:
+                    fail MacroError(
+                        f"'@grad' '{td.name}': the name '{bn}' is already " +
+                        "bound -- the synthesized reverse sweep binds it " +
+                        "for a broadcast adjoint")
+
+    # The forward pass, verbatim (values, not pointers -- no clone needed).
+    mut body: List[Stmt] = []
+    for ins3 in instrs:
+        body.append(ins3.src)
+
+    # Each differentiated parameter's own internal adjoint -- ALWAYS
+    # declared (the final copy-out reads it regardless of contributions, so
+    # a parameter the body never reads gets a ZERO gradient rather than an
+    # absent one).
+    mut ti: int = 0
+    while ti < len(cl.tracked):
+        body.append(Let(adj_names[ti], True, False, Type("", []), True,
+                        _ag_tensor_zero(cl.tracked[ti].shape)))
+        ti = ti + 1
+
+    # Every other NEEDED instruction's adjoint: 0.0/zero-tensor, or the
+    # seed 1.0 at the returned value (d(loss)/d(loss) = 1). `ret_idx` is
+    # `plan.ret_idx` (above) -- the STORED index the body walk found by
+    # name, never re-derived from `needed` or the list's own length (the
+    # bug `autograd_unreached_instr_no_adjoint` pins).
+    n: int = len(instrs)
+    mut qi: int = 0
+    while qi < n:
+        ins4: _AgInstr = instrs[qi]
+        if ins4.needed:
+            adj2: str = _ag_adjoint_name(ins4.name)
+            mut init: Expr = Float("0.0")
+            if qi == ret_idx:
+                init = Float("1.0")
+            elif ins4.is_tensor:
+                init = _ag_tensor_zero(ins4.shape)
+            body.append(Let(adj2, True, False, Type("", []), True, init))
+        qi = qi + 1
+
+    # The reverse sweep: last instruction to first.
+    mut ki: int = n - 1
+    while ki >= 0:
+        ins5: _AgInstr = instrs[ki]
+        if ins5.needed:
+            d_name: str = _ag_adjoint_name(ins5.name)
+            body = _ag_emit_reverse_instr(body, cl, instrs, ins5, d_name)
+        ki = ki - 1
+
+    # The final copy-out, ONE LOOP NEST PER DIFFERENTIATED PARAMETER: the
+    # internal accumulator's elements, one at a time, into that
+    # parameter's own caller-visible out-parameter -- over a loop nest
+    # since gitea #113 (classifier C7), where it was unrolled per element
+    # before. Element by element it stays (never a whole-tensor
+    # assignment), for the reason this module's header gives: composing
+    # onto a `mut` PARAMETER would REBIND it rather than write the
+    # caller's storage.
+    mut ci: int = 0
+    while ci < len(cl.tracked):
+        shp2: _AgShape = cl.tracked[ci].shape
+        target2: Expr = _ag_index_loop(out_names[ci], shp2)
+        value2: Expr = _ag_index_loop(adj_names[ci], shp2)
+        copy_out: Stmt = Assign(target2, AssignOp.SET, value2)
+        body.append(_ag_wrap_loops(shp2, [copy_out]))
+        ci = ci + 1
+
+    # return <loss> -- the gradients already live in the out-parameters.
+    ret_name: str = instrs[ret_idx].name
+    body.append(Return(True, Ident(ret_name)))
+
+    mut params: List[Param] = []
+    for p in td.params:
+        params.append(p)
+    mut oi: int = 0
+    while oi < len(cl.tracked):
+        params.append(Param(out_names[oi],
+                            _ag_tensor_type(cl.tracked[oi].shape), True))
+        oi = oi + 1
+    # gitea #50 TM-S7 (DEC-TM-9): a real, triple-quoted docstring on the
+    # synthesized sibling -- TaskDecl.doc's own doc (ast.velo) requires the
+    # RAW quoted lexeme, so the quote characters are written explicitly here
+    # (an ordinary, backslash-escaping string literal, not a docstring
+    # itself -- unlike a triple-quoted one, it supports `\"`). Mirrors the
+    # C builtin's own synthesized doc (`grad_build_sibling`'s `doc[]`),
+    # which is what stops the "no docstring" NOTE this module's header
+    # used to document as an open gap.
+    doc: str = ("\"\"\"Synthesized by '@grad' (gitea #50 TM-S5/S6/S7, " +
+               "#114): the loss and, via the trailing out-parameters, its " +
+               "gradient with respect to each differentiated " +
+               "parameter.\"\"\"")
+    sib: TaskDecl = TaskDecl(td.name + "_grad", params, True,
+                             Type("float", []), body, doc)
+    return [sib]
+
+
+@macro
+task grad(td: TaskDecl, constants: Expr = []) -> List[TaskDecl] ! MacroError:
+    """Synthesize `<name>_grad` for `@grad`-decorated task `td`,
+    differentiating EVERY Tensor parameter it declares (gitea #114,
+    classifier C8, DEC-TM-14): the sibling takes one trailing `mut
+    <param>_grad` out-parameter per Tensor parameter, in declaration
+    order, and returns the loss.
+
+    `@grad[constants=[x, y]]` holds the named Tensor parameters CONSTANT --
+    they ride the forward pass and get no adjoint, no gradient and no
+    out-parameter -- so `@grad[constants=[x, y]] task loss(x, y, w, b)`
+    differentiates `w` and `b` only and the sibling is
+    `loss_grad(x, y, w, b, w_grad, b_grad)`. The batch and the targets of a
+    training loss are the motivating shape: they are large, and their
+    gradients are never wanted. Naming a non-parameter, a non-Tensor
+    parameter, or every Tensor parameter is refused by name.
+
+    ONE macro, not two (gitea #145, docs/macros-design.md DEC-MACRO-11).
+    `constants`'s default `[]` is SURFACE SYNTAX, reflected through the
+    same path a supplied bracket argument takes, so a bare `@grad` IS
+    `@grad[constants=[]]` -- by construction, not by two wrappers that
+    agree. It replaces the interim `@grad_const[[...]]` spelling
+    (DEC-TM-14), which existed only because a macro could not take an
+    optional argument. The keyword is `constants` and not `const` because
+    `const` is a velo KEYWORD and so cannot be a parameter name (naming.md
+    R38).
+
+    Named `grad`, taking over the name the C builtin of the same name
+    carried until TM-S7 retired it (DEC-TM-9)."""
+    return _ag_synthesize(td, _ag_const_names(td, constants)!)!

@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# gitea #1223, a loop that calls back into its own task (a recursive printer
+# over a tree, a recursive-descent parser, mutual recursion) rewinds: the
+# call is walked as an ordinary callee frame, so the nested activation runs
+# inside the pass and gives back what it made with it. A fault deep in the
+# recursion, and a recursive task that stores into the caller's list (which
+# stays refused), are read back too.
+# The `scope_rewind_` prefix runs each under codegen_parity_asan;
+# tests/unit/test_lang_codegen_long_lived.c holds the absolute output and
+# tests/unit/test_lang_escape.c the verdicts.
+
+# @case scope_rewind_self_call_tree
+"""A recursive printer whose loop over a node's children calls itself."""
+
+type Tree = Leaf | Node
+
+struct Leaf:
+    """A leaf."""
+    v: int
+
+struct Node:
+    """An inner node."""
+    name: str
+    kids: List[Tree]
+
+task build(depth: int, width: int, base: int) -> Tree:
+    """A full tree of the given depth and width."""
+    if depth == 0:
+        return Leaf(base)
+    mut kids: List[Tree] = []
+    mut i: int = 0
+    while i < width:
+        kids.append(build(depth - 1, width, base * width + i))
+        i = i + 1
+    return Node(f"n{depth}", kids)
+
+task show(t: Tree) -> str:
+    """The tree as text: each kept piece is the pass's label and the
+    child's own text, made by the nested activation."""
+    match t:
+        case Leaf(v):
+            return f"{v}"
+        case Node(name, kids):
+            mut parts: List[str] = []
+            for k in kids:
+                label = f"{name}:"
+                s = show(k)
+                if len(s) > 1:
+                    parts.append(label + s)
+            mut out: str = "("
+            for p in parts:
+                out = out + p + " "
+            return out + ")"
+    return "?"
+
+task weight(t: Tree, depth: int) -> int:
+    """A word result: each pass makes a temporary and recurses."""
+    match t:
+        case Leaf(v):
+            return v
+        case Node(name, kids):
+            mut total: int = 0
+            for k in kids:
+                tag = f"{name}/{depth}"
+                total = total + len(tag) + weight(k, depth + 1)
+            return total
+    return 0
+
+task main():
+    """Print a small tree's text and a bigger tree's weight."""
+    small = build(2, 3, 1)
+    text = show(small)
+    big = build(6, 4, 1)
+    print(text, len(show(big)), weight(big, 0))
+
+# @case scope_rewind_self_call_parser
+"""A recursive-descent parser over a token list: a nested list is parsed by
+the parser's own loop calling back into it, and the cursor is a word slot of
+a list the caller owns."""
+
+task parse_list(toks: List[str], mut cur: List[int], depth: int) -> int:
+    """Sums a list starting after its `(`, nested lists weighted by depth."""
+    mut total: int = 0
+    mut done: bool = False
+    while not done and cur[0] < len(toks):
+        tok = toks[cur[0]]
+        cur[0] = cur[0] + 1
+        trace = f"{depth}:{tok}"
+        if tok == ")":
+            done = True
+        elif tok == "(":
+            total = total + parse_list(toks, cur, depth + 1) * (depth + 1)
+        else:
+            total = total + len(tok) + len(trace)
+    return total
+
+task main():
+    """Parse one nested list."""
+    mut toks: List[str] = ["("]
+    mut i: int = 0
+    while i < 300:
+        toks.append("(")
+        toks.append(f"a{i}")
+        toks.append("(")
+        toks.append("bb")
+        toks.append(")")
+        toks.append(")")
+        i = i + 1
+    toks.append(")")
+    mut cur: List[int] = [1]
+    print(parse_list(toks, cur, 0), cur[0], len(toks))
+
+# @case scope_rewind_self_call_mutual
+"""Mutual recursion: the loop is in one task, the call back into it goes
+through the other, and each passes on a str made in the pass."""
+
+task count_even(s: str, k: int) -> int:
+    """Each pass makes a piece and hands it to the other side."""
+    mut n: int = 0
+    for i in range(len(s)):
+        piece = s[i:] + f"{k}"
+        if k > 0 and i < 2:
+            n = n + count_odd(piece, k - 1)
+        n = n + len(piece) % 3
+    return n
+
+task count_odd(s: str, k: int) -> int:
+    """The other side: one step back into the loop's task."""
+    if k == 0:
+        return len(s)
+    return count_even(s[1:] + "z", k - 1) + 1
+
+task main():
+    """Run both sides."""
+    print(count_even("abcdefgh", 8), count_odd("xyzw", 5))
+
+# @case scope_rewind_self_call_fault
+"""A fault deep in the recursion leaves through every open pass."""
+
+task dig(xs: List[int], k: int) -> int:
+    """Each pass recurses one level deeper; the deepest one indexes past
+    the end."""
+    mut n: int = 0
+    for i in range(2):
+        note = f"{k}-{i}"
+        print(note)
+        n = n + len(note)
+        if i == 1 and k < 3:
+            n = n + dig(xs, k + 1)
+        if k == 3 and i == 1:
+            n = n + xs[k + 5]
+    return n
+
+task main():
+    """Faults."""
+    print(dig([1, 2, 3], 0))
+
+# @case scope_rewind_self_call_outer_store
+"""A recursive task that appends into the caller's list: the nested
+activation stores into a list from before the pass, so the loop stays
+refused and every kept value survives."""
+
+task fill(mut keep: List[str], k: int) -> int:
+    """Appends one str per pass and recurses."""
+    mut i: int = 0
+    while i < 3:
+        keep.append(f"k{k}-{i}")
+        if k > 0:
+            fill(keep, k - 1)
+        i = i + 1
+    return len(keep)
+
+task main():
+    """Every kept value is read back."""
+    mut keep: List[str] = []
+    n = fill(keep, 5)
+    mut w: int = 0
+    for s in keep:
+        w = w + len(s)
+    print(n, w, keep[0], keep[n - 1])
+
+# @case scope_rewind_self_call_returns_param
+"""A recursive task that hands back its parameter: the pass keeps a list it
+made through the nested call's result, so the loop stays refused, and a
+str kept the same way is carried across the rewind."""
+
+task f(xs: List[int], k: int) -> List[int]:
+    """Returns its parameter; the loop keeps the nested call's result."""
+    mut keep: List[int] = [0]
+    for i in range(3):
+        t = [i * 10 + k, k]
+        if k > 0:
+            keep = f(t, k - 1)
+    print(keep)
+    return xs
+
+task g(s: str, k: int) -> str:
+    """The str twin."""
+    mut keep: str = "start"
+    for i in range(3):
+        t = f"t{k}-{i}" + s
+        if k > 0:
+            keep = g(t, k - 1)
+    print(keep)
+    return s
+
+task main():
+    """Both."""
+    print(f([7], 2))
+    print(g("x", 2))
+
+# @case scope_rewind_cycle_widen
+"""Recursions whose calls hand on wider classes than they were entered
+with: a tree built and walked per pass, a recursion handing on a str it
+made, freshness moving one parameter per level, and a chain a recursive
+builder made, edited in the pass. Every result is read back."""
+
+struct Node:
+    """A binary tree node; a leaf is a null child."""
+    left: Node
+    right: Node
+
+struct Link:
+    """A chain link."""
+    v: int
+    tag: str
+    next: Link
+
+task make(depth: int) -> Node:
+    """A full tree."""
+    if depth == 0:
+        return None
+    return Node(make(depth - 1), make(depth - 1))
+
+task check(node: Node) -> int:
+    """Counts nodes."""
+    if node == None:
+        return 1
+    return 1 + check(node.left) + check(node.right)
+
+task path(s: str, n: int) -> int:
+    """A recursion handing on a str it made."""
+    if n == 0:
+        return len(s)
+    return path(s + f"{n}", n - 1) + 1
+
+task shift3(a: str, b: str, c: str, k: int) -> int:
+    """Freshness moves one parameter per level."""
+    if k == 0:
+        return len(a) * 100 + len(b) * 10 + len(c)
+    return shift3(a + "x", a, b, k - 1) + 0
+
+task chain(depth: int) -> Link:
+    """A chain."""
+    if depth == 0:
+        return None
+    return Link(depth, f"d{depth}", chain(depth - 1))
+
+task main():
+    """Each shape in a loop."""
+    base: str = "b"
+    mut t: int = 0
+    mut u: int = 0
+    mut w: int = 0
+    mut last: str = ""
+    for i in range(300):
+        tree = make(4)
+        t = t + check(tree)
+        u = u + path(base, 5) + shift3(base, base, base, 4)
+        mut n = chain(4)
+        n.v = i
+        n.next.tag = f"x{i}"
+        w = w + n.v + len(n.next.tag) + n.next.next.v
+        last = n.next.tag
+    print(t, u, w, last)
+
+# @case scope_rewind_deep_mutual_build
+"""A builder and a wrapper calling each other build a chain per pass; the
+pass edits it, and a tag is carried out of the pass."""
+
+struct Node:
+    """A node."""
+    tag: str
+    kid: Node
+
+task build(s: str, d: int) -> Node:
+    """Build via walk."""
+    if d == 0:
+        return Node(s, None)
+    return Node(s, wrap(s + "b", d - 1))
+
+task wrap(s: str, d: int) -> Node:
+    """Back into build."""
+    return build(s + "w", d)
+
+task main():
+    """Edit a built chain; keep its tag outside."""
+    mut keep: str = ""
+    mut tot: int = 0
+    for i in range(100):
+        mut n = build(f"r{i}", 3)
+        n.kid.tag = f"e{i}"
+        tot = tot + len(n.kid.kid.tag)
+        keep = n.kid.kid.tag
+    print(tot, keep)

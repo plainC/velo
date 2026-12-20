@@ -1,0 +1,349 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_landq: the merge queue's section of the loop board (gitea #1569
+# L6, docs/landq-design.md section 8). A module of apps-velo/loopboard.velo,
+# not a program.
+#
+# tools/board_scan.sh --landq DIR prints landq's own files as rows (its
+# header says which); this module turns them back into landq's records
+# with landq's own parsers and shows them with landq's own numbers: a
+# ticket's position and ETA (landq_store), a waiting request's position
+# and ETA (landq_lease), the capacity model (landq_capacity). Nothing is
+# computed twice, so the board and `landq status`/`capacity` agree.
+"""loopboard_landq: landq's tickets, leases, capacity and flags."""
+
+import html
+from landq_capacity import Capacity, Flag, Row, capacity_line, flag_of, models, over, row_of, span
+from landq_lease import Box, Held, Lease, Request, ahead_of, box_of, eta_of, implicit_box, lease_of
+from landq_lease import request_of, slots_used
+from landq_store import Entry, State, Ticket, eta_s, int_of, iso, position, state_of, ticket_of
+from loopboard_box import age_text, iso_epoch
+from loopboard_lanes import issue_link, table_of
+from loopboard_page import param_links, time_el
+
+# Ended tickets shown under the live ones, at most, from the last day.
+const ended_shown: int = 10
+# Ladder-time findings (the flags) on one page of their list; the query
+# parameter `findings` pages it.
+const findings_shown: int = 10
+# A daemon heartbeat older than this is shown as a warning: the daemon
+# beats every poll (30 s by default) and at least every second while a
+# command runs, so 5 minutes is ten missed polls, past any takeover.
+const daemon_stale_s: int = 300
+
+
+struct LandqView:
+    """What the scan read of landq: the tickets, the open requests, the
+    box registry, the measured rows of the last day, the flags, where each
+    tier's ladders stand against their budget, the daemon's last heartbeat and the newest weekly report ("" for none);
+    `seen` False when the scan read no landq at all."""
+    seen: bool
+    entries: List[Entry]
+    held: List[Held]
+    boxes: List[Box]
+    rows: List[Row]
+    flags: List[Flag]
+    ladders: List[str]
+    daemon_at: str
+    report: str
+
+
+task halves(f: List[str]) -> List[str]:
+    """A `lqticket`/`lqrequest` row's two files as text: the fields after
+    the number up to `--`, and those after it, one line each."""
+    mut a: List[str] = []
+    mut b: List[str] = []
+    mut second: bool = False
+    for i in range(2, len(f)):
+        if f[i] == "--" and not second:
+            second = True
+        elif second:
+            b.append(f[i])
+        else:
+            a.append(f[i])
+    return ["\n".join(a) + "\n", "\n".join(b) + "\n"]
+
+
+task landq_view(scan: str) -> LandqView:
+    """The landq rows of a scan answer, parsed by landq's own code."""
+    mut entries: List[Entry] = []
+    mut held: List[Held] = []
+    mut boxes: List[Box] = []
+    mut rows: List[Row] = []
+    mut flags: List[Flag] = []
+    mut ladders: List[str] = []
+    mut daemon_at: str = ""
+    mut report: str = ""
+    mut seen: bool = False
+    for line in scan.split("\n"):
+        f: List[str] = line.split("\t")
+        k: str = f[0]
+        if k == "lqticket" and len(f) >= 3:
+            h: List[str] = halves(f)
+            t: Ticket = ticket_of(h[0])
+            s: State = state_of(h[1])
+            if t.number > 0 and t.number == int_of(f[1]) and s.state != "":
+                entries.append(Entry(t, s))
+            seen = True
+        elif k == "lqrequest" and len(f) >= 3:
+            h2: List[str] = halves(f)
+            r: Request = request_of(h2[0])
+            l: Lease = lease_of(h2[1])
+            if r.number > 0 and r.number == int_of(f[1]) and l.state != "":
+                held.append(Held(r, l))
+            seen = True
+        elif k == "lqbox" and len(f) >= 18:
+            boxes.append(box_of(f[1:]))
+            seen = True
+        elif k == "lqjob" and len(f) >= 17:
+            row: Row = row_of(f[1:])
+            if row.at >= 0:
+                rows.append(row)
+            seen = True
+        elif k == "lqflag" and len(f) >= 2:
+            fl: Flag = flag_of(f[1], "\n".join(f[2:]) + "\n")
+            if fl.rule != "":
+                flags.append(fl)
+            seen = True
+        elif k == "lqladder" and len(f) >= 2:
+            ladders.append(f[1])
+            seen = True
+        elif k == "lqdaemon" and len(f) >= 2:
+            daemon_at = f[1]
+            seen = True
+        elif k == "lqreport" and len(f) >= 2:
+            report = f[1]
+            seen = True
+    return LandqView(seen, by_number(entries), held_by_number(held), boxes, rows, flags, ladders, daemon_at, report)
+
+
+task by_number(es: List[Entry]) -> List[Entry]:
+    """`es` by ticket number (the scan lists directories in name order)."""
+    mut out: List[Entry] = []
+    for e in es:
+        mut at: int = len(out)
+        while at > 0 and out[at - 1].ticket.number > e.ticket.number:
+            at -= 1
+        out = out[0:at] + [e] + out[at:]
+    return out
+
+
+task held_by_number(hs: List[Held]) -> List[Held]:
+    """`hs` by request number (the scan lists directories in name order,
+    so 10 before 2)."""
+    mut out: List[Held] = []
+    for h in hs:
+        mut at: int = len(out)
+        while at > 0 and out[at - 1].req.number > h.req.number:
+            at -= 1
+        out = out[0:at] + [h] + out[at:]
+    return out
+
+
+task shown_tickets(es: List[Entry], now: int) -> List[Entry]:
+    """The live tickets by number, then the newest ended ones of the last
+    day, newest first."""
+    mut live: List[Entry] = []
+    mut ended: List[Entry] = []
+    for e in es:
+        if e.state.state == "queued" or e.state.state == "landing":
+            live.append(e)
+        elif e.state.at >= now - 86400:
+            mut at: int = len(ended)
+            while at > 0 and ended[at - 1].state.at < e.state.at:
+                at -= 1
+            ended = ended[0:at] + [e] + ended[at:]
+    return live + ended[0:ended_shown]
+
+
+task ticket_table(es: List[Entry], now: int, gitea: str) -> html.Element:
+    """The tickets: number, tag, issue, tier, state, position and ETA for
+    a queued one, since when, and the result or note."""
+    mut body = html.tbody()
+    for e in shown_tickets(es, now):
+        t: Ticket = e.ticket
+        s: State = e.state
+        p: int = position(es, t.number)
+        eta: int = eta_s(es, t.number)
+        mut tr = html.tr().cls(s.state)
+        tr.add(html.td().text(str(t.number)))
+        tr.add(html.td().text(t.tag))
+        tr.add(html.td().add(issue_link(gitea, t.issue)))
+        tr.add(html.td().text(t.tier))
+        tr.add(html.td().text(s.state))
+        tr.add(html.td().text(str(p) if p > 0 else "-"))
+        tr.add(html.td().text(span(eta) if p > 0 else "-"))
+        tr.add(html.td().add(time_el(iso(s.at))))
+        tr.add(html.td().text(s.result if s.result != "" else s.note))
+        body.add(tr)
+    return table_of(["#", "tag", "issue", "tier", "state", "position", "ETA", "since", "result"], body)
+
+
+task view_boxes(v: LandqView) -> List[Box]:
+    """The registry the scan read, or the implicit row of each box a lease
+    names when the store has no `boxes.tsv` yet (landq writes its one
+    implicit row at the first command that reads the registry, so this is
+    only a store no command has read yet)."""
+    if len(v.boxes) > 0:
+        return v.boxes
+    mut out: List[Box] = []
+    mut ids: List[str] = []
+    for h in v.held:
+        if h.st.state == "granted" and h.st.box not in ids:
+            ids.append(h.st.box)
+            out.append(implicit_box(h.st.box, "-"))
+    return out
+
+
+task lease_text(h: Held, now: int) -> str:
+    """A granted lease as the box row lists it."""
+    tail: str = " (" + age_text(max(0, now - h.st.granted_s)) + ")" + (", flagged long" if h.st.flagged else "")
+    return f"{h.req.kind} {h.req.who} #{h.req.number}" + (f" slot {h.st.slot}" if h.req.kind != "landing" else "") + tail
+
+
+task box_table(v: LandqView, now: int) -> html.Element:
+    """Per box: the slots its leases take of its slots, the leases, and
+    the requests waiting with their position and ETA."""
+    boxes: List[Box] = view_boxes(v)
+    mut body = html.tbody()
+    for b in boxes:
+        used: int = slots_used(v.held, b.id)
+        mut leases: List[str] = []
+        for h in v.held:
+            if h.st.state == "granted" and h.st.box == b.id:
+                leases.append(lease_text(h, now))
+        mut tr = html.tr()
+        if used > b.slots:
+            tr = tr.cls("lv-bad")
+        tr.add(html.td().text(b.id))
+        tr.add(html.td().text(f"{used}/{b.slots}"))
+        tr.add(html.td().text("; ".join(leases) if len(leases) > 0 else "-"))
+        body.add(tr)
+    mut waiting: List[str] = []
+    for h in v.held:
+        if h.st.state == "waiting":
+            eta: int = eta_of(boxes, v.held, h, now)
+            waiting.append(f"{h.req.kind} {h.req.who} #{h.req.number}: position {len(ahead_of(boxes, v.held, h, now)) + 1}, ETA {span(eta)}")
+    mut tr2 = html.tr()
+    tr2.add(html.td().text("waiting"))
+    tr2.add(html.td().text(str(len(waiting))))
+    tr2.add(html.td().text("; ".join(waiting) if len(waiting) > 0 else "-"))
+    body.add(tr2)
+    return table_of(["box", "slots", "leases"], body)
+
+
+task newest_first(fs: List[Flag]) -> List[Flag]:
+    """`fs` by name, newest first: a flag's name starts with its UTC time."""
+    mut out: List[Flag] = []
+    for f in fs:
+        mut at: int = len(out)
+        while at > 0 and out[at - 1].name < f.name:
+            at -= 1
+        out = out[0:at] + [f] + out[at:]
+    return out
+
+
+task findings(fs: List[Flag], page: int) -> html.Element:
+    """Page `page` of the ladder-time findings, newest first, under their
+    heading, with the links to the other pages."""
+    off: int = (page - 1) * findings_shown
+    ordered: List[Flag] = newest_first(fs)
+    shown: List[Flag] = ordered[off:off + findings_shown] if off < len(ordered) else []
+    mut out = html.div()
+    out.add(html.h3().id("findings").text(f"Ladder-time findings ({len(fs)})"))
+    mut fl = html.ul()
+    for f in shown:
+        fl.add(html.li().cls("lv-bad").text(f"{f.rule} {f.id}: {f.what}"))
+    out.add(fl)
+    out.add(param_links("/", "findings", "findings", page, len(shown), len(ordered) > off + findings_shown))
+    return out
+
+
+task daemon_line(at: str, now: int) -> html.Element:
+    """The daemon's last heartbeat, a warning when it is old or missing."""
+    t: int = iso_epoch(at)
+    if t < 0:
+        return html.p().cls("lv-warn").text("no landq daemon heartbeat")
+    age: int = max(0, now - t)
+    return html.p().cls("lv-warn" if age > daemon_stale_s else "rec").text("daemon heartbeat ").add(time_el(at)).text(" (" + age_text(age) + " ago)")
+
+
+task landq_section(v: LandqView, now: int, gitea: str, findings_page: int) -> html.Element:
+    """The merge queue's section: the daemon, the capacity line per box
+    and in total, each tier's ladders against their budget, the flags (page
+    `findings_page` of them), the tickets, the leases per box and the
+    newest weekly report."""
+    mut sec = html.section().id("landq")
+    mut queued: int = 0
+    for e in v.entries:
+        if e.state.state == "queued":
+            queued += 1
+    sec.add(html.h2().text(f"Merge queue: landq ({queued} queued)"))
+    if not v.seen:
+        sec.add(html.p().cls("rec").text("landq has no state here yet"))
+        return sec
+    sec.add(daemon_line(v.daemon_at, now))
+    mut caps = html.ul()
+    for c in models(v.rows, view_boxes(v), now):
+        mut li = html.li().text(capacity_line(c))
+        if over(c):
+            li = li.cls("lv-bad")
+        caps.add(li)
+    for l in v.ladders:
+        caps.add(html.li().text("ladder " + l))
+    sec.add(caps)
+    if len(v.flags) > 0:
+        sec.add(findings(v.flags, findings_page))
+    sec.add(ticket_table(v.entries, now, gitea))
+    sec.add(box_table(v, now))
+    if v.report != "":
+        sec.add(html.p().text("weekly capacity report: ").add(html.a().attr("href", "/landq/report/" + v.report).text(v.report)))
+    return sec
+
+
+# --- the fixture (loopboard_landq_test's) -------------------------------------
+
+task landq_fixture() -> str:
+    """A scan answer's landq rows at 2025-11-20T01:00:00Z: a landed, a
+    landing, two queued and a bounced ticket, a granted and a waiting
+    lane request, one box, four measured rows, a flag, a ladder's budget
+    line, the daemon's heartbeat and a weekly report; a ticket whose file names another
+    number, a request without a state and a flag without a rule, which are
+    skipped."""
+    t: str = "\t"
+    lines: List[str] = [
+        "lqticket" + t + "1" + t + "number 1" + t + "tag a1" + t + "clone /c/a" + t + "shas aaaa" + t + "issue 1569" + t + "tier land" + t + "submitted_s 1763596800"
+        + t + "--" + t + "state landed" + t + "at_s 1763597400" + t + "result 0123456789" + t + "wait_s 60" + t + "land_s 600" + t + "batch 1",
+        "lqticket" + t + "2" + t + "number 2" + t + "tag b2" + t + "clone /c/b" + t + "shas bbbb" + t + "issue 0" + t + "tier land" + t + "submitted_s 1763598000"
+        + t + "--" + t + "state landing" + t + "at_s 1763599800" + t + "wait_s 1800" + t + "batch 2",
+        "lqticket" + t + "4" + t + "number 4" + t + "tag d4" + t + "clone /c/d" + t + "shas dddd" + t + "issue 7" + t + "tier full" + t + "submitted_s 1763600000"
+        + t + "--" + t + "state queued" + t + "at_s 1763600000",
+        "lqticket" + t + "3" + t + "number 3" + t + "tag c3" + t + "clone /c/c" + t + "shas cccc" + t + "issue 0" + t + "tier land" + t + "submitted_s 1763599000"
+        + t + "--" + t + "state queued" + t + "at_s 1763599000",
+        "lqticket" + t + "5" + t + "number 5" + t + "tag e5" + t + "clone /c/e" + t + "shas eeee" + t + "issue 0" + t + "tier land" + t + "submitted_s 1763590000"
+        + t + "--" + t + "state bounced" + t + "at_s 1763595000" + t + "note red at ctest" + t + "result logs/5",
+        "lqticket" + t + "9" + t + "number 8" + t + "--" + t + "state queued",
+        "lqrequest" + t + "3" + t + "number 3" + t + "kind lane",
+        "lqrequest" + t + "4" + t + "number 4" + t + "kind lane" + t + "who L3" + t + "needs linux" + t + "slots 1" + t + "est super:600" + t + "priority 1" + t + "submitted_s 1763600100"
+        + t + "--" + t + "state waiting" + t + "at_s 1763600100",
+        "lqrequest" + t + "1" + t + "number 1" + t + "kind lane" + t + "who L1" + t + "needs linux" + t + "slots 1" + t + "est super:1800" + t + "priority 1" + t + "submitted_s 1763598000"
+        + t + "--" + t + "state granted" + t + "at_s 1763599200" + t + "box super" + t + "slot 1" + t + "granted_s 1763599200" + t + "est_s 1800",
+        "lqrequest" + t + "2" + t + "number 2" + t + "kind lane" + t + "who L2" + t + "needs linux" + t + "slots 1" + t + "est super:1200" + t + "priority 1" + t + "submitted_s 1763600000"
+        + t + "--" + t + "state waiting" + t + "at_s 1763600000",
+        "lqbox" + t + "super" + t + "linux" + t + "x86_64" + t + "32" + t + "64" + t + "1" + t + "lane:2" + t + "-" + t + "-" + t + "-" + t + "-" + t + "900"
+        + t + "-" + t + "-" + t + "-" + t + "-" + t + "local",
+        "lqjob" + t + "2025-11-20T00:10:00Z" + t + "land-1" + t + "landing" + t + "super" + t + "land" + t + "a1" + t + "1" + t + "1" + t + "0123456789" + t + "9876543210"
+        + t + "60" + t + "600" + t + "500" + t + "3.0" + t + "40.0" + t + "landed",
+        "lqjob" + t + "2025-11-20T00:20:00Z" + t + "lease-7" + t + "lane" + t + "super" + t + "full" + t + "L1" + t + "-" + t + "-" + t + "-" + t + "-"
+        + t + "120" + t + "1800" + t + "1790" + t + "2.0" + t + "41.0" + t + "ok" + t + "yes",
+        "lqjob" + t + "2025-11-20T00:50:00Z" + t + "lease-8" + t + "lane" + t + "super" + t + "full" + t + "L1" + t + "-" + t + "-" + t + "-" + t + "-"
+        + t + "2400" + t + "1200" + t + "1190" + t + "2.0" + t + "41.0" + t + "exit 1" + t + "yes",
+        "lqjob" + t + "2025-11-20T00:55:00Z" + t + "lease-9" + t + "bench" + t + "-" + t + "-" + t + "B" + t + "-" + t + "-" + t + "-" + t + "-"
+        + t + "300" + t + "-1" + t + "-1" + t + "-" + t + "-" + t + "cancelled" + t + "-",
+        "lqflag" + t + "20251120T005000Z-growth-full.lane.rung:ctest" + t + "rule growth" + t + "id full.lane.rung:ctest" + t + "what rung:ctest grew 12% (500 s to 560 s) at 0123456789: lang: x",
+        "lqflag" + t + "junk" + t + "nothing here",
+        "lqladder" + t + "land/landing: median of the last 10 6 min, budget 5 min",
+        "lqdaemon" + t + "2025-11-20T00:58:00Z",
+        "lqreport" + t + "2025-W47",
+    ]
+    return "\n".join(lines)

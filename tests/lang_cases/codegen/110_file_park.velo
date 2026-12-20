@@ -1,0 +1,1191 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# parking file I/O (docs/file-api-design.md 7.1, P1). Under the file latch
+# (a `spawn`, a `with Domain()`, a `parallel` loop or `pipe()`) a File
+# operation at a FILE PARK SITE parks: a regular file's call hops to the
+# offload pool; every other File operation runs in place, as in a program
+# with no latch. tests/unit/test_lang_codegen_file_park.c pins each stdout
+# absolutely on both backends. Every path is RELATIVE; a case that imports
+# `subprocess` removes its own files (`rm` through a shell: POSIX), and the C
+# test removes the others' (`subprocess` holds a Domain, which latches). A
+# cancel case's worker opens with a computed mode, which runs in place, so
+# the deadline meets the park after the open (an `open` with literal operands
+# is a site of its own: file_park_open).
+
+# @case file_park_sites
+"""Every site shape in a latched task: a write in a loop, `readline`,
+`read(f, n)`, `read`, `lines` and a `for` over a File; then reads inside
+expressions, in a `print` and in a condition, which park too. (No
+`subprocess`: the C test counts this case's generated C, which embeds no
+stdlib, and removes the file.)"""
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Write 200 lines at a site, read them back every way."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    w = open("file_park_a.tmp", "w") !
+    i: int = 0
+    while i < 200:
+        s: str = f"line {i}\n"
+        write(w, s)
+        i = i + 1
+    close(w)
+    r = open("file_park_a.tmp") !
+    first: str = readline(r)
+    five: str = read(r, 5)
+    rest: str = read(r)
+    close(r)
+    print(first.strip(), five, len(rest), k)
+    r2 = open("file_park_a.tmp") !
+    all_lines: List[str] = lines(r2)
+    close(r2)
+    print(len(all_lines), all_lines[199])
+    r3 = open("file_park_a.tmp") !
+    n: int = 0
+    for line in r3:
+        n = n + len(line)
+    close(r3)
+    print(n)
+    r4 = open("file_park_a.tmp") !
+    print(readline(r4).strip())
+    if readline(r4) == "line 1\n":
+        print("in place")
+    close(r4)
+    return 0
+
+# @case file_park_child
+"""A spawned child writes and reads its own file at sites: its parks are a
+child's (the VM's child arm, natively a task of its own)."""
+import subprocess
+
+task worker(p: str) -> int ! IoError:
+    """Writes three rows, then counts their bytes."""
+    w = open(p, "w") !
+    i: int = 0
+    while i < 3:
+        write(w, f"row {i}\n")
+        i = i + 1
+    close(w)
+    r = open(p) !
+    n: int = 0
+    for line in r:
+        n = n + len(line)
+    close(r)
+    return n
+
+task main() -> int ! IoError:
+    """Spawn the worker and print what it counted."""
+    with Domain() as d:
+        fut = spawn worker("file_park_b.tmp") inside d
+        match await fut:
+            case IoError(q, code):
+                print("io", code)
+            case n:
+                print(n)
+    subprocess.run(["rm", "-f", "file_park_b.tmp"]) !
+    return 0
+
+# @case file_park_unlatched
+"""A program with no latch runs every File operation in place: no site, no
+park, and no helper thread is ever started. (No `subprocess` here: it holds a
+Domain, which latches; the C test removes the file.)"""
+
+task main() -> int ! IoError:
+    """Write and read back, in place."""
+    w = open("file_park_c.tmp", "w") !
+    write(w, "one\ntwo\n")
+    close(w)
+    r = open("file_park_c.tmp") !
+    a: str = readline(r)
+    b: str = read(r)
+    close(r)
+    print(a.strip(), b.strip())
+    return 0
+
+# @case file_park_cancel_write
+"""A task cancelled while its write's job is still out: the write in its
+`defer` lands after that job's bytes, on both backends (the C test holds each
+job with VELO_OFFLOAD_TEST_DELAY_MS so the deadline meets it out)."""
+
+task worker(p: str) -> int ! IoError:
+    """Writes the body at a site; the defer writes a trailer."""
+    mode: str = "w"
+    w = open(p, mode) !
+    defer:
+        write(w, "trailer\n")
+        close(w)
+    write(w, "body\n")
+    return 1
+
+task main() -> int ! IoError:
+    """Cancel the worker by a deadline, then read the file back."""
+    with Domain(100ms) as d:
+        _ = spawn worker("file_park_d.tmp") inside d
+    r = open("file_park_d.tmp") !
+    s: str = read(r)
+    close(r)
+    print(s.strip().replace("\n", "|"))
+    return 0
+
+# @case file_park_cancel_rw
+"""A cancelled park on a write job of an "r+" File, then a read of the same
+File in the `defer`: the write lands first and the read sees what follows it,
+never the written bytes."""
+
+task worker(p: str) -> int ! IoError:
+    """Overwrites the first line at a site; the defer reads the next line."""
+    mode: str = "r+"
+    w = open(p, mode) !
+    defer:
+        x: str = readline(w)
+        print("defer read:", x.strip())
+        close(w)
+    write(w, "XXXX\n")
+    return 1
+
+task main() -> int ! IoError:
+    """Seed the file, cancel the worker by a deadline, show the file."""
+    s = open("file_park_e.tmp", "w") !
+    write(s, "aaaa\nbbbb\n")
+    close(s)
+    with Domain(100ms) as d:
+        _ = spawn worker("file_park_e.tmp") inside d
+    r = open("file_park_e.tmp") !
+    t: str = read(r)
+    close(r)
+    print(t.strip().replace("\n", "|"))
+    return 0
+
+# @case file_park_offload
+"""`fs.read_at` and `fs.write_at` in a latched task: the wrapper parks on its
+offload row (velo_lang_offload_ops_t) at the row's site, a whole read, a read
+past the end and one that reaches it, each bound, matched or propagated."""
+import fs
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Positional writes and reads at sites."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    w = open("file_park_f.tmp", "w+") !
+    write(w, "0123456789abcdef\n")
+    fs.write_at(w, 4, "XYZ") !
+    hdr = fs.read_at(w, 0, 8) !
+    print(hdr, k)
+    match fs.read_at(w, 100, 4):
+        case IoError(p, c):
+            print("io", c)
+        case s:
+            print("past end:", len(s))
+    tail: str = fs.read_at(w, 10, 100) !
+    print(tail.strip())
+    close(w)
+    return 0
+
+# @case file_park_offload_in_place
+"""A task calls `fs.read_at` from a task that is called synchronously and does
+not suspend: the wrapper cannot park without making that task a parking
+callee, so every call runs in place, as in a program with no latch."""
+import fs
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task head(f: File) -> str:
+    """The first four bytes, in place."""
+    match fs.read_at(f, 0, 4):
+        case IoError(p, c):
+            return "io"
+        case s:
+            return s
+
+task main() -> int ! IoError:
+    """Write, then read through the synchronous helper."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    w = open("file_park_g.tmp", "w+") !
+    write(w, "abcdefgh")
+    print(head(w), k)
+    close(w)
+    return 0
+
+# @case file_park_offload_cancel
+"""A task cancelled while its `fs.write_at` job is still out: the job is
+abandoned but its File holds it, so the `seek` in the task's `defer` waits
+for it and the defer's write lands after it, as in program order (the C test
+holds each job with VELO_OFFLOAD_TEST_DELAY_MS so the deadline meets it
+out). The defer calls no `fs.write_at` itself: a call there would keep the
+wrapper from parking anywhere."""
+import fs
+import time
+task worker(p: str) -> int ! IoError:
+    """Overwrites the start at a site; the defer overwrites it again."""
+    mode: str = "r+"
+    w = open(p, mode) !
+    defer:
+        match fs.seek(w, 0):
+            case IoError(q, c):
+                print("io", c)
+            case v:
+                write(w, "YYYY")
+                print("defer")
+        close(w)
+    fs.write_at(w, 0, "ZZZZ") !
+    print("not reached")
+    return 1
+
+task main() -> int ! IoError:
+    """Seed the file, cancel the worker by a deadline, show the file once
+    the abandoned job is surely over."""
+    s = open("file_park_h.tmp", "w") !
+    write(s, "aaaa\n")
+    close(s)
+    with Domain(100ms) as d:
+        _ = spawn worker("file_park_h.tmp") inside d
+    time.sleep(1500ms)
+    r = open("file_park_h.tmp") !
+    t: str = read(r)
+    close(r)
+    print(t.strip())
+    return 0
+
+# @case file_park_helper_chain
+"""An offload row two task calls below a spawned task: the wrapper rule is a
+fixpoint (docs/regex-budget-design.md 3), so `inner` parks on the
+`fs.list_dir` job and `outer` and the worker park on `inner`; the deadline
+cancels the worker while the job is out (the C test holds it), so it never
+prints. Run in place, the chain would finish first."""
+import fs
+
+task inner(p: str) -> int ! IoError:
+    """Parks on the listing's job."""
+    names: List[fs.Entry] = fs.list_dir(p) !
+    return len(names)
+
+task outer(p: str) -> int ! IoError:
+    """Parks on `inner`."""
+    n: int = inner(p) !
+    return n
+
+task worker(p: str) -> int ! IoError:
+    """Parks on `outer`; its defer runs on the cancel."""
+    defer:
+        print("defer")
+    n: int = outer(p) !
+    print("not reached")
+    return n
+
+task main() -> int:
+    """The worker under a 100 ms deadline."""
+    with Domain(100ms) as d:
+        _ = spawn worker(".") inside d
+    print("done")
+    return 0
+
+# @case file_park_offload_settle_read
+"""`fs.read_at` after a cancelled write at a site on the same File waits for
+that write first, so it reads the written bytes."""
+import fs
+
+task worker(p: str) -> int ! IoError:
+    """Overwrites the start at a site; the defer reads it back."""
+    mode: str = "r+"
+    w = open(p, mode) !
+    defer:
+        match fs.read_at(w, 0, 4):
+            case IoError(q, c):
+                print("io", c)
+            case got:
+                print("defer read:", got)
+        close(w)
+    write(w, "ZZZZ")
+    return 1
+
+task main() -> int ! IoError:
+    """Seed the file, cancel the worker by a deadline."""
+    s = open("file_park_i.tmp", "w") !
+    write(s, "aaaa\n")
+    close(s)
+    with Domain(100ms) as d:
+        _ = spawn worker("file_park_i.tmp") inside d
+    print("done")
+    return 0
+
+# @case file_park_print
+"""`print(..., file=f)` at a site parks like a `write`, `sep=` and `end=`
+included; a print with `flush=` and one in a `defer` are no site and run in
+place. (The read back, in a comprehension, is no site either, so a helper
+the VM starts is the prints'.)"""
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Print 50 lines at a site, then the in-place shapes; read it all back."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    w = open("file_park_j.tmp", "w") !
+    i: int = 0
+    while i < 50:
+        print("line", i, file=w)
+        i = i + 1
+    print("a", "b", file=w, sep="-", end="!\n")
+    print("flushed", file=w, flush=True)
+    if k == 1:
+        defer:
+            print("deferred", file=w)
+    close(w)
+    r = open("file_park_j.tmp") !
+    rows: List[str] = [x for x in read(r).split("\n")]
+    close(r)
+    print(len(rows) - 1, rows[49].strip(), rows[50].strip(), rows[51].strip(),
+          rows[52].strip())
+    return 0
+
+# @case file_park_print_cancel
+"""A task cancelled while its print's job is still out: the print in its
+`defer` lands after that job's line, on both backends."""
+
+task worker(p: str) -> int ! IoError:
+    """Prints the body at a site; the defer prints a trailer."""
+    mode: str = "w"
+    w = open(p, mode) !
+    defer:
+        print("trailer", file=w)
+        close(w)
+    print("body", file=w)
+    return 1
+
+task main() -> int ! IoError:
+    """Cancel the worker by a deadline, then read the file back."""
+    with Domain(100ms) as d:
+        _ = spawn worker("file_park_k.tmp") inside d
+    r = open("file_park_k.tmp") !
+    s: str = read(r)
+    close(r)
+    print(s.strip().replace("\n", "|"))
+    return 0
+
+# @case file_park_with_match
+"""Sites in a `with <file>` body and in `match` arms park like a task body's
+own."""
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Write in a `with` body, read in another; then the same in match arms."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    with open("file_park_l.tmp", "w") ! as w:
+        i: int = 0
+        while i < 20:
+            write(w, f"line {i}\n")
+            i = i + 1
+        print("tail", k, file=w)
+    with open("file_park_l.tmp") ! as r:
+        first: str = readline(r)
+        n: int = 0
+        for line in r:
+            n = n + 1
+        print(first.strip(), n)
+    match open("file_park_l.tmp", "a"):
+        case IoError(q, code):
+            print("io", code)
+        case a:
+            write(a, "appended\n")
+            close(a)
+    match open("file_park_l.tmp"):
+        case IoError(q, code):
+            print("io", code)
+        case r2:
+            rows: List[str] = lines(r2)
+            close(r2)
+            print(len(rows), rows[21].strip())
+    return 0
+
+# @case file_park_with_cancel
+"""A task cancelled at a write's park in a `with <file>` body: the `with`'s
+defers and the task's run, nothing after the park does; the close runs with
+the job abandoned, which still writes on its own descriptor,
+so a read right after the cancel sees the whole line or nothing
+(DEC-FILE-31)."""
+
+task worker(p: str, logp: str) -> int ! IoError:
+    """Writes the body at a site in a `with` body; both defers log."""
+    mode: str = "w"
+    lg = open(logp, mode) !
+    defer:
+        write(lg, "outer-defer\n")
+        close(lg)
+    with open(p, mode) ! as w:
+        defer:
+            write(lg, "inner-defer\n")
+        write(w, "body\n")
+        write(lg, "not reached\n")
+    return 1
+
+task main() -> int ! IoError:
+    """Cancel the worker by a deadline, then read both files back."""
+    with Domain(100ms) as d:
+        _ = spawn worker("file_park_m.tmp", "file_park_o.tmp") inside d
+    r = open("file_park_m.tmp") !
+    s: str = read(r)
+    close(r)
+    lr = open("file_park_o.tmp") !
+    log: str = read(lr)
+    close(lr)
+    print(s == "" or s == "body\n", log.strip().replace("\n", "|"))
+    return 0
+
+# @case file_park_block_desugars
+"""Every bare block desugar holds sites: a loop `else` around a `for` over a
+File, an unpacking of a read, and an `fs.read_at` in a `with` body."""
+import fs
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Read the file back through each desugar."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    w = open("file_park_n.tmp", "w") !
+    write(w, "ab\ncd\n")
+    close(w)
+    r = open("file_park_n.tmp") !
+    n: int = 0
+    for line in r:
+        n = n + len(line)
+    else:
+        n = n + 100
+    close(r)
+    r2 = open("file_park_n.tmp") !
+    a, b = lines(r2)
+    close(r2)
+    with open("file_park_n.tmp") ! as r3:
+        head: str = fs.read_at(r3, 3, 2) !
+        print(n, a.strip(), b.strip(), head, k)
+    return 0
+
+# @case file_park_nested
+"""Reads inside expressions park too (P1e): in a `print`'s argument, an
+`if`/`elif`, a `while` condition, a `for`'s iterable, a `match` subject and
+a `return` value; natively the park hoist binds each to a temp first. Two
+reads in one expression and an `and` are outside the nested read shape and
+run in place."""
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task first_len(p: str) -> int ! IoError:
+    """Return a nested read's length."""
+    r = open(p) !
+    return len(readline(r))
+
+task main() -> int ! IoError:
+    """Every head shape with a read inside."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    w = open("file_park_p.tmp", "w") !
+    i: int = 0
+    while i < 10:
+        write(w, f"line {i}\n")
+        i = i + 1
+    close(w)
+    r = open("file_park_p.tmp") !
+    print(readline(r).strip(), k)
+    n: int = len(readline(r)) + len(read(r, 3))
+    if readline(r) == "\n":
+        print("blank")
+    elif readline(r).startswith("line"):
+        print("elif read")
+    m: int = 0
+    while readline(r) != "":
+        m = m + 1
+    print(n, m)
+    close(r)
+    r2 = open("file_park_p.tmp") !
+    c: int = 0
+    for x in lines(r2):
+        c = c + len(x)
+    close(r2)
+    r3 = open("file_park_p.tmp") !
+    match readline(r3).strip():
+        case "line 0":
+            print("match ok", c)
+        case _:
+            print("match other")
+    ok: bool = len(readline(r3)) > 0 and len(readline(r3)) > 0
+    print(ok)
+    close(r3)
+    with Domain() as d2:
+        f2 = spawn first_len("file_park_p.tmp") inside d2
+        match await f2:
+            case IoError(q, code):
+                print("io", code)
+            case v:
+                print("first", v)
+    return 0
+
+# @case file_park_nested_cancel
+"""A task cancelled at a read inside an expression: the statement around it
+never runs, the task's defer does, on both backends (the C test sends every
+read to a helper and holds each job past the deadline)."""
+
+task worker(p: str) -> int ! IoError:
+    """Prints a read's line; the defer notes the end."""
+    mode: str = "r"
+    r = open(p, mode) !
+    defer:
+        print("defer")
+        close(r)
+    print("got", readline(r).strip())
+    return 1
+
+task main() -> int ! IoError:
+    """Write the file, cancel the reader by a deadline."""
+    w = open("file_park_q.tmp", "w") !
+    write(w, "one\n")
+    close(w)
+    with Domain(100ms) as d:
+        _ = spawn worker("file_park_q.tmp") inside d
+    print("done")
+    return 0
+
+# @case file_park_hoisted_read_in_place
+"""A read left of a parking call is no park site, as the plan has it: natively
+the hoist binds it to a temp, and that temp's read still runs in place, so the
+call after it starts before the deadline cancels the task, on both backends
+(the C test sends every site's read to a helper and holds each job past the
+deadline)."""
+import time
+task callee() -> int:
+    """Notes its start, then parks past the deadline."""
+    print("callee")
+    time.sleep(1000)
+    return 7
+
+task worker(p: str) -> int ! IoError:
+    """The read sits left of the parking call."""
+    mode: str = "r"
+    r = open(p, mode) !
+    defer:
+        print("defer")
+        close(r)
+    print(readline(r), callee())
+    return 1
+
+task main() -> int ! IoError:
+    """Write the file, cancel the worker by a deadline."""
+    w = open("file_park_u.tmp", "w") !
+    write(w, "one\n")
+    close(w)
+    with Domain(100ms) as d:
+        _ = spawn worker("file_park_u.tmp") inside d
+    print("done")
+    return 0
+
+# @case file_park_nested_in_place
+"""Reads in an expression the park hoist might not order run in place on
+both backends, and still lower natively: two reads beside a keyword, a read
+beside a list literal, a read in a ternary arm, a read on the right of an
+`and` or `or` that short-circuits (the next read shows it was skipped)."""
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Write five lines, read them through each shape."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    w = open("file_park_r.tmp", "w") !
+    write(w, "a,b\nc\nd\ne\nf\n")
+    close(w)
+    r = open("file_park_r.tmp") !
+    p: str = ""
+    xs: List[str] = [] if len(p) == k else readline(r).strip().split(",")
+    print(len(xs), xs[1])
+    print(readline(r).strip(), readline(r).strip(), sep="|")
+    print([1, 2], readline(r).strip())
+    skipped: bool = k == 0 and len(readline(r)) > 0
+    kept: bool = k == 1 or len(readline(r)) > 0
+    print(skipped, kept, readline(r).strip())
+    close(r)
+    return 0
+
+# @case file_park_nested_beside_park
+"""A read beside a parking call in one expression is outside the nested
+read shape: it runs in place on both backends, and the program still lowers
+natively once the park hoist has moved the call to a temp."""
+import time
+task g() -> int:
+    """A parking callee."""
+    time.sleep(1ms)
+    return 2
+
+task main() -> int ! IoError:
+    """Each head beside g()."""
+    with Domain() as d:
+        fut = spawn g() inside d
+        k: int = await fut
+    w = open("file_park_s.tmp", "w") !
+    write(w, "ab\ncd\nef\ngh\n")
+    close(w)
+    r = open("file_park_s.tmp") !
+    t: int = g() + len(readline(r))
+    print(g(), readline(r).strip())
+    if g() + 1 == len(readline(r)):
+        print("three", t, k)
+    print(readline(r).strip())
+    close(r)
+    return 0
+
+# @case file_park_stat
+"""`fs.stat` and `fs.stat_file` in a latched task: each wrapper parks on its
+offload row at the row's site, for an open File, a path that is there and
+one that is not."""
+import fs
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Stat at sites."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    w = open("file_park_t.tmp", "w") !
+    write(w, "0123456789")
+    st = fs.stat_file(w) !
+    print(st.kind, st.size, k)
+    close(w)
+    t = fs.stat("file_park_t.tmp") !
+    print(t.kind, t.size)
+    match fs.stat("file_park_t.none"):
+        case IoError(q, c):
+            print("io", q, c)
+        case x:
+            print("found")
+    return 0
+
+# @case file_park_stat_cancel
+"""A task cancelled while its `fs.stat` job is still out: the job is
+abandoned (no File holds a stat's job), its context is freed when the
+helper is done with it, and the task's defer runs."""
+import fs
+import time
+task worker(p: str) -> int ! IoError:
+    """Stats at a site; the defer reports."""
+    defer:
+        print("defer")
+    st = fs.stat(p) !
+    print("not reached", st.size)
+    return 1
+
+task main() -> int ! IoError:
+    """Cancel the worker by a deadline, then outlive its job."""
+    with Domain(100ms) as d:
+        _ = spawn worker(".") inside d
+    time.sleep(1500ms)
+    print("done")
+    return 0
+
+# @case file_park_list_dir
+"""`fs.list_dir` in a latched task parks on its offload row at the row's
+site; the listing is sorted and whole."""
+import fs
+import subprocess
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """List at a site."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    subprocess.run(["rm", "-rf", "file_park_u.d"]) !
+    subprocess.run(["mkdir", "-p", "file_park_u.d/z"]) !
+    with open("file_park_u.d/m", "w") ! as f:
+        write(f, "m")
+    es = fs.list_dir("file_park_u.d") !
+    for e in es:
+        print(e.name, e.kind, k)
+    subprocess.run(["rm", "-rf", "file_park_u.d"]) !
+    return 0
+
+# @case file_park_mutations
+"""`fs.make_dir`, `copy_file`, `rename`, `remove_file` and `remove_dir` in a
+latched task: each wrapper parks on its offload row at the row's site, and
+each answers there as it does in place."""
+import fs
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Mutate at sites."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    fs.make_dir("file_park_m.d/sub", parents=True) !
+    with open("file_park_m.d/f", "w") ! as f:
+        write(f, "abc")
+    fs.copy_file("file_park_m.d/f", "file_park_m.d/g") !
+    fs.rename("file_park_m.d/g", "file_park_m.d/sub/h") !
+    with open("file_park_m.d/sub/h") ! as r:
+        print(read(r), k)
+    match fs.remove_dir("file_park_m.d/sub"):
+        case IoError(q, c):
+            print("io", q, c)
+        case _:
+            print("removed a full directory")
+    fs.remove_file("file_park_m.d/sub/h") !
+    fs.remove_file("file_park_m.d/f") !
+    fs.remove_dir("file_park_m.d/sub") !
+    fs.remove_dir("file_park_m.d") !
+    print("gone")
+    return 0
+
+# @case file_park_mutation_cancel
+"""A task cancelled while its `fs.copy_file` job is still out: the job is
+abandoned, the task's defer runs, and the copy still happens afterwards
+(DEC-FILE-31: a cancelled mutation may have happened)."""
+import fs
+import time
+task worker() -> int ! IoError:
+    """Copies at a site; the defer reports."""
+    defer:
+        print("defer")
+    fs.copy_file("file_park_c.src", "file_park_c.dst") !
+    print("not reached")
+    return 1
+
+task main() -> int ! IoError:
+    """Cancel the worker by a deadline, then wait (up to 10 s) for its
+    copy."""
+    with open("file_park_c.src", "w") ! as f:
+        write(f, "xyz")
+    with Domain(100ms) as d:
+        _ = spawn worker() inside d
+    mut waited: int = 0
+    while waited < 100:
+        match fs.stat("file_park_c.dst"):
+            case IoError(_, _):
+                time.sleep(100ms)
+                waited += 1
+            case st:
+                if st.size == 3:
+                    waited = 100
+                else:
+                    time.sleep(100ms)
+                    waited += 1
+    with open("file_park_c.dst") ! as r:
+        print("copied", read(r))
+    fs.remove_file("file_park_c.src") !
+    fs.remove_file("file_park_c.dst") !
+    return 0
+
+# @case file_park_open
+"""`open` in a latched task parks on its job at a site: every mode, a
+`perm=`, the `with <file>` desugar, a plain assignment, and two opens that
+fail, one answered by `match` and one by `!`'s error edge in a callee. An
+`open` whose mode is no literal runs in place."""
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task reopen(p: str) -> int ! IoError:
+    """Only spawned: a failing `open(p) !` at its site leaves the task."""
+    r = open(p) !
+    close(r)
+    return 1
+
+task main() -> int ! IoError:
+    """Open at sites."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    w = open("file_park_w.tmp", "w") !
+    write(w, "ab\n")
+    close(w)
+    w = open("file_park_w.tmp", "a") !
+    write(w, "cd\n")
+    close(w)
+    with open("file_park_w.tmp") ! as r:
+        print(read(r).replace("\n", "|"), k)
+    rw = open("file_park_w.tmp", "r+") !
+    write(rw, "AB")
+    close(rw)
+    x = open("file_park_w.tmp", "x", perm=0o600)
+    match x:
+        case IoError(q, c):
+            print("io", q, c)
+        case f:
+            print("opened")
+    m: str = "r"
+    with open("file_park_w.tmp", m) ! as r2:
+        print(readline(r2).strip())
+    with Domain() as d2:
+        g = spawn reopen("file_park_none.d/z") inside d2
+        match await g:
+            case IoError(q, c):
+                print("io", q, c)
+            case n:
+                print("opened", n)
+    return 0
+
+# @case file_park_open_cancel
+"""A task cancelled while its `open` job is still out: the job is abandoned,
+the task's defer runs, and the exclusive create still happens afterwards
+(DEC-FILE-31: a cancelled open may have created its file); the job's free
+closes the descriptor it opened."""
+import fs
+import time
+task worker() -> int ! IoError:
+    """Opens at a site; the defer reports."""
+    defer:
+        print("defer")
+    f = open("file_park_x.tmp", "x") !
+    print("not reached")
+    close(f)
+    return 1
+
+task main() -> int ! IoError:
+    """Cancel the worker by a deadline, then wait (up to 10 s) for its
+    file."""
+    with Domain(100ms) as d:
+        _ = spawn worker() inside d
+    mut waited: int = 0
+    while waited < 100:
+        match fs.stat("file_park_x.tmp"):
+            case IoError(_, _):
+                time.sleep(100ms)
+                waited += 1
+            case st:
+                waited = 1000
+    print("created", waited == 1000)
+    fs.remove_file("file_park_x.tmp") !
+    return 0
+
+# @case file_park_whole_file
+"""`fs.write_file`, `append_file` and `read_file` in a latched task: each
+wrapper parks on its offload row at the row's site (read_file's `open` at
+its own), and answers there as it does in place."""
+import fs
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Write, append and read back at sites."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    fs.write_file("file_park_wf.tmp", "abc") !
+    fs.append_file("file_park_wf.tmp", "def") !
+    got = fs.read_file("file_park_wf.tmp") !
+    print(got, k)
+    match fs.read_file("file_park_wf.none"):
+        case IoError(q, c):
+            print("io", q, c)
+        case s:
+            print("read", s)
+    fs.remove_file("file_park_wf.tmp") !
+    return 0
+
+# @case file_park_write_file_cancel
+"""A task cancelled while its atomic `fs.write_file` job is still out: the
+job is abandoned, the task's defer runs, and the file is still replaced
+whole afterwards, its temporary gone (DEC-FILE-31: a cancelled write may
+have happened)."""
+import fs
+import time
+task worker() -> int ! IoError:
+    """Replaces at a site; the defer reports."""
+    defer:
+        print("defer")
+    fs.write_file("file_park_wc.tmp", "new content") !
+    print("not reached")
+    return 1
+
+task main() -> int ! IoError:
+    """Cancel the worker by a deadline, then wait (up to 10 s) for the new
+    content."""
+    fs.write_file("file_park_wc.tmp", "old") !
+    with Domain(100ms) as d:
+        _ = spawn worker() inside d
+    mut waited: int = 0
+    while waited < 100:
+        now = fs.read_file("file_park_wc.tmp") !
+        if now == "new content":
+            waited = 1000
+        else:
+            time.sleep(100ms)
+            waited += 1
+    mut temps: int = 0
+    names = fs.list_dir(".") !
+    for ent in names:
+        if ent.name.startswith(".file_park_wc.tmp."):
+            temps += 1
+    print("replaced", waited == 1000, temps)
+    fs.remove_file("file_park_wc.tmp") !
+    return 0
+
+# @case file_park_read_file_cancel
+"""A task cancelled while a `fs.read_file` job is out (its open's or its
+read's): the job is abandoned, the task's defer runs, and the File the
+wrapper opened is released with the task."""
+import fs
+
+task worker() -> int ! IoError:
+    """Reads at a site; the defer reports."""
+    defer:
+        print("defer")
+    s = fs.read_file("file_park_rc.tmp") !
+    print("not reached", len(s))
+    return 1
+
+task main() -> int ! IoError:
+    """Cancel the worker by a deadline while its read is out."""
+    fs.write_file("file_park_rc.tmp", "some bytes") !
+    with Domain(1500ms) as d:
+        _ = spawn worker() inside d
+    fs.remove_file("file_park_rc.tmp") !
+    print("done")
+    return 0
+
+# @case file_park_write_latch
+"""A write at a site that fails on the helper (the C test caps the file size,
+RLIMIT_FSIZE, with SIGXFSZ ignored: EFBIG) latches on the File as an
+in-place one does (gitea #1506 F5b): the writes after it are dropped and
+`fs.close_checked` answers it."""
+import fs
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Write 10 MiB at a site past a 4 MiB cap."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    mut s: str = "x"
+    for i in range(20):
+        s = s + s
+    w = open("file_park_latch.tmp", "w") !
+    for j in range(10):
+        write(w, s)
+    print("wrote", k)
+    match fs.close_checked(w):
+        case IoError(p, c):
+            print("close_checked", c)
+        case _:
+            print("close_checked ok")
+    fs.remove_file("file_park_latch.tmp") !
+    return 0
+
+# @case file_park_tree
+"""`fs.walk`, `fs.glob` and `fs.remove_tree` in a latched task: each
+wrapper parks on its offload row at the row's site, and each answers there
+as it does in place."""
+import fs
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Walk, glob and remove at sites."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    fs.make_dir("file_park_t.d/a/b", parents=True) !
+    fs.write_file("file_park_t.d/a/b/x.c", "x") !
+    fs.write_file("file_park_t.d/y.c", "y") !
+    es = fs.walk("file_park_t.d") !
+    for e in es:
+        print(e.name, e.kind)
+    deep = fs.glob("file_park_t.d/**/*.c") !
+    top = fs.glob("file_park_t.d/*.c") !
+    one = fs.glob("file_park_t.d/y.c") !
+    print(deep, top, one, k)
+    fs.remove_tree("file_park_t.d") !
+    match fs.walk("file_park_t.d"):
+        case IoError(q, c):
+            print("gone", q, c)
+        case _:
+            print("still there")
+    return 0
+
+# @case file_park_tree_cancel
+"""A task cancelled while its `fs.remove_tree` job is still out: the job is
+abandoned, the task's defer runs, and the job stops at its first step, so
+the tree stays whole."""
+import fs
+import time
+task worker() -> int ! IoError:
+    """Removes at a site; the defer reports."""
+    defer:
+        print("defer")
+    fs.remove_tree("file_park_tc.d") !
+    print("not reached")
+    return 1
+
+task main() -> int ! IoError:
+    """Cancel the worker by a deadline, give its job time to run, and find
+    the tree whole."""
+    fs.make_dir("file_park_tc.d/a/b", parents=True) !
+    fs.write_file("file_park_tc.d/a/b/x", "x") !
+    with Domain(100ms) as d:
+        _ = spawn worker() inside d
+    time.sleep(2000ms)
+    es = fs.walk("file_park_tc.d") !
+    print("kept", len(es))
+    fs.remove_tree("file_park_tc.d") !
+    return 0
+
+# @case file_park_lock_cancel
+"""A task waiting in `fs.lock` is cancelled by its Domain's deadline: the
+wait is a sleep, so the cancel ends it at once, the defer runs, and the
+lock was never taken."""
+import fs
+
+task waiter(p: str) -> int ! IoError:
+    """Waits for a lock another File holds."""
+    defer:
+        print("defer")
+    w = open(p, "w") !
+    fs.lock(w) !
+    print("not reached")
+    return 1
+
+task main() -> int ! IoError:
+    """Hold the lock, let the waiter time out, then take it back."""
+    h = open("file_park_lk.lock", "w") !
+    fs.lock(h) !
+    with Domain(150ms) as d:
+        _ = spawn waiter("file_park_lk.lock") inside d
+    fs.unlock(h) !
+    print("free", fs.try_lock(h) !)
+    close(h)
+    fs.remove_file("file_park_lk.lock") !
+    return 0
+
+# @case file_park_mapped
+"""`fs.read_at` and `fs.write_at` through a mapping in a latched task: a
+call wholly inside the mapping is a copy on the task's thread, done at
+the site without a job; one past it parks on the offload row as before."""
+import fs
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Mapped positional calls at sites."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    fs.write_file("file_park_m.tmp", "0123456789abcdef") !
+    w = open("file_park_m.tmp", "r+") !
+    fs.map_file(w, writable=True) !
+    fs.write_at(w, 4, "XYZ") !
+    hdr = fs.read_at(w, 0, 8) !
+    print(hdr, k)
+    tail = fs.read_at(w, 12, 100) !
+    print(tail)
+    fs.write_at(w, 16, "+") !
+    fs.unmap(w) !
+    print(fs.read_at(w, 0, 100) !)
+    close(w)
+    fs.remove_file("file_park_m.tmp") !
+    return 0
+
+# @case file_park_temp
+"""`fs.make_temp_dir` and `fs.make_temp_file` in a latched task: the
+create in each parks on its offload row (`_make_dir`, `_write_file`) and
+answers there as it does in place."""
+import fs
+import os
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """Make temp entries at sites."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    match os.setenv("TMPDIR", "file_park_tmp.d"):
+        case ValueError(n, c):
+            print("setenv", n, c)
+        case _:
+            k = k + 1
+    match os.setenv("TMP", "file_park_tmp.d"):
+        case ValueError(n, c):
+            print("setenv", n, c)
+        case _:
+            k = k + 1
+    fs.make_dir("file_park_tmp.d") !
+    dd: str = fs.make_temp_dir("d") !
+    ff: str = fs.make_temp_file("f") !
+    print(fs.stat(dd) !.kind, fs.stat(ff) !.kind, len(fs.list_dir("file_park_tmp.d") !), k)
+    fs.remove_tree("file_park_tmp.d") !
+    return 0
+
+# @case file_park_path_queries
+"""`fs.chmod`, `fs.readlink`, `fs.disk_free` and `fs.resolve` in a latched
+task: each parks on its offload row and answers there as it does in
+place."""
+import fs
+import subprocess
+
+task noop() -> int:
+    """A child, so the program latches."""
+    return 1
+
+task main() -> int ! IoError:
+    """The four path calls at sites."""
+    with Domain() as d:
+        fut = spawn noop() inside d
+        k: int = await fut
+    subprocess.run(["sh", "-c", "rm -rf file_park_pq.d && mkdir file_park_pq.d && echo x > file_park_pq.d/f && ln -s f file_park_pq.d/l"]) !
+    fs.chmod("file_park_pq.d/l", 0o600) !
+    t: str = fs.readlink("file_park_pq.d/l") !
+    n: int = fs.disk_free("file_park_pq.d") !
+    r = fs.resolve("file_park_pq.d/l") !
+    print(t, n > 0, str(r).endswith("/file_park_pq.d/f"), k)
+    print(oct(fs.stat("file_park_pq.d/f") !.perm))
+    subprocess.run(["rm", "-rf", "file_park_pq.d"]) !
+    return 0

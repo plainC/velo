@@ -1,0 +1,1731 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `html` standard-library module: build an HTML tree as a value and render
+# it, with markup that came from a user unable to reach the page unescaped.
+#
+# Ordinary velo source, embedded into the binary at build time (see
+# cmake/embed_velo.cmake). The tree is a static sum, the shape json's `Json`
+# proves (a recursive `List[<sum>]` field), so it lowers natively and boxes
+# nothing; the same source runs on the VM.
+#
+# ONE RULE PER CONTEXT, and the render walk owns all of it:
+# - a Text child: `& < >` become `&amp; &lt; &gt;`, a CR `&#13;` and a NUL
+#   U+FFFD;
+# - an attribute value: always double-quoted, `& < > " '` escaped, and a
+#   CR and a NUL as in text;
+# - a tag or attribute NAME is not escaped but VALIDATED (a tag
+#   `[A-Za-z][A-Za-z0-9-:]*`, an attribute `[A-Za-z_:][A-Za-z0-9_.:-]*`),
+#   and anything else FAULTS: a name is the programmer's, never user data,
+#   and quietly "fixing" one would hide an injection;
+# - a URL-bearing attribute (`href`, `src`, `action`, `formaction`,
+#   `xlink:href`) whose value's scheme is `javascript:`, `vbscript:` or
+#   `data:` (but for `data:image/`) FAULTS; `raw_attr` is the opt-in,
+#   escaping only `"`;
+# - an attribute whose value the browser runs as code or markup (an `on*`
+#   event handler, `srcdoc` or `style`, in any case) FAULTS in `attr`,
+#   `flag` and at render: escaping cannot make user data safe there.
+#   `raw_attr` is the one opt-in, for a value the programmer wrote;
+# - an attribute that LOADS code or rebases URLs (`_loads_code`: `script
+#   src`, `base href`, `object data`, ...) FAULTS in `attr` and at
+#   render: a scheme guard cannot vet an `https:` script; so does a `meta`
+#   content beside an `http-equiv` (`_meta_redirects`, a refresh
+#   redirects); `raw_attr` again;
+# - a void element (`br`, `img`, `input`, ...) has no closing tag and no
+#   children: adding one FAULTS;
+# - the text of a `script` or `style` element is code, written verbatim, and
+#   FAULTS if it holds `</script` (`</style`), the sequence that ends the
+#   element, or, in a script, `<!--`, which a browser reads as a comment
+#   that keeps the element open; only text goes there. That holds only
+#   where a browser reads the text as the element's raw text (an HTML
+#   element: not inside `svg` or `math` outside an HTML integration point,
+#   not below a `textarea`, `title`, `xmp`, `iframe`, `noscript`,
+#   `noembed`, `noframes` or `plaintext`, and for a `style` below a
+#   `select` only text holding no `<`); anywhere else a browser reads it as
+#   markup, so render escapes it like any text (`_render`);
+# - inside `svg` or `math`, an element at which a browser leaves foreign
+#   content (`_breaks_out`: `p`, `div`, `img`, ...) FAULTS, and a void
+#   element gets an end tag; below a `textarea` (`title`, ...) an element of
+#   the same tag FAULTS (its end tag would end the text early), and so does
+#   any HTML `frameset`, and so does an `svg` or `math` below a `select`
+#   (a browser on the older select rules drops its start tag); so the tree a
+#   browser builds is the one render
+#   modelled; render assumes its output lands where HTML start tags are read
+#   as HTML (a page or an HTML element's content), and a `Raw` that opens
+#   `svg` or `math` is the programmer's to close;
+# - `Raw` is written verbatim: the one way markup gets in, and greppable
+#   (`raw(`).
+# render is minified: it inserts no whitespace, which keeps text-node
+# semantics exact.
+#
+# `parse` reads markup back into the same tree: a strict subset of HTML5
+# (docs/html-design.md section 4). Malformed input, nesting past
+# `max_depth` and code the caller did not allow (`allow_code`) are an
+# `HtmlError`, never a fault: the text is data. A parsed tree is not
+# sanitized.
+"""HTML generation and parsing: an `Html` tree, built fluently or parsed,
+rendered with escaping.
+
+@author Velo"""
+
+
+# One node of an HTML tree: an element, escaped text, or raw markup.
+type Html = Element | Text | Raw
+
+
+struct Attr:
+    """One attribute: its value is escaped when rendered, unless `raw`
+    (only `"` is escaped: `raw_attr`); a `flag` renders as its name alone
+    (`<input disabled>`)."""
+    name: str
+    value: str
+    raw: bool = False
+    flag: bool = False
+
+
+struct Text:
+    """Text: `& < >` are escaped when rendered."""
+    v: str
+
+
+struct Raw:
+    """Markup written verbatim: the only way markup gets into a page."""
+    v: str
+
+
+@derive[iter]
+struct Element:
+    """An element: its tag, its attributes in insertion order, and its
+    children. Build one with `element(tag)` and the chaining methods, each
+    of which changes the element and returns it. `for el in e` visits `e`
+    and every element below it, in document order (`@derive[iter]`)."""
+    tag: str
+    attrs: List[Attr]
+    children: List[Html]
+
+    def attr(mut self, name: str, value: str) -> Element:
+        """Add attribute `name="value"`; the value is escaped when rendered.
+        FAULTS on a name that is not `[A-Za-z][A-Za-z0-9-:]*`, on an
+        `on*` event handler, `srcdoc` or `style` (use `raw_attr`), and on a
+        `javascript:`, `vbscript:` or non-image `data:` URL in `href`,
+        `src`, `action`, `formaction` or `xlink:href`, and on an attribute
+        that loads code (`script src`, `base href`, ...: use `raw_attr`),
+        and on a `meta` content beside an `http-equiv`."""
+        _check_attr_name(name)
+        _check_code_attr(name)
+        _check_loads_code(self.tag, name)
+        _check_url(name, value)
+        self.attrs.append(Attr(name, value))
+        _check_meta(self.tag, self.attrs)
+        return self
+
+    def raw_attr(mut self, name: str, value: str) -> Element:
+        """Add attribute `name="value"` with only `"` escaped and no URL
+        check: the opt-in for a value you trust, and the one way to set an
+        `on*` event handler, `srcdoc`, `style` or an attribute that loads
+        code. FAULTS on an invalid name, and on an `http-equiv` beside a
+        `meta` content `attr` set (set the content with `raw_attr`)."""
+        _check_attr_name(name)
+        self.attrs.append(Attr(name, value, True, False))
+        _check_meta(self.tag, self.attrs)
+        return self
+
+    def flag(mut self, name: str) -> Element:
+        """Add boolean attribute `name`, rendered as the name alone
+        (`<input disabled>`). FAULTS on an invalid name, and on an `on*`
+        event handler, `srcdoc` or `style` (use `raw_attr`), and on an
+        `http-equiv` beside a `meta` content `attr` set."""
+        _check_attr_name(name)
+        _check_code_attr(name)
+        self.attrs.append(Attr(name, "", False, True))
+        _check_meta(self.tag, self.attrs)
+        return self
+
+    def cls(mut self, value: str) -> Element:
+        """Shorthand for `attr("class", value)`."""
+        self.attrs.append(Attr("class", value))
+        return self
+
+    def id(mut self, value: str) -> Element:
+        """Shorthand for `attr("id", value)`."""
+        self.attrs.append(Attr("id", value))
+        return self
+
+    def text(mut self, s: str) -> Element:
+        """Append `s` as a text child, escaped when rendered (verbatim in a
+        `script` or `style` a browser reads as raw text: not one inside
+        `svg` or `math`, see `render`). FAULTS on a void element, and in a
+        `script` or `style` on text holding its end tag."""
+        mut t: Html = Text(s)
+        _check_child(self.tag, t)
+        self.children.append(t)
+        return self
+
+    def add(mut self, mut child: Html) -> Element:
+        """Append `child` (an element, a text or a raw node); the element
+        adopts it. FAULTS on a void element, and on an element child of a
+        `script` or `style`."""
+        _check_child(self.tag, child)
+        self.children.append(child)
+        return self
+
+    def extend(mut self, mut children: List[Html]) -> Element:
+        """Append every node of `children`, in order, as `add` does."""
+        for c in children:
+            _check_child(self.tag, c)
+            self.children.append(c)
+        return self
+
+
+struct _Buf:
+    """What a render appends to: pieces, joined once at the end (a str grown
+    by `+` through a field would copy the whole page per piece)."""
+    parts: List[str]
+
+
+task _name_ok(s: str) -> bool:
+    """Whether `s` is `[A-Za-z][A-Za-z0-9-:]*`."""
+    n: int = len(s)
+    if n == 0:
+        return False
+    mut i: int = 0
+    while i < n:
+        o: int = ord(s[i])
+        alpha: bool = (o >= 65 and o <= 90) or (o >= 97 and o <= 122)
+        rest: bool = (o >= 48 and o <= 57) or o == 45 or o == 58
+        if not alpha and (i == 0 or not rest):
+            return False
+        i += 1
+    return True
+
+
+task _attr_name_ok(s: str) -> bool:
+    """Whether `s` is `[A-Za-z_:][A-Za-z0-9_.:-]*`, an attribute name."""
+    n: int = len(s)
+    if n == 0:
+        return False
+    mut i: int = 0
+    while i < n:
+        o: int = ord(s[i])
+        first: bool = ((o >= 65 and o <= 90) or (o >= 97 and o <= 122) or
+                       o == 95 or o == 58)
+        rest: bool = (o >= 48 and o <= 57) or o == 45 or o == 46
+        if not first and (i == 0 or not rest):
+            return False
+        i += 1
+    return True
+
+
+task _check_attr_name(s: str) -> None:
+    """FAULTS naming `s` unless it is a valid attribute name."""
+    if not _attr_name_ok(s):
+        fault(f"html: invalid attribute name '{s}'")
+    return None
+
+
+task _check_name(s: str, what: str) -> None:
+    """FAULTS naming `s` unless it is a valid tag or attribute name."""
+    if not _name_ok(s):
+        fault(f"html: invalid {what} name '{s}'")
+    return None
+
+
+task _kind(tag: str) -> int:
+    """What a tag's content is: 1 a void element (no children, no end tag),
+    2 a raw-text element (`script`, `style`: its text is verbatim), 0 any
+    other."""
+    if len(tag) > 8:
+        return 0
+    k: int = _kind_lc(tag.lower())
+    if k == 3:
+        return 0
+    return k
+
+
+task _kind_lc(t: str) -> int:
+    """`_kind` of tag `t`, which must already be lowercased, with 3 for the
+    other elements whose following text a browser reads as their text, up to
+    their end tag (`title`, `textarea`, `xmp`, `iframe`, `noembed`,
+    `noframes`, `plaintext`; `noscript` with scripting on, markup with it
+    off). Text written verbatim below any element given 2 or 3 could end it
+    and become markup, and below one the rendered markup may be live anyway,
+    so render keeps modelling them."""
+    if len(t) > 9:
+        return 0
+    if (t == "br" or t == "hr" or t == "img" or t == "input" or
+            t == "meta" or t == "link" or t == "area" or t == "base" or
+            t == "col" or t == "embed" or t == "source" or t == "track" or
+            t == "wbr" or t == "param" or t == "keygen" or t == "bgsound" or
+            t == "basefont"):
+        return 1
+    if t == "script" or t == "style":
+        return 2
+    if (t == "title" or t == "textarea" or t == "xmp" or t == "iframe" or
+            t == "noembed" or t == "noframes" or t == "noscript" or
+            t == "plaintext"):
+        return 3
+    return 0
+
+
+task _text_hole(tag: str, s: str) -> str:
+    """The sequence in `s`, the text of raw-text or RCDATA element `tag`,
+    that lets the text end its element early or hold it open: its end tag (in
+    any case), or in a script `<!--`, which a browser reads as opening a
+    comment that swallows the page. "" when the text holds neither. The one
+    check the builder and the parser both run."""
+    t: str = tag.lower()
+    if "</" + t in s.lower():
+        return "</" + t
+    if t == "script" and "<!--" in s:
+        return "<!--"
+    return ""
+
+
+task _check_text(tag: str, s: str) -> None:
+    """FAULTS if `s`, the text of raw-text element `tag`, holds a sequence
+    `_text_hole` names."""
+    hole: str = _text_hole(tag, s)
+    if hole != "":
+        fault(f"html: <{tag}> text holds '{hole}'")
+    return None
+
+
+task _check_child(tag: str, n: Html) -> None:
+    """FAULTS unless `n` may be a child of element `tag`: a void element
+    takes none, a raw-text element takes text (checked) and raw nodes."""
+    k: int = _kind(tag)
+    if k == 1:
+        fault(f"html: <{tag}> is a void element: it takes no children")
+    if k == 2:
+        match n:
+            case Text(v):
+                _check_text(tag, v)
+            case Element(_, _, _):
+                fault(f"html: <{tag}> holds text only, not an element")
+            case _:
+                pass
+    return None
+
+
+task _scheme_is(v: str, want: str) -> bool:
+    """Whether `v` begins with `want` (lowercase) read as a browser reads a
+    scheme: in any case, with the spaces, tabs, newlines and control bytes
+    it skips dropped."""
+    mut i: int = 0
+    mut j: int = 0
+    n: int = len(v)
+    m: int = len(want)
+    while i < n and j < m:
+        mut o: int = ord(v[i])
+        if o > 32:
+            if o >= 65 and o <= 90:
+                o += 32
+            if o != ord(want[j]):
+                return False
+            j += 1
+        i += 1
+    return j == m
+
+
+task _unsafe_scheme(v: str) -> str:
+    """`v`'s scheme when it is `javascript:`, `vbscript:` or a `data:` that
+    is not `data:image/`; "" for any other URL."""
+    if _scheme_is(v, "javascript:"):
+        return "javascript:"
+    if _scheme_is(v, "vbscript:"):
+        return "vbscript:"
+    if _scheme_is(v, "data:") and not _scheme_is(v, "data:image/"):
+        return "data:"
+    return ""
+
+
+task _is_code_attr(name: str) -> bool:
+    """Whether the browser runs `name`'s value as code or markup: a name
+    starting `on` (an event handler), `srcdoc` or `style`, in any case."""
+    a: str = name.lower()
+    return a.startswith("on") or a == "srcdoc" or a == "style"
+
+
+task _check_code_attr(name: str) -> None:
+    """FAULTS on a code attribute (`_is_code_attr`). `raw_attr` sets
+    one."""
+    if _is_code_attr(name):
+        fault(f"html: attribute '{name}' holds code: set it with raw_attr")
+    return None
+
+
+task attr_admits(tag: str, name: str, attrs: List[Attr]) -> bool:
+    """Whether `Element.attr` admits a run-time value for attribute `name`
+    of element `tag` beside `attrs`: not when the value runs as code or
+    markup (`on*`, `srcdoc`, `style`), loads code or rebases URLs
+    (`script src`, `base href`, ...), or is a `meta` content an
+    `http-equiv` beside it makes a browser act on. A URL's scheme is still
+    checked when the value is set. Composed from the predicates `attr`,
+    render and parse read."""
+    if _is_code_attr(name) or _loads_code(tag, name):
+        return False
+    mut probe: List[Attr] = []
+    for a in attrs:
+        if a.name.lower() != name.lower():
+            probe.append(a)
+    probe.append(Attr(name, ""))
+    return not _meta_redirects(tag, probe)
+
+
+task _loads_code(tag: str, name: str) -> bool:
+    """Whether attribute `name` of element `tag` loads code or rebases the
+    page's URLs, so that a safe scheme does not make its value safe. The
+    one table the builder, render and parse read."""
+    if len(tag) > 13 or len(name) > 13:
+        return False
+    t: str = tag.lower()
+    a: str = name.lower()
+    if t == "script":
+        return a == "src" or a == "href" or a == "xlink:href"
+    if t == "embed" or t == "iframe" or t == "frame":
+        return a == "src"
+    if t == "base":
+        return a == "href"
+    if t == "object":
+        return a == "data" or a == "codebase"
+    if t == "animate" or t == "set" or t == "animatemotion":
+        return (a == "values" or a == "to" or a == "from" or a == "by" or
+                a == "href" or a == "xlink:href" or a == "attributename")
+    return False
+
+
+task _check_loads_code(tag: str, name: str) -> None:
+    """FAULTS when attribute `name` of `tag` loads code (`_loads_code`).
+    `raw_attr` sets one."""
+    if _loads_code(tag, name):
+        fault(f"html: attribute '{name}' of <{tag}> loads code: set it " +
+              "with raw_attr")
+    return None
+
+
+task _meta_redirects(tag: str, attrs: List[Attr]) -> bool:
+    """Whether element `tag` with `attrs` is a `meta` whose escaped (not
+    raw) `content` an `http-equiv` beside it makes a browser act on (a
+    refresh redirects); the attribute order does not matter. The one rule
+    `attr`, `raw_attr`, `flag`, render and parse read."""
+    if len(tag) != 4 or tag.lower() != "meta":
+        return False
+    mut equiv: bool = False
+    mut content: bool = False
+    for a in attrs:
+        n: str = a.name.lower()
+        if n == "http-equiv":
+            equiv = True
+        elif n == "content" and not a.raw and not a.flag:
+            content = True
+    return equiv and content
+
+
+task _check_meta(tag: str, attrs: List[Attr]) -> None:
+    """FAULTS when `_meta_redirects`: set the content with `raw_attr`."""
+    if _meta_redirects(tag, attrs):
+        fault("html: <meta> content beside http-equiv can redirect: set " +
+              "it with raw_attr")
+    return None
+
+
+task _is_url_attr(name: str) -> bool:
+    """Whether `name` holds a URL: `href`, `src`, `action`, `formaction`,
+    `xlink:href`."""
+    k: int = len(name)
+    if k != 3 and k != 4 and k != 6 and k != 10:
+        return False
+    a: str = name.lower()
+    return (a == "href" or a == "src" or a == "action" or a == "formaction" or
+            a == "xlink:href")
+
+
+task _check_url(name: str, value: str) -> None:
+    """FAULTS on an unsafe scheme (`_unsafe_scheme`) in a URL-bearing
+    attribute (`_is_url_attr`)."""
+    if not _is_url_attr(name):
+        return None
+    sch: str = _unsafe_scheme(value)
+    if sch != "":
+        fault(f"html: unsafe URL scheme '{sch}' in {name}")
+    return None
+
+
+task _escape(s: str, attr: bool) -> str:
+    """`s` escaped for a text child, or with `attr` for a double-quoted
+    attribute value; CR is written `&#13;` (a parser would turn a raw one
+    into LF) and NUL as U+FFFD. A run of safe bytes is copied as one slice,
+    so plain text costs one scan and no copy."""
+    mut out: str = ""
+    mut start: int = 0
+    mut i: int = 0
+    n: int = len(s)
+    while i < n:
+        o: int = ord(s[i])
+        if o < 40 or o == 60 or o == 62:  # NUL CR " & ' < >
+            mut rep: str = ""
+            if o == 38:
+                rep = "&amp;"
+            elif o == 60:
+                rep = "&lt;"
+            elif o == 62:
+                rep = "&gt;"
+            elif attr and o == 34:
+                rep = "&quot;"
+            elif attr and o == 39:
+                rep = "&#39;"
+            elif o == 13:
+                rep = "&#13;"
+            elif o == 0:
+                rep = str(char(65533))
+            if rep != "":
+                out += s[start:i] + rep
+                start = i + 1
+        i += 1
+    if start == 0:
+        return s
+    return out + s[start:n]
+
+
+task _escape_quote(s: str) -> str:
+    """`s` with only `"` escaped: a `raw_attr` value."""
+    if "\"" not in s:
+        return s
+    return s.replace("\"", "&quot;")
+
+
+enum _Ctx:
+    """How a browser reading the rendered markup processes the start tags
+    that arrive at one place (WHATWG tree construction), or the namespace
+    it gives an element: HTML, SVG or MathML; MATH_TEXT at a MathML text
+    integration point (`mi`, `mo`, `mn`, `ms`, `mtext`: `mglyph` and
+    `malignmark` stay MathML, any other tag is HTML);
+    ANNOTATION in a MathML `annotation-xml` that is not an HTML integration
+    point (`svg` opens SVG, any other tag stays MathML)."""
+    HTML
+    SVG
+    MATH
+    MATH_TEXT
+    ANNOTATION
+
+
+task _breaks_out(tag: str, attrs: List[Attr]) -> bool:
+    """Whether a browser leaves foreign content at start tag `tag` (the
+    WHATWG breakout list, and a `font` with `color`, `face` or `size`): it
+    closes the `svg` or `math` there, so the tree `render` was given is not
+    the one a browser builds."""
+    if len(tag) > 10:
+        return False
+    t: str = tag.lower()
+    if t == "font":
+        for a in attrs:
+            n: str = a.name.lower()
+            if n == "color" or n == "face" or n == "size":
+                return True
+        return False
+    return (t == "b" or t == "big" or t == "blockquote" or t == "body" or
+            t == "br" or t == "center" or t == "code" or t == "dd" or
+            t == "div" or t == "dl" or t == "dt" or t == "em" or
+            t == "embed" or t == "h1" or t == "h2" or t == "h3" or
+            t == "h4" or t == "h5" or t == "h6" or t == "head" or
+            t == "hr" or t == "i" or t == "img" or t == "li" or
+            t == "listing" or t == "menu" or t == "meta" or t == "nobr" or
+            t == "ol" or t == "p" or t == "pre" or t == "ruby" or
+            t == "s" or t == "small" or t == "span" or t == "strong" or
+            t == "strike" or t == "sub" or t == "sup" or t == "table" or
+            t == "tt" or t == "u" or t == "ul" or t == "var")
+
+
+task _html_encoding(attrs: List[Attr]) -> bool:
+    """Whether the first `encoding` in `attrs` (a browser keeps the first of
+    a repeated attribute) is `text/html` or `application/xhtml+xml`, in any
+    case: what makes a MathML `annotation-xml` an HTML integration point."""
+    for a in attrs:
+        if a.name.lower() == "encoding":
+            if a.flag:
+                return False
+            v: str = a.value.lower()
+            return v == "text/html" or v == "application/xhtml+xml"
+    return False
+
+
+task _ns_of(ctx: _Ctx, tag: str) -> _Ctx:
+    """The namespace (HTML, SVG or MathML) a browser gives element `tag`
+    when its start tag arrives in `ctx`."""
+    if ctx == _Ctx.SVG or ctx == _Ctx.MATH:
+        return ctx
+    t: str = tag.lower()
+    if ctx == _Ctx.ANNOTATION:
+        if t == "svg":
+            return _Ctx.SVG
+        return _Ctx.MATH
+    if ctx == _Ctx.MATH_TEXT and (t == "mglyph" or t == "malignmark"):
+        return _Ctx.MATH
+    if t == "svg":
+        return _Ctx.SVG
+    if t == "math":
+        return _Ctx.MATH
+    return _Ctx.HTML
+
+
+task _inner_ctx(ns: _Ctx, tag: str, attrs: List[Attr]) -> _Ctx:
+    """Where the children of element `tag` in namespace `ns` (`_ns_of`)
+    arrive: an SVG `foreignObject`, `desc` or `title`, and a MathML
+    `annotation-xml` with an HTML `encoding`, are HTML integration points;
+    an HTML element's children arrive as HTML."""
+    t: str = tag.lower()
+    if ns == _Ctx.HTML:
+        return ns
+    if ns == _Ctx.SVG:
+        if t == "foreignobject" or t == "desc" or t == "title":
+            return _Ctx.HTML
+        return ns
+    if t == "mi" or t == "mo" or t == "mn" or t == "ms" or t == "mtext":
+        return _Ctx.MATH_TEXT
+    if t == "annotation-xml":
+        if _html_encoding(attrs):
+            return _Ctx.HTML
+        return _Ctx.ANNOTATION
+    return ns
+
+
+task _render(mut b: _Buf, n: Html, ctx: _Ctx, sel: bool, rt: str) -> None:
+    """Append `n`, whose start tag a browser reads in `ctx`, to `b`,
+    recursing into an element's children; `sel` when below a `select`, `rt`
+    the lowercased tag of the outermost element above whose text a browser
+    reads as its text (`_kind_lc` 2 or 3), or "".
+    A `script` or `style` text is verbatim only where a browser reads it as
+    that element's raw text: an HTML element with `rt` "", and for a
+    `style` below a `select` only text holding no `<` (a browser on the
+    older select rules drops the start tag and reads the text as markup; a
+    `script` there is raw text on both rules). Anywhere else, in `svg` or
+    `math` above all, a browser reads it as markup, so it is escaped like
+    any text, which a browser in foreign content decodes back to the same
+    characters. So that the namespaces render decides are the browser's,
+    these FAULT: an element at which a browser would leave foreign content
+    (`_breaks_out`), an element below `rt` named `rt` (its end tag would
+    end the text early and make what follows live), and an HTML `frameset`
+    (a browser ignores one after content, so its children land in its
+    parent), and an `svg` or `math` below a `select` (a browser on the
+    older select rules drops its start tag, so its children parse as HTML;
+    a `template` in the select is refused as well, conservatively); and a
+    void element in foreign content gets an end tag (a
+    browser closes no foreign element by itself)."""
+    match n:
+        case Text(v):
+            b.parts.append(_escape(v, False))
+        case Raw(v):
+            b.parts.append(v)
+        case Element(tag, attrs, children):
+            _check_name(tag, "tag")
+            if ((ctx == _Ctx.SVG or ctx == _Ctx.MATH or
+                    ctx == _Ctx.ANNOTATION) and _breaks_out(tag, attrs)):
+                fault(f"html: <{tag}> inside svg or math: a browser ends " +
+                      "the foreign content there")
+            t: str = tag.lower()
+            if rt != "" and t == rt:
+                fault(f"html: <{tag}> inside <{rt}>: its end tag ends the " +
+                      f"<{rt}> text early")
+            # _ns_of(HTML, tag) inlined: the common case on render's hot path.
+            mut ns: _Ctx = _Ctx.HTML
+            if ctx != _Ctx.HTML:
+                ns = _ns_of(ctx, tag)
+            elif t == "svg":
+                ns = _Ctx.SVG
+            elif t == "math":
+                ns = _Ctx.MATH
+            if ns == _Ctx.HTML and t == "frameset":
+                fault("html: <frameset> is not rendered: a browser drops " +
+                      "it after any content and keeps its children")
+            if (sel and ctx == _Ctx.HTML and
+                    (ns == _Ctx.SVG or ns == _Ctx.MATH)):
+                fault(f"html: <{tag}> inside <select>: a browser drops it " +
+                      "on the older select parsing rules")
+            mut inner: _Ctx = _Ctx.HTML  # _inner_ctx(HTML, ...) inlined
+            if ns != _Ctx.HTML:
+                inner = _inner_ctx(ns, tag, attrs)
+            b.parts.append("<" + tag)
+            _check_meta(tag, attrs)
+            for a in attrs:
+                _check_attr_name(a.name)
+                if not a.raw:
+                    _check_code_attr(a.name)
+                    if not a.flag:
+                        _check_loads_code(tag, a.name)
+                if a.flag:
+                    b.parts.append(" " + a.name)
+                elif a.raw:
+                    b.parts.append(" " + a.name + "=\"" +
+                                   _escape_quote(a.value) + "\"")
+                else:
+                    _check_url(a.name, a.value)
+                    b.parts.append(" " + a.name + "=\"" +
+                                   _escape(a.value, True) + "\"")
+            b.parts.append(">")
+            k: int = _kind_lc(t)
+            if k == 1 and len(children) > 0:
+                _check_child(tag, children[0])
+            below: bool = sel or (ns == _Ctx.HTML and t == "select")
+            mut inner_rt: str = rt
+            if rt == "" and ns == _Ctx.HTML and k >= 2:
+                inner_rt = t
+            verbatim: bool = k == 2 and ns == _Ctx.HTML and rt == ""
+            lt_only: bool = sel and t == "style"
+            foreign: bool = ns == _Ctx.SVG or ns == _Ctx.MATH
+            for c in children:
+                match c:
+                    case Text(v):
+                        if verbatim and not (lt_only and "<" in v):
+                            _check_text(tag, v)
+                            b.parts.append(v)
+                        else:
+                            b.parts.append(_escape(v, False))
+                    case Element(_, _, _):
+                        if k == 2:
+                            _check_child(tag, c)
+                        _render(b, c, inner, below, inner_rt)
+                    case _:
+                        _render(b, c, inner, below, inner_rt)
+            if k != 1 or foreign:
+                b.parts.append("</" + tag + ">")
+        case _:
+            fault("html: render met a bare None; an empty node is text(\"\")")
+    return None
+
+
+task element(tag: str) -> Element:
+    """A new element with no attributes and no children. FAULTS on a tag
+    that is not `[A-Za-z][A-Za-z0-9-:]*`."""
+    _check_name(tag, "tag")
+    return Element(tag, [], [])
+
+
+# The common tags. Any other: `element(tag)`.
+task html() -> Element:
+    """A `<html>` element."""
+    return Element("html", [], [])
+
+
+task head() -> Element:
+    """A `<head>` element."""
+    return Element("head", [], [])
+
+
+task body() -> Element:
+    """A `<body>` element."""
+    return Element("body", [], [])
+
+
+task title() -> Element:
+    """A `<title>` element."""
+    return Element("title", [], [])
+
+
+task meta() -> Element:
+    """A `<meta>` element."""
+    return Element("meta", [], [])
+
+
+task link() -> Element:
+    """A `<link>` element."""
+    return Element("link", [], [])
+
+
+task script() -> Element:
+    """A `<script>` element."""
+    return Element("script", [], [])
+
+
+task style() -> Element:
+    """A `<style>` element."""
+    return Element("style", [], [])
+
+
+task div() -> Element:
+    """A `<div>` element."""
+    return Element("div", [], [])
+
+
+task span() -> Element:
+    """A `<span>` element."""
+    return Element("span", [], [])
+
+
+task p() -> Element:
+    """A `<p>` element."""
+    return Element("p", [], [])
+
+
+task a() -> Element:
+    """An `<a>` element."""
+    return Element("a", [], [])
+
+
+task img() -> Element:
+    """An `<img>` element."""
+    return Element("img", [], [])
+
+
+task h1() -> Element:
+    """A `<h1>` element."""
+    return Element("h1", [], [])
+
+
+task h2() -> Element:
+    """A `<h2>` element."""
+    return Element("h2", [], [])
+
+
+task h3() -> Element:
+    """A `<h3>` element."""
+    return Element("h3", [], [])
+
+
+task h4() -> Element:
+    """A `<h4>` element."""
+    return Element("h4", [], [])
+
+
+task h5() -> Element:
+    """A `<h5>` element."""
+    return Element("h5", [], [])
+
+
+task h6() -> Element:
+    """A `<h6>` element."""
+    return Element("h6", [], [])
+
+
+task ul() -> Element:
+    """A `<ul>` element."""
+    return Element("ul", [], [])
+
+
+task ol() -> Element:
+    """An `<ol>` element."""
+    return Element("ol", [], [])
+
+
+task li() -> Element:
+    """A `<li>` element."""
+    return Element("li", [], [])
+
+
+task table() -> Element:
+    """A `<table>` element."""
+    return Element("table", [], [])
+
+
+task thead() -> Element:
+    """A `<thead>` element."""
+    return Element("thead", [], [])
+
+
+task tbody() -> Element:
+    """A `<tbody>` element."""
+    return Element("tbody", [], [])
+
+
+task tfoot() -> Element:
+    """A `<tfoot>` element."""
+    return Element("tfoot", [], [])
+
+
+task tr() -> Element:
+    """A `<tr>` element."""
+    return Element("tr", [], [])
+
+
+task th() -> Element:
+    """A `<th>` element."""
+    return Element("th", [], [])
+
+
+task td() -> Element:
+    """A `<td>` element."""
+    return Element("td", [], [])
+
+
+task form() -> Element:
+    """A `<form>` element."""
+    return Element("form", [], [])
+
+
+task input() -> Element:
+    """An `<input>` element."""
+    return Element("input", [], [])
+
+
+task button() -> Element:
+    """A `<button>` element."""
+    return Element("button", [], [])
+
+
+task label() -> Element:
+    """A `<label>` element."""
+    return Element("label", [], [])
+
+
+task select_() -> Element:
+    """A `<select>` element (`select` is a keyword)."""
+    return Element("select", [], [])
+
+
+task option() -> Element:
+    """An `<option>` element."""
+    return Element("option", [], [])
+
+
+task textarea() -> Element:
+    """A `<textarea>` element."""
+    return Element("textarea", [], [])
+
+
+task pre() -> Element:
+    """A `<pre>` element."""
+    return Element("pre", [], [])
+
+
+task code() -> Element:
+    """A `<code>` element."""
+    return Element("code", [], [])
+
+
+task em() -> Element:
+    """An `<em>` element."""
+    return Element("em", [], [])
+
+
+task strong() -> Element:
+    """A `<strong>` element."""
+    return Element("strong", [], [])
+
+
+task br() -> Element:
+    """A `<br>` element."""
+    return Element("br", [], [])
+
+
+task hr() -> Element:
+    """An `<hr>` element."""
+    return Element("hr", [], [])
+
+
+task nav() -> Element:
+    """A `<nav>` element."""
+    return Element("nav", [], [])
+
+
+task header() -> Element:
+    """A `<header>` element."""
+    return Element("header", [], [])
+
+
+task footer() -> Element:
+    """A `<footer>` element."""
+    return Element("footer", [], [])
+
+
+task main_() -> Element:
+    """A `<main>` element (`main` is the program's entry task)."""
+    return Element("main", [], [])
+
+
+task section() -> Element:
+    """A `<section>` element."""
+    return Element("section", [], [])
+
+
+task article() -> Element:
+    """An `<article>` element."""
+    return Element("article", [], [])
+
+
+task aside() -> Element:
+    """An `<aside>` element."""
+    return Element("aside", [], [])
+
+
+task document(title: str, mut body: Html, *, lang: str) -> str:
+    """A whole page: the doctype, `<html lang="...">` (`lang` is the page's
+    language tag, required: a page's language is a fact the author states,
+    written escaped like any attribute value), a `<head>` with
+    `<meta charset="utf-8">`, the viewport meta
+    (`width=device-width, initial-scale=1`) and `title` (escaped), and
+    `body` inside `<body>`, rendered as `render` does."""
+    mut h: Element = Element("head", [], [])
+    h.add(Element("meta", [Attr("charset", "utf-8")], []))
+    h.add(Element("meta", [Attr("name", "viewport"),
+                           Attr("content",
+                                "width=device-width, initial-scale=1")], []))
+    h.add(Element("title", [], [Text(title)]))
+    mut page: Element = Element("html", [Attr("lang", lang)], [])
+    page.add(h)
+    page.add(Element("body", [], [body]))
+    return "<!DOCTYPE html>" + render(page)
+
+
+task text(s: str) -> Html:
+    """A text node: `s`, escaped when rendered."""
+    return Text(s)
+
+
+task raw(s: str) -> Html:
+    """A raw node: `s`, written verbatim. The one way markup gets in: use it
+    only for markup you trust."""
+    return Raw(s)
+
+
+task render(n: Html) -> str:
+    """`n` as HTML text: minified (no whitespace is inserted), every text
+    and attribute value escaped, and a `script` or `style` text verbatim
+    only where a browser reads it as raw text (not inside `svg` or `math`
+    or below a `textarea`, `title`, ..., nor a `style` holding `<` below a
+    `select`). FAULTS on an invalid tag or attribute name (an Element built
+    directly is checked here), on an element a browser would break out of
+    `svg` or `math` at (`p`, `div`, `img`, ...), on a `textarea` (`title`,
+    ...) inside one, on a `frameset`, and on a bare None. `n` is taken to
+    land where a browser reads HTML (a page, an HTML element's content)."""
+    mut b: _Buf = _Buf([])
+    _render(b, n, _Ctx.HTML, False, "")
+    return "".join(b.parts)
+
+
+
+error struct HtmlError:
+    """Markup `parse` refuses: malformed, outside the subset it reads,
+    nested deeper than `max_depth`, or code the caller did not allow.
+    `pos` is the 0-based byte offset into the parsed text where the problem
+    was found."""
+    msg: str
+    pos: int
+
+
+struct _Ref:
+    """A character reference read at some offset: the text it stands for
+    and the offset just past it; `end` -1 for a name `parse` refuses, then
+    `text` is that name."""
+    text: str
+    end: int
+
+
+struct _Kids:
+    """The children `_children` collects, and the text run not yet closed
+    into a `Text` node (a dropped comment does not split one)."""
+    nodes: List[Html]
+    run: List[str]
+
+
+task _flush(mut k: _Kids) -> None:
+    """Close the pending text run into one `Text` child."""
+    if len(k.run) > 0:
+        mut t: Html = Text("".join(k.run))
+        k.nodes.append(t)
+        k.run.clear()
+    return None
+
+
+task _named_ref(name: str) -> int:
+    """The code point of a named character reference `parse` knows, or -1
+    (docs/html-design.md DEC-HTML-17: a fixed table)."""
+    if name == "amp":
+        return 38
+    if name == "lt":
+        return 60
+    if name == "gt":
+        return 62
+    if name == "quot":
+        return 34
+    if name == "apos":
+        return 39
+    if name == "nbsp":
+        return 160
+    if name == "copy":
+        return 169
+    if name == "reg":
+        return 174
+    if name == "hellip":
+        return 8230
+    if name == "mdash":
+        return 8212
+    if name == "ndash":
+        return 8211
+    if name == "laquo":
+        return 171
+    if name == "raquo":
+        return 187
+    return -1
+
+
+task _legacy_prefix(s: str, i: int, j: int) -> str:
+    """The longest name of the table that a browser also reads without its
+    `;` and that `s[i:j]` starts with, or ""."""
+    for nm in ["laquo", "raquo", "nbsp", "quot", "copy", "amp", "reg", "lt",
+               "gt"]:
+        if j - i >= len(nm) and s[i:i + len(nm)] == nm:
+            return nm
+    return ""
+
+
+task _c1(cp: int) -> int:
+    """A numeric reference's code point after WHATWG's windows-1252 remap of
+    128..159."""
+    if cp < 128 or cp > 159:
+        return cp
+    t: List[int] = [8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240,
+                    352, 8249, 338, 141, 381, 143, 144, 8216, 8217, 8220,
+                    8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157,
+                    382, 376]
+    return t[cp - 128]
+
+
+task _digit(o: int, base: int) -> int:
+    """The value of byte `o` as a digit in `base` (10 or 16), or -1."""
+    if o >= 48 and o <= 57:
+        return o - 48
+    if base == 16:
+        if o >= 97 and o <= 102:
+            return o - 87
+        if o >= 65 and o <= 70:
+            return o - 55
+    return -1
+
+
+task _is_alnum(o: int) -> bool:
+    """Whether byte `o` is an ASCII letter or digit."""
+    return (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and
+                                                             o <= 122)
+
+
+task _ref_at(s: str, i: int, attr: bool) -> _Ref:
+    """The character reference at `s[i]` (an `&`), read as a browser reads
+    it in text or, with `attr`, in an attribute value: a numeric one in
+    full, a named one of `_named_ref`'s table, and a table name without its
+    `;` where a browser reads one. A `&name;` outside the table is refused
+    (`end` -1: a browser would decode it, so the tree could not say what
+    the page holds); anything else is the `&` alone."""
+    n: int = len(s)
+    mut j: int = i + 1
+    if j < n and s[j] == "#":
+        j += 1
+        mut base: int = 10
+        if j < n and (s[j] == "x" or s[j] == "X"):
+            base = 16
+            j += 1
+        d0: int = j
+        mut cp: int = 0
+        while j < n:
+            d: int = _digit(ord(s[j]), base)
+            if d < 0:
+                break
+            if cp <= 1114111:
+                cp = cp * base + d
+            j += 1
+        if j == d0:
+            return _Ref("&", i + 1)
+        if j < n and s[j] == ";":
+            j += 1
+        if cp == 0 or cp > 1114111 or (cp >= 55296 and cp <= 57343):
+            cp = 65533
+        return _Ref(str(char(_c1(cp))), j)
+    while j < n and _is_alnum(ord(s[j])):
+        j += 1
+    if j == i + 1:
+        return _Ref("&", i + 1)
+    if j < n and s[j] == ";":
+        cp2: int = _named_ref(s[i + 1:j])
+        if cp2 < 0:
+            return _Ref(s[i + 1:j], -1)
+        return _Ref(str(char(cp2)), j + 1)
+    leg: str = _legacy_prefix(s, i + 1, j)
+    if leg == "":
+        return _Ref("&", i + 1)
+    e: int = i + 1 + len(leg)
+    if attr and e < n and (_is_alnum(ord(s[e])) or s[e] == "="):
+        return _Ref("&", i + 1)
+    return _Ref(str(char(_named_ref(leg))), e)
+
+
+task _newlines(s: str) -> str:
+    """`s` with CRLF and a lone CR as LF, as a browser reads its input."""
+    if "\r" not in s:
+        return s
+    return s.replace("\r\n", "\n").replace("\r", "\n")
+
+
+task _decode_refs(raw: str, attr: bool, at: int) -> str ! HtmlError:
+    """`raw`, found at byte `at`, with its newlines normalized and its
+    character references decoded (`_ref_at`)."""
+    s: str = _newlines(raw)
+    mut amp: int = s.find("&")
+    if amp < 0:
+        return s
+    mut parts: List[str] = []
+    mut start: int = 0
+    while amp >= 0:
+        parts.append(s[start:amp])
+        r: _Ref = _ref_at(s, amp, attr)
+        if r.end < 0:
+            fail HtmlError(f"unknown character reference '&{r.text};'",
+                           at + amp)
+        parts.append(r.text)
+        start = r.end
+        amp = s.find("&", start)
+    parts.append(s[start:len(s)])
+    return "".join(parts)
+
+
+task _is_space(o: int) -> bool:
+    """Whether byte `o` is HTML whitespace (space, tab, LF, FF, CR)."""
+    return o == 32 or o == 9 or o == 10 or o == 12 or o == 13
+
+
+task _is_alpha(o: int) -> bool:
+    """Whether byte `o` is an ASCII letter."""
+    return (o >= 65 and o <= 90) or (o >= 97 and o <= 122)
+
+
+task _blank(s: str) -> bool:
+    """Whether `s` is all HTML whitespace."""
+    for c in s:
+        if not _is_space(ord(c)):
+            return False
+    return True
+
+
+task _heading(tag: str) -> bool:
+    """Whether `tag` is `h1`..`h6`."""
+    return (len(tag) == 2 and tag[0] == "h" and ord(tag[1]) >= 49 and
+            ord(tag[1]) <= 54)
+
+
+task _section(tag: str) -> bool:
+    """Whether `tag` is a table section: `tbody`, `thead`, `tfoot`."""
+    return tag == "tbody" or tag == "thead" or tag == "tfoot"
+
+
+task _implied_end(tag: str) -> bool:
+    """Whether `tag`'s end tag may be left out: a start tag that closes it
+    (`_targets`), an ancestor's end tag or the end of the text closes it."""
+    return (tag == "p" or tag == "li" or tag == "dt" or tag == "dd" or
+            tag == "tr" or tag == "td" or tag == "th" or tag == "option" or
+            tag == "optgroup" or _section(tag))
+
+
+task _closes_p(tag: str) -> bool:
+    """Whether a `tag` start tag closes an open `p` (WHATWG's list)."""
+    return (tag == "p" or tag == "div" or tag == "ul" or tag == "ol" or
+            tag == "dl" or tag == "table" or tag == "pre" or
+            tag == "listing" or tag == "blockquote" or tag == "form" or
+            tag == "hr" or _heading(tag) or tag == "section" or
+            tag == "article" or tag == "aside" or tag == "nav" or
+            tag == "header" or tag == "footer" or tag == "main" or
+            tag == "address" or tag == "fieldset" or tag == "figure" or
+            tag == "figcaption" or tag == "details" or tag == "summary" or
+            tag == "dialog" or tag == "menu" or tag == "dir" or
+            tag == "center" or tag == "hgroup" or tag == "search" or
+            tag == "li" or tag == "dd" or tag == "dt")
+
+
+task _special(tag: str) -> bool:
+    """Whether `tag` is one of WHATWG's special elements that stop the
+    search for an open `li`, `dd` or `dt` (`address`, `div` and `p` do
+    not)."""
+    return (_closes_p(tag) and tag != "address" and tag != "div" and
+            tag != "p") or (tag == "table" or tag == "td" or tag == "th" or
+                            tag == "tr" or _section(tag) or
+                            tag == "caption" or tag == "button" or
+                            tag == "select" or tag == "textarea" or
+                            tag == "html" or tag == "body" or
+                            tag == "object" or tag == "iframe" or
+                            tag == "template")
+
+
+task _targets(tag: str, open: str, sel: bool) -> bool:
+    """Whether a `tag` start tag closes an open element `open`; `sel` when
+    a `select` is open (an `hr` closes an option only there)."""
+    if open == "p":
+        return _closes_p(tag)
+    if open == "li":
+        return tag == "li"
+    if open == "dt" or open == "dd":
+        return tag == "dt" or tag == "dd"
+    if open == "td" or open == "th":
+        return tag == "td" or tag == "th" or tag == "tr" or _section(tag)
+    if open == "tr":
+        return tag == "tr" or _section(tag)
+    if _section(open):
+        return _section(tag)
+    if open == "option":
+        return tag == "option" or tag == "optgroup" or (sel and tag == "hr")
+    if open == "optgroup":
+        return tag == "optgroup" or (sel and tag == "hr")
+    if _heading(open):
+        return _heading(tag)
+    return False
+
+
+task _stops(tag: str, open: str) -> bool:
+    """Whether open element `open` ends the search for what a `tag` start
+    tag closes (WHATWG's scopes)."""
+    if open == "html" or open == "table" or open == "template":
+        return True
+    if tag == "td" or tag == "th" or tag == "tr" or _section(tag):
+        return False
+    if open == "td" or open == "th" or open == "caption" or open == "button":
+        return True
+    if open == "object" or open == "select":
+        return True
+    if tag == "li" or tag == "dd" or tag == "dt":
+        return _special(open)
+    return False
+
+
+task _table_child(parent: str, tag: str) -> int:
+    """Whether `tag` may open directly in `parent` as far as table structure
+    goes: 1 yes, 0 no, 2 yes inside an implied `tbody` (`tr` in `table`)."""
+    if parent == "table":
+        if tag == "tr":
+            return 2
+        if (tag == "caption" or tag == "colgroup" or _section(tag) or
+                tag == "script" or tag == "style" or tag == "template"):
+            return 1
+        return 0
+    if _section(parent):
+        if tag == "tr" or tag == "script" or tag == "style":
+            return 1
+        return 0
+    if parent == "tr":
+        if tag == "td" or tag == "th" or tag == "script" or tag == "style":
+            return 1
+        return 0
+    if parent == "colgroup":
+        if tag == "col" or tag == "template":
+            return 1
+        return 0
+    if tag == "td" or tag == "th" or tag == "tr" or _section(tag):
+        return 0
+    if tag == "caption" or tag == "colgroup" or tag == "col":
+        return 0
+    return 1
+
+
+task _in_table(tag: str) -> bool:
+    """Whether text directly in `tag` must be whitespace: a browser moves
+    any other text out of a table."""
+    return (tag == "table" or _section(tag) or tag == "tr" or
+            tag == "colgroup")
+
+
+task _code_element(tag: str) -> bool:
+    """Whether a parsed `tag` element is the input's code: it runs script or
+    style, or loads or redirects something."""
+    return (tag == "script" or tag == "style" or tag == "iframe" or
+            tag == "object" or tag == "embed" or tag == "base" or
+            tag == "meta" or tag == "link")
+
+
+task _refused_element(tag: str) -> bool:
+    """Whether `parse` refuses `tag` whatever the caller allows: the other
+    raw-text elements, where a plain tree would differ from the browser's,
+    foreign content (`svg`, `math`) and frames."""
+    return (tag == "xmp" or tag == "noembed" or tag == "noframes" or
+            tag == "noscript" or tag == "plaintext" or tag == "svg" or
+            tag == "math" or tag == "frame" or tag == "frameset" or
+            tag == "image")
+
+
+task _ruby_part(tag: str) -> bool:
+    """Whether `tag` is `rb`, `rt`, `rp` or `rtc`: one opened inside another
+    is closed by a browser's ruby rules, which `parse` does not read."""
+    return tag == "rb" or tag == "rt" or tag == "rp" or tag == "rtc"
+
+
+task _select_child(tag: str, allow_code: bool) -> bool:
+    """Whether `tag` may open inside a `select`: a browser drops any other
+    start tag there (and keeps what follows as text), so `parse` refuses
+    it."""
+    if tag == "option" or tag == "optgroup" or tag == "hr":
+        return True
+    return allow_code and (tag == "script" or tag == "template")
+
+
+task _end_closes(name: str) -> bool:
+    """Whether end tag `</name>` closes an open element whose end tag may be
+    left out (`_implied_end`) on its way to its own: a browser lets only
+    these end tags do so; any other (`</span>`, `</b>`) is ignored or
+    restructures the tree."""
+    return ((_closes_p(name) and name != "hr") or name == "button" or
+            name == "table" or name == "tr" or name == "td" or
+            name == "th" or _section(name) or name == "caption" or
+            name == "colgroup" or name == "template" or name == "marquee" or
+            name == "object" or name == "applet")
+
+
+task _document_tag(tag: str) -> bool:
+    """Whether `tag` is `html`, `head` or `body`: a fragment drops their
+    tags and keeps their content, as a browser parsing one does."""
+    return tag == "html" or tag == "head" or tag == "body"
+
+
+struct _Parser:
+    """The cursor over the text `parse` reads, its options, and the names of
+    the elements open around the cursor."""
+    text: str
+    n: int
+    pos: int
+    max_depth: int
+    allow_code: bool
+    open: List[str]
+
+    def _byte(self, i: int) -> int:
+        """The byte at `i`, or -1 past the end."""
+        if i >= self.n:
+            return -1
+        return ord(self.text[i])
+
+    def _name_end(self, i: int) -> int:
+        """Where a tag or attribute name starting at `i` ends: at
+        whitespace, `/`, `>` or `=`, or the end of the text."""
+        mut j: int = i
+        while j < self.n:
+            o: int = ord(self.text[j])
+            if _is_space(o) or o == 47 or o == 62 or o == 61:
+                return j
+            j += 1
+        return j
+
+    def _skip_ws(mut self) -> None:
+        """Move the cursor past whitespace."""
+        while self.pos < self.n and _is_space(ord(self.text[self.pos])):
+            self.pos += 1
+        return None
+
+    def _skip_to_gt(mut self, what: str) -> None ! HtmlError:
+        """Move the cursor past the next `>`."""
+        gt: int = self.text.find(">", self.pos)
+        if gt < 0:
+            fail HtmlError(f"unterminated {what}", self.pos)
+        self.pos = gt + 1
+        return None
+
+    def _end_tag(mut self, at: int, name: str) -> None ! HtmlError:
+        """Move the cursor past end tag `</name>`, which starts at `at`:
+        only whitespace and a `/` may follow the name."""
+        self.pos = at + 2 + len(name)
+        self._skip_ws()
+        if self._byte(self.pos) == 47:
+            self.pos += 1
+        o: int = self._byte(self.pos)
+        if o < 0:
+            fail HtmlError(f"unterminated </{name}> tag", at)
+        if o != 62:
+            fail HtmlError(f"</{name}> end tag holds more than its name", at)
+        self.pos += 1
+        return None
+
+    def _skip_decl(mut self) -> None ! HtmlError:
+        """Drop a comment, a doctype or any other `<!...>` / `<?...>` at the
+        cursor: the tree has no node for one. A comment a browser would end
+        elsewhere than at its `-->` (`<!-->`, `<!--->`, `--!>`) is
+        refused."""
+        at: int = self.pos
+        if self.text[at:at + 4] == "<!--":
+            if (self.text[at:at + 5] == "<!-->" or
+                    self.text[at:at + 6] == "<!--->"):
+                fail HtmlError("abrupt comment end", at)
+            end: int = self.text.find("-->", at + 4)
+            if end < 0:
+                fail HtmlError("unterminated comment", at)
+            bang: int = self.text[at + 4:end].find("--!>")
+            if bang >= 0:
+                fail HtmlError("comment ended by '--!>'", at + 4 + bang)
+            self.pos = end + 3
+            return None
+        self._skip_to_gt("markup declaration")!
+        return None
+
+    def _raw_until(mut self, tag: str) -> str ! HtmlError:
+        """The text of raw-text or RCDATA element `tag` up to its end tag (in
+        any case), the cursor moved past that end tag."""
+        start: int = self.pos
+        m: int = len(tag)
+        mut at: int = self.text.find("</", start)
+        while at >= 0:
+            after: int = self._byte(at + 2 + m)
+            if (self.text[at + 2:at + 2 + m].lower() == tag and
+                    (after < 0 or _is_space(after) or after == 47 or
+                     after == 62)):
+                body: str = self.text[start:at]
+                hole: str = _text_hole(tag, body)
+                if hole != "":
+                    fail HtmlError(f"<{tag}> text holds '{hole}'", start)
+                self._end_tag(at, tag)!
+                return _newlines(body)
+            at = self.text.find("</", at + 2)
+        fail HtmlError(f"unclosed <{tag}>", start)
+
+    def _attrs(mut self, tag: str) -> List[Attr] ! HtmlError:
+        """The attributes of a start tag, the cursor moved past its `>`. A
+        repeated name keeps its first value, as a browser does. A code
+        attribute is an error unless `allow_code`, which keeps it raw, with
+        its value as written."""
+        mut out: List[Attr] = []
+        mut names: Set[str] = set()
+        while True:
+            self._skip_ws()
+            o: int = self._byte(self.pos)
+            if o < 0:
+                fail HtmlError(f"unterminated <{tag}> tag", self.pos)
+            if o == 62:
+                self.pos += 1
+                return out
+            if o == 47:
+                self.pos += 1
+                continue
+            at: int = self.pos
+            end: int = self._name_end(at)
+            if end == at:
+                fail HtmlError(f"unexpected '=' in <{tag}> tag", at)
+            given: str = self.text[at:end]
+            name: str = given.lower()
+            if not _attr_name_ok(name):
+                fail HtmlError(f"invalid attribute name '{given}'", at)
+            self.pos = end
+            self._skip_ws()
+            mut has_value: bool = False
+            mut src: str = ""
+            mut v0: int = self.pos
+            if self._byte(self.pos) == 61:
+                self.pos += 1
+                self._skip_ws()
+                q: int = self._byte(self.pos)
+                if q < 0:
+                    fail HtmlError(f"unterminated <{tag}> tag", self.pos)
+                if q == 34 or q == 39:
+                    close: int = self.text.find(self.text[self.pos],
+                                                self.pos + 1)
+                    if close < 0:
+                        fail HtmlError("unterminated attribute value",
+                                       self.pos)
+                    v0 = self.pos + 1
+                    src = self.text[v0:close]
+                    self.pos = close + 1
+                else:
+                    v0 = self.pos
+                    while self.pos < self.n:
+                        b: int = ord(self.text[self.pos])
+                        if _is_space(b) or b == 62:
+                            break
+                        self.pos += 1
+                    src = self.text[v0:self.pos]
+                has_value = True
+            if name in names:
+                continue
+            names.add(name)
+            if tag == "template" and name == "shadowrootmode":
+                fail HtmlError("a declarative shadow root is not parsed", at)
+            value: str = _decode_refs(src, True, v0)!
+            code: bool = (_is_code_attr(name) or _loads_code(tag, name) or
+                          (tag == "meta" and name == "content") or
+                          (_is_url_attr(name) and _unsafe_scheme(value) != ""))
+            if code:
+                if not self.allow_code:
+                    fail HtmlError(f"attribute '{name}' of <{tag}> is code: " +
+                                   "parse with allow_code=True", at)
+                out.append(Attr(name, _newlines(src), True, False))
+            elif has_value:
+                out.append(Attr(name, value, False, False))
+            else:
+                out.append(Attr(name, "", False, True))
+        return out
+
+    def _closer(self, tag: str) -> int:
+        """What a `tag` start tag does to the open elements: 1 it closes the
+        current one, 0 nothing, -1 it would close one further out (a tree
+        a browser builds by restructuring, which `parse` refuses)."""
+        mut i: int = len(self.open) - 1
+        if i < 0:
+            return 0
+        sel: bool = "select" in self.open
+        if _targets(tag, self.open[i], sel):
+            return 1
+        i -= 1
+        while i >= 0:
+            o: str = self.open[i]
+            if _stops(tag, self.open[i + 1]):
+                return 0
+            if _targets(tag, o, sel):
+                return -1
+            i -= 1
+        return 0
+
+    def _element(mut self, depth: int) -> Html ! HtmlError:
+        """The element whose start tag is at the cursor, its children
+        included."""
+        start: int = self.pos
+        end: int = self._name_end(start + 1)
+        given: str = self.text[start + 1:end]
+        tag: str = given.lower()
+        if not _name_ok(tag):
+            fail HtmlError(f"invalid tag name '{given}'", start)
+        if _refused_element(tag):
+            fail HtmlError(f"<{tag}> is not parsed", start)
+        if _code_element(tag) and not self.allow_code:
+            fail HtmlError(f"<{tag}> is code: parse with allow_code=True",
+                           start)
+        if depth > self.max_depth:
+            fail HtmlError(f"nested deeper than max_depth ({self.max_depth})",
+                           start)
+        if ((tag == "a" or tag == "form" or tag == "button" or
+                tag == "nobr") and tag in self.open):
+            fail HtmlError(f"<{tag}> inside <{tag}>", start)
+        if _ruby_part(tag):
+            for o in self.open:
+                if _ruby_part(o):
+                    fail HtmlError(f"<{tag}> inside <{o}>", start)
+        if "select" in self.open and not _select_child(tag,
+                                                       self.allow_code):
+            fail HtmlError(f"<{tag}> inside <select>", start)
+        self.pos = end
+        attrs: List[Attr] = self._attrs(tag)!
+        mut kids: List[Html] = []
+        k: int = _kind(tag)
+        if k == 1:
+            return Element(tag, attrs, kids)
+        if k == 2 or tag == "iframe":
+            body: str = self._raw_until(tag)!
+            if body != "":
+                if k == 2:
+                    kids.append(Text(body))
+                else:
+                    kids.append(Raw(body))
+            return Element(tag, attrs, kids)
+        if tag == "title" or tag == "textarea":
+            src_at: int = self.pos
+            src: str = self._raw_until(tag)!
+            mut rc: str = _decode_refs(src, False, src_at)!
+            if tag == "textarea" and rc.startswith("\n"):
+                rc = rc[1:len(rc)]
+            if rc != "":
+                kids.append(Text(rc))
+            return Element(tag, attrs, kids)
+        first_text: bool = self._byte(self.pos) != 60
+        self.open.append(tag)
+        kids = self._children(tag, depth)!
+        if (first_text and (tag == "pre" or tag == "listing") and
+                len(kids) > 0):
+            match kids[0]:
+                case Text(v):
+                    if v.startswith("\n"):
+                        mut rest: Html = Text(v[1:len(v)])
+                        kids[0] = rest
+                case _:
+                    pass
+        self.open.pop()
+        return Element(tag, attrs, kids)
+
+    def _children(mut self, tag: str, depth: int) -> List[Html] ! HtmlError:
+        """The children of open element `tag` ("" at the top), up to its end
+        tag (consumed), or up to what closes it implicitly (left for the
+        parent): a start tag that closes it, an ancestor's end tag, the end
+        of the text."""
+        mut k: _Kids = _Kids([], [])
+        while self.pos < self.n:
+            mut lt: int = self.text.find("<", self.pos)
+            if lt < 0:
+                lt = self.n
+            if lt > self.pos:
+                raw: str = self.text[self.pos:lt]
+                if _in_table(tag) and not _blank(raw):
+                    fail HtmlError(f"text directly in <{tag}>", self.pos)
+                piece: str = _decode_refs(raw, False, self.pos)!
+                k.run.append(piece)
+                self.pos = lt
+                continue
+            nxt: int = self._byte(self.pos + 1)
+            if nxt == 47:
+                at: int = self.pos
+                if not _is_alpha(self._byte(at + 2)):
+                    fail HtmlError("malformed end tag", at)
+                name: str = self.text[at + 2:self._name_end(at + 2)].lower()
+                if _document_tag(name):
+                    self._end_tag(at, name)!
+                    continue
+                if name == tag:
+                    self._end_tag(at, name)!
+                    _flush(k)
+                    return k.nodes
+                if name not in self.open:
+                    fail HtmlError(f"stray end tag </{name}>", at)
+                if not _implied_end(tag) or not (_end_closes(name) or
+                                                 tag == "option" or
+                                                 tag == "optgroup"):
+                    fail HtmlError(f"</{name}> while <{tag}> is open", at)
+                _flush(k)
+                return k.nodes
+            elif nxt == 33 or nxt == 63:
+                self._skip_decl()!
+            elif _is_alpha(nxt):
+                at2: int = self.pos
+                nm: str = self.text[at2 + 1:self._name_end(at2 + 1)].lower()
+                if _document_tag(nm):
+                    self.pos = at2 + 1 + len(nm)
+                    _ = self._attrs(nm)!
+                    continue
+                c: int = self._closer(nm)
+                if c == 1:
+                    _flush(k)
+                    return k.nodes
+                if c < 0:
+                    fail HtmlError(f"<{nm}> would close an element outside " +
+                                   f"<{tag}>", at2)
+                fit: int = _table_child(tag, nm)
+                if fit == 0:
+                    if tag == "":
+                        fail HtmlError(f"<{nm}> outside its table", at2)
+                    fail HtmlError(f"<{nm}> directly in <{tag}>", at2)
+                _flush(k)
+                if fit == 2:
+                    self.open.append("tbody")
+                    mut rows: List[Html] = self._children("tbody", depth + 1)!
+                    self.open.pop()
+                    mut tb: Html = Element("tbody", [], rows)
+                    k.nodes.append(tb)
+                else:
+                    mut child: Html = self._element(depth + 1)!
+                    k.nodes.append(child)
+            else:
+                if _in_table(tag):
+                    fail HtmlError(f"text directly in <{tag}>", self.pos)
+                k.run.append("<")
+                self.pos += 1
+        if tag != "" and not _implied_end(tag):
+            fail HtmlError(f"unclosed <{tag}>", self.n)
+        _flush(k)
+        return k.nodes
+
+
+task parse(text: str, *, max_depth: int = 256,
+           allow_code: bool = False) -> List[Html] ! HtmlError:
+    """`text` read as an HTML fragment: its top-level nodes, with character
+    references decoded, newlines normalized, comments and doctypes dropped,
+    and the `html`/`head`/`body` tags dropped with their content kept. A
+    strict subset of HTML5 (docs/html-design.md section 4): where a browser
+    would build the tree by restructuring the markup, `parse` refuses it.
+    `HtmlError` on malformed markup, on nesting deeper than `max_depth`, on
+    a misnested or misplaced element (a table part outside its table, text
+    or an element a browser moves out of one, an end tag left out where it
+    may not be), on a named reference outside its table, on `svg`, `math`,
+    frames, `image`, a NUL byte and the raw-text elements it does not
+    read, and, unless `allow_code`, on the input's code (`script`,
+    `style`, `iframe`, `object`, `embed`, `base`, `meta`, `link`, an
+    `on*`/`style`/`srcdoc`
+    attribute, an attribute that loads code, an unsafe URL). A parsed tree
+    is NOT sanitized; with `allow_code` its code renders as it came.
+    Nesting `d` deep costs `d` squared steps: keep `max_depth` in the
+    hundreds."""
+    nul: int = text.find(str(char(0)))
+    if nul >= 0:
+        fail HtmlError("NUL byte", nul)
+    mut p: _Parser = _Parser(text, len(text), 0, max_depth, allow_code, [])
+    return p._children("", 0)!

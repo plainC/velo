@@ -1,0 +1,618 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `path` standard-library module: LEXICAL path handling.
+#
+# Everything here is ordinary velo over `str`, embedded into the binary at build
+# time. Exactly ONE thing comes from C — `is_windows()`, a `@native` binding —
+# because it is the one fact velo cannot work out for itself, and because the
+# answer must be decided when the emitted C is COMPILED rather than when velo
+# was built (a cross-compiled program must follow its TARGET's rules; see
+# include/velo/lang/pathlang.h).
+#
+# MOSTLY LEXICAL: every path-text operation (join, split, normalize, …) is a
+# total function of its input and needs no fixture to test. `exists()`,
+# `is_dir()` and the SIZE family below are the first documented exception —
+# they need a real `stat` — and directory LISTING (backlog #80 slice 80-3,
+# `dir_request`/`dir_name`/`dir_is_dir` below, the `ls` shell command's whole
+# implementation) is the second: a directory reader with a Windows arm, now
+# that the file layer has one (`velo_file_readdir_rooted`). Directory
+# MUTATION (mkdir/rename/remove) remains a separate, unbuilt concern.
+#
+# WHAT "PLATFORM INDEPENDENT" MEANS HERE, precisely, because it is easy to
+# overclaim: a program that says `make("data") / "config.json"` is portable — it
+# never spells a separator, and the rules for joining, splitting and detecting a
+# root come from the platform it runs on. What is NOT portable is a path VALUE
+# that names a real file: "C:/x" means something only on Windows, and case
+# sensitivity differs, so `make("A") == make("a")` is True on Windows and False
+# elsewhere. That comparison follows the platform on purpose — a Path is a name
+# for a local file, and matching the local rules is what makes it usable as a
+# dict key.
+"""Lexical filesystem paths: join, split, and inspect, without touching disk.
+
+@author Velo"""
+
+# Is the TARGET this program is compiled for Windows? Decided when the
+# emitted C is compiled, not when velo itself was built, so a cross-compiled
+# program follows its target's separator/root rules.
+@native[module="path", name="is_windows"]
+task is_windows() -> bool
+
+# ---- the filesystem queries -------------------------------------------------
+#
+# THE ONLY OPERATIONS HERE THAT TOUCH THE DISK, and they are deliberately the
+# four that need nothing but a `stat`: directory iteration and mutation are a
+# separate concern with a much larger Windows surface.
+#
+# Each takes the path TEXT rather than a Path, because a `@native` binds one C
+# signature and velo has no overloading; the wrappers below take a Path so
+# ordinary code never sees the difference. A MISSING path is an ANSWER, not an
+# error — `exists` is False, the others are False/0 — so none of these is
+# fallible and no `!` is needed to call them.
+@native[module="path", name="exists"]
+task _exists(s: str) -> bool
+
+@native[module="path", name="is_file"]
+task _is_file(s: str) -> bool
+
+@native[module="path", name="is_dir"]
+task _is_dir(s: str) -> bool
+
+@native[module="path", name="size"]
+task _size(s: str) -> int
+
+@native[module="path", name="is_symlink"]
+task _is_symlink(s: str) -> bool
+
+# ---- directory listing (backlog #80 slice 80-3) -----------------------------
+#
+# A CURSOR, NOT A LIST — the `debug` module's `tasks_*`/`array_*` idiom
+# (docs/lang/naming.md), for the same hard reason: a `@native` row cannot
+# return an array of anything, str included. `dir_request(s)` walks the
+# directory ONCE via the file layer (honouring --file-root exactly as
+# `open()` does) and LATCHES what it found in this thread's cursor;
+# `dir_name`/`dir_is_dir` then read the latch by index, and `dir_truncated()`
+# says how many more entries did not fit (a count, never a silent drop). Bare
+# `@native` rows, not Path-wrapped like `exists`/`is_file` above: the shell's
+# `ls` (modules/ls/ls.velo) is the one caller and works with the raw text the
+# shell handed it, exactly as `debug.tasks_request` takes a bare id rather
+# than a wrapped scheduler handle.
+#
+# `_dir_request` answers the number of entries latched, or the negated
+# IoError code of a failure, which empties the latch.
+@native[module="path", name="dir_request"]
+task _dir_request(s: str) -> int
+
+task dir_request(s: str) -> int ! IoError:
+    """Latch the directory `s`'s entries for `dir_name`/`dir_is_dir` and
+    answer how many there are (0 for an empty directory). Fails IoError
+    1403 (NOT_FOUND) for a missing path, 1406 (NOT_DIR) for one that is not
+    a directory, 1402 (SANDBOX) for one the --file-root sandbox refuses,
+    1404 (PERMISSION) and the other fs.ErrorKind codes as the OS answers;
+    `fs.error_kind` reads the code. A failure empties the latch. Out of
+    memory faults."""
+    n: int = _dir_request(s)
+    if n < 0 and 0 - n < 1400:
+        fault(f"path.dir_request(): out of memory (error {0 - n})")
+    if n < 0:
+        fail IoError(s, 0 - n)
+    return n
+
+# Entries the last dir_request() could not fit in the latch, over what it
+# returned. 0 unless a request was truncated.
+@native[module="path", name="dir_truncated"]
+task dir_truncated() -> int
+
+# Row `i`'s bare entry name (never a full path), or "" out of range or with
+# nothing latched.
+@native[module="path", name="dir_name"]
+task dir_name(i: int) -> str
+
+# Row `i`'s type marker: was the entry ITSELF (never a symlink target — see
+# velo_file_readdir_rooted's doc comment for why) a directory? False out of
+# range or with nothing latched.
+@native[module="path", name="dir_is_dir"]
+task dir_is_dir(i: int) -> bool
+
+# ---- the session cwd (backlog #80 slice 80-4) -------------------------------
+#
+# `cd`/`pwd`, plus a bare `ls`'s default argument (modules/ls/ls.velo). The
+# cwd is the current session's (`os.chdir`'s), never the process's: a
+# relative open, a listing and a child process all follow `cwd_set` — see
+# src/velo/lang/pathlang.h's section note for the full design.
+#
+# The cwd as the file functions take it (what `ls` passes to
+# `dir_request`): always ".", which they resolve against the session.
+@native[module="path", name="cwd_get"]
+task cwd_get() -> str
+
+# `_cwd_set` answers 0 (committed), -1 (an absolute argument refused, root
+# active only), -2 (does not resolve to an existing entry, which is also
+# what an escape attempt reads as), -3 (not a directory) or -4 (the OS
+# refused to search it, no root active).
+@native[module="path", name="cwd_set"]
+task _cwd_set(target: str) -> int
+
+task cwd_set(target: str) -> None ! IoError:
+    """`cd`'s whole implementation: move the session's cwd to `target`,
+    resolved against it (a bare "" goes back to the process cwd, or the root
+    under one). Fails IoError, the cwd unchanged: 1402 (SANDBOX) for
+    an absolute `target` under --file-root, 1403 (NOT_FOUND) when it does
+    not resolve to an existing entry (an escape attempt reads the same),
+    1406 (NOT_DIR) when it is not a directory, 1404 (PERMISSION) when the OS
+    refuses to search it (no root active)."""
+    rc: int = _cwd_set(target)
+    if rc == -1:
+        fail IoError(target, 1402)
+    if rc == -2:
+        fail IoError(target, 1403)
+    if rc == -3:
+        fail IoError(target, 1406)
+    if rc == -4:
+        fail IoError(target, 1404)
+    return None
+
+# `pwd`'s presentation of the same state: chroot-style under a root
+# ("/" / "/sub") or the real OS absolute path otherwise.
+@native[module="path", name="cwd_display"]
+task cwd_display() -> str
+
+# home()'s text, "" when none is known, and the current session's working
+# directory as `os.getcwd()` spells it ("" only out of memory): both read
+# from the session, so `os.setenv` and `os.chdir` move them.
+@native[module="path", name="home"]
+task _home() -> str
+
+@native[module="path", name="session_cwd"]
+task _session_cwd() -> str
+
+task home() -> str:
+    """The user's home directory: `$HOME`, else the account's entry
+    (POSIX); `%USERPROFILE%`, else `%HOMEDRIVE%%HOMEPATH%` (Windows), read
+    from the current session's environment. "" when none is known. Under
+    --file-root it names nothing a program may open (an absolute path is
+    refused there)."""
+    return _home()
+
+task sep() -> str:
+    """The separator this platform WRITES. Windows accepts `/` as well and this
+    module reads both, but it renders `\\` there so a rendered path can be
+    handed to a Windows program."""
+    if is_windows():
+        return "\\"
+    return "/"
+
+task _is_sep(c: str) -> bool:
+    """Is c a separator? `/` counts on every platform — Windows accepts it, and
+    a program that hardcoded one in a literal should still parse."""
+    if c == "/":
+        return True
+    if is_windows():
+        return c == "\\"
+    return False
+
+task _drive_len(s: str) -> int:
+    """The length of a Windows drive prefix (`C:`), or 0. Always 0 off Windows,
+    where a colon is an ordinary filename character."""
+    if not is_windows():
+        return 0
+    if len(s) < 2:
+        return 0
+    if s[1] != ":":
+        return 0
+    d: str = s[0:1].lower()
+    if d >= "a" and d <= "z":
+        return 2
+    return 0
+
+struct Path:
+    """A filesystem path, held as the text the platform would write.
+
+    BUILD ONE WITH `make()`: the field is `_raw`, private to this module, so
+    `Path(...)` is refused elsewhere. The struct form would store its argument
+    verbatim, and an un-normalized value compares and hashes differently from
+    an equal one and silently misses as a dict key. `make()` normalizes:
+    repeated separators collapse, a trailing one is dropped (except on a
+    root), and `.` components are removed, so two spellings of one location
+    are one value."""
+    _raw: str
+
+    def __str__(self) -> str:
+        """The path as text, which is what `open()` and friends take."""
+        return self._raw
+
+    def __eq__(self, other: Path) -> bool:
+        """Equal when the normalized text matches, CASE-INSENSITIVELY on
+        Windows — matching how that platform resolves names, so a Path used as
+        a dict key behaves the way the filesystem would. The folding is ASCII
+        only: NTFS folds "Ä" and "ä" as well and this does not, so two paths
+        that platform considers the same can compare unequal here."""
+        if is_windows():
+            return self._raw.lower() == other._raw.lower()
+        return self._raw == other._raw
+
+    def __hash__(self) -> int:
+        """Consistent with __eq__: the case-folded text where comparison folds
+        case, so equal Paths always hash equal."""
+        if is_windows():
+            return hash(self._raw.lower())
+        return hash(self._raw)
+
+    def __truediv__(self, other: str) -> Path:
+        """`p / "name"` joins. An ABSOLUTE right-hand side replaces the left
+        entirely, which is what every path library does and what makes
+        `base / user_input` safe to reason about rather than silently relative.
+
+        THE RIGHT OPERAND IS A `str`, so `p / q` where q is a Path is a type
+        error — write `p / str(q)`. velo has no overloading, and a `str | Path`
+        sum is not expressible (sum variants must be structs), so a single
+        parameter type had to be chosen; `str` is the common case and needs no
+        wrapping at each step."""
+        return joined(self._raw, other)
+
+task _normalize(s: str) -> str:
+    """Collapse repeated separators, drop `.` components and any trailing
+    separator, and render with this platform's separator. `..` is KEPT: removing
+    it lexically would be wrong across a symlink, which is a filesystem question
+    this module deliberately does not answer."""
+    dl: int = _drive_len(s)
+    drive: str = s[0:dl]
+    rest: str = s[dl:]
+    rooted: bool = False
+    if len(rest) > 0:
+        if _is_sep(rest[0]):
+            rooted = True
+    # A UNC prefix (`\\\\server\\share`) is a ROOT, not two separators to
+    # collapse. Preserving it matters because collapsing rewrote a network path
+    # into a DIFFERENT valid local path with no diagnostic — the one thing this
+    # module must not do quietly. Windows only: on POSIX a leading `//` is
+    # implementation-defined and this module treats it as an ordinary root.
+    unc: bool = False
+    if is_windows() and len(rest) >= 2:
+        if _is_sep(rest[0]) and _is_sep(rest[1]):
+            unc = True
+    mut out: str = ""
+    mut cur: str = ""
+    mut i: int = 0
+    while i <= len(rest):
+        atend: bool = i == len(rest)
+        mut issep: bool = False
+        if not atend:
+            issep = _is_sep(rest[i])
+        if atend or issep:
+            if len(cur) > 0 and cur != ".":
+                if len(out) > 0:
+                    out = out + sep()
+                out = out + cur
+            cur = ""
+        else:
+            cur = cur + rest[i]
+        i = i + 1
+    if unc:
+        return drive + sep() + sep() + out
+    if rooted:
+        return drive + sep() + out
+    if len(out) == 0 and len(drive) == 0:
+        # A path that normalizes away is the CURRENT DIRECTORY, not nothing:
+        # "", ".", "./" and "./." all mean here. Rendering "" instead would
+        # produce a value that no longer names anything — `open(str(p))` on it
+        # fails where `open(".")` at least means something — and would make
+        # `parent` of a bare name unusable as a base for joining.
+        return "."
+    return drive + out
+
+task make(s: str) -> Path:
+    """Build a Path from text, normalizing it."""
+    return Path(_normalize(s))
+
+task joined(base: str, other: str) -> Path:
+    """Join two path texts, following the platform's rules.
+
+    THE DRIVE MATTERS ON WINDOWS, and a bare "an absolute right-hand side wins"
+    is too coarse there — it produced three wrong answers before this modelled
+    it. The three cases, each verified against pathlib:
+
+      * `other` names a DRIVE (`C:x`)   -> it wins outright; anything else
+        would build a path containing a colon, which is not a legal filename.
+      * `other` is ROOTED but driveless -> it replaces the base's path but
+        KEEPS the base's drive, so `joined("C:\\a", "/b")` is `C:\\b`, not `\\b`.
+      * otherwise                       -> append. Note a DRIVE-RELATIVE base
+        ("C:") takes no separator: `joined("C:", "x")` is `C:x` (a path
+        relative to C:'s working directory), not `C:\\x` (its root). Those name
+        different files, and the walk-up-then-descend idiom reaches this.
+
+    On POSIX there are no drives, so this reduces to "a rooted right-hand side
+    wins", which is the familiar rule."""
+    dlo: int = _drive_len(other)
+    if dlo > 0:
+        return make(other)
+    orooted: bool = False
+    if len(other) > 0:
+        orooted = _is_sep(other[0])
+    dlb: int = _drive_len(base)
+    if orooted:
+        return make(base[0:dlb] + other)
+    if len(base) == 0:
+        return make(other)
+    if len(base) == dlb:
+        return make(base + other)
+    return make(base + sep() + other)
+
+task is_absolute(p: Path) -> bool:
+    """Does the path start from a root? On Windows that means a drive followed
+    by a separator (`C:\\x`) — a drive-relative `C:x` is NOT absolute, which is
+    a distinction that platform really makes."""
+    s: str = p._raw
+    dl: int = _drive_len(s)
+    if len(s) <= dl:
+        return False
+    return _is_sep(s[dl])
+
+task absolute(p: Path) -> Path:
+    """`p` made absolute against the current session's working directory
+    (`os.getcwd()`), LEXICALLY: no link is resolved and `..` is kept
+    (`fs.resolve` reads the disk). An absolute `p` answers itself, and so
+    does a drive-relative `C:x` on Windows. Under --file-root the working
+    directory reads `/` and the path beneath the root, so the answer is one
+    every open there refuses (1402): use relative paths there."""
+    if is_absolute(p):
+        return p
+    cwd: str = _session_cwd()
+    if len(cwd) == 0:
+        return p
+    return joined(cwd, p._raw)
+
+# ---- the glob matcher ---------------------------------------------------------
+#
+# The pattern syntax `fs.glob` expands (docs/file-api-design.md 7.4): it reads
+# names only, never the disk.
+
+task _class_end(pat: str, i: int) -> int:
+    """The index of the `]` closing the bracket expression that opens at
+    `pat[i]`, or -1 when none does (the `[` is then an ordinary byte). A
+    `]` right after `[` or `[!` is a member, not the end."""
+    mut j: int = i + 1
+    if j < len(pat) and pat[j] == "!":
+        j = j + 1
+    if j < len(pat) and pat[j] == "]":
+        j = j + 1
+    while j < len(pat):
+        if pat[j] == "]":
+            return j
+        j = j + 1
+    return -1
+
+task _class_takes(pat: str, i: int, end: int, c: str) -> bool:
+    """Does the bracket expression `pat[i..end]` take the byte `c`?"""
+    mut j: int = i + 1
+    mut negated: bool = False
+    if pat[j] == "!":
+        negated = True
+        j = j + 1
+    mut hit: bool = False
+    while j < end:
+        lo: str = pat[j]
+        if j + 2 < end and pat[j + 1] == "-":
+            if c >= lo and c <= pat[j + 2]:
+                hit = True
+            j = j + 3
+        else:
+            if c == lo:
+                hit = True
+            j = j + 1
+    return hit != negated
+
+task _match_name(name: str, pat: str) -> bool:
+    """Does the one name `name` match the pattern component `pat`: `*` any
+    run of bytes, `?` one byte, `[abc]` `[a-z]` `[!abc]` one byte of a set;
+    a leading `.` only by a literal one."""
+    if name.startswith(".") and not pat.startswith("."):
+        return False
+    mut ni: int = 0
+    mut pi: int = 0
+    mut star_p: int = -1
+    mut star_n: int = 0
+    while ni < len(name):
+        mut took: bool = False
+        if pi < len(pat):
+            c: str = pat[pi]
+            if c == "*":
+                star_p = pi
+                star_n = ni
+                pi = pi + 1
+                continue
+            end: int = -1
+            if c == "[":
+                end = _class_end(pat, pi)
+            if end >= 0:
+                if _class_takes(pat, pi, end, name[ni]):
+                    pi = end + 1
+                    took = True
+            elif c == "?" or c == name[ni]:
+                pi = pi + 1
+                took = True
+        if took:
+            ni = ni + 1
+        elif star_p < 0:
+            return False
+        else:
+            star_n = star_n + 1
+            ni = star_n
+            pi = star_p + 1
+    while pi < len(pat) and pat[pi] == "*":
+        pi = pi + 1
+    return pi == len(pat)
+
+task _match_parts(names: List[str], ni: int, pats: List[str],
+                  pi: int) -> bool:
+    """Do `names[ni:]` match `pats[pi:]`, a `**` taking zero or more names,
+    none of them hidden?"""
+    if pi == len(pats):
+        return ni == len(names)
+    if pats[pi] == "**":
+        mut k: int = ni
+        while True:
+            if _match_parts(names, k, pats, pi + 1):
+                return True
+            if k == len(names):
+                return False
+            if names[k].startswith("."):
+                return False
+            k = k + 1
+    if ni == len(names):
+        return False
+    if not _match_name(names[ni], pats[pi]):
+        return False
+    return _match_parts(names, ni + 1, pats, pi + 1)
+
+task _components(s: str) -> List[str]:
+    """`s` split at every separator this platform reads."""
+    if is_windows():
+        return s.replace("\\", "/").split("/")
+    return s.split("/")
+
+task fullmatch(pattern: str, name: str) -> bool:
+    """Does the whole of `name` match the glob `pattern`, `fs.glob`'s
+    syntax: `*` any run of bytes within one component, `?` one byte,
+    `[abc]` `[a-z]` `[!abc]` one byte of a set, `**` as a whole component
+    any number of components; a component that starts with `.` only by a
+    pattern component that does too (`**` never takes one). Both are split
+    at this platform's separators (on Windows `\\` in a pattern too), so
+    `pattern` must match every component of `name`, as `regex.fullmatch`
+    must match all of its text. A trailing `**` takes zero names too, so
+    `src/**` matches `src`, which `fs.glob` never lists. Lexical: nothing
+    is read from the disk."""
+    return _match_parts(_components(name), 0, _components(pattern), 0)
+
+task _rfind_sep(s: str, from_index: int) -> int:
+    """The index of the LAST separator at or after from_index, or -1. One copy:
+    name, parent and the component walk all need it, and three hand-rolled
+    backward scans is how they drift."""
+    mut last: int = -1
+    mut i: int = from_index
+    while i < len(s):
+        if _is_sep(s[i]):
+            last = i
+        i = i + 1
+    return last
+
+task name(p: Path) -> str:
+    """The final component, or "" for a root."""
+    s: str = p._raw
+    dl: int = _drive_len(s)
+    cut: int = _rfind_sep(s, dl)
+    if cut < 0:
+        return s[dl:]
+    return s[cut + 1:]
+
+task parent(p: Path) -> Path:
+    """Everything before the final component. A path with no parent (a root, or
+    a bare name) is its own parent, so walking upward terminates."""
+    s: str = p._raw
+    dl: int = _drive_len(s)
+    cut: int = _rfind_sep(s, dl)
+    if cut < 0:
+        if is_absolute(p):
+            return p
+        # A bare name's parent is the current directory (pathlib's rule), which
+        # _normalize renders as "." — so `parent(p) / "sibling"` works.
+        return make(s[0:dl])
+    if cut == dl:
+        return make(s[0:dl + 1])
+    return make(s[0:cut])
+
+task suffix(p: Path) -> str:
+    """The extension INCLUDING its dot, or "". A leading dot does not count —
+    ".bashrc" is a name, not a suffix — which is the rule every path library
+    settles on and the one users are surprised by if it differs."""
+    n: str = name(p)
+    mut cut: int = -1
+    mut i: int = 0
+    while i < len(n):
+        if n[i] == ".":
+            cut = i
+        i = i + 1
+    # A dot at either END is part of the name: a LEADING one makes ".bashrc" a
+    # name with no suffix, and a TRAILING one keeps ".." meaning the parent
+    # directory. Missing the second turned stem("..") into "." — silently
+    # addressing the CURRENT directory where the caller wrote the parent, and
+    # reachable in ordinary use because `..` is the one component this module
+    # deliberately keeps.
+    if cut <= 0 or cut == len(n) - 1:
+        return ""
+    return n[cut:]
+
+task stem(p: Path) -> str:
+    """The final component without its suffix."""
+    n: str = name(p)
+    s: str = suffix(p)
+    return n[0:len(n) - len(s)]
+
+task with_suffix(p: Path, ext: str) -> Path:
+    """The same path with its suffix replaced (or added). `ext` should include
+    its dot; an empty `ext` removes the suffix."""
+    if len(name(p)) == 0:
+        # A root has no name to re-suffix. Returning it unchanged keeps the
+        # function TOTAL; the alternative produced ".md" from "/", turning an
+        # absolute path into a relative one.
+        return p
+    par: Path = parent(p)
+    base: str = stem(p) + ext
+    if par._raw == p._raw:
+        return make(base)
+    return joined(par._raw, base)
+
+task parts(p: Path) -> List[str]:
+    """The path's components, root first when it has one."""
+    s: str = p._raw
+    mut out: List[str] = []
+    dl: int = _drive_len(s)
+    mut i: int = dl
+    if is_absolute(p):
+        out.append(s[0:dl + 1])
+        i = dl + 1
+    elif dl > 0:
+        out.append(s[0:dl])
+    mut cur: str = ""
+    while i <= len(s):
+        atend: bool = i == len(s)
+        mut issep: bool = False
+        if not atend:
+            issep = _is_sep(s[i])
+        if atend or issep:
+            if len(cur) > 0:
+                out.append(cur)
+            cur = ""
+        else:
+            cur = cur + s[i]
+        i = i + 1
+    return out
+
+task exists(p: Path) -> bool:
+    """Does the path name anything — a file, a directory, or something else?"""
+    return _exists(p._raw)
+
+task is_file(p: Path) -> bool:
+    """Does it name a REGULAR file? False for a directory, and False for a path
+    that does not exist — so `is_file(p)` alone is the right test before
+    reading, with no separate existence check."""
+    return _is_file(p._raw)
+
+task is_dir(p: Path) -> bool:
+    """Does it name a directory?"""
+    return _is_dir(p._raw)
+
+task size(p: Path) -> int ! IoError:
+    """A regular file's size in bytes, in one `stat`. Fails IoError 1403
+    (NOT_FOUND) for a path that does not exist (or one the --file-root
+    sandbox refuses, which reads the same), 1407 (IS_DIR) for a directory,
+    1400 (OTHER) for anything else that is not a regular file."""
+    n: int = _size(p._raw)
+    if n < 0:
+        fail IoError(p._raw, 0 - n)
+    return n
+
+task is_symlink(p: Path) -> bool:
+    """Is the path ITSELF a symbolic link? The link is never followed, so a
+    link to a regular file answers True here and `is_file` True as well: a
+    reader that must stay inside a directory refuses on this."""
+    return _is_symlink(p._raw)

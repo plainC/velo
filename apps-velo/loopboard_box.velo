@@ -1,0 +1,576 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_box: the loop board's box section (gitea #1350), one row per box
+# with each reading coloured against the thresholds below, and the age of the
+# orchestration-state backups per destination. A module of
+# apps-velo/loopboard.velo, not a program: no `task main` here.
+#
+# THIS LINUX BOX is read live on every page: load, cores, MemAvailable and the
+# memory PSI from `<proc>` (/proc, or the self-test's fixture root), the
+# LANDING.lock holder (alive when `<proc>/<pid>` exists), and through
+# tools/box_probe.sh the two readings a file cannot give (the lane ladders,
+# whose rule needs every pid's cwd link, and the scratch volume's free space).
+# The probe parks, and a `handle` that parks while it passes `self` around
+# keeps the board off the C backend, so `serve` runs the probe in a task of
+# its own and the page reads its last answer.
+# A BOX WRITER (the Mac's tools/macos/box_report.sh, the Windows box's
+# tools/windows/box_report.ps1) pushes its own row; the board stores it and
+# shows how long ago it came. A box is named by its real
+# hostname (this box: `<proc>/sys/kernel/hostname`; a pushed one: its `host`)
+# with its platform beside it; a reporter that sends neither shows its writer
+# id and `unknown`.
+"""loopboard_box: box health and backup age for the loop board."""
+
+import path
+import subprocess
+from datetime import DateTime, Fixed, fromtimestamp
+
+
+# --- thresholds ---------------------------------------------------------------
+# Each is where a cell turns amber or red. "Per core" is the 1-minute load
+# over the cores; memory and disk are GB.
+
+# systemd-oomd kills the user scope after 20 s of memory PSI over 50%.
+const oomd_limit_pct: float = 50.0
+# Red: within 10 points of oomd's limit, one burst from losing every agent.
+const psi_red_pct: float = 40.0
+# Amber: a tenth of the time stalled on memory; work is already slowing.
+const psi_amber_pct: float = 10.0
+# Red: every core busy, so more work only queues.
+const load_red_per_core: float = 1.0
+# Amber: ladder_wait.sh's limit (load 24 on 32 cores); new ladders wait.
+const load_amber_per_core: float = 0.75
+# Linux amber: ladder_wait.sh's 12 GB floor; new ladders wait.
+const linux_mem_amber_gb: float = 12.0
+# Linux red: under one capped build's working set; the next link may OOM.
+const linux_mem_red_gb: float = 4.0
+# Mac amber: mac_ladder_gate.sh's 5 GB free+inactive floor.
+const mac_mem_amber_gb: float = 5.0
+# Mac red: under 2 GB macOS starts compressing and swapping hard.
+const mac_mem_red_gb: float = 2.0
+# Windows amber and red: box_report.ps1's warn and critical pressure (20% and
+# 10% of the 16 GB box) rounded down.
+const win_mem_amber_gb: float = 3.0
+const win_mem_red_gb: float = 1.5
+# Red: tools/scratch_copy.sh refuses a repo copy under 4 GB.
+const disk_red_gb: float = 4.0
+# Amber: room for only a few more repo copies and build dirs.
+const disk_amber_gb: float = 20.0
+# Amber: notes/ladder_wait.sh's VELO_LADDER_MAX; a new lane ladder waits.
+const ladder_max: int = 2
+# A pushed row: amber after one missed 60 s report, red after three.
+const seen_amber_s: int = 90
+const seen_red_s: int = 180
+# tools/nightly.sh calls a verdict from a run started over 26 h ago stale.
+const nightly_red_s: int = 93600
+# tools/orch_backup.sh runs hourly: amber when one run is late, red after
+# two hours (the user's limit).
+const backup_amber_s: int = 4500
+const backup_red_s: int = 7200
+
+
+# --- reading the files --------------------------------------------------------
+
+struct BoxFiles:
+    """Where this box's readings come from: the proc root (/proc), the
+    LANDING.lock file, orch_backup.sh's status.tsv, the scratch volume, the
+    probe script and the main repo it excludes. "" leaves a reading out."""
+    proc: str
+    lock: str
+    backup: str
+    scratch: str
+    probe: str
+    main: str
+
+
+task read_small(file: str) -> str:
+    """At most 1 MiB of a file, "" when it cannot be read."""
+    match open(file):
+        case IoError(ep, code):
+            return ""
+        case f:
+            t: str = read(f, 1048576)
+            close(f)
+            return t
+
+
+task num(s: str) -> float:
+    """`s` as a float, -1.0 when it is not one."""
+    match float(s.strip()):
+        case ValueError(m, c):
+            return -1.0
+        case x:
+            return x
+
+
+task whole(s: str) -> int:
+    """`s` as an int, -1 when it is not one."""
+    match int(s.strip()):
+        case ValueError(m, c):
+            return -1
+        case n:
+            return n
+
+
+task cores_of(stat: str) -> int:
+    """The cores /proc/stat lists (its `cpuN` lines)."""
+    mut n: int = 0
+    for line in stat.split("\n"):
+        if line.startswith("cpu") and len(line) > 3 and line[3:4] >= "0" and line[3:4] <= "9":
+            n += 1
+    return n
+
+
+task load_of(loadavg: str) -> float:
+    """The 1-minute load of /proc/loadavg, -1.0 when unreadable."""
+    return num(loadavg.split(" ")[0])
+
+
+task mem_available_gb(meminfo: str) -> float:
+    """/proc/meminfo's MemAvailable in GB, -1.0 when absent."""
+    for line in meminfo.split("\n"):
+        if line.startswith("MemAvailable:"):
+            kb: float = num(line[13:].strip().split(" ")[0])
+            return kb / 1048576.0 if kb >= 0.0 else -1.0
+    return -1.0
+
+
+task psi_some(pressure: str, field: str) -> float:
+    """A `some` average (`avg10`, `avg60`) of a PSI file, -1.0 when absent."""
+    for line in pressure.split("\n"):
+        if line.startswith("some "):
+            for part in line.split(" "):
+                if part.startswith(field + "="):
+                    return num(part[len(field) + 1:])
+    return -1.0
+
+
+task lock_holder(lock: str, proc: str) -> str:
+    """The pid on the lock file's first line when that process is alive
+    (`<proc>/<pid>` exists); "" for no lock, a stale one or no pid."""
+    if lock == "" or not path.is_file(path.make(lock)):
+        return ""
+    pid: int = whole(read_small(lock).split("\n")[0])
+    if pid <= 0 or not path.is_dir(path.make(f"{proc}/{pid}")):
+        return ""
+    return str(pid)
+
+
+struct Probe:
+    """tools/box_probe.sh's answer; -1 for a reading it did not give."""
+    ladders: int
+    waiting: int
+    disk_gb: float
+
+
+task probe_field(text: str, key: str) -> str:
+    """The `key=value` line's value in the probe's output, or ""."""
+    for line in text.split("\n"):
+        if line.startswith(key + "="):
+            return line[len(key) + 1:]
+    return ""
+
+
+task probe_text(f: BoxFiles) -> str:
+    """Runs the probe (it parks); its output, "" without a probe or when it
+    fails."""
+    if f.probe == "" or f.scratch == "":
+        return ""
+    match subprocess.run(["sh", f.probe, "--proc", f.proc, "--main", f.main, f.scratch]):
+        case IoError(ep, code):
+            return ""
+        case c:
+            return c.stdout if subprocess.ok(c) else ""
+
+
+task parse_probe(text: str) -> Probe:
+    """The probe's output as readings; -1 for each one it lacks."""
+    return Probe(whole(probe_field(text, "ladders")), whole(probe_field(text, "waiting")), num(probe_field(text, "disk_gb")))
+
+
+struct LinuxReading:
+    """This box now: -1 (or -1.0) is a reading not taken; `lock` "" is a
+    free LANDING.lock; `nightly` "" is no nightly recorded."""
+    cores: int
+    load: float
+    mem_gb: float
+    psi10: float
+    psi60: float
+    disk_gb: float
+    ladders: int
+    waiting: int
+    lock: str
+    nightly: str
+    nightly_age_s: int
+    host: str
+    platform: str
+
+
+task platform_of(proc: str) -> str:
+    """This box's platform from `<proc>/sys/kernel/{ostype,osrelease,arch}`,
+    such as `Linux 7.0 x86_64` (the release cut to major.minor); "" when
+    none of them reads."""
+    kernel: str = proc + "/sys/kernel"
+    os: str = read_small(kernel + "/ostype").strip()
+    rel: str = read_small(kernel + "/osrelease").strip()
+    arch: str = read_small(kernel + "/arch").strip()
+    nums: List[str] = rel.split(".")
+    mut ver: str = rel
+    if len(nums) >= 2 and whole(nums[0]) >= 0:
+        ver = nums[0] + "." + nums[1].split("-")[0]
+    mut parts: List[str] = []
+    for t in [os, ver, arch]:
+        if t != "":
+            parts.append(t)
+    return " ".join(parts)
+
+
+task identity_error(host: str, platform: str) -> str:
+    """Why a pushed `host` or `platform` is refused ("" when both are fine):
+    a host is a hostname (letters, digits, `.`, `_`, `-`; at most 63), a
+    platform at most 80 characters of one line."""
+    if len(host) > 63:
+        return "host is a hostname of at most 63 characters"
+    for c in host.encode():
+        ok: bool = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 46 or c == 95 or c == 45
+        if not ok:
+            return "host is a hostname: letters, digits, . _ -"
+    if len(platform) > 80 or platform.find("\n") >= 0:
+        return "platform is one line of at most 80 characters"
+    return ""
+
+
+task read_linux(f: BoxFiles, pr: Probe, nightly: str, nightly_age_s: int) -> LinuxReading:
+    """This box's readings from its files and the probe's `pr`, with the
+    nightly verdict and its age the board read from the wrapper log. Never
+    parks: a request handler calls it."""
+    pressure: str = read_small(f.proc + "/pressure/memory")
+    return LinuxReading(cores_of(read_small(f.proc + "/stat")), load_of(read_small(f.proc + "/loadavg")), mem_available_gb(read_small(f.proc + "/meminfo")), psi_some(pressure, "avg10"), psi_some(pressure, "avg60"), pr.disk_gb, pr.ladders, pr.waiting, lock_holder(f.lock, f.proc), nightly, nightly_age_s, read_small(f.proc + "/sys/kernel/hostname").strip(), platform_of(f.proc))
+
+
+task iso_epoch(s: str) -> int:
+    """Seconds since the epoch of an ISO 8601 time `YYYY-MM-DDTHH:MM:SS`
+    with an optional fraction and `Z` or `+HH:MM` (none is UTC); -1 for
+    any other text."""
+    if len(s) < 19 or s[4:5] != "-" or s[7:8] != "-" or s[10:11] != "T" or s[13:14] != ":" or s[16:17] != ":":
+        return -1
+    mut rest: str = s[19:]
+    if rest.startswith("."):
+        mut i: int = 1
+        while i < len(rest) and rest[i:i + 1] >= "0" and rest[i:i + 1] <= "9":
+            i += 1
+        rest = rest[i:]
+    mut off: int = 0
+    if rest != "" and rest != "Z":
+        if len(rest) != 6 or rest[3:4] != ":" or (rest[0:1] != "+" and rest[0:1] != "-"):
+            return -1
+        hh: int = whole(rest[1:3])
+        mm: int = whole(rest[4:6])
+        if hh < 0 or mm < 0:
+            return -1
+        off = hh * 60 + mm
+        if rest[0:1] == "-":
+            off = 0 - off
+    parts: List[int] = [whole(s[0:4]), whole(s[5:7]), whole(s[8:10]), whole(s[11:13]), whole(s[14:16]), whole(s[17:19])]
+    for p in parts:
+        if p < 0:
+            return -1
+    return DateTime(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], 0, Fixed(off)).timestamp()
+
+
+task epoch_iso(at: int) -> str:
+    """Seconds since the epoch as ISO 8601 UTC with a `Z` (`YYYY-MM-DDTHH:MM:SSZ`);
+    "" for a negative `at`."""
+    if at < 0:
+        return ""
+    return fromtimestamp(at).isoformat() + "Z"
+
+
+task utc_iso(s: str) -> str:
+    """The time `s` (any ISO 8601 `iso_epoch` reads) as UTC ISO 8601 with a
+    `Z`; "" for any other text."""
+    return epoch_iso(iso_epoch(s))
+
+
+# --- judging ------------------------------------------------------------------
+
+struct Cell:
+    """One reading as the page shows it, and its colour: `ok`, `warn`,
+    `bad`, or "" for none."""
+    text: str
+    level: str
+
+
+task high_is_bad(x: float, amber: float, red: float) -> str:
+    """The level of a reading where more is worse."""
+    if x >= red:
+        return "bad"
+    if x >= amber:
+        return "warn"
+    return "ok"
+
+
+task low_is_bad(x: float, amber: float, red: float) -> str:
+    """The level of a reading where less is worse."""
+    if x < red:
+        return "bad"
+    if x < amber:
+        return "warn"
+    return "ok"
+
+
+task age_text(s: int) -> str:
+    """A duration in seconds as the page shows it."""
+    if s < 120:
+        return f"{s} s"
+    if s < 7200:
+        return f"{s // 60} min"
+    return f"{s // 3600} h {(s % 3600) // 60} min"
+
+
+task unknown() -> Cell:
+    """A reading not taken: amber, so it is noticed."""
+    return Cell("unknown", "warn")
+
+
+task load_cell(load: float, cores: int) -> Cell:
+    """The load per core."""
+    if load < 0.0 or cores <= 0:
+        return unknown()
+    per: float = load / float(cores)
+    return Cell(f"{per:.2f} per core ({load:.2f} on {cores})", high_is_bad(per, load_amber_per_core, load_red_per_core))
+
+
+task mem_cell(gb: float, what: str, amber: float, red: float) -> Cell:
+    """Memory the box can still hand out."""
+    if gb < 0.0:
+        return unknown()
+    return Cell(f"{gb:.1f} GB {what}", low_is_bad(gb, amber, red))
+
+
+task psi_cell(psi10: float, psi60: float) -> Cell:
+    """The memory PSI against oomd's limit."""
+    if psi10 < 0.0:
+        return unknown()
+    worst: float = max(psi10, psi60)
+    return Cell(f"some avg10 {psi10:.1f}%, avg60 {psi60:.1f}% (oomd kills at {oomd_limit_pct:.0f}% for 20 s)", high_is_bad(worst, psi_amber_pct, psi_red_pct))
+
+
+task level_cell(level: str) -> Cell:
+    """A pushed box's memory pressure level: macOS's, the one the Windows
+    reporter gives its free share, or the Linux reporter's from its PSI."""
+    if level == "normal":
+        return Cell(level, "ok")
+    if level == "critical":
+        return Cell(level, "bad")
+    return Cell(level, "warn")
+
+
+task disk_cell(gb: float) -> Cell:
+    """Free space on the scratch volume."""
+    if gb < 0.0:
+        return unknown()
+    return Cell(f"{gb:.1f} GB free", low_is_bad(gb, disk_amber_gb, disk_red_gb))
+
+
+task nightly_cell(verdict: str, green: bool, age_s: int) -> Cell:
+    """The last nightly: red when it failed or is stale, amber while it
+    runs or when there is none."""
+    if verdict == "" or age_s < 0:
+        return Cell("no nightly recorded", "warn")
+    text: str = f"{verdict}, {age_text(age_s)} ago"
+    if age_s > nightly_red_s or (not green and verdict != "running"):
+        return Cell(text, "bad")
+    if verdict == "running":
+        return Cell(text, "warn")
+    return Cell(text, "ok")
+
+
+# What the page calls a box: its role, then its real hostname.
+task role_label(role: str, host: str) -> str:
+    """The label of the box called `host` taking `role` (control or work),
+    such as `control: super`: the board's own box runs the orchestrator and
+    the landings, a work box only runs ladders."""
+    return f"{role}: {host}"
+
+
+struct BoxRow:
+    """One box as the page shows it: `name` its id, `label` its role and
+    name, `seen_at` and `nightly_at` the times behind its two ages."""
+    name: str
+    seen: Cell
+    load: Cell
+    memory: Cell
+    pressure: Cell
+    disk: Cell
+    ladders: Cell
+    nightly: Cell
+    seen_at: str
+    nightly_at: str
+    label: str
+    platform: str
+
+
+task linux_row(name: str, r: LinuxReading) -> BoxRow:
+    """This box, read just now."""
+    mut ladders: Cell = unknown()
+    if r.ladders >= 0:
+        held: str = f"held by pid {r.lock}" if r.lock != "" else "free"
+        busy: bool = r.lock != "" or r.ladders >= ladder_max
+        ladders = Cell(f"{r.ladders} lane ladders, {r.waiting} waiting; LANDING.lock {held}", "warn" if busy else "ok")
+    return BoxRow(name, Cell("live", "ok"), load_cell(r.load, r.cores), mem_cell(r.mem_gb, "available", linux_mem_amber_gb, linux_mem_red_gb), psi_cell(r.psi10, r.psi60), disk_cell(r.disk_gb), ladders, nightly_cell(r.nightly, r.nightly == "green", r.nightly_age_s), "", "", role_label("control", r.host if r.host != "" else name), r.platform if r.platform != "" else "unknown")
+
+
+struct BoxReport:
+    """A row a box writer pushed (tools/macos/box_report.sh or
+    tools/windows/box_report.ps1): `nightly_rc`
+    -1 and `nightly_age_s` -1 are no verdict, the age as of `reported_at`."""
+    name: str
+    cores: int
+    load: float
+    memfree_gb: float
+    pressure: str
+    disk_gb: float
+    ladders: int
+    slots: int
+    nightly_rc: int
+    nightly_age_s: int
+    reported_at: str
+    role: str = "work"
+    host: str = ""
+    platform: str = ""
+
+
+task seen_cell(age_s: int) -> Cell:
+    """How long ago a pushed row came."""
+    if age_s < 0:
+        return unknown()
+    if age_s > seen_red_s:
+        return Cell(f"{age_text(age_s)} ago", "bad")
+    return Cell(f"{age_text(age_s)} ago", "warn" if age_s >= seen_amber_s else "ok")
+
+
+task is_windows(platform: str) -> bool:
+    """A row the Windows reporter (tools/windows/box_report.ps1) pushed: its
+    platform is `Windows <build> <arch>`; a `Linux ` one is a Linux box's
+    (tools/linux/box_report.sh); any other is read as the Mac's."""
+    return platform.startswith("Windows ")
+
+
+task is_linux(platform: str) -> bool:
+    """A row the Linux reporter (tools/linux/box_report.sh) pushed: its
+    platform is `Linux <release> <arch>`, then ` (WSL2 VM on <host>)` for a
+    virtual machine."""
+    return platform.startswith("Linux ")
+
+
+task vm_host(platform: str) -> str:
+    """The machine a virtual box runs on, from the ` VM on <host>)` its
+    platform ends with; "" for a box that is not a VM."""
+    at: int = platform.find(" VM on ")
+    if at < 0 or not platform.endswith(")"):
+        return ""
+    return platform[at + 7:len(platform) - 1]
+
+
+task vm_note(name: str, platform: str) -> str:
+    """What a virtual box's row says of its numbers; "" for any other."""
+    host: str = vm_host(platform)
+    if host == "":
+        return ""
+    return f"{name} is a virtual machine on {host}: its cores and memory are a share of {host}'s."
+
+
+task pushed_memory(b: BoxReport) -> Cell:
+    """The memory a pushed box reads: free physical memory against the
+    Windows box's limits, MemAvailable against the Linux box's, else the
+    Mac's free+inactive against its own."""
+    if is_windows(b.platform):
+        return mem_cell(b.memfree_gb, "free", win_mem_amber_gb, win_mem_red_gb)
+    if is_linux(b.platform):
+        return mem_cell(b.memfree_gb, "available", linux_mem_amber_gb, linux_mem_red_gb)
+    return mem_cell(b.memfree_gb, "free+inactive", mac_mem_amber_gb, mac_mem_red_gb)
+
+
+task gate_text(b: BoxReport) -> str:
+    """What a pushed box's `ladders` and `slots` count: a Windows box's lane
+    clones running a ctest, a Linux box's ladders, the Mac's gate slots."""
+    if is_windows(b.platform):
+        return f"{b.ladders}/{b.slots} lane clones testing"
+    if is_linux(b.platform):
+        return f"{b.ladders}/{b.slots} ladders running"
+    return f"{b.ladders}/{b.slots} gate slots held"
+
+
+task pushed_row(b: BoxReport, now_s: int) -> BoxRow:
+    """A pushed box's row at `now_s`; its nightly's age counts on from the
+    report. `gate_text` says what its ladder count counts."""
+    at: int = iso_epoch(b.reported_at)
+    since: int = now_s - at if at >= 0 and now_s >= at else -1
+    gate: Cell = Cell(gate_text(b), "warn" if b.slots > 0 and b.ladders >= b.slots else "ok")
+    mut nightly: Cell = Cell("no nightly recorded", "warn")
+    if b.nightly_rc >= 0 and b.nightly_age_s >= 0 and since >= 0:
+        verdict: str = "green" if b.nightly_rc == 0 else f"rc={b.nightly_rc}"
+        nightly = nightly_cell(verdict, b.nightly_rc == 0, b.nightly_age_s + since)
+    return BoxRow(b.name, seen_cell(since), load_cell(b.load, b.cores), pushed_memory(b), level_cell(b.pressure), disk_cell(b.disk_gb), gate, nightly, epoch_iso(at), epoch_iso(at - b.nightly_age_s) if b.nightly_rc >= 0 and b.nightly_age_s >= 0 and since >= 0 else "", role_label(b.role, b.host if b.host != "" else b.name), b.platform if b.platform != "" else "unknown")
+
+
+# --- backups ------------------------------------------------------------------
+
+struct BackupAge:
+    """One destination's last good backup and its last failure, if newer;
+    an age of -1 is none."""
+    dest: str
+    ok_age_s: int
+    fail_age_s: int
+    fail_note: str
+    ok_at: str
+    fail_at: str
+
+
+task backup_ages(status: str, now_s: int) -> List[BackupAge]:
+    """Per destination in the order status.tsv first names it (`UTC time,
+    dest, stamp, entries, ok|FAIL, note` rows): the newest ok row's age, and
+    the newest FAIL when it is newer than that."""
+    mut dests: List[str] = []
+    mut ok_at: Dict[str, int] = {}
+    mut fail_at: Dict[str, int] = {}
+    mut fail_note: Dict[str, str] = {}
+    for line in status.split("\n"):
+        f: List[str] = line.split("\t")
+        at: int = iso_epoch(f[0]) if len(f) == 6 else -1
+        if at >= 0:
+            if f[1] not in dests:
+                dests.append(f[1])
+                ok_at[f[1]] = -1
+                fail_at[f[1]] = -1
+                fail_note[f[1]] = ""
+            if f[4] == "ok" and at >= ok_at[f[1]]:
+                ok_at[f[1]] = at
+            elif f[4] != "ok" and at >= fail_at[f[1]]:
+                fail_at[f[1]] = at
+                fail_note[f[1]] = f[5]
+    mut out: List[BackupAge] = []
+    for d in dests:
+        ok_age: int = now_s - ok_at[d] if ok_at[d] >= 0 else -1
+        newer: bool = fail_at[d] >= 0 and fail_at[d] > ok_at[d]
+        out.append(BackupAge(d, ok_age, now_s - fail_at[d] if newer else -1, fail_note[d] if newer else "", epoch_iso(ok_at[d]), epoch_iso(fail_at[d]) if newer else ""))
+    return out
+
+
+task backup_cells(b: BackupAge) -> List[Cell]:
+    """A destination's last good backup and its newer failure, coloured."""
+    mut good: Cell = Cell("never", "bad")
+    if b.ok_age_s >= 0:
+        good = Cell(f"{age_text(b.ok_age_s)} ago", high_is_bad(float(b.ok_age_s), float(backup_amber_s), float(backup_red_s)))
+    mut failed: Cell = Cell("-", "")
+    if b.fail_age_s >= 0:
+        failed = Cell(f"FAIL {age_text(b.fail_age_s)} ago: {b.fail_note}", "bad")
+    return [good, failed]
+
+
+# --- the page -----------------------------------------------------------------
+
+task thresholds_line() -> str:
+    """The red limits, for the line under the table."""
+    return f"red: PSI {psi_red_pct:.0f}% (oomd kills at {oomd_limit_pct:.0f}% for 20 s), load {load_red_per_core:.2f} per core, memory under {linux_mem_red_gb:.0f} GB (Mac {mac_mem_red_gb:.0f}, Windows {win_mem_red_gb:.1f}), disk under {disk_red_gb:.0f} GB, a report {seen_red_s} s old, a nightly {nightly_red_s // 3600} h old (Windows 30 h), a backup {backup_red_s // 3600} h old"

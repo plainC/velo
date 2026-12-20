@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# --cores N (gitea #447 S2): the stdlib HTTP server's per-connection
+# handlers PLACED across cores. One in-process server (`serve_ready` on an
+# ephemeral port, a Chan[int] ready signal — no port literal, no sleep) and
+# clients that stay on core 0 (their spawns carry a Chan, so --why-pinned
+# pins them; the handlers, `spawn _handle_conn(c, h, …)` inside http.velo's
+# accept loop, are the S2 shape and spread). Every response body is a
+# CHECKSUM the client recomputes — a handler that ran on the wrong core,
+# tore a line, or answered another connection's request shows as `bad`,
+# never as a flaky pass. A one-shot client that counts a `bad` says on stderr
+# what its first one was (a refused connection, a timeout, a wrong body), so a
+# failing row explains itself. The same stdout lines at every core count, VM and
+# native:
+#
+#   oneshot ok 200 bad 0      8 clients x 25 GETs, a connection each
+#   keepalive ok 400 bad 0    8 clients x 50 GETs over one pooled connection
+#   contained 1               a handler that FAULTS (`/boom`, an index out of
+#                             range) closes ITS connection only; the next
+#                             request on a fresh one is answered
+#   drained 1                 a graceful stop (`send(stop, 1)`) while a slow
+#                             request is in flight on a live keep-alive
+#                             connection: the response still arrives (the
+#                             1.5 s drain window against a 100 ms handler
+#                             sleep — slack for a loaded box under TSan),
+#                             then the server returns
+"""HTTP handlers across cores: checksummed replies, a contained fault, a drained stop."""
+
+import sys
+from http import Request, Response, response, serve_ready, Handler
+from httpclient import get, client_session, client_get, client_stop
+from httpclient import ClientCall, ClientReply, ClientResponse, ClientError
+import time
+task bound() -> int:
+    """The clients' read bound in ms: 5 s, 15 s when the IO wakeup is forced to
+    fail (`VELO_IO_WAKEUP_FORCE_FAIL`, the nowake rows), where every request
+    waits out a poll timeout: under 16 CPU hogs plus a -j8 build, 2 of ~125 VM
+    runs lost a client's first request to `read timed out` at 5 s (nothing
+    refused, reset or answered wrongly). A reply that never comes still times
+    out at the larger bound."""
+    if sys.getenv("VELO_IO_WAKEUP_FORCE_FAIL") != "":
+        return 15000
+    return 5000
+
+
+task lcg(seed: int, steps: int) -> int:
+    """The checksum both sides compute: a few thousand LCG steps."""
+    mut a: int = seed + 11
+    mut k: int = 0
+    while k < steps:
+        a = (a * 1103515245 + 12345) % 2147483647
+        k += 1
+    return a
+
+
+struct CheckHandler:
+    """`/k/<unary n>` answers the checksum of n (the path's length names n,
+    so no number parsing stands between the request and the reply);
+    `/boom` faults; `/slow` sleeps 100 ms first."""
+    def handle(self, req: Request) -> Response:
+        """Route by path."""
+        if req.path == "/boom":
+            xs: List[int] = []
+            return response(200, str(xs[5]))
+        if req.path == "/slow":
+            time.sleep(100ms)
+            return response(200, "slow")
+        n: int = len(req.path) - 3
+        return response(200, str(lcg(n, 2000)))
+
+
+task unary(n: int) -> str:
+    """n as a run of `a`s."""
+    mut s: str = ""
+    mut i: int = 0
+    while i < n:
+        s = s + "a"
+        i += 1
+    return s
+
+
+task one_shot(base: str, n: int, out: Chan[int]) -> int:
+    """n GETs, a fresh connection each; reports 1000000 + ok * 1000 + bad
+    (the leading 1 names the one-shot kind)."""
+    mut ok: int = 0
+    mut bad: int = 0
+    mut why: str = ""
+    mut k: int = 1
+    while k <= n:
+        match get(base + "/k/" + unary(k), bound()):
+            case ClientError(msg, code):
+                bad += 1
+                if why == "":
+                    why = "GET " + str(k) + " failed: " + msg + " (" + str(code) + ")"
+            case r:
+                if r.status == 200 and r.body == str(lcg(k, 2000)):
+                    ok += 1
+                else:
+                    bad += 1
+                    if why == "":
+                        why = "GET " + str(k) + " answered " + str(r.status) + " with a wrong body"
+        k += 1
+    if bad > 0:
+        print("one-shot client: " + why, file=stderr())
+    send(out, 1000000 + ok * 1000 + bad)
+    return ok
+
+
+task keep_alive(base: str, n: int, out: Chan[int]) -> int:
+    """n GETs over one keep-alive session; reports 2000000 + ok * 1000 +
+    bad (the leading 2 names the keep-alive kind)."""
+    calls: Chan[ClientCall] = Chan()
+    replies: Chan[ClientReply] = Chan()
+    mut ok: int = 0
+    mut bad: int = 0
+    mut why: str = ""
+    with Domain() as d:
+        spawn client_session(calls, replies) inside d
+        mut k: int = 1
+        while k <= n:
+            match client_get(calls, replies, base + "/k/" + unary(k), bound()):
+                case ClientError(msg, code):
+                    bad += 1
+                    if why == "":
+                        why = "GET " + str(k) + " failed: " + msg + " (" + str(code) + ")"
+                case r:
+                    if r.status == 200 and r.body == str(lcg(k, 2000)):
+                        ok += 1
+                    else:
+                        bad += 1
+                        if why == "":
+                            why = "GET " + str(k) + " answered " + str(r.status) + " with a wrong body"
+            k += 1
+        client_stop(calls)
+    if bad > 0:
+        print("keep-alive client: " + why, file=stderr())
+    send(out, 2000000 + ok * 1000 + bad)
+    return ok
+
+
+task slow_client(base: str, started: Chan[int], out: Chan[int]) -> int:
+    """One keep-alive session: a first request proves the connection is
+    accepted and alive, then `/slow` on the same connection — signalled on
+    `started` just before, so main can stop the server while it is in
+    flight. Reports 1 when the slow reply arrived intact."""
+    calls: Chan[ClientCall] = Chan()
+    replies: Chan[ClientReply] = Chan()
+    mut got: int = 0
+    with Domain() as d:
+        spawn client_session(calls, replies) inside d
+        match client_get(calls, replies, base + "/k/a", bound()):
+            case ClientError(msg, code):
+                got = 0
+            case r:
+                send(started, 1)
+                match client_get(calls, replies, base + "/slow", bound()):
+                    case ClientError(msg2, code2):
+                        got = 0
+                    case r2:
+                        if r2.status == 200 and r2.body == "slow":
+                            got = 1
+        client_stop(calls)
+    send(out, got)
+    return got
+
+
+task main() -> int:
+    """Serve, bench, fault, stop — every client a child of the server's own
+    Domain (one block, the shape httpbench.velo lowers natively with)."""
+    h = CheckHandler()
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    tallies: Chan[int] = Chan()
+    started: Chan[int] = Chan()
+    slow_out: Chan[int] = Chan()
+    mut oneshot_ok: int = 0
+    mut oneshot_bad: int = 0
+    mut ka_ok: int = 0
+    mut ka_bad: int = 0
+    mut contained: int = 0
+    mut drained: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, h, ready, 0, 30000, 30000, stop, 1500) inside d
+        port: int = recv(ready)
+        if port < 0:
+            # The listen itself failed (gitea #501: serve_ready says so
+            # with -1 rather than stranding this recv).
+            print("listen failed")
+        else:
+            base: str = "http://127.0.0.1:" + str(port)
+            mut c: int = 0
+            while c < 8:
+                spawn one_shot(base, 25, tallies) inside d
+                spawn keep_alive(base, 50, tallies) inside d
+                c += 1
+            c = 0
+            while c < 16:
+                t: int = recv(tallies)
+                c += 1
+                # The tally's leading digit names its client kind (above).
+                if t // 1000000 == 1:
+                    oneshot_ok += (t // 1000) % 1000
+                    oneshot_bad += t % 1000
+                else:
+                    ka_ok += (t // 1000) % 1000
+                    ka_bad += t % 1000
+            # The contained fault: `/boom` closes its own connection without a
+            # response (a fault is uncatchable; the isolated Domain logs it), and
+            # the server goes on answering.
+            match get(base + "/boom", bound()):
+                case ClientError(msg, code):
+                    match get(base + "/k/aaa", bound()):
+                        case ClientError(msg2, code2):
+                            contained = 0
+                        case r:
+                            if r.status == 200 and r.body == str(lcg(3, 2000)):
+                                contained = 1
+                case r0:
+                    contained = 0
+            # The drained stop: the slow request is in flight on a live
+            # connection when `stop` is sent; the drain window lets it finish.
+            spawn slow_client(base, started, slow_out) inside d
+            s: int = recv(started)
+            time.sleep(20ms)
+            send(stop, 1)
+            drained = recv(slow_out)
+            rs = await srv
+    print("oneshot ok " + str(oneshot_ok) + " bad " + str(oneshot_bad))
+    print("keepalive ok " + str(ka_ok) + " bad " + str(ka_bad))
+    print("contained " + str(contained))
+    print("drained " + str(drained))
+    return 0

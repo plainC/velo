@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The shell's `ps` builtin, WRITTEN IN VELO (shell-rewrite slice 2, completed
+# by D0 slice 1). The third C command body the reverse bridge retired: the
+# handler in src/velo/apps/builtins.c is now a thunk into
+# velo_apps_module_command_run("ps", "main", ...), and the behaviour below is
+# the whole implementation.
+#
+# IT WAITED FOR D0, AND docs/modules.md's "Not yet" recorded why. `ps` is the
+# first command whose C body was NOT expressible as "the same statements in
+# velo": its task rows come from the scheduler REPORT PROTOCOL (each scheduler
+# copies its own live tasks out at its own slice boundary — the registry walk
+# this replaced was a use-after-free), and a native cannot return an array of
+# structs. Reaching that from velo needs a latched cursor, and designing that
+# cursor around ONE command's columns is exactly what waiting avoided: the
+# `debug` module it uses is the debugger core's enumeration surface
+# (docs/debugger-core.md §6-7), which D2's debuggee picker and D3's `threads`
+# request will read unchanged.
+#
+# THE SEMANTICS ARE THE C ONES, BYTE FOR BYTE, and that is the definition of
+# done for this port rather than a nicety — the retired body's exact column
+# widths, its trailing spaces, its "... and N more" and "no answer from
+# scheduler" lines. The C `fprintf` specifiers map one for one:
+#   %5s / %5u / %6zu / %10llu  ->  rjust(..., 5 / 5 / 6 / 10)
+#   %-4s / %-4c                ->  ljust(..., 4)
+# so `%-4s` of "S" still emits "S   " with its three trailing spaces, which a
+# byte-comparing test would otherwise catch and a human would not.
+#
+# THREE THINGS IT READS THAT A PROGRAM CANNOT WORK OUT FOR ITSELF, all through
+# the `debug` module:
+#   - `num_schedulers()` — the count the DISPATCHER handed the command, not the
+#     number of live scheduler slots. Those are different questions and the
+#     difference is observable: the shell's integration tests pass 1 against
+#     processes with several live schedulers.
+#   - the task rows — a latched cursor over the report protocol, with every one
+#     of its arms intact (own-scheduler-inline, busy refusal, timeout withdraw).
+#   - the three policy numbers — `tasks_capacity()`, `tasks_timeout_ms()` and
+#     `unanswered_shown()` live in ONE C header that `proc` reads directly, so
+#     porting `ps` did not fork three constants across two languages.
+#
+# The file stays an ORDINARY velo program: `velo modules/ps/ps.velo` runs it and
+# prints the two headers with no rows, because a program nothing dispatched has
+# no cluster to enumerate.
+#
+# Its generated C is CHECKED IN beside it as ps.gen.c, for the bootstrap reason
+# src/CMakeLists.txt spells out (velo_apps links into velo, so a build-time emit
+# here would need the binary it is building). tools/check_gen_fresh.sh SCANS
+# modules/ and gates this unit with no build-system edit — see docs/modules.md.
+#
+# Run it:        velo modules/ps/ps.velo
+# Regenerate:    velo --emit-module modules/ps/ps.velo > modules/ps/ps.gen.c
+
+# `@abi[prefix="pscmd"]` -- see pwd.velo's own header for the full story:
+# `debug`'s declarations are merged WHOLLY into every unit that imports it,
+# so without a distinct prefix this unit's copy of its velo-written helpers
+# (tasks_state, stop_reason, ...) collides with dbg.velo's at link time
+# inside velo_apps.
+@abi[prefix="pscmd"]
+"""The shell's `ps`: list the schedulers and the tasks they own."""
+
+from debug import num_schedulers, scheduler_ready_count
+from debug import tasks_request, tasks_truncated
+from debug import tasks_id, tasks_state, tasks_type, tasks_priority, TaskState
+from debug import tasks_cpu_ns, tasks_overruns, tasks_memory_bytes
+from debug import tasks_capacity, tasks_timeout_ms, unanswered_shown
+
+# --- column padding ----------------------------------------------------------
+#
+# What `printf`'s width specifiers did in the retired C body. Written here
+# rather than as `str` methods because velo has no formatted-width printing:
+# padding is the whole of what the C format strings contributed, and two loops
+# say it exactly. Neither ever TRUNCATES, which is also what `printf` does — a
+# value wider than its field grows the field.
+
+task rjust(s: str, width: int) -> str:
+    """Pad `s` with leading spaces to `width`, as printf's `%<width>s` does."""
+    out: str = s
+    while len(out) < width:
+        out = " " + out
+    return out
+
+task ljust(s: str, width: int) -> str:
+    """Pad `s` with trailing spaces to `width`, as printf's `%-<width>s` does."""
+    out: str = s
+    while len(out) < width:
+        out = out + " "
+    return out
+
+# --- the two decoded columns -------------------------------------------------
+
+task state_letter(state: TaskState) -> str:
+    """One letter for a report state, borrowing Linux's process-state letters.
+
+    The per-scheduler block above prints R/S for QUEUE DEPTH, which is a
+    different question, so these carry their own column rather than reusing
+    that one's letters loosely. The values are `debug.tasks_state`'s five
+    sources, in its precedence order.
+    """
+    match state:
+        case TaskState.READY:
+            return "R"
+        case TaskState.MAILBOX:
+            return "S"
+        case TaskState.IO:
+            return "D"
+        case TaskState.FUTURE:
+            return "W"
+        case _:
+            return "T"
+
+task priority_name(band: int) -> str:
+    """Two-letter band name, highest first.
+
+    `debug.tasks_priority` reports the DECODED band, so these are the
+    `velo.core.TaskPriority` member values themselves: CRITICAL (-4) through
+    DEFERRED (3). The final `?` stays for a ninth band that has not been
+    given a name here yet — a row nobody can read is worse than a `?`.
+    """
+    if band == -4:
+        return "cr"
+    elif band == -3:
+        return "ur"
+    elif band == -2:
+        return "hi"
+    elif band == -1:
+        return "ut"
+    elif band == 0:
+        return "no"
+    elif band == 1:
+        return "lo"
+    elif band == 2:
+        return "bg"
+    elif band == 3:
+        return "df"
+    return "?"
+
+task type_letter(type_byte: int) -> str:
+    """A task's type byte as one printable character, or `?`.
+
+    The retired C body's `(rec->type >= 0x20 && rec->type < 0x7f) ? rec->type
+    : '?'` — a type byte is not required to be printable, and a raw one in a
+    column would corrupt the line rather than the cell.
+    """
+    if type_byte >= 32 and type_byte < 127:
+        return str(chr(type_byte))
+    return "?"
+
+# --- the command -------------------------------------------------------------
+
+task main() -> int:
+    """Print one row per live scheduler, then one row per task they own."""
+    total: int = num_schedulers()
+
+    # THE SCHEDULER BLOCK. Depth is the owner's published ready count, never a
+    # walk of its queue: walking another scheduler's intrusive list from this
+    # thread would race its unlocked front pops. STAT borrows Linux's
+    # process-state letters — R = runnable (work queued), S = sleeping (idle).
+    print(rjust("SID", 5) + " " + rjust("TASKS", 6) + " " + ljust("STAT", 4))
+    sid: int = 0
+    while sid < total:
+        depth: int = scheduler_ready_count(sid)
+        # A NEGATIVE DEPTH IS AN ABSENT SCHEDULER, not an empty one: ids are
+        # not dense while a cluster starts or shuts down, so this SKIPS rather
+        # than printing a row for a slot nothing occupies.
+        if depth >= 0:
+            stat: str = "S"
+            if depth > 0:
+                stat = "R"
+            print(rjust(str(sid), 5) + " " + rjust(str(depth), 6) + " "
+                  + ljust(stat, 4))
+        sid += 1
+
+    # THE TASK BLOCK, one request per scheduler.
+    #
+    # Each answer is a SNAPSHOT of one scheduler as of when it looked; they are
+    # not taken at one instant, and for `ps` that is the right contract — by
+    # the time a row is read the task may be gone anyway.
+    #
+    # A scheduler that does not answer within the deadline is NAMED. A partial
+    # answer that says it is partial is fine; a silent partial is the thing the
+    # report protocol exists to remove.
+    print("")
+    print(rjust("TID", 5) + " " + ljust("TYPE", 4) + " " + ljust("STAT", 4)
+          + " " + ljust("PRIO", 4) + " " + rjust("CPU(ms)", 10) + " "
+          + rjust("OVR", 5) + " " + rjust("MEM(KB)", 8))
+
+    total_truncated: int = 0
+    # A printable handful of unanswered ids, not one slot per possible
+    # scheduler — the rest are counted rather than listed.
+    mut unanswered: List[int] = []
+    unanswered_total: int = 0
+    shown_max: int = unanswered_shown()
+
+    sid = 0
+    while sid < total:
+        if scheduler_ready_count(sid) >= 0:
+            rows: int = tasks_request(sid)
+            if rows < 0:
+                unanswered_total += 1
+                if len(unanswered) < shown_max:
+                    unanswered.append(sid)
+            else:
+                total_truncated += tasks_truncated()
+                r: int = 0
+                while r < rows:
+                    # THE TID COLUMN IS THE REGISTRY INDEX, not the raw
+                    # composite id: it is the id `kill <id>` and `proc <id>`
+                    # accept, so printing the composite would show a number the
+                    # user cannot act on. `debug.tasks_id` reports the index for
+                    # exactly that reason.
+                    print(rjust(str(tasks_id(r)), 5) + " "
+                          + ljust(type_letter(tasks_type(r)), 4) + " "
+                          + ljust(state_letter(tasks_state(r)), 4) + " "
+                          + ljust(priority_name(tasks_priority(r)), 4) + " "
+                          + rjust(str(tasks_cpu_ns(r) // 1000000), 10) + " "
+                          + rjust(str(tasks_overruns(r)), 5) + " "
+                          + rjust(str(tasks_memory_bytes(r) // 1024), 8))
+                    r += 1
+        sid += 1
+
+    if total_truncated > 0:
+        print("... and " + str(total_truncated) + " more (report capacity "
+              + str(tasks_capacity()) + ")")
+
+    if unanswered_total > 0:
+        line: str = "no answer from scheduler"
+        i: int = 0
+        while i < len(unanswered):
+            if i == 0:
+                line = line + " " + str(unanswered[i])
+            else:
+                line = line + ", " + str(unanswered[i])
+            i += 1
+        if unanswered_total > len(unanswered):
+            line = line + " and " + str(unanswered_total - len(unanswered))
+            line = line + " more"
+        line = line + " (within " + str(tasks_timeout_ms()) + " ms)"
+        print(line)
+
+    return 0

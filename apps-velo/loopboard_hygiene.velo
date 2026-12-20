@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_hygiene: the landed diffs' size and the lanes' token hygiene on
+# the board's `/trends` page (gitea #1696). A module of
+# apps-velo/loopboard.velo, not a program.
+#
+# DIFF SIZE. tools/board_scan.sh prints an `lqdiff` row per landed landq
+# ticket (`git show --numstat` over its commits: files touched, lines
+# added, lines deleted); the board keeps them with the ticket's landing
+# (`landing_run`), so they outlive landq's 14 days. Shown: per week the
+# tickets landed and their lines and files, the median and p90 per ticket,
+# and the latest landings one by one.
+#
+# TOKEN HYGIENE. tools/transcript_stats.py (run by the Linux nightly) counts
+# the agent transcripts' tool calls per ISO week, lane and kind and what
+# they returned, in characters, into a TSV (`week lane kind calls chars
+# mean median p90`); only counts and sizes, never a transcript's text. The
+# board reads that file: per kind this week and last (calls, characters,
+# share of all characters, mean, median and p90 per call, from its
+# all-lanes rows) and per lane this week (calls, characters, the shell file
+# reads' share, compiler queries).
+"""loopboard_hygiene: landed diff sizes and per-lane tool-call sizes."""
+
+import html
+from loopboard_lanes import table_of
+from loopboard_page import time_el
+from loopboard_box import epoch_iso
+from loopboard_trends import quantile
+
+
+struct Landed:
+    """One landed ticket: its number, when it landed (epoch seconds), and
+    its diff: files touched, lines added and deleted (-1 when unknown)."""
+    ticket: int
+    at: int
+    files: int
+    added: int
+    deleted: int
+
+
+struct Calls:
+    """One TSV row: a week (its Monday), a lane, a kind of call, how many
+    calls and how many characters they returned, and the mean, median and
+    90th percentile per call."""
+    week: str
+    lane: str
+    kind: str
+    calls: int
+    chars: int
+    mean: int
+    median: int
+    p90: int
+
+
+task whole(s: str) -> int:
+    """`s` as a whole number, -1 when it is not one."""
+    match int(s.strip()):
+        case ValueError(m, c):
+            return -1
+        case n:
+            return n
+
+
+task parse_calls(text: str) -> List[Calls]:
+    """The rows of tools/transcript_stats.py's TSV; a comment, a short row
+    or one with a non-number is skipped."""
+    mut out: List[Calls] = []
+    for line in text.split("\n"):
+        f: List[str] = line.split("\t")
+        if len(f) == 8 and not line.startswith("#") and whole(f[3]) >= 0 and whole(f[4]) >= 0:
+            out.append(Calls(f[0], f[1], f[2], whole(f[3]), whole(f[4]), whole(f[5]), whole(f[6]), whole(f[7])))
+    return out
+
+
+task week_monday(at: int) -> str:
+    """The Monday (UTC, YYYY-MM-DD) of the week holding `at`."""
+    day: int = at // 86400
+    return epoch_iso((day - (day + 3) % 7) * 86400)[0:10]
+
+
+task kinds_of(rows: List[Calls]) -> List[str]:
+    """The kinds in `rows`, each once, in order of first appearance."""
+    mut out: List[str] = []
+    for r in rows:
+        mut seen: bool = False
+        for k in out:
+            if k == r.kind:
+                seen = True
+        if not seen:
+            out.append(r.kind)
+    return out
+
+
+task lanes_of(rows: List[Calls], week: str) -> List[str]:
+    """The lanes with calls in `week`, each once (not `*`, every lane)."""
+    mut out: List[str] = []
+    for r in rows:
+        if r.week == week and r.lane != "*":
+            mut seen: bool = False
+            for l in out:
+                if l == r.lane:
+                    seen = True
+            if not seen:
+                out.append(r.lane)
+    return out
+
+
+task share(part: int, whole_n: int) -> str:
+    """`part` of `whole_n` in percent, "-" for nothing."""
+    if whole_n <= 0:
+        return "-"
+    return f"{(part * 1000 + whole_n // 2) // whole_n // 10}.{(part * 1000 + whole_n // 2) // whole_n % 10}%"
+
+
+task kind_table(rows: List[Calls], this_week: str, last_week: str) -> html.Element:
+    """Per kind of call, from the all-lanes rows (lane `*`): this week's
+    calls, characters, share of all characters, and mean, median and p90
+    per call, then last week's calls and characters."""
+    mut total: int = 0
+    for r in rows:
+        if r.lane == "*" and r.week == this_week:
+            total += r.chars
+    mut body = html.tbody()
+    for k in kinds_of(rows):
+        mut now_row: Calls = Calls(this_week, "*", k, 0, 0, -1, -1, -1)
+        mut before: Calls = Calls(last_week, "*", k, 0, 0, -1, -1, -1)
+        for r in rows:
+            if r.lane == "*" and r.kind == k and r.week == this_week:
+                now_row = r
+            elif r.lane == "*" and r.kind == k and r.week == last_week:
+                before = r
+        mut tr = html.tr()
+        tr.add(html.td().text(k))
+        tr.add(html.td().text(str(now_row.calls)))
+        tr.add(html.td().text(str(now_row.chars)))
+        tr.add(html.td().text(share(now_row.chars, total)))
+        for v in [now_row.mean, now_row.median, now_row.p90]:
+            tr.add(html.td().text(str(v) if v >= 0 else "-"))
+        tr.add(html.td().text(str(before.calls)))
+        tr.add(html.td().text(str(before.chars)))
+        body.add(tr)
+    return table_of(["kind", "calls", "characters", "share", "mean per call", "median", "p90", "calls, last week", "characters, last week"], body)
+
+
+task lane_table(rows: List[Calls], week: str) -> html.Element:
+    """Per lane in `week`: its calls and characters, the shell file reads'
+    share of them and its compiler queries."""
+    mut body = html.tbody()
+    for l in lanes_of(rows, week):
+        mut calls: int = 0
+        mut chars: int = 0
+        mut reads: int = 0
+        mut queries: int = 0
+        for r in rows:
+            if r.lane == l and r.week == week:
+                calls += r.calls
+                chars += r.chars
+                if r.kind == "shell file read":
+                    reads += r.chars
+                if r.kind == "velo query":
+                    queries += r.calls
+        mut tr = html.tr()
+        tr.add(html.td().text(l))
+        tr.add(html.td().text(str(calls)))
+        tr.add(html.td().text(str(chars)))
+        tr.add(html.td().text(share(reads, chars)))
+        tr.add(html.td().text(str(queries)))
+        body.add(tr)
+    return table_of(["lane", "calls", "characters", "shell file reads", "velo queries"], body)
+
+
+task hygiene_section(text: str, now: int) -> html.Element:
+    """The token-hygiene part of `/trends` over the TSV's text ("" when the
+    file is missing: the page says how to make it)."""
+    mut sec = html.section().id("hygiene")
+    sec.add(html.h2().text("Token hygiene (tool calls and what they returned)"))
+    rows: List[Calls] = parse_calls(text)
+    if len(rows) == 0:
+        sec.add(html.p().cls("rec").text("no transcript counts: tools/transcript_stats.py writes them (the Linux nightly runs it)"))
+        return sec
+    this_week: str = week_monday(now)
+    last_week: str = week_monday(now - 7 * 86400)
+    sec.add(html.p().cls("rec").text(f"the week of {this_week} against the week of {last_week}, in characters; counts and sizes only"))
+    sec.add(kind_table(rows, this_week, last_week))
+    sec.add(html.h3().text(f"Per lane, the week of {this_week}"))
+    sec.add(lane_table(rows, this_week))
+    return sec
+
+
+task diff_weeks(ls: List[Landed], now: int) -> html.Element:
+    """Per week of the last four (the newest first): landings with a known
+    diff, lines added and deleted, files, and the median and p90 of lines
+    changed per landing."""
+    mut body = html.tbody()
+    for w in range(4):
+        start: int = now - (w + 1) * 7 * 86400
+        end: int = now - w * 7 * 86400
+        mut n: int = 0
+        mut added: int = 0
+        mut deleted: int = 0
+        mut files: int = 0
+        mut sizes: List[float] = []
+        for l in ls:
+            if l.at > start and l.at <= end and l.added >= 0:
+                n += 1
+                added += l.added
+                deleted += l.deleted
+                files += l.files
+                sizes.append(float(l.added + l.deleted))
+        med: float = quantile(sizes, 0.5)
+        p90: float = quantile(sizes, 0.9)
+        mut tr = html.tr()
+        tr.add(html.td().text("last 7 days" if w == 0 else f"{w * 7}-{w * 7 + 7} days ago"))
+        tr.add(html.td().text(str(n)))
+        tr.add(html.td().text(f"+{added} −{deleted}"))
+        tr.add(html.td().text(str(files)))
+        tr.add(html.td().text(f"{med:.0f}" if med == med else "-"))
+        tr.add(html.td().text(f"{p90:.0f}" if p90 == p90 else "-"))
+        body.add(tr)
+    return table_of(["week", "landings", "lines", "files", "median lines per landing", "p90"], body)
+
+
+task diff_latest(ls: List[Landed], shown: int) -> html.Element:
+    """The `shown` newest landings with a known diff."""
+    mut body = html.tbody()
+    mut k: int = 0
+    for i in range(len(ls)):
+        l: Landed = ls[len(ls) - 1 - i]
+        if k < shown and l.added >= 0:
+            mut tr = html.tr()
+            tr.add(html.td().text(f"#{l.ticket}"))
+            tr.add(html.td().add(time_el(epoch_iso(l.at))))
+            tr.add(html.td().text(f"+{l.added} −{l.deleted}"))
+            tr.add(html.td().text(str(l.files)))
+            body.add(tr)
+            k += 1
+    return table_of(["ticket", "landed", "lines", "files"], body)
+
+
+task diff_section(ls: List[Landed], now: int) -> html.Element:
+    """The landed diff part of `/trends`; `ls` oldest first."""
+    mut sec = html.section().id("diffs")
+    sec.add(html.h2().text("Landed diff size"))
+    sec.add(diff_weeks(ls, now))
+    sec.add(html.h3().text("The latest landings"))
+    sec.add(diff_latest(ls, 15))
+    return sec

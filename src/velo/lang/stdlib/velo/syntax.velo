@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `velo.syntax` standard-library module: syntax colouring for velo's
+# editor (the shell's `edit`, the IDE). A MODE is one row of `modes()`: a
+# name, the file names it is for, and a task that turns a line and the state
+# carried in from the line before into styled spans and the state carried
+# out. Adding a mode is a row. The style names are tree-sitter's capture
+# names, so a theme maps one to one; `theme` is the one table from a capture
+# to a `term.Style`.
+#
+# The velo mode reads the COMPILER'S OWN line lexer (velo/lang/lexer_line.h,
+# in the runtime), never a copy of its rules.
+"""Syntax colouring for velo's editor, one mode per kind of file."""
+
+import term
+
+
+@extern[header="velo/lang/lexer_line.h", name="velo_lexer_line_token"]
+task _line_token(line: str, length: int, start: int, state: int,
+                 end: Out[i64], state_after: Out[i64]) -> i64
+
+@extern[header="velo/lang/lexer_line.h", name="velo_lexer_line_kind_name"]
+task _kind_name(code: int) -> str
+
+enum Capture:
+    """What a span of text is, by tree-sitter's capture names."""
+    DEFAULT, KEYWORD, TYPE, STRING, NUMBER, COMMENT
+    FUNCTION, CONSTANT, OPERATOR, ATTRIBUTE, ERROR
+
+
+struct Span:
+    """Bytes [`start`, `end`) of a line, drawn as `capture`."""
+    start: int
+    end: int
+    capture: Capture
+
+
+struct LineSpans:
+    """A line's spans, in order and apart (a byte no span covers draws as
+    DEFAULT), and the state the line carries into the next."""
+    spans: List[Span]
+    state: int
+
+
+struct Mode:
+    """A kind of file: its name, the file names it is for (`*.velo`, or a
+    whole name), and the task that colours one of its lines."""
+    name: str
+    patterns: List[str]
+    tokenize: (str, int) -> LineSpans
+
+
+struct Token:
+    """A token of a line as the compiler's lexer sees it: its kind as the
+    lexer names it (`KW_TASK`, `IDENT`, `STRING`, ...; `SPACE` and `COMMENT`
+    for what the lexer skips, `ERROR` for what it refuses) and bytes
+    [`start`, `end`)."""
+    kind: str
+    start: int
+    end: int
+
+
+struct LineTokens:
+    """A line's tokens, blanks included, and the state carried out."""
+    tokens: List[Token]
+    state: int
+
+
+task line_tokens(line: str, state: int) -> LineTokens:
+    """The compiler's tokens of one `line` (no newline), from the `state` the
+    line before carried out (0 at the top of a file). A triple-quoted string
+    open at the line's end is the one thing carried."""
+    mut out: List[Token] = []
+    mut pos: int = 0
+    mut st: int = state
+    n: int = len(line)
+    while pos < n:
+        code, end, after = _line_token(line, n, pos, st)
+        if code < 0 or int(end) <= pos:
+            break
+        out.append(Token(_kind_name(int(code)), pos, int(end)))
+        pos = int(end)
+        st = int(after)
+    return LineTokens(out, st)
+
+
+task _plain_line(line: str, state: int) -> LineSpans:
+    """Plain text: no spans, no state."""
+    return LineSpans([], 0)
+
+
+task _is_constant_name(s: str) -> bool:
+    """An ALL_CAPS name (`_MODE_TEXT`, `FULL_SCREEN`): a letter, and no
+    lowercase one; one capital alone is a type parameter."""
+    mut caps: int = 0
+    for i in range(len(s)):
+        c: int = ord(s[i])
+        if c >= 97 and c <= 122:
+            return False
+        if c >= 65 and c <= 90:
+            caps = caps + 1
+    return caps > 0 and len(s.replace("_", "")) > 1
+
+
+task _is_type_name(s: str) -> bool:
+    """A Capitalized name, past any leading underscores."""
+    mut i: int = 0
+    while i < len(s) and s[i] == "_":
+        i = i + 1
+    return i < len(s) and ord(s[i]) >= 65 and ord(s[i]) <= 90
+
+
+task _literal_capture(kind: str) -> Capture:
+    """The capture a token's kind has by itself; DEFAULT for a name, whose
+    capture is its neighbours'."""
+    if kind == "COMMENT":
+        return Capture.COMMENT
+    if kind == "ERROR" or kind.endswith("_OLD"):
+        return Capture.ERROR
+    if kind in ["STRING", "FSTRING", "RSTRING", "CHAR", "BYTES"]:
+        return Capture.STRING
+    if kind in ["INT", "FLOAT", "DURATION", "SIZE"]:
+        return Capture.NUMBER
+    if kind in ["KW_TRUE", "KW_FALSE", "KW_NONE"]:
+        return Capture.CONSTANT
+    if kind.startswith("KW_"):
+        return Capture.KEYWORD
+    if kind == "AT":
+        return Capture.ATTRIBUTE
+    if kind in ["IDENT", "SPACE", "LPAREN", "RPAREN", "LBRACKET", "RBRACKET",
+                "LBRACE", "RBRACE", "COLON", "COMMA", "DOT"]:
+        return Capture.DEFAULT
+    return Capture.OPERATOR
+
+
+task _name_capture(text: str, prev: str, after: str, in_type: bool,
+                   depth: int) -> Capture:
+    """A name's capture from the tokens around it: what declares it, an
+    annotation it stands in, a call it makes, how it is spelled."""
+    if prev == "AT":
+        return Capture.ATTRIBUTE
+    if prev == "KW_TASK" or prev == "KW_DEF":
+        return Capture.FUNCTION
+    if prev in ["KW_STRUCT", "KW_ENUM", "KW_TYPE", "KW_PROTOCOL"]:
+        return Capture.TYPE
+    if _is_constant_name(text):
+        return Capture.CONSTANT
+    if _is_type_name(text) or prev == "ARROW" or (prev == "COLON" and depth == 0):
+        return Capture.TYPE
+    if in_type and prev in ["LBRACKET", "COMMA", "PIPE"]:
+        return Capture.TYPE
+    if after == "LPAREN":
+        return Capture.FUNCTION
+    return Capture.DEFAULT
+
+
+task _velo_line(line: str, state: int) -> LineSpans:
+    """A velo line: the compiler's tokens, a name coloured by its neighbours.
+    `depth` counts the open `[` and `{` (a `:` inside one is a slice or a
+    key); `types` says, per open bracket, whether it holds type arguments."""
+    lt: LineTokens = line_tokens(line, state)
+    mut code: List[Token] = []
+    for t in lt.tokens:
+        if t.kind != "SPACE":
+            code.append(t)
+    mut out: List[Span] = []
+    mut prev: str = ""
+    mut prev_cap: Capture = Capture.DEFAULT
+    mut types: List[bool] = []
+    mut depth: int = 0
+    for i in range(len(code)):
+        t: Token = code[i]
+        after: str = code[i + 1].kind if i + 1 < len(code) else ""
+        in_type: bool = len(types) > 0 and types[len(types) - 1]
+        mut cap: Capture = _literal_capture(t.kind)
+        if t.kind == "IDENT":
+            cap = _name_capture(line[t.start:t.end], prev, after, in_type,
+                                depth)
+        if t.kind in ["LBRACKET", "LBRACE", "LPAREN"]:
+            types.append(t.kind == "LBRACKET" and prev_cap == Capture.TYPE)
+            if t.kind != "LPAREN":
+                depth = depth + 1
+        elif t.kind in ["RBRACKET", "RBRACE", "RPAREN"] and len(types) > 0:
+            types = types[0:len(types) - 1]
+            if t.kind != "RPAREN" and depth > 0:
+                depth = depth - 1
+        if cap != Capture.DEFAULT:
+            out.append(Span(t.start, t.end, cap))
+        prev = t.kind
+        prev_cap = cap
+    return LineSpans(out, lt.state)
+
+
+task modes() -> List[Mode]:
+    """THE MODE TABLE. Row 0 is plain text, the mode of a file no row names."""
+    return [Mode("plain", [], _plain_line),
+            Mode("velo", ["*.velo"], _velo_line)]
+
+
+task _matches(pattern: str, name: str) -> bool:
+    """`name` (a base name) fits `pattern`: `*` and a suffix, or the name."""
+    if pattern.startswith("*"):
+        return name.endswith(pattern[1:len(pattern)])
+    return name == pattern
+
+
+task mode_for(table: List[Mode], path: str) -> Mode:
+    """The first row of `table` one of whose patterns fits `path`'s base name;
+    row 0 when none does."""
+    parts: List[str] = path.split("/")
+    name: str = parts[len(parts) - 1]
+    for m in table:
+        for p in m.patterns:
+            if _matches(p, name):
+                return m
+    return table[0]
+
+
+task _ansi_theme() -> List[term.Style]:
+    """The ANSI-16 rows of `theme`, one per `Capture`, in its order. The slots
+    keep a profile's own palette; the bright ones are chosen for contrast
+    (`tools/syntax_contrast.py`, docs/shell.md) and follow Dracula's mapping
+    where it passes."""
+    return [term.style(),
+            term.style(term.bright_magenta(), term.Default(), term.Modifier.BOLD),
+            term.style(term.bright_cyan(), term.Default(), term.Modifier.ITALIC),
+            term.style(term.bright_yellow()),
+            term.style(term.bright_blue()),
+            term.style(term.bright_black()),
+            term.style(term.bright_green()),
+            term.style(term.bright_blue()),
+            term.style(),
+            term.style(term.bright_blue(), term.Default(), term.Modifier.ITALIC),
+            term.style(term.black(), term.bright_red(), term.Modifier.BOLD)]
+
+
+task color_text(c: term.Color) -> str:
+    """`c` for a golden: `default`, a palette index, or `#rrggbb`."""
+    match c:
+        case term.Indexed(n):
+            return f"{n}"
+        case term.Rgb(r, g, b):
+            return f"#{r:02x}{g:02x}{b:02x}"
+        case _:
+            return "default"
+
+
+task same_style(a: term.Style, b: term.Style) -> bool:
+    """Whether `a` and `b` draw alike: their escapes at full colour match."""
+    return term.sgr(a, term.ColorLevel.TRUECOLOR) == term.sgr(b, term.ColorLevel.TRUECOLOR)
+
+
+task theme(level: term.ColorLevel) -> List[term.Style]:
+    """THE THEME: one style per `Capture`, in its order. At
+    `ColorLevel.NONE` (NO_COLOR, `TERM` dumb or unset, not a terminal) every
+    style is plain. Otherwise the rows are ANSI-16 (`_ansi_theme`); at
+    `ColorLevel.TRUECOLOR` the comment alone is the RGB `#929dbd`, tuned for
+    Dracula's ground (docs/shell.md): no ANSI slot gives a comment enough
+    contrast there."""
+    if level == term.ColorLevel.NONE:
+        mut plain: List[term.Style] = []
+        for c in Capture:
+            plain.append(term.style())
+        return plain
+    mut rows: List[term.Style] = _ansi_theme()
+    if level == term.ColorLevel.TRUECOLOR:
+        rows[int(Capture.COMMENT)] = term.style(term.rgb(0x92, 0x9d, 0xbd))
+    return rows
+
+
+# ---- for a golden ---------------------------------------------------------
+
+task capture_letter(c: int) -> str:
+    """The letter of capture number `c`, for a golden: `.` DEFAULT, `k`
+    keyword, `t` type, `s` string, `n` number, `c` comment, `f` function, `K`
+    constant, `o` operator, `a` attribute, `E` error; `#` past them."""
+    if c < 0 or c >= 11:
+        return "#"
+    return ".ktsncfKoaE"[c:c + 1]

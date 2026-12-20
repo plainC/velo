@@ -1,0 +1,325 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_plan_test: the tests of apps-velo/loopboard_plan.velo (gitea #13).
+# `velo --test apps-velo/loopboard_plan.velo` runs them (the ctest case
+# loopboard_tests, on both backends); no build of the board carries them.
+"""loopboard_plan_test: milestones, epics, lane queues and slices on a fresh board."""
+
+import sqlite3
+from http import Response
+from loopboard import add_writer, create_schema
+from loopboard_plan import *
+import html
+from loopboard_lanes import lane_table
+from loopboard_records import Epic, Lane
+from loopboard_store import rows, run, text_of, token_hash
+
+
+task said(r: Response) -> str:
+    """An answer as its status and body."""
+    return f"{r.status} {text_of(r)}"
+
+
+task epic_json(title: str, milestone: str, source: str, issue: int, tail: str) -> str:
+    """A new epic's `POST /epic` body; `tail` adds fields."""
+    return f"{{\"id\": 0, \"title\": \"{title}\", \"milestone\": \"{milestone}\", \"source\": \"{source}\", \"issue\": {issue}{tail}}}"
+
+
+task slice_json(id: int, epic: int, pos: int, title: str, state: str) -> str:
+    """A `POST /slice` body."""
+    return f"{{\"id\": {id}, \"epic\": {epic}, \"pos\": {pos}, \"issue\": 1350, \"title\": \"{title}\", \"model\": \"opus\", \"state\": \"{state}\"}}"
+
+
+task lane_order(db: sqlite3.Db, lane: str) -> str:
+    """The lane's epics not done, as `id:state@place` in queue order."""
+    return " ".join([f"{e.id}:{e.state}@{e.pos}" for e in epics_where(db, " WHERE e.lane = ? AND e.state != 'done' ORDER BY e.pos, e.id", [lane])])
+
+
+task migration_lines(clock: str) -> List[str]:
+    """A board made before epics: its plan rows become slices of one board
+    epic per lane, no row lost or changed, and a second run does nothing."""
+    db: sqlite3.Db = sqlite3.connect(":memory:")
+    run(db, "CREATE TABLE plan(id INTEGER PRIMARY KEY AUTOINCREMENT, orchestrator TEXT NOT NULL, lane TEXT NOT NULL, pos INTEGER NOT NULL, issue INTEGER NOT NULL, title TEXT NOT NULL, model TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('planned', 'active', 'landed')), brief TEXT NOT NULL, updated_at TEXT NOT NULL, written_by TEXT NOT NULL)", [])
+    for r in [["acct1", "A", "active"], ["acct1", "A", "planned"], ["acct1", "A", "landed"], ["acct1", "B", "landed"], ["acct1", "B", "landed"], ["acct2", "A", "planned"]]:
+        run(db, "INSERT INTO plan(orchestrator, lane, pos, issue, title, model, state, brief, updated_at, written_by) VALUES (?, ?, 1, 7, ?, 'opus', ?, 'b', ?, ?)", [r[0], r[1], r[1] + " " + r[2], r[2], clock, r[0]])
+    dump: str = "SELECT group_concat(id || orchestrator || lane || pos || issue || title || model || state || brief || updated_at || written_by, '|') FROM plan"
+    before: str = rows(db, dump, [])[0][0]
+    made: bool = create_plan_schema(db) and create_plan_schema(db)
+    first: Adopted = adopt_plans(db, "", "migration", clock)
+    again: Adopted = adopt_plans(db, "", "migration", clock)
+    kept: bool = rows(db, dump, [])[0][0] == before
+    mut out: List[str] = [f"migrate {made} slices={first.slices} epics={first.epics} again={again.slices}/{again.epics} kept={kept} orphans=" + rows(db, "SELECT count(*) FROM plan WHERE epic = 0", [])[0][0]]
+    for e in epics_where(db, " ORDER BY e.id", []):
+        out.append(f"epic {e.id} {e.orchestrator}/{e.lane} '{e.title}' {e.source} {e.state} pos={e.pos} {e.landed}/{e.slices} by=" + rows(db, "SELECT written_by FROM epic WHERE id = ?", [str(e.id)])[0][0])
+    sqlite3.close(db)
+    return out
+
+
+task plan_checks(db: sqlite3.Db, clock: str) -> List[str]:
+    """Milestones, epics, lane queues and slices on `db` (the board's schema
+    with the self-test's writers, no plan rows): every write's role limit,
+    the queue order and the explicit advance, the `plan` alias, the lane
+    block and the milestone counts; then the migration."""
+    t: str = clock
+    a1: str = "acct1-token"
+    mut out: List[str] = []
+    m4: str = "{\"name\": \"0.1.4\", \"state\": \"open\", \"due\": \"2026-12-01\", \"pos\": 1}"
+    for tok in ["", "user-token", "mac-token"]:
+        out.append(said(post_milestone(db, tok, m4, t)))
+    out.append(said(post_milestone(db, a1, m4, t)))
+    out.append(said(post_milestone(db, a1, "{\"name\": \"0.1.5\", \"state\": \"open\", \"pos\": 2}", t)))
+    out.append(said(post_milestone(db, a1, "{\"name\": \"0.1.3\", \"state\": \"closed\", \"pos\": 0}", t)))
+    out.append(said(post_milestone(db, "acct2-token", m4.replace("open", "closed"), t)))
+    out.append(said(post_milestone(db, a1, m4.replace("2026-12-01", "12/01"), t)))
+    out.append(said(post_milestone(db, a1, m4.replace("0.1.4", "a b"), t)))
+    loop: str = epic_json("loop board", "0.1.4", "gitea", 1350, "")
+    for tok in ["user-token", "mac-token"]:
+        out.append(said(post_epic(db, tok, loop, t)))
+    out.append(said(post_epic(db, a1, loop, t)))
+    out.append(said(post_epic(db, a1, loop.replace("loop board", "loop <board>"), t)))
+    out.append(said(post_epic(db, a1, epic_json("loose work", "0.1.4", "board", 0, ""), t)))
+    out.append(said(post_epic(db, a1, epic_json("blocked", "0.1.4", "gitea", 1271, ", \"state\": \"parked\", \"reason\": \"open DEC-1271\""), t)))
+    out.append(said(post_epic(db, a1, epic_json("next big", "0.1.5", "gitea", 1400, ""), t)))
+    out.append(said(post_epic(db, a1, epic_json("no issue", "", "gitea", 0, ""), t)))
+    out.append(said(post_epic(db, a1, epic_json("lost", "9.9", "board", 0, ""), t)))
+    out.append(said(post_epic(db, a1, epic_json("eager", "", "board", 0, ", \"state\": \"active\""), t)))
+    out.append(said(post_epic(db, a1, epic_json("odd", "", "elsewhere", 0, ""), t)))
+    out.append(said(post_epic(db, "acct2-token", loop.replace("\"id\": 0", "\"id\": 1"), t)))
+    board1: str = "{\"lane\": \"BOARD\", \"pos\": 1}"
+    for tok in ["user-token", "mac-token", "acct2-token"]:
+        out.append(said(queue_epic(db, tok, "1", board1, t)))
+    out.append(said(queue_epic(db, a1, "2", "{\"pos\": 1}", t)))
+    out.append(said(queue_epic(db, a1, "1", board1, t)))
+    out.append(said(queue_epic(db, a1, "2", board1, t)))
+    out.append(said(queue_epic(db, a1, "3", "{\"lane\": \"BOARD\", \"pos\": 99}", t)))
+    out.append(said(queue_epic(db, a1, "4", "{\"lane\": \"BOARD\", \"pos\": 2}", t)))
+    out.append("order " + lane_order(db, "BOARD"))
+    out.append(said(queue_epic(db, a1, "1", "{\"pos\": 1}", t)))
+    out.append("order " + lane_order(db, "BOARD"))
+    for tok in ["user-token", "mac-token", "acct2-token"]:
+        out.append(said(advance_lane(db, tok, "BOARD", t)))
+    out.append(said(advance_lane(db, a1, "BOARD", t)))
+    out.append("order " + lane_order(db, "BOARD") + " | " + epic_status(epics_where(db, " WHERE e.id = 4", [])[0]))
+    for tok in ["user-token", "mac-token", "acct2-token"]:
+        out.append(said(post_slice(db, tok, slice_json(0, 1, 1, "S1", "active"), t)))
+    out.append(said(post_slice(db, a1, slice_json(0, 1, 1, "S1", "active"), t)))
+    out.append(said(post_slice(db, a1, slice_json(0, 1, 2, "S2", "planned"), t)))
+    out.append(said(post_slice(db, a1, slice_json(0, 2, 1, "of loose work", "planned"), t)))
+    out.append(said(post_slice(db, a1, slice_json(0, 99, 1, "nowhere", "planned"), t)))
+    out.append(said(move_slice(db, "mac-token", "2", "{\"pos\": 1}", t, "slice")))
+    out.append(said(move_slice(db, a1, "2", "{\"pos\": 1}", t, "slice")))
+    alias: str = "{\"id\": 0, \"lane\": \"BOARD\", \"pos\": 3, \"issue\": 7, \"title\": \"via alias\", \"model\": \"m\", \"state\": \"planned\"}"
+    out.append(said(post_plan(db, "user-token", alias, t)))
+    out.append(said(post_plan(db, a1, alias, t)))
+    out.append(said(post_plan(db, a1, alias.replace("BOARD", "NEW").replace("via alias", "new lane"), t)))
+    out.append(said(post_plan(db, a1, alias.replace("\"id\": 0", "\"id\": 5").replace("NEW", "BOARD").replace("via alias", "moved back"), t)))
+    out.append(said(move_slice(db, a1, "4", "{\"pos\": 1}", t, "plan item")))
+    out.append(said(queue_epic(db, a1, "5", board1, t)))
+    out.append("slices " + " ".join([f"{p.id}:{p.lane}/e{p.epic}@{p.pos}:{p.title}" for p in current_plans(db)]))
+    lane: Lane = Lane("acct1", "BOARD", "opus", "/c", "b", 1350, "working", "", "", t, "")
+    block: str = html.render(lane_table([lane], current_plans(db), live_epics(db), "g"))
+    out.append(block[block.find("<tbody>"):])
+    out.append(said(post_slice(db, a1, slice_json(1, 1, 1, "S1", "landed"), t)))
+    for k in range(4):
+        out.append(said(advance_lane(db, a1, "BOARD", t)))
+    out.append("order " + lane_order(db, "BOARD") + " | NEW " + lane_order(db, "NEW"))
+    out.append(said(queue_epic(db, a1, "1", board1, t)))
+    for m in milestones_where(db, " ORDER BY m.state = 'closed', m.pos, m.name", []):
+        out.append(f"milestone {m.name} {m.state} due={m.due} epics {m.epics_done}/{m.epics} slices {m.slices_landed}/{m.slices}")
+    for e in epics_where(db, epic_order, []):
+        out.append(f"epic {e.id} [{e.milestone}] " + epic_status(e) + f" {e.landed}/{e.slices}")
+    shown: str = milestones_page(milestones_where(db, " ORDER BY m.state = 'closed', m.pos, m.name", []), epics_where(db, epic_order, []), "g", "")
+    out.append(str(shown.find("<h2 id=\"m-0.1.4\">0.1.4 (open, due 2026-12-01)</h2>") > 0) + " " + str(shown.find("epics 2/3 done, slices 1/5 landed") > 0) + " " + str(shown.find("<td>parked: open DEC-1271</td>") > 0) + " " + str(shown.find("<a href=\"g/issues/1271\">#1271</a>") > 0) + " " + str(shown.find("loop &lt;board&gt;") > 0) + " " + str(shown.find("<h2 id=\"m-none\">No milestone</h2>") > 0) + " " + str(shown.find("0.1.3 (closed)") > shown.find("0.1.5 (open)")))
+    return out + isolation_lines(db, clock) + migration_lines(clock)
+
+
+task board_rows(db: sqlite3.Db) -> str:
+    """Every orchestrator's epics in lane BOARD not done, as
+    `id:orchestrator:state@place`."""
+    return " ".join([f"{e.id}:{e.orchestrator}:{e.state}@{e.pos}" for e in epics_where(db, " WHERE e.lane = 'BOARD' AND e.state != 'done' ORDER BY e.orchestrator, e.pos, e.id", [])])
+
+
+task isolation_lines(db: sqlite3.Db, t: str) -> List[str]:
+    """Continues `plan_checks`' board: acct2 owns an epic in the same lane
+    name and mirrors the same gitea issue, and neither orchestrator's
+    writes reach the other's rows; an update keeps what it leaves out; the
+    current epic leaves only by advancing; a reopened epic queues last."""
+    a1: str = "acct1-token"
+    a2: str = "acct2-token"
+    loop: str = epic_json("loop board", "0.1.4", "gitea", 1350, "")
+    board1: str = "{\"lane\": \"BOARD\", \"pos\": 1}"
+    mut out: List[str] = []
+    out.append(said(post_epic(db, a2, loop, t)))
+    out.append(said(queue_epic(db, a2, "6", board1, t)))
+    out.append(said(advance_lane(db, a2, "BOARD", t)))
+    out.append(said(post_slice(db, a2, slice_json(0, 6, 1, "theirs", "active"), t)))
+    out.append(said(post_epic(db, a1, loop.replace("loop board", "loop again"), t)))
+    out.append(said(queue_epic(db, a1, "3", board1, t)))
+    out.append(said(advance_lane(db, a1, "BOARD", t)))
+    out.append("board " + board_rows(db))
+    out.append(said(post_slice(db, a2, slice_json(1, 6, 1, "taken", "planned"), t)))
+    out.append(said(move_slice(db, a2, "1", "{\"pos\": 9}", t, "slice")))
+    out.append(said(post_plan(db, a2, "{\"id\": 1, \"lane\": \"BOARD\", \"pos\": 1, \"issue\": 1, \"title\": \"taken\", \"model\": \"m\", \"state\": \"planned\"}", t)))
+    out.append(said(post_slice(db, a1, slice_json(6, 1, 1, "taken", "planned"), t)))
+    out.append("theirs " + " ".join([f"{p.id}:{p.orchestrator}:{p.title}" for p in current_plans(db) if p.orchestrator == "acct2"]))
+    run(db, "INSERT INTO plan(orchestrator, lane, pos, issue, title, model, state, brief, updated_at, written_by) VALUES ('acct2', 'Z', 1, 0, 'orphan', 'm', 'planned', '', ?, 'acct2')", [t])
+    out.append(said(post_plan(db, a1, "{\"id\": 0, \"lane\": \"Y\", \"pos\": 1, \"issue\": 1, \"title\": \"mine\", \"model\": \"m\", \"state\": \"planned\"}", t)))
+    out.append("orphans " + rows(db, "SELECT count(*) FROM plan WHERE epic = 0 AND orchestrator = 'acct2'", [])[0][0] + " Z-epics " + rows(db, "SELECT count(*) FROM epic WHERE lane = 'Z'", [])[0][0])
+    out.append(said(post_epic(db, a1, "{\"id\": 3, \"title\": \"blocked still\"}", t)))
+    e3: Epic = epics_where(db, " WHERE e.id = 3", [])[0]
+    out.append(f"kept {e3.source} {e3.issue} [{e3.milestone}] " + epic_status(e3))
+    out.append(said(post_milestone(db, a1, "{\"name\": \"0.1.3\", \"due\": \"2026-11-15\"}", t)))
+    out.append(said(post_epic(db, a2, "{\"id\": 6, \"title\": \"t\", \"state\": \"queued\"}", t)))
+    out.append(said(post_epic(db, a2, "{\"id\": 6, \"title\": \"t\", \"state\": \"done\"}", t)))
+    out.append(said(post_epic(db, a1, "{\"id\": 4, \"title\": \"next big\", \"state\": \"queued\"}", t)))
+    out.append("board " + board_rows(db))
+    out.append(said(post_epic(db, a2, epic_json("theirs next", "", "board", 0, ""), t)))
+    out.append(said(queue_epic(db, a2, "8", board1, t)))
+    out.append(said(queue_epic(db, a1, "4", "{\"pos\": 9}", t)))
+    out.append(said(queue_epic(db, a1, "5", board1, t)))
+    out.append(said(advance_lane(db, a1, "BOARD", t)))
+    out.append("board " + board_rows(db))
+    return out
+
+
+task plan_expected() -> List[str]:
+    """Every line `plan_checks` gives, in order (three texts: a C compiler
+    need not take a string literal over 4095 bytes)."""
+    return plan_writes_expected.split("\n") + plan_views_expected.split("\n") + plan_isolation_expected.split("\n")
+
+
+const plan_writes_expected: str = """401 {"ok":false,"message":"a writer token is required"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+200 {"ok":true,"message":"milestone 0.1.4 open"}
+200 {"ok":true,"message":"milestone 0.1.5 open"}
+200 {"ok":true,"message":"milestone 0.1.3 closed"}
+403 {"ok":false,"message":"milestone 0.1.4 is another orchestrator's"}
+400 {"ok":false,"message":"a due date is YYYY-MM-DD"}
+400 {"ok":false,"message":"a milestone name of letters, digits, . _ - is required"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+201 {"ok":true,"message":"epic 1"}
+200 {"ok":true,"message":"epic 1 queued"}
+201 {"ok":true,"message":"epic 2"}
+201 {"ok":true,"message":"epic 3"}
+201 {"ok":true,"message":"epic 4"}
+400 {"ok":false,"message":"a gitea epic names its issue"}
+400 {"ok":false,"message":"no milestone 9.9"}
+400 {"ok":false,"message":"an epic turns active only by advancing its lane"}
+400 {"ok":false,"message":"an epic's source is gitea or board"}
+404 {"ok":false,"message":"no epic 1 of acct2"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+404 {"ok":false,"message":"no epic 1 of acct2"}
+400 {"ok":false,"message":"epic 2 is in no lane: name one"}
+200 {"ok":true,"message":"epic 1 at 1 in BOARD"}
+200 {"ok":true,"message":"epic 2 at 1 in BOARD"}
+200 {"ok":true,"message":"epic 3 at 3 in BOARD"}
+200 {"ok":true,"message":"epic 4 at 2 in BOARD"}
+order 2:queued@1 4:queued@2 1:queued@3 3:parked@4
+200 {"ok":true,"message":"epic 1 at 1 in BOARD"}
+order 1:queued@1 2:queued@2 4:queued@3 3:parked@4
+403 {"ok":false,"message":"an orchestrator token is required"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+404 {"ok":false,"message":"lane BOARD of acct2 has no epic to advance"}
+200 {"ok":true,"message":"lane BOARD: epic 1 current"}
+order 1:active@0 2:queued@1 4:queued@2 3:parked@3 | queued in lane acct1/BOARD, place 2
+403 {"ok":false,"message":"an orchestrator token is required"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+404 {"ok":false,"message":"no epic 1 of acct2"}
+201 {"ok":true,"message":"slice 1"}
+201 {"ok":true,"message":"slice 2"}
+201 {"ok":true,"message":"slice 3"}
+404 {"ok":false,"message":"no epic 99 of acct1"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+200 {"ok":true,"message":"slice 2 at 1"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+201 {"ok":true,"message":"planned 4"}
+201 {"ok":true,"message":"planned 5"}
+200 {"ok":true,"message":"plan item 5 planned"}
+200 {"ok":true,"message":"plan item 4 at 1"}
+400 {"ok":false,"message":"lane BOARD has a current epic already"}"""
+
+const plan_views_expected: str = """slices 4:BOARD/e1@1:via alias 2:BOARD/e1@2:S2 1:BOARD/e1@3:S1 5:BOARD/e1@4:moved back 3:BOARD/e2@1:of loose work
+<tbody><tr class="working lc5 joined"><td>acct1/BOARD <span></span></td><td>working</td><td><a href="g/issues/1350">#1350</a></td><td>opus</td><td></td><td>b in /c</td><td><strong>now: </strong><a href="g/issues/1350">#1350</a> S1</td><td><time data-utc="2026-11-20T00:00:00Z" title="2026-11-20 00:00:00 UTC">2026-11-20 00:00:00 UTC</time></td></tr><tr class="plan lc5"><td colspan="8"><div class="epic"><strong>epic: </strong><span><a href="g/issues/1350">#1350</a> loop &lt;board&gt;</span></div><ol><li class="planned"><a href="g/issues/7">#7</a> via alias <span class="rec">(m, planned, <time data-utc="2026-11-20T00:00:00Z" title="2026-11-20 00:00:00 UTC">2026-11-20 00:00:00 UTC</time>) </span></li><li class="planned"><a href="g/issues/1350">#1350</a> S2 <span class="rec">(opus, planned, <time data-utc="2026-11-20T00:00:00Z" title="2026-11-20 00:00:00 UTC">2026-11-20 00:00:00 UTC</time>) </span></li><li class="planned"><a href="g/issues/7">#7</a> moved back <span class="rec">(m, planned, <time data-utc="2026-11-20T00:00:00Z" title="2026-11-20 00:00:00 UTC">2026-11-20 00:00:00 UTC</time>) </span></li></ol><div class="next"><strong>next epics: </strong><span>loose work<span class="rec"> (board)</span></span>; <span><a href="g/issues/1400">#1400</a> next big</span>; <span><a href="g/issues/1271">#1271</a> blocked</span> (parked)</div></td></tr><tr class="lc2 joined"><td>acct1/NEW</td><td colspan="7">no lane row</td></tr><tr class="plan lc2"><td colspan="8"><div class="epic"><strong>epic: </strong><span>NEW<span class="rec"> (board)</span></span></div></td></tr></tbody></table>
+200 {"ok":true,"message":"slice 1 landed"}
+200 {"ok":true,"message":"lane BOARD: epic 1 done (slices not landed: 3), epic 2 current"}
+200 {"ok":true,"message":"lane BOARD: epic 2 done (slices not landed: 1), epic 4 current"}
+200 {"ok":true,"message":"lane BOARD: epic 4 done, queue empty"}
+404 {"ok":false,"message":"lane BOARD of acct1 has no epic to advance"}
+order 3:parked@1 | NEW 5:active@0
+400 {"ok":false,"message":"epic 1 is done"}
+milestone 0.1.4 open due=2026-12-01 epics 2/3 slices 1/5
+milestone 0.1.5 open due= epics 1/1 slices 0/0
+milestone 0.1.3 closed due= epics 0/0 slices 0/0
+epic 5 [] active in lane acct1/NEW 0/0
+epic 3 [0.1.4] parked: open DEC-1271 0/0
+epic 1 [0.1.4] done 1/4
+epic 2 [0.1.4] done 0/1
+epic 4 [0.1.5] done 0/0
+True True True True True True True"""
+
+const plan_isolation_expected: str = """201 {"ok":true,"message":"epic 6"}
+200 {"ok":true,"message":"epic 6 at 1 in BOARD"}
+200 {"ok":true,"message":"lane BOARD: epic 6 current"}
+201 {"ok":true,"message":"slice 6"}
+200 {"ok":true,"message":"epic 1 done"}
+200 {"ok":true,"message":"epic 3 at 1 in BOARD"}
+404 {"ok":false,"message":"lane BOARD of acct1 has no epic to advance"}
+board 3:acct1:parked@1 6:acct2:active@0
+404 {"ok":false,"message":"no slice 1 of acct2"}
+404 {"ok":false,"message":"no slice 1 of acct2"}
+404 {"ok":false,"message":"no plan item 1 of acct2"}
+404 {"ok":false,"message":"no slice 6 of acct1"}
+theirs 6:acct2:theirs
+201 {"ok":true,"message":"planned 8"}
+orphans 1 Z-epics 0
+200 {"ok":true,"message":"epic 3 parked"}
+kept gitea 1271 [0.1.4] parked: open DEC-1271
+200 {"ok":true,"message":"milestone 0.1.3 closed"}
+400 {"ok":false,"message":"a current epic leaves its lane only by advancing it"}
+400 {"ok":false,"message":"a current epic leaves its lane only by advancing it"}
+200 {"ok":true,"message":"epic 4 queued"}
+board 3:acct1:parked@1 4:acct1:queued@2 6:acct2:active@0
+201 {"ok":true,"message":"epic 8"}
+200 {"ok":true,"message":"epic 8 at 1 in BOARD"}
+200 {"ok":true,"message":"epic 4 at 2 in BOARD"}
+200 {"ok":true,"message":"epic 5 current in BOARD"}
+200 {"ok":true,"message":"lane BOARD: epic 5 done, epic 4 current"}
+board 4:acct1:active@0 3:acct1:parked@1 6:acct2:active@0 8:acct2:queued@1
+migrate True slices=6 epics=3 again=0/0 kept=True orphans=0
+epic 1 acct1/A 'A' board active pos=0 1/3 by=migration
+epic 2 acct1/B 'B' board done pos=0 2/2 by=migration
+epic 3 acct2/A 'A' board active pos=0 0/1 by=migration"""
+
+
+task _same_lines(got: List[str], want: str) -> None:
+    """`got` is `want`'s lines, in order: the first that differs fails."""
+    lines: List[str] = want.split("\n")
+    for i in range(len(got)):
+        if i < len(lines):
+            assert got[i] == lines[i]
+    assert len(got) == len(lines)
+
+
+task _board(clock: str) -> sqlite3.Db:
+    """An in-memory board with the self-test's writers: `<id>-token` is the
+    token of each."""
+    db: sqlite3.Db = sqlite3.connect(":memory:")
+    assert create_schema(db)
+    add_writer(db, "acct1", "orchestrator", token_hash("acct1-token"), clock)
+    add_writer(db, "acct2", "orchestrator", token_hash("acct2-token"), clock)
+    add_writer(db, "user", "user", token_hash("user-token"), clock)
+    add_writer(db, "mac", "box", token_hash("mac-token"), clock)
+    return db
+
+
+@test
+task the_plan_rules_hold() -> None:
+    """Every plan write's role limit, the queue order, the lane block and
+    the migration."""
+    db: sqlite3.Db = _board("2026-11-20T00:00:00+00:00")
+    got: List[str] = plan_checks(db, "2026-11-20T00:00:00+00:00")
+    sqlite3.close(db)
+    _same_lines(got, "\n".join(plan_expected()))

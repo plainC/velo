@@ -1,0 +1,532 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `htmltemplate` standard-library module: `@template`, an HTML template
+# checked at compile time (docs/html-design.md section 2).
+#
+# The macro reads its string literal with `html.parse`, the same tokenizer
+# the run-time parser is, and expands to ordinary `html` builder calls, so
+# both backends see only calls they already lower. Each `{}` / `{node}` hole
+# lands in exactly one context, decided here from the literal parts:
+# - element content: a `{}` hole becomes a text child (escaped at render), a
+#   `{node}` hole an `Html` child (`add`, its own trust);
+# - a `title` / `textarea` body: a `{}` hole is text, escaped;
+# - an attribute value, whole or part of a quoted value: `attr(name, ...)`,
+#   escaped at render, the URL-scheme guard at run time; refused where
+#   `html.attr_admits` refuses a run-time value (an `on*`, `style` or
+#   `srcdoc` attribute, an attribute that loads code, a `meta` content
+#   beside `http-equiv`);
+# - everything else is a compile error: a `{node}` hole outside element
+#   content, a hole in a `script` / `style` body (reserved for the js / css
+#   libraries), in a tag or attribute name, a comment, a doctype, or part of
+#   an unquoted attribute value.
+# Literal markup is the programmer's: a literal code attribute or URL goes
+# through `raw_attr`, a literal `script` body through `text`.
+# The expansion spells `html.*`, so the calling module must `import html`.
+"""Compile-time-checked HTML templates: `@template("<p>{}</p>", x)`.
+
+@author Velo"""
+
+from ast import *
+import html
+
+
+struct _Hole:
+    """One hole of the literal: its kind (`{}` False, `{node}` True) and its
+    byte offset in the marked text."""
+    node: bool
+    at: int
+
+
+struct _Marked:
+    """The literal with each hole replaced by its sentinel, and its holes in
+    order."""
+    text: str
+    holes: List[_Hole]
+
+
+task _open() -> str:
+    """The sentinel's first byte."""
+    return str(char(1))
+
+
+task _close() -> str:
+    """The sentinel's last byte."""
+    return str(char(2))
+
+
+task _sentinel(i: int) -> str:
+    """Hole `i`'s sentinel: two control bytes around its index, bytes no
+    template may hold."""
+    return _open() + str(i) + _close()
+
+
+task _mark(src: str) -> _Marked ! MacroError:
+    """Replace every hole of `src` with its sentinel: `{}` and `{node}` are
+    holes, `{{` and `}}` literal braces; any other brace is refused."""
+    if _open() in src or _close() in src:
+        fail MacroError("template: the text holds a control byte \\x01 or \\x02")
+    mut out: str = ""
+    mut holes: List[_Hole] = []
+    mut i: int = 0
+    n: int = len(src)
+    while i < n:
+        # Copy the run up to the next brace whole: fuel is spent per step.
+        mut j: int = src.find("{", i)
+        k: int = src.find("}", i)
+        if j < 0 or (k >= 0 and k < j):
+            j = k
+        if j < 0:
+            j = n
+        if j > i:
+            out += src[i:j]
+            i = j
+            continue
+        c: str = src[i]
+        if c == "{":
+            if i + 1 < n and src[i + 1] == "{":
+                out += "{"
+                i += 2
+                continue
+            if i + 1 < n and src[i + 1] == "}":
+                holes.append(_Hole(False, len(out)))
+                out += _sentinel(len(holes) - 1)
+                i += 2
+                continue
+            if src[i:i + 6] == "{node}":
+                holes.append(_Hole(True, len(out)))
+                out += _sentinel(len(holes) - 1)
+                i += 6
+                continue
+            fail MacroError("template: a hole is `{}` or `{node}`; write a " +
+                            "literal brace as `{{`")
+        if c == "}":
+            if i + 1 < n and src[i + 1] == "}":
+                out += "}"
+                i += 2
+                continue
+            fail MacroError("template: a lone `}`; write a literal brace " +
+                            "as `}}`")
+    return _Marked(out, holes)
+
+
+task _raw_text(tag: str) -> bool:
+    """Whether `tag`'s content is read without markup until its end tag."""
+    t: str = tag.lower()
+    return t == "script" or t == "style" or t == "textarea" or t == "title"
+
+
+task _names_tag(c: str) -> bool:
+    """Whether `c` after `<` or `</` opens a tag name: an ASCII letter, or a
+    hole's sentinel (a hole there is refused as a tag name)."""
+    o: int = ord(c)
+    return (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or c == _open()
+
+
+task _space(c: str) -> bool:
+    """Whether `c` is HTML whitespace."""
+    return c == " " or c == "\t" or c == "\n" or c == "\r" or ord(c) == 12
+
+
+task _here(in_tag: bool, state: int) -> int:
+    """The context code (`_contexts`) of a byte read in tag state `state`."""
+    if not in_tag:
+        return 0
+    if state == 3 or state == 7:
+        return 3
+    if state == 4:
+        return 4
+    return 2
+
+
+task _contexts(text: str, holes: List[_Hole]) -> List[int]:
+    """Where each hole of the marked `text` sits, from the markup before it,
+    in one pass: 0 text, 1 a tag name, 2 an attribute name, 3 an unquoted
+    attribute value (right after its `=`, or inside it), 4 a quoted one, 5 a
+    comment or a doctype. A raw-text element's body counts as text (its
+    element decides what a hole there may be). Inside a tag, state 2 is an
+    attribute name, 6 after one, 3 after its `=`, 7 an unquoted value, 4 a
+    quoted one."""
+    mut out: List[int] = []
+    mut h: int = 0
+    nh: int = len(holes)
+    mut i: int = 0
+    mut in_tag: bool = False
+    mut state: int = 0
+    mut quote: str = ""
+    mut tag: str = ""
+    n: int = len(text)
+    while i < n and h < nh:
+        if holes[h].at == i:
+            out.append(_here(in_tag, state))
+            h += 1
+            continue
+        c: str = text[i]
+        if not in_tag and c != "<":
+            # Text up to the next `<` or hole is text: skip it whole.
+            nxt: int = text.find("<", i)
+            stop: int = n if nxt < 0 else nxt
+            if holes[h].at < stop:
+                stop = holes[h].at
+            i = stop if stop > i else i + 1
+            continue
+        if not in_tag:
+            if c == "<" and i + 1 < n and (text[i + 1] == "!" or
+                                           text[i + 1] == "?"):
+                closer: str = "-->" if text[i:i + 4] == "<!--" else ">"
+                e: int = text.find(closer, i + 2)
+                end: int = n if e < 0 else e + len(closer)
+                while h < nh and holes[h].at < end:
+                    out.append(5)
+                    h += 1
+                i = end
+                continue
+            if c == "<" and i + 1 < n and (_names_tag(text[i + 1]) or
+                                           (text[i + 1] == "/" and i + 2 < n and
+                                            _names_tag(text[i + 2]))):
+                mut j: int = i + 1
+                if text[j] == "/":
+                    j += 1
+                k: int = j
+                while j < n and not _space(text[j]) and text[j] != ">" and text[j] != "/":
+                    j += 1
+                while h < nh and holes[h].at < j:
+                    out.append(1)
+                    h += 1
+                tag = text[k:j] if text[i + 1] != "/" else ""
+                in_tag = True
+                state = 0
+                i = j
+                continue
+            i += 1
+            continue
+        if state == 4:
+            if c == quote:
+                state = 0
+            i += 1
+            continue
+        if c == ">":
+            in_tag = False
+            i += 1
+            if tag != "" and _raw_text(tag):
+                e2: int = text.lower().find("</" + tag.lower(), i)
+                end2: int = n if e2 < 0 else e2
+                while h < nh and holes[h].at < end2:
+                    out.append(0)
+                    h += 1
+                i = end2
+            continue
+        if state == 3:
+            if c == "\"" or c == "'":
+                quote = c
+                state = 4
+            elif not _space(c):
+                state = 7
+        elif state == 7:
+            if _space(c):
+                state = 0
+        elif c == "=":
+            state = 3
+        elif _space(c):
+            if state == 2:
+                state = 6
+        elif state != 2:
+            state = 2
+        i += 1
+    while h < nh:
+        out.append(_here(in_tag, state))
+        h += 1
+    return out
+
+
+struct _Piece:
+    """A run of a context's text: literal text, or hole `hole` (-1 for
+    literal)."""
+    lit: str
+    hole: int
+
+
+task _digits(s: str) -> int:
+    """`s`, a sentinel's decimal index, as an int; -1 unless `s` is one or
+    more decimal digits."""
+    if len(s) == 0:
+        return -1
+    mut v: int = 0
+    for c in s:
+        o: int = ord(c)
+        if o < 48 or o > 57:
+            return -1
+        v = v * 10 + (o - 48)
+    return v
+
+
+task _pieces(s: str, ctx: str, m: _Marked,
+             mut used: List[bool]) -> List[_Piece] ! MacroError:
+    """`s` split into its literal runs and its holes, in order, each hole
+    marked used. A `{node}` hole is refused unless `ctx` is "content"."""
+    mut out: List[_Piece] = []
+    mut i: int = 0
+    while True:
+        k: int = s.find(_open(), i)
+        if k < 0:
+            if i < len(s):
+                out.append(_Piece(s[i:len(s)], -1))
+            return out
+        if k > i:
+            out.append(_Piece(s[i:k], -1))
+        e: int = s.find(_close(), k)
+        idx: int = _digits(s[k + 1:e]) if e > k else -1
+        if idx < 0 or idx >= len(used) or used[idx]:
+            fail MacroError("template: a character reference decodes to " +
+                            "a control byte \\x01 or \\x02")
+        used[idx] = True
+        if m.holes[idx].node and ctx != "content":
+            fail MacroError("template: a {node} hole goes only in element " +
+                            "content, not in " + ctx)
+        out.append(_Piece("", idx))
+        i = e + 1
+
+
+task _call(recv: Expr, method: str, args: List[Expr]) -> Expr:
+    """`recv.method(args)`."""
+    return Call(Attr(recv, method), args)
+
+
+task _html(name: str) -> Expr:
+    """`html.name`."""
+    return Attr(Ident("html"), name)
+
+
+task _text(s: Expr) -> Expr:
+    """`html.Text(s)`: a text child, escaped at render."""
+    return Call(_html("Text"), [s])
+
+
+task _concat(ps: List[_Piece], holes: List[Expr]) -> Expr:
+    """The pieces joined with `+` into one `str` expression."""
+    mut e: Expr = str_literal("")
+    mut first: bool = True
+    for p in ps:
+        part: Expr = str_literal(p.lit) if p.hole < 0 else holes[p.hole]
+        if first:
+            e = part
+            first = False
+        else:
+            e = Binary(BinOp.ADD, e, part)
+    return e
+
+
+task _blank_line(s: str) -> bool:
+    """Whether literal text `s` is whitespace holding a newline (dropped,
+    as JSX drops it)."""
+    mut nl: bool = False
+    for c in s:
+        if not _space(c):
+            return False
+        if c == "\n":
+            nl = True
+    return nl
+
+
+task _decoded(v: str) -> str ! MacroError:
+    """`v`, an attribute value `parse` kept as written (`allow_code`), with
+    its character references decoded as `parse` decodes any other value."""
+    probe: str = "<p title=\"" + v.replace("\"", "&quot;") + "\"></p>"
+    match html.parse(probe):
+        case html.HtmlError(msg, at):
+            fail MacroError("template: " + msg)
+        case nodes:
+            for n in nodes:
+                match n:
+                    case html.Element(tag, attrs, children):
+                        if len(attrs) == 1:
+                            return attrs[0].value
+                    case _:
+                        pass
+    fail MacroError("template: internal: a value did not parse back")
+
+
+task _keeps_space(tag: str) -> bool:
+    """Whether whitespace in `tag`'s content is the content (`pre`,
+    `textarea`, `listing`), so no whitespace text is dropped there."""
+    t: str = tag.lower()
+    return t == "pre" or t == "textarea" or t == "listing"
+
+
+task _element(el: html.Element, m: _Marked, where: List[int],
+              holes: List[Expr], mut used: List[bool],
+              keep_space: bool) -> Expr ! MacroError:
+    """The builder chain that rebuilds `el`, its holes spliced in.
+    Whitespace-only text holding a newline is dropped unless `keep_space`
+    (`el` is, or is inside, a `_keeps_space` element)."""
+    keep: bool = keep_space or _keeps_space(el.tag)
+    if _open() in el.tag:
+        fail MacroError("template: a hole cannot be a tag name")
+    mut e: Expr = Call(_html("element"), [str_literal(el.tag)])
+    for a in el.attrs:
+        if _open() in a.name:
+            fail MacroError("template: a hole cannot be an attribute name")
+        if a.flag:
+            e = _call(e, "flag", [str_literal(a.name)])
+            continue
+        if _open() not in a.value:
+            method: str = "raw_attr" if a.raw else "attr"
+            e = _call(e, method, [str_literal(a.name), str_literal(a.value)])
+            continue
+        what: str = f"the value of <{el.tag} {a.name}>"
+        value: str = _decoded(a.value)! if a.raw else a.value
+        ps: List[_Piece] = _pieces(value, what, m, used)!
+        tl: str = el.tag.lower()
+        if tl == "script" or tl == "style" or a.name.lower() == "http-equiv":
+            fail MacroError(f"template: a hole cannot go in {what}: it " +
+                            "decides how code runs")
+        if not html.attr_admits(el.tag, a.name, el.attrs):
+            fail MacroError(f"template: a hole cannot go in {what}: it " +
+                            "runs or loads code")
+        mut unquoted: bool = False
+        for p in ps:
+            if p.hole >= 0 and where[p.hole] == 3:
+                unquoted = True
+        if len(ps) > 1 and unquoted:
+            fail MacroError(f"template: a hole in {what} must be the whole " +
+                            "value or sit in a quoted one")
+        e = _call(e, "attr", [str_literal(a.name), _concat(ps, holes)])
+    # The children go in one `extend([...])`, not a chain of `add`s: a
+    # chain nests one call per child, and a long one outgrows reify.
+    mut kids: List[Expr] = []
+    for c in el.children:
+        match c:
+            case html.Element(tag, attrs, children):
+                kid: html.Element = html.Element(tag, attrs, children)
+                kids.append(_element(kid, m, where, holes, used, keep)!)
+            case html.Text(v):
+                t: str = el.tag.lower()
+                if t == "script" or t == "style":
+                    if _open() in v:
+                        fail MacroError(f"template: a hole in <{t}> is " +
+                                        "reserved for the js / css libraries")
+                    kids.append(_text(str_literal(v)))
+                    continue
+                ctx: str = "content"
+                if t == "title" or t == "textarea":
+                    ctx = f"<{t}>"
+                for p in _pieces(v, ctx, m, used)!:
+                    if p.hole < 0:
+                        if keep or not _blank_line(p.lit):
+                            kids.append(_text(str_literal(p.lit)))
+                    elif m.holes[p.hole].node:
+                        kids.append(holes[p.hole])
+                    else:
+                        kids.append(_text(holes[p.hole]))
+            case html.Raw(v):
+                if _open() in v:
+                    fail MacroError(f"template: a hole cannot go in an " +
+                                    f"<{el.tag}> body")
+                kids.append(Call(_html("Raw"), [str_literal(v)]))
+    if len(kids) > 0:
+        e = _call(e, "extend", [ListLit(kids)])
+    return e
+
+
+task _smuggles(marked: str) -> bool:
+    """Whether a numeric character reference in the literal could decode to
+    a sentinel byte (code point 1 or 2): decimal or hex, any number of
+    leading zeros, with or without its `;`. Named references never decode
+    to a control byte. Conservative: a reference the parser would leave
+    alone still counts."""
+    mut i: int = marked.find("&#")
+    n: int = len(marked)
+    while i >= 0:
+        mut j: int = i + 2
+        mut base: int = 10
+        if j < n and (marked[j] == "x" or marked[j] == "X"):
+            base = 16
+            j += 1
+        mut v: int = 0
+        mut any: bool = False
+        while j < n:
+            o: int = ord(marked[j])
+            mut d: int = -1
+            if o >= 48 and o <= 57:
+                d = o - 48
+            elif base == 16 and o >= 97 and o <= 102:
+                d = o - 87
+            elif base == 16 and o >= 65 and o <= 70:
+                d = o - 55
+            if d < 0:
+                break
+            any = True
+            if v < 1000:
+                v = v * base + d
+            j += 1
+        if any and (v == 1 or v == 2):
+            return True
+        i = marked.find("&#", i + 2)
+    return False
+
+
+@macro
+task template(src: Expr, *holes: Expr) -> Expr ! MacroError:
+    """An HTML template checked at compile time: `src` is a string literal
+    holding exactly one root element, `{}` a hole for a `str` (escaped for
+    its context) and `{node}` a hole for an `Html` child, filled in order
+    from `holes`; `{{` and `}}` are literal braces. Expands to `html`
+    builder calls, so the caller must `import html`. A hole in a context
+    the template cannot make safe, malformed markup and a hole count that
+    does not match are compile errors."""
+    text: str = ""
+    match src:
+        case Str(lit, pos):
+            text = str_value(Str(lit, pos))!
+        case _:
+            fail MacroError("template: the first argument must be a string " +
+                            "literal")
+    m: _Marked = _mark(text)!
+    where: List[int] = _contexts(m.text, m.holes)
+    for w in where:
+        if w == 1:
+            fail MacroError("template: a hole cannot be a tag name")
+        if w == 2:
+            fail MacroError("template: a hole cannot be an attribute name")
+        if w == 5:
+            fail MacroError("template: a hole cannot go in a comment or a " +
+                            "doctype")
+    if len(m.holes) != len(holes):
+        fail MacroError(f"template: {len(m.holes)} holes but " +
+                        f"{len(holes)} values")
+    mut roots: List[html.Element] = []
+    match html.parse(m.text, allow_code=True):
+        case html.HtmlError(msg, at):
+            mut line: int = 1
+            for c in m.text[0:at]:
+                if c == "\n":
+                    line += 1
+            fail MacroError(f"template: {msg} (line {line} of the template)")
+        case nodes:
+            for n in nodes:
+                match n:
+                    case html.Element(tag, attrs, children):
+                        roots.append(html.Element(tag, attrs, children))
+                    case html.Text(v):
+                        if _open() in v:
+                            fail MacroError("template: a hole outside the " +
+                                            "root element")
+                        if v.strip() != "":
+                            fail MacroError("template: text or markup " +
+                                            "outside the root element")
+                    case html.Raw(v):
+                        fail MacroError("template: text or markup " +
+                                        "outside the root element")
+    if len(roots) != 1:
+        fail MacroError("template: a template has exactly one root element, " +
+                        f"not {len(roots)}")
+    if _smuggles(m.text):
+        fail MacroError("template: a character reference decodes to a " +
+                        "control byte \\x01 or \\x02")
+    mut used: List[bool] = []
+    for h in m.holes:
+        used.append(False)
+    out: Expr = _element(roots[0], m, where, holes, used, False)!
+    for u in used:
+        if not u:
+            fail MacroError("template: a hole in markup the parser drops")
+    return out

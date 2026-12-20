@@ -1,0 +1,273 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# velo_load_ctl_test: the tests of apps-velo/velo_load_ctl.velo (gitea
+# #1713). `velo --test --both apps-velo/velo_load_ctl.velo` runs them (the
+# ctest case velo_load_tests); no build of the governor carries them. The
+# clock is a number, the load a model of the kernel's 1-minute average, and
+# /proc the fixture root tests/fixtures/velo_load/proc.
+"""velo_load_ctl_test: expiry, owner death, max-not-sum, the cap and the loop."""
+
+import sys
+from velo_load_ctl import *
+
+
+task proc_root() -> str:
+    """The fixture /proc ($VELO_LOAD_FIXTURES/proc, else that path under
+    the current directory)."""
+    mut fixtures: str = sys.getenv("VELO_LOAD_FIXTURES")
+    if fixtures == "":
+        fixtures = "tests/fixtures/velo_load"
+    return fixtures + "/proc"
+
+
+struct Run:
+    """A simulated run: the control state and the kernel's load at its
+    end, the re-arms it made (count changes) and the most burners seen."""
+    c: Ctl
+    load: float
+    arms: int
+    most: int
+
+
+task simulate(c0: Ctl, load0: float, other: List[float], target: float, nproc: int) -> Run:
+    """Runs the governor one tick per entry of `other` (the other work's
+    runnable count that tick) against the kernel's average: each 5 s
+    sample decays the load and adds what ran, the burners included."""
+    return simulate_weighed(c0, load0, other, target, nproc, 1.0)
+
+
+task simulate_weighed(c0: Ctl, load0: float, other: List[float], target: float, nproc: int, weight: float) -> Run:
+    """`simulate` with each burner counted as `weight` runnable tasks."""
+    mut c: Ctl = c0
+    mut load: float = load0
+    mut arms: int = 0
+    mut most: int = c0.burners
+    for o in other:
+        load = load * decay + (o + weight * float(c.burners)) * (1.0 - decay)
+        g: int = c.gen
+        c = step(c, load, target, nproc)
+        if c.gen != g:
+            arms += 1
+        most = max(most, c.burners)
+    return Run(c, load, arms, most)
+
+
+task flat(o: float, ticks: int) -> List[float]:
+    """`ticks` ticks of the other work at `o`."""
+    mut out: List[float] = []
+    for i in range(ticks):
+        out.append(o)
+    return out
+
+
+task wobbly(o: float, ticks: int) -> List[float]:
+    """`ticks` ticks of the other work around `o`, deterministic: +-1.5 in
+    a fixed pattern (a box's other work is never flat)."""
+    pattern: List[float] = [0.0, 1.5, -1.0, 0.5, -1.5, 1.0, -0.5, 0.0]
+    mut out: List[float] = []
+    for i in range(ticks):
+        out.append(max(0.0, o + pattern[i % len(pattern)]))
+    return out
+
+
+task req(n: int, factor: float, pid: int, start: int, expires: int) -> Request:
+    """A request made at 0 by `t`."""
+    return Request(n, factor, "t", pid, start, 0, expires)
+
+
+@test
+task a_request_ends_at_its_ttl() -> None:
+    """Live up to the second before its expiry, ended from it on."""
+    r: Request = req(1, 1.0, 0, 0, 1000)
+    assert request_live(r, 999, proc_root())
+    assert not request_live(r, 1000, proc_root())
+    assert not request_live(r, 5000, proc_root())
+    assert len(live_requests([r, req(2, 1.0, 0, 0, 2000)], 1500, proc_root())) == 1
+
+
+@test
+task a_request_ends_with_its_owner() -> None:
+    """The fixture's process 4242 started at 777: a request it owns stands;
+    one recorded with another start time names a reused pid and has ended,
+    as has one whose pid is gone or a zombie. No owner (pid 0) never ends
+    this way."""
+    p: str = proc_root()
+    assert proc_start(p, 4242) == 777
+    assert request_live(req(1, 1.0, 4242, 777, 1000), 10, p)
+    assert not request_live(req(2, 1.0, 4242, 776, 1000), 10, p)
+    assert not request_live(req(3, 1.0, 4243, 777, 1000), 10, p)
+    assert request_live(req(4, 1.0, 0, 0, 1000), 10, p)
+    assert not owner_alive(p, 4242, -1)
+    # 4245 is a zombie: dead, though its stat stays until it is reaped.
+    assert proc_start(p, 4245) == 999
+    assert not request_live(req(5, 1.0, 4245, 999, 1000), 10, p)
+
+
+@test
+task a_command_name_may_hold_parentheses() -> None:
+    """Process 4244 is named `a) b (c`: its fields start after the LAST `)`."""
+    assert proc_start(proc_root(), 4244) == 888
+    assert stat_fields(proc_root(), "4244")[1] == "4200"
+
+
+@test
+task requests_combine_as_the_max_not_the_sum() -> None:
+    """0.8 and 1.5 of 32 CPUs ask 48, not 73.6; none asks nothing."""
+    reqs: List[Request] = [req(1, 0.8, 0, 0, 9), req(2, 1.5, 0, 0, 9), req(3, 1.0, 0, 0, 9)]
+    assert target_of(reqs, 32) == 48.0
+    assert target_of([], 32) == 0.0
+    # The loop under two requests holds the larger one's load.
+    r: Run = simulate(fresh_ctl(), 4.0, flat(4.0, 80), target_of(reqs, 32), 32)
+    assert r.c.burners == 32
+    r2: Run = simulate(fresh_ctl(), 20.0, flat(20.0, 80), target_of(reqs, 32), 32)
+    assert r2.load > 47.0 and r2.load < 49.0
+
+
+@test
+task the_burners_never_pass_nproc() -> None:
+    """A target far past what burners can reach gets nproc of them, never
+    more, at any tick; an idle box's load then rises only by nproc."""
+    r: Run = simulate(fresh_ctl(), 0.0, flat(0.0, 120), 4.0 * 32.0, 32)
+    assert r.most == 32
+    assert r.c.burners == 32
+    assert r.load < 32.5
+
+
+@test
+task it_holds_the_target_without_oscillating() -> None:
+    """0.8 x 32 = 25.6 over other work wobbling around 5: within 1.0 of the
+    target after 5 minutes, and after the ramp (10 re-arms at most, the
+    grows a quarter of nproc a tick) no re-arm for flat other work."""
+    target: float = 0.8 * 32.0
+    up: Run = simulate(fresh_ctl(), 5.0, flat(5.0, 60), target, 32)
+    assert up.arms <= 10
+    assert up.load > target - 1.0 and up.load < target + 1.0
+    still: Run = simulate(up.c, up.load, flat(5.0, 60), target, 32)
+    assert still.arms == 0
+    w: Run = simulate(up.c, up.load, wobbly(5.0, 120), target, 32)
+    assert w.load > target - 1.5 and w.load < target + 1.5
+    assert w.most <= 23
+
+
+@test
+task other_work_takes_the_burners_share() -> None:
+    """Other work rising from 5 to 20 shrinks the burners within ticks of
+    its arrival (a shrink waits for nothing), and past the target leaves
+    none: the governor never adds to a box already over it."""
+    target: float = 0.8 * 32.0
+    held: Run = simulate(fresh_ctl(), 5.0, flat(5.0, 60), target, 32)
+    more: Run = simulate(held.c, held.load, flat(20.0, 60), target, 32)
+    assert more.c.burners >= 5 and more.c.burners <= 7
+    assert more.load > target - 1.0 and more.load < target + 1.0
+    over: Run = simulate(held.c, held.load, flat(30.0, 60), target, 32)
+    assert over.c.burners == 0
+
+
+task falling(from_o: float, per_tick: float, ticks: int) -> List[float]:
+    """Other work falling by `per_tick` a tick from `from_o`, never below 0."""
+    mut out: List[float] = []
+    for i in range(ticks):
+        out.append(max(0.0, from_o - per_tick * float(i)))
+    return out
+
+
+@test
+task the_bias_takes_up_the_lag_of_a_trend() -> None:
+    """Other work that keeps falling (1.5 a minute: super's lanes winding
+    down, 2026-12-01) leaves the 1-minute average behind the target by its
+    lag, about 1.5; the bias brings it within 0.6 and, once the work is
+    flat again, gives back what it no longer needs."""
+    target: float = 0.8 * 32.0
+    held: Run = simulate(fresh_ctl(), 20.0, flat(20.0, 60), target, 32)
+    down: Run = simulate(held.c, held.load, falling(20.0, 0.125, 100), target, 32)
+    assert down.load > target - 0.6 and down.load < target + 0.6
+    assert down.c.bias > 0.5
+    after: Run = simulate(down.c, down.load, flat(7.5, 240), target, 32)
+    assert after.load > target - 0.6 and after.load < target + 0.6
+    assert after.c.bias < down.c.bias
+
+
+@test
+task no_request_stops_the_burners_at_once() -> None:
+    """With the target gone the next tick has no burners."""
+    held: Run = simulate(fresh_ctl(), 5.0, flat(5.0, 60), 25.6, 32)
+    assert held.c.burners > 0
+    gone: Ctl = step(held.c, held.load, 0.0, 32)
+    assert gone.burners == 0 and gone.bias == 0.0
+    assert gone.gen == held.c.gen + 1
+
+
+@test
+task a_grow_waits_but_a_shrink_does_not() -> None:
+    """From nothing, one tick asking more is not enough; the second grows
+    by a quarter of nproc. Asking two or more fewer shrinks the same tick;
+    one fewer waits like a grow."""
+    one: Ctl = step(fresh_ctl(), 0.0, 20.0, 32)
+    assert one.burners == 0 and one.asking == 1
+    two: Ctl = step(one, 0.0, 20.0, 32)
+    assert two.burners == 8 and two.gen == 1
+    three: Ctl = step(two, 0.0, 20.0, 32)
+    assert three.burners == 16
+    less: Ctl = step(three, 15.0, 20.0, 32)
+    assert less.burners < 15 and less.gen == three.gen + 1
+    # Other work at 5 asks 15, one fewer than the 16 running.
+    own: float = three.own * decay + 16.0 * (1.0 - decay)
+    fewer: Ctl = step(three, own + 5.0, 20.0, 32)
+    assert fewer.burners == 16 and fewer.asking == -1
+    own2: float = fewer.own * decay + 16.0 * (1.0 - decay)
+    gone: Ctl = step(fewer, own2 + 5.0, 20.0, 32)
+    assert gone.burners == 15 and gone.gen == three.gen + 1
+
+
+@test
+task the_box_readings() -> None:
+    """The fixture's 1-minute load, CPU pressure and CPU count; an empty
+    root reads as unread."""
+    r: Reading = read_box(proc_root())
+    assert r.load1 == 25.6 and r.psi10 == 42.5
+    assert nproc_of(proc_root()) == 4
+    gone: Reading = read_box(proc_root() + "/nowhere")
+    assert gone.load1 == -1.0 and gone.psi10 == -1.0
+    assert nproc_of(proc_root() + "/nowhere") == 1
+
+
+@test
+task a_request_file_round_trips() -> None:
+    """A request through its file text; a file that does not parse reads
+    as already expired."""
+    r: Request = Request(7, 1.5, "LANE", 4242, 777, 100, 1900)
+    back: Request = request_of(7, request_text(r))
+    assert back.number == 7 and back.factor == 1.5 and back.who == "LANE"
+    assert back.pid == 4242 and back.start == 777 and back.at == 100 and back.expires == 1900
+    bad: Request = request_of(8, "factor=x\n")
+    assert bad.expires == 0
+    assert not request_live(bad, 1, proc_root())
+
+
+@test
+task ttl_and_factor_words() -> None:
+    """The TTL and factor spellings and their bounds."""
+    assert parse_ttl("30m") == 1800 and parse_ttl("2h") == 7200
+    assert parse_ttl("45s") == 45 and parse_ttl("90") == 90
+    assert parse_ttl("12h") == 43200 and parse_ttl("13h") == -1
+    assert parse_ttl("") == -1 and parse_ttl("m") == -1 and parse_ttl("0") == -1
+    assert parse_ttl("1.5h") == -1 and parse_ttl("-5m") == -1
+    assert parse_factor("0.8") == 0.8 and parse_factor("4") == 4.0
+    assert parse_factor("0") == -1.0 and parse_factor("4.5") == -1.0 and parse_factor("x") == -1.0
+    assert parse_factor("0.01") == 0.01 and parse_factor("0.004") == -1.0
+    assert duration_text(3725) == "1h2m" and duration_text(61) == "1m1s" and duration_text(5) == "5s"
+
+
+@test
+task a_granted_landing_lease_pauses() -> None:
+    """Only a landing's lease, granted, on this box stands the burners
+    down: not a lane's, not a waiting one, not another box's."""
+    landing: str = "number 9\nkind landing\nwho landq\n"
+    lane: str = "number 8\nkind lane\nwho X\n"
+    held: str = "state granted\nat 2026-12-01T00:00:00Z\nbox super\nslot 1\n"
+    assert landing_holds(landing, held, "super")
+    assert not landing_holds(lane, held, "super")
+    assert not landing_holds(landing, held, "mac")
+    assert not landing_holds(landing, "state waiting\nbox super\n", "super")
+    assert not landing_holds(landing, "state released\nbox super\n", "super")
+    assert not landing_holds("", "", "")

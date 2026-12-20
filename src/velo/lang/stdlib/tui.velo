@@ -1,0 +1,1948 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `tui` standard-library module: an immediate-mode screen of cells and its
+# renderer, over `term` (docs/tui-design.md). Each frame the program draws its
+# whole UI into a Buffer; draw_screen diffs it against the last frame and writes
+# only the cells that changed. A test Screen keeps the bytes and the last frame
+# in memory, so a screen and the bytes of a diff are goldens. Above the buffer:
+# layout (`split` over the Constraint sum), widgets (the Widget protocol) and
+# the parts of an app loop (Terminal, ticker).
+#
+# A cell holds one character and the zero-width ones after it; a wide
+# character takes two cells, the second holding "" (a continuation). Widths are
+# velo_term_width's (Unicode's East Asian Width and general category).
+"""tui: cell buffers, the frame diff, a test screen, layout and widgets.
+
+@author Velo"""
+import periodic
+import term
+import time
+
+@extern[header="velo/term.h", name="velo_term_width"]
+task _width(cp: int) -> int
+
+# borrows=True: velo_term_text_width only walks the bytes, on every
+# platform (term_width.c has no platform arm).
+@extern[header="velo/term.h", name="velo_term_text_width", borrows=True]
+task _text_width(s: str) -> int
+
+@extern[header="velo/term.h", name="velo_term_unicode_version"]
+task _unicode_version() -> str
+
+struct Rect:
+    """A rectangle of cells: its top-left corner and its size."""
+    x: int
+    y: int
+    width: int
+    height: int
+
+    def right(self) -> int:
+        """The first column past the rectangle."""
+        return self.x + self.width
+
+    def bottom(self) -> int:
+        """The first row past the rectangle."""
+        return self.y + self.height
+
+    def contains(self, x: int, y: int) -> bool:
+        """Whether cell (`x`, `y`) lies inside."""
+        return x >= self.x and x < self.right() and y >= self.y and y < self.bottom()
+
+    def inner(self, margin: int) -> Rect:
+        """The rectangle `margin` cells in from each side; empty when it does
+        not fit."""
+        w: int = self.width - 2 * margin
+        h: int = self.height - 2 * margin
+        if w <= 0 or h <= 0:
+            return Rect(self.x + margin, self.y + margin, 0, 0)
+        return Rect(self.x + margin, self.y + margin, w, h)
+
+    def intersect(self, other: Rect) -> Rect:
+        """The cells both rectangles hold; empty when none."""
+        x0: int = max(self.x, other.x)
+        y0: int = max(self.y, other.y)
+        x1: int = min(self.right(), other.right())
+        y1: int = min(self.bottom(), other.bottom())
+        if x1 <= x0 or y1 <= y0:
+            return Rect(x0, y0, 0, 0)
+        return Rect(x0, y0, x1 - x0, y1 - y0)
+
+task hit_test(areas: List[Rect], x: int, y: int) -> int | None:
+    """The index of the last of `areas` that holds cell (`x`, `y`), the one
+    drawn on top; None for none. A mouse report's `col` and `row` are such a
+    cell: `hit_test(areas, m.col, m.row)` says which part was clicked."""
+    mut hit: int | None = None
+    for i in range(len(areas)):
+        if areas[i].contains(x, y):
+            hit = i
+    return hit
+
+struct Cell:
+    """One cell: its text ("" for the right half of a wide character) and its
+    style."""
+    symbol: str
+    style: term.Style
+
+task plain() -> term.Style:
+    """The terminal's own colours, no attributes."""
+    return term.style()
+
+task width_of(cp: int) -> int:
+    """How many cells code point `cp` takes: 0 (a combining mark, a control),
+    1 or 2 (East Asian wide, emoji)."""
+    if cp >= 32 and cp < 127:
+        return 1
+    return _width(cp)
+
+task text_width(s: str) -> int:
+    """How many cells `s` takes on one line."""
+    return _text_width(s)
+
+task unicode_version() -> str:
+    """The Unicode version the width table was made from."""
+    return _unicode_version()
+
+task _scalar_len(s: str, i: int) -> int:
+    """The bytes of the UTF-8 sequence at byte `i` of `s`; 1 for a byte that
+    starts none, so broken text still advances (`_scalar_at` reads it as 0,
+    which takes no cell, as velo_term_text_width does)."""
+    b: int = ord(s[i])
+    n: int = len(s)
+    mut k: int = 1
+    if b >= 240 and b < 245:
+        k = 4
+    elif b >= 224 and b < 240:
+        k = 3
+    elif b >= 194 and b < 224:
+        k = 2
+    if i + k > n:
+        return 1
+    for j in range(1, k):
+        if (ord(s[i + j]) & 192) != 128:
+            return 1
+    return k
+
+task _scalar_at(s: str, i: int, k: int) -> int:
+    """The code point of the `k`-byte sequence at byte `i` of `s`; 0 for a
+    lone byte past ASCII."""
+    b: int = ord(s[i])
+    if k == 1:
+        if b >= 128:
+            return 0
+        return b
+    mut cp: int = b & (127 >> k)
+    for j in range(1, k):
+        cp = (cp << 6) | (ord(s[i + j]) & 63)
+    return cp
+
+# A cell's style is kept packed in one int, so a cell compares with two
+# reads: (fg + 1) << 33 | (bg + 1) << 7 | mods. A colour is an int here
+# (`_color_int`): -1 the default, 0..255 the palette, an rgb colour with bit
+# 24 set, so each takes 26 bits; the plain style packs to 0.
+const _fg_shift: int = 33
+const _bg_shift: int = 7
+const _color_mask: int = 67108863
+const _mods_mask: int = 127
+const _color_top: int = 33554432
+const _rgb_flag: int = 16777216
+
+task _channel(v: int) -> int:
+    """`v` clamped to 0..255."""
+    return min(max(v, 0), 255)
+
+task _color_int(c: term.Color) -> int:
+    """`c` as the int a packed cell holds."""
+    match c:
+        case term.Indexed(n):
+            return _channel(n)
+        case term.Rgb(r, g, b):
+            return _rgb_flag + _channel(r) * 65536 + _channel(g) * 256 + _channel(b)
+        case _:
+            return -1
+
+task _color_of(v: int) -> term.Color:
+    """The colour `_color_int` made `v` from."""
+    if v < 0:
+        return term.Default()
+    if v >= _rgb_flag:
+        return term.Rgb((v // 65536) % 256, (v // 256) % 256, v % 256)
+    return term.Indexed(v)
+
+task _pack_color(c: term.Color) -> int:
+    """`c` as an int + 1, one outside -1 .. 2^25 - 1 read as the default."""
+    v: int = _color_int(c)
+    if v < -1 or v >= _color_top:
+        return 0
+    return v + 1
+
+task _pack(st: term.Style) -> int:
+    """`st` as one int."""
+    return (_pack_color(st.fg) << _fg_shift) | (_pack_color(st.bg) << _bg_shift) | (int(st.mods) & _mods_mask)
+
+task _modifier(bits: int) -> term.Modifier:
+    """Attribute bits as a Modifier; a bit no member names is dropped."""
+    match term.Modifier.of(bits & int(term.Modifier.all())):
+        case ValueError(text, code):
+            return term.Modifier.NONE
+        case m:
+            return m
+
+task _unpack(p: int) -> term.Style:
+    """The style `_pack` made `p` from."""
+    return term.Style(_color_of((p >> _fg_shift) - 1),
+                      _color_of(((p >> _bg_shift) & _color_mask) - 1),
+                      _modifier(p & _mods_mask))
+
+struct Buffer:
+    """A grid of cells, row after row. Build with `buffer`; draw with
+    `put_str`, `put` and `fill`; read with `cell` and `lines`."""
+    width: int
+    height: int
+    _syms: List[str]
+    _sts: List[int]
+
+    def area(self) -> Rect:
+        """The whole buffer as a Rect."""
+        return Rect(0, 0, self.width, self.height)
+
+    def cell(self, x: int, y: int) -> Cell:
+        """Cell (`x`, `y`); a blank cell outside the buffer."""
+        if x < 0 or y < 0 or x >= self.width or y >= self.height:
+            return Cell(" ", plain())
+        i: int = y * self.width + x
+        return Cell(self._syms[i], _unpack(self._sts[i]))
+
+    def _unwide(mut self, x: int, y: int):
+        """Cell (`x`, `y`) is about to change: a wide character it is half of
+        becomes a blank."""
+        i: int = y * self.width + x
+        if self._syms[i] == "" and x > 0:
+            self._syms[i - 1] = " "
+        if x + 1 < self.width and self._syms[i + 1] == "" and self._syms[i] != "":
+            self._syms[i + 1] = " "
+
+    def put(mut self, x: int, y: int, sym: str, st: term.Style):
+        """Puts `sym` at (`x`, `y`) by `put_str`'s rules, so a wide symbol
+        takes two cells; nothing outside the buffer."""
+        if x < 0 or y < 0 or x >= self.width or y >= self.height:
+            return
+        end: int = self.put_str(x, y, sym, st)
+
+    def put_str(mut self, x: int, y: int, s: str, st: term.Style) -> int:
+        """Writes `s` from (`x`, `y`) rightwards, clipped to the row; a wide
+        character that does not fit ends it. Returns the column after the last
+        cell written. A control character (C0, DEL, C1) is dropped: a cell
+        never holds one, so the bytes written never carry one."""
+        if y < 0 or y >= self.height:
+            return x
+        w: int = self.width
+        row: int = y * w
+        p: int = _pack(st)
+        mut cx: int = x
+        mut last: int = -1
+        n: int = len(s)
+        mut k: int = 0
+        while k < n:
+            ch: str = s[k]
+            b: int = ord(ch)
+            if b < 128:
+                # ASCII: one byte, one cell, no call on the way.
+                k = k + 1
+                if b >= 32 and b != 127:
+                    if cx + 1 > w:
+                        break
+                    if cx >= 0:
+                        i: int = row + cx
+                        if self._syms[i] == "" or (cx + 1 < w and self._syms[i + 1] == ""):
+                            self._unwide(cx, y)
+                        self._syms[i] = ch
+                        self._sts[i] = p
+                        last = i
+                    cx = cx + 1
+            else:
+                size: int = _scalar_len(s, k)
+                sym: str = s[k:k + size]
+                cp: int = _scalar_at(s, k, size)
+                cw: int = width_of(cp)
+                k = k + size
+                if cp < 160:
+                    pass
+                elif cw == 0:
+                    if last >= 0:
+                        self._syms[last] = self._syms[last] + sym
+                elif cx + cw > w:
+                    break
+                else:
+                    if cx >= 0:
+                        self._unwide(cx, y)
+                        i2: int = row + cx
+                        self._syms[i2] = sym
+                        self._sts[i2] = p
+                        if cw == 2:
+                            self._unwide(cx + 1, y)
+                            self._syms[i2 + 1] = ""
+                            self._sts[i2 + 1] = p
+                        last = i2
+                    elif cx + cw > 0:
+                        # A wide character cut by the left edge: its right
+                        # half is a blank.
+                        self._unwide(0, y)
+                        self._syms[row] = " "
+                        self._sts[row] = p
+                    cx = cx + cw
+        return cx
+
+    def fill(mut self, r: Rect, sym: str, st: term.Style):
+        """Puts `sym` across `r` inside the buffer, a wide symbol every second
+        cell, none cut by the right edge."""
+        a: Rect = r.intersect(self.area())
+        if a.width <= 0 or a.height <= 0:
+            return
+        tw: int = text_width(sym)
+        if tw == 1 and self.put_str(a.x, a.y, sym, st) == a.x + 1:
+            # One cell: what put_str put in the first cell goes in every
+            # other one, with no walk of the text.
+            w: int = self.width
+            cell: str = self._syms[a.y * w + a.x]
+            p: int = _pack(st)
+            for y in range(a.y, a.bottom()):
+                row: int = y * w
+                for x in range(a.x, a.right()):
+                    i: int = row + x
+                    if self._syms[i] == "" or (x + 1 < w and self._syms[i + 1] == ""):
+                        self._unwide(x, y)
+                    self._syms[i] = cell
+                    self._sts[i] = p
+            return
+        step: int = max(tw, 1)
+        for y in range(a.y, a.bottom()):
+            mut x: int = a.x
+            while x + step <= a.right():
+                end: int = self.put_str(x, y, sym, st)
+                x = x + step
+
+    def lines(self) -> List[str]:
+        """The text of each row, a continuation adding nothing."""
+        mut out: List[str] = []
+        w: int = self.width
+        for y in range(self.height):
+            mut row: List[str] = []
+            for x in range(w):
+                row.append(self._syms[y * w + x])
+            out.append("".join(row))
+        return out
+
+    def styles(self) -> List[str]:
+        """Each row's styles, one `fg/bg/mods` per cell (`mods` as its
+        bits), for a golden."""
+        mut out: List[str] = []
+        for y in range(self.height):
+            mut row: List[str] = []
+            for x in range(self.width):
+                st: term.Style = _unpack(self._sts[y * self.width + x])
+                row.append(f"{_color_int(st.fg)}/{_color_int(st.bg)}/{int(st.mods)}")
+            out.append(" ".join(row))
+        return out
+
+task buffer(width: int, height: int) -> Buffer:
+    """A blank buffer: every cell a space in the terminal's own colours."""
+    n: int = max(width, 0) * max(height, 0)
+    mut syms: List[str] = []
+    mut sts: List[int] = []
+    for i in range(n):
+        syms.append(" ")
+        sts.append(0)
+    return Buffer(max(width, 0), max(height, 0), syms, sts)
+
+task copy_buffer(b: Buffer) -> Buffer:
+    """A buffer holding what `b` holds."""
+    return Buffer(b.width, b.height, b._syms.copy(), b._sts.copy())
+
+# ---- the renderer ----------------------------------------------------------
+
+task _cup(x: int, y: int) -> str:
+    """Moves the cursor to cell (`x`, `y`)."""
+    return f"\x1b[{y + 1};{x + 1}H"
+
+task _sgr_abs(packed: int, level: term.ColorLevel) -> str:
+    """The escape that sets a packed style from any other: a reset for the
+    plain style."""
+    on: str = term.sgr(_unpack(packed), level)
+    if len(on) == 0:
+        return "\x1b[0m"
+    return on
+
+task _render(prev: Buffer, next: Buffer, level: term.ColorLevel, whole: bool) -> str:
+    """The cells of `next` that differ from `prev` (from blank cells when
+    `whole`), each run after a cursor move, each change of style after its
+    escape, and a reset at the end. One list of pieces joined once: the bytes
+    of a frame are never built by repeated concatenation."""
+    w: int = next.width
+    syms: List[str] = next._syms
+    sts: List[int] = next._sts
+    psyms: List[str] = prev._syms
+    psts: List[int] = prev._sts
+    color: bool = level != term.ColorLevel.NONE
+    mut out: List[str] = []
+    mut cx: int = -1
+    mut cy: int = -1
+    mut cur: int = -1
+    if whole:
+        for i in range(w * next.height):
+            sym: str = syms[i]
+            st: int = sts[i]
+            if (st != 0 or sym != " ") and len(sym) > 0:
+                y: int = i // w
+                x: int = i - y * w
+                if cx != x or cy != y:
+                    out.append(_cup(x, y))
+                if st != cur:
+                    cur = st
+                    if color:
+                        out.append(_sgr_abs(st, level))
+                out.append(sym)
+                cy = y
+                cx = x + 1
+                if x + 1 < w and len(syms[i + 1]) == 0:
+                    cx = x + 2
+    else:
+        for y2 in range(next.height):
+            row: int = y2 * w
+            e: int = row + w
+            # A row that did not change is skipped by two list compares,
+            # each one loop rather than a step per cell.
+            if syms[row:e] == psyms[row:e] and sts[row:e] == psts[row:e]:
+                continue
+            for x2 in range(w):
+                i2: int = row + x2
+                sym2: str = syms[i2]
+                st2: int = sts[i2]
+                if (st2 != psts[i2] or sym2 != psyms[i2]) and len(sym2) > 0:
+                    if cx != x2 or cy != y2:
+                        out.append(_cup(x2, y2))
+                    if st2 != cur:
+                        cur = st2
+                        if color:
+                            out.append(_sgr_abs(st2, level))
+                    out.append(sym2)
+                    cy = y2
+                    cx = x2 + 1
+                    if x2 + 1 < w and len(syms[i2 + 1]) == 0:
+                        cx = x2 + 2
+    if cur >= 0 and color:
+        out.append("\x1b[0m")
+    return "".join(out)
+
+task diff(prev: Buffer, next: Buffer, level: term.ColorLevel) -> str:
+    """The bytes that turn a screen showing `prev` into one showing `next`, at
+    colour `level`: a cursor move before each run of changed cells, a style
+    escape where the style changes, the cells' text, and a reset at the end.
+    A size change redraws everything (`redraw`)."""
+    if prev.width != next.width or prev.height != next.height:
+        return redraw(next, level)
+    return _render(prev, next, level, False)
+
+task redraw(next: Buffer, level: term.ColorLevel) -> str:
+    """The bytes that draw `next` on a screen showing anything: a reset, a
+    clear, then every cell that is not blank."""
+    return "\x1b[0m\x1b[2J" + _render(next, next, level, True)
+
+struct Screen:
+    """The frames drawn so far and where their bytes go: the terminal, or a
+    string kept in memory (`test_screen`)."""
+    width: int
+    height: int
+    level: term.ColorLevel
+    _prev: Buffer
+    _blank: Buffer
+    _fresh: bool
+    _to_terminal: bool
+    _out: List[str]
+
+    def frame(self) -> Buffer:
+        """A blank buffer the screen's size, to draw the next frame in."""
+        return copy_buffer(self._blank)
+
+    def _keep(mut self, frame: Buffer) -> str:
+        """The bytes from the last frame to `frame` (everything, after a
+        resize or at the first frame), keeping `frame` as the last."""
+        mut s: str = ""
+        if self._fresh:
+            s = redraw(frame, self.level)
+            self._fresh = False
+        else:
+            s = diff(self._prev, frame, self.level)
+        self._prev = Buffer(frame.width, frame.height, frame._syms.copy(),
+                            frame._sts.copy())
+        return s
+
+    def resize(mut self, width: int, height: int):
+        """The terminal's new size: the next frame redraws everything."""
+        self.width = width
+        self.height = height
+        self._blank = buffer(width, height)
+        self._fresh = True
+
+    def take(mut self) -> str:
+        """The bytes written since the last `take` (a test screen's only)."""
+        s: str = "".join(self._out)
+        self._out = []
+        return s
+
+    def lines(self) -> List[str]:
+        """The last frame's text, a row each."""
+        return self._prev.lines()
+
+task terminal_screen() -> Screen:
+    """A screen over this task's stdout, its size and colour level read now."""
+    sz: term.Size = term.size()
+    return Screen(sz.cols, sz.rows, term.color_level(), buffer(0, 0),
+                  buffer(sz.cols, sz.rows), True, True, [])
+
+task test_screen(width: int, height: int, level: term.ColorLevel) -> Screen:
+    """A screen in memory: `take` returns the bytes a terminal would have
+    been sent, `lines` the last frame."""
+    return Screen(width, height, level, buffer(0, 0), buffer(width, height),
+                  True, False, [])
+
+task draw_screen(mut s: Screen, frame: Buffer) -> None:
+    """Writes what changed since the screen's last frame to where its bytes
+    go (everything, after a resize or at the first frame) and keeps `frame`
+    as the last."""
+    out: str = s._keep(frame)
+    if s._to_terminal:
+        term.put(out)
+    else:
+        s._out.append(out)
+
+# ---- reading the bytes back ------------------------------------------------
+
+task _params(s: str) -> List[int]:
+    """An escape's parameters; [0] for none."""
+    mut out: List[int] = []
+    if len(s) == 0:
+        out.append(0)
+        return out
+    for p in s.split(";"):
+        match int(p):
+            case ValueError(text, code):
+                out.append(0)
+            case v:
+                out.append(v)
+    return out
+
+task _sgr_apply(st: term.Style, ps: List[int]) -> term.Style:
+    """`st` after SGR parameters `ps`."""
+    mut fg: int = _color_int(st.fg)
+    mut bg: int = _color_int(st.bg)
+    mut md: int = int(st.mods)
+    codes: List[int] = [1, 2, 3, 4, 5, 7, 9]
+    mut i: int = 0
+    n: int = len(ps)
+    while i < n:
+        p: int = ps[i]
+        if p == 0:
+            fg = -1
+            bg = -1
+            md = 0
+        elif p >= 30 and p <= 37:
+            fg = p - 30
+        elif p >= 90 and p <= 97:
+            fg = p - 82
+        elif p == 39:
+            fg = -1
+        elif p >= 40 and p <= 47:
+            bg = p - 40
+        elif p >= 100 and p <= 107:
+            bg = p - 92
+        elif p == 49:
+            bg = -1
+        elif (p == 38 or p == 48) and i + 2 < n and ps[i + 1] == 5:
+            if p == 38:
+                fg = ps[i + 2]
+            else:
+                bg = ps[i + 2]
+            i = i + 2
+        elif (p == 38 or p == 48) and i + 4 < n and ps[i + 1] == 2:
+            c: int = _color_int(term.rgb(ps[i + 2], ps[i + 3], ps[i + 4]))
+            if p == 38:
+                fg = c
+            else:
+                bg = c
+            i = i + 4
+        else:
+            mut bit: int = 1
+            for code in codes:
+                if code == p:
+                    md = md | bit
+                bit = bit * 2
+        i = i + 1
+    return term.Style(_color_of(fg), _color_of(bg), _modifier(md))
+
+task apply(screen: Buffer, bytes: str) -> Buffer:
+    """What a terminal showing `screen` shows after `bytes`, for the escapes
+    the renderer writes: a cursor move, a style, erase display (2J), erase
+    line. Another CSI, a private one (`ESC [ ? 25 l`) among them, changes
+    nothing. What a test asserts a diff against."""
+    mut b: Buffer = Buffer(screen.width, screen.height, screen._syms.copy(),
+                           screen._sts.copy())
+    mut x: int = 0
+    mut y: int = 0
+    mut st: term.Style = plain()
+    mut last: int = -1
+    n: int = len(bytes)
+    mut k: int = 0
+    while k < n:
+        c: int = ord(bytes[k])
+        if c == 27 and k + 1 < n and bytes[k + 1] == "[":
+            mut j: int = k + 2
+            mut private: bool = False
+            while j < n and ord(bytes[j]) >= 32 and ord(bytes[j]) < 64:
+                if not ((ord(bytes[j]) >= 48 and ord(bytes[j]) <= 57) or bytes[j] == ";"):
+                    private = True
+                j = j + 1
+            if j < n:
+                f: str = bytes[j]
+                args: List[int] = _params(bytes[k + 2:j])
+                if private:
+                    pass
+                elif f == "H":
+                    y = max(args[0] - 1, 0)
+                    x = 0
+                    if len(args) > 1:
+                        x = max(args[1] - 1, 0)
+                elif f == "m":
+                    st = _sgr_apply(st, args)
+                elif f == "J" and args[0] == 2:
+                    b = buffer(b.width, b.height)
+                elif f == "K":
+                    for e in range(x, b.width):
+                        b.put(e, y, " ", st)
+            k = j + 1
+        else:
+            size: int = _scalar_len(bytes, k)
+            sym: str = bytes[k:k + size]
+            cp: int = _scalar_at(bytes, k, size)
+            w: int = width_of(cp)
+            if cp < 32 or (cp >= 127 and cp < 160):
+                pass
+            elif w == 0:
+                if last >= 0:
+                    b._syms[last] = b._syms[last] + sym
+            else:
+                end: int = b.put_str(x, y, sym, st)
+                if end > x:
+                    last = y * b.width + x
+                x = x + w
+            k = k + size
+    return b
+
+# ---- text measured in cells -------------------------------------------------
+
+task _cell_step(s: str, k: int) -> int:
+    """The bytes of the character at byte `k` of `s` times 8, plus its cells
+    (0, 1 or 2): one walk step, packed so the walk makes one call."""
+    b: int = ord(s[k])
+    if b < 128:
+        if b >= 32 and b != 127:
+            return 9
+        return 8
+    size: int = _scalar_len(s, k)
+    cp: int = _scalar_at(s, k, size)
+    if cp < 160:
+        return size * 8
+    return size * 8 + width_of(cp)
+
+task _prefix_bytes(s: str, cols: int) -> int:
+    """The bytes of the longest start of `s` that takes at most `cols` cells;
+    a zero-width character after the last cell stays with it."""
+    n: int = len(s)
+    mut k: int = 0
+    mut used: int = 0
+    while k < n:
+        step: int = _cell_step(s, k)
+        cw: int = step % 8
+        if used + cw > cols:
+            return k
+        used = used + cw
+        k = k + step // 8
+    return n
+
+task _skip_bytes(s: str, cols: int) -> int:
+    """The bytes that make up the first `cols` cells of `s`; a wide character
+    that straddles the edge is skipped whole."""
+    n: int = len(s)
+    mut k: int = 0
+    mut used: int = 0
+    while k < n and used < cols:
+        step: int = _cell_step(s, k)
+        used = used + step % 8
+        k = k + step // 8
+    while k < n and _cell_step(s, k) % 8 == 0:
+        k = k + _cell_step(s, k) // 8
+    return k
+
+task truncate(s: str, width: int) -> str:
+    """The start of `s` that fits in `width` cells."""
+    return s[0:_prefix_bytes(s, max(width, 0))]
+
+task _spaces(n: int) -> str:
+    """`n` spaces; none for `n` below 1."""
+    return " " * n
+
+task pad(s: str, width: int, align: Align = Align.LEFT) -> str:
+    """`s` cut or padded with spaces to exactly `width` cells, placed by
+    `align`. A wide character the cut splits leaves a space."""
+    t: str = truncate(s, width)
+    gap: int = max(width, 0) - text_width(t)
+    if align == Align.RIGHT:
+        return _spaces(gap) + t
+    if align == Align.CENTER:
+        return _spaces(gap // 2) + t + _spaces(gap - gap // 2)
+    return t + _spaces(gap)
+
+task wrap(text: str, width: int) -> List[str]:
+    """`text` as lines at most `width` cells wide: each `\n` ends a line,
+    words move whole to the next line, and a word wider than a line is cut
+    into pieces that fit. Spaces between words that end a line are dropped;
+    a run of spaces inside a line is one."""
+    mut out: List[str] = []
+    if width <= 0:
+        return out
+    for para in text.split("\n"):
+        mut line: List[str] = []
+        mut used: int = 0
+        for word in para.split(" "):
+            if len(word) == 0:
+                continue
+            mut rest: str = word
+            mut ww: int = text_width(rest)
+            if used > 0 and used + 1 + ww <= width:
+                line.append(" ")
+                line.append(rest)
+                used = used + 1 + ww
+                continue
+            if used > 0:
+                out.append("".join(line))
+                line = []
+                used = 0
+            while ww > width:
+                mut cut: int = _prefix_bytes(rest, width)
+                if cut == 0:
+                    # A character wider than the line: alone on a line, which
+                    # truncate drops when it is drawn.
+                    cut = _cell_step(rest, 0) // 8
+                out.append(rest[0:cut])
+                rest = rest[cut:len(rest)]
+                ww = text_width(rest)
+            if len(rest) > 0:
+                line.append(rest)
+                used = ww
+        out.append("".join(line))
+    return out
+
+task over(base: term.Style, top: term.Style) -> term.Style:
+    """`top` drawn over `base`: each colour of `top` that is the default
+    shows `base`'s, and the attributes add up."""
+    mut fg: term.Color = top.fg
+    mut bg: term.Color = top.bg
+    if _is_default(fg):
+        fg = base.fg
+    if _is_default(bg):
+        bg = base.bg
+    return term.Style(fg, bg, base.mods | top.mods)
+
+task _is_default(c: term.Color) -> bool:
+    """Whether `c` is the terminal's own colour."""
+    match c:
+        case term.Default():
+            return True
+        case _:
+            return False
+
+task _is_plain(st: term.Style) -> bool:
+    """Whether `st` is the terminal's own colours with no attributes."""
+    return _is_default(st.fg) and _is_default(st.bg) and st.mods == term.Modifier.NONE
+
+# ---- layout -----------------------------------------------------------------
+
+enum Direction:
+    """Which way a layout runs, or a scrollbar."""
+    # Side by side, left to right.
+    HORIZONTAL
+    # Stacked, top to bottom.
+    VERTICAL
+
+enum Align:
+    """Placement in a line."""
+    LEFT
+    # Centred, any odd cell on the right.
+    CENTER
+    RIGHT
+
+struct Length:
+    """A segment exactly `n` cells long while there is room."""
+    n: int
+
+struct Percentage:
+    """A segment `p` percent of the space, rounded down."""
+    p: int
+
+struct Ratio:
+    """A segment `num`/`den` of the space, rounded down."""
+    num: int
+    den: int
+
+struct Min:
+    """A segment at least `n` cells long that takes a share of what is left
+    when no `Fill` does; the last to shrink when space is short."""
+    n: int
+
+struct Max:
+    """A segment at most `n` cells long, `n` while there is room."""
+    n: int
+
+struct Fill:
+    """A segment that takes what is left after the others, shared between
+    the fills by `weight`."""
+    weight: int
+
+# How one segment of a split takes its space: a fixed length, a percentage, a
+# ratio, a minimum, a maximum, or a share of what is left (`Fill`).
+type Constraint = Length | Percentage | Ratio | Min | Max | Fill
+
+task _base(c: Constraint, space: int) -> int:
+    """A segment's size before what is left is shared out."""
+    match c:
+        case Length(n):
+            return max(n, 0)
+        case Percentage(p):
+            return max(space * p // 100, 0)
+        case Ratio(num, den):
+            if den <= 0:
+                return 0
+            return max(space * num // den, 0)
+        case Min(n):
+            return max(n, 0)
+        case Max(n):
+            return max(n, 0)
+        case _:
+            return 0
+    return 0
+
+task _weight(c: Constraint) -> int:
+    """A fill's share of what is left; 0 for any other segment."""
+    match c:
+        case Fill(w):
+            return max(w, 0)
+        case _:
+            return 0
+    return 0
+
+task _is_min(c: Constraint) -> bool:
+    """Whether `c` is a `Min`."""
+    match c:
+        case Min(n):
+            return True
+        case _:
+            return False
+    return False
+
+task sizes(constraints: List[Constraint], total: int, spacing: int = 0) -> List[int]:
+    """Each segment's size along `total` cells with `spacing` cells between
+    segments. Each takes its base (a `Fill` none); when that is too much the
+    segments shrink from the last, the `Min` ones after all others; what is
+    left goes to the fills by weight, else in equal shares to the `Min`
+    segments, else stays empty at the end. A remainder cell goes to the first
+    eligible segment."""
+    k: int = len(constraints)
+    mut out: List[int] = []
+    if k == 0:
+        return out
+    gap: int = max(spacing, 0)
+    space: int = max(total - gap * (k - 1), 0)
+    mut used: int = 0
+    mut weights: int = 0
+    mut mins: int = 0
+    for c in constraints:
+        b: int = _base(c, space)
+        out.append(b)
+        used = used + b
+        weights = weights + _weight(c)
+        if _is_min(c):
+            mins = mins + 1
+    if used > space:
+        mut excess: int = used - space
+        for pass_min in [False, True]:
+            mut i: int = k - 1
+            while i >= 0 and excess > 0:
+                if _is_min(constraints[i]) == pass_min:
+                    cut: int = min(out[i], excess)
+                    out[i] = out[i] - cut
+                    excess = excess - cut
+                i = i - 1
+        return out
+    left: int = space - used
+    if left == 0:
+        return out
+    if weights > 0:
+        mut given: int = 0
+        for i in range(k):
+            share: int = left * _weight(constraints[i]) // weights
+            out[i] = out[i] + share
+            given = given + share
+        mut j: int = 0
+        while given < left:
+            if _weight(constraints[j]) > 0:
+                out[j] = out[j] + 1
+                given = given + 1
+            j = (j + 1) % k
+    elif mins > 0:
+        mut given2: int = 0
+        for i in range(k):
+            if _is_min(constraints[i]):
+                out[i] = out[i] + left // mins
+                given2 = given2 + left // mins
+        mut j2: int = 0
+        while given2 < left:
+            if _is_min(constraints[j2]):
+                out[j2] = out[j2] + 1
+                given2 = given2 + 1
+            j2 = (j2 + 1) % k
+    return out
+
+struct Layout:
+    """How to split a Rect: the `direction`, one constraint per segment,
+    `margin_x` cells off the left and right, `margin_y` off the top and
+    bottom, and `spacing` cells between segments."""
+    direction: Direction
+    constraints: List[Constraint]
+    margin_x: int
+    margin_y: int
+    spacing: int
+
+    def split(self, area: Rect) -> List[Rect]:
+        """One Rect per constraint, in order, inside `area` less the
+        margins."""
+        mx: int = max(self.margin_x, 0)
+        my: int = max(self.margin_y, 0)
+        inner: Rect = Rect(area.x + mx, area.y + my,
+                           max(area.width - 2 * mx, 0),
+                           max(area.height - 2 * my, 0))
+        mut total: int = inner.width
+        mut pos: int = inner.x
+        if self.direction == Direction.VERTICAL:
+            total = inner.height
+            pos = inner.y
+        end: int = pos + total
+        gap: int = max(self.spacing, 0)
+        mut out: List[Rect] = []
+        for n in sizes(self.constraints, total, gap):
+            at: int = min(pos, end)
+            if self.direction == Direction.VERTICAL:
+                out.append(Rect(inner.x, at, inner.width, n))
+            else:
+                out.append(Rect(at, inner.y, n, inner.height))
+            pos = pos + n + gap
+        return out
+
+task layout(direction: Direction, constraints: List[Constraint], margin_x: int = 0,
+            margin_y: int = 0, spacing: int = 0) -> Layout:
+    """A Layout; see its fields."""
+    return Layout(direction, constraints, margin_x, margin_y, spacing)
+
+task split(area: Rect, direction: Direction, constraints: List[Constraint],
+           spacing: int = 0) -> List[Rect]:
+    """`area` split along `direction`, no margins."""
+    return Layout(direction, constraints, 0, 0, spacing).split(area)
+
+# ---- widgets ----------------------------------------------------------------
+
+protocol Widget:
+    """A widget is any struct with `def render(self, area: Rect, mut buf:
+    Buffer) -> None`; a mixed list is a List[Widget] or the program's own sum
+    dispatched by `match`. A widget draws inside `area` and nowhere else; only
+    a Block paints every cell of its area."""
+    def render(self, area: Rect, mut buf: Buffer) -> None
+
+@flags
+enum Border:
+    """A Block's sides, combined with `|` (`Border.TOP | Border.BOTTOM`)."""
+    NONE = 0
+    TOP, RIGHT, BOTTOM, LEFT
+    ALL = 15
+
+enum BorderKind:
+    """The lines a Block's borders are drawn in."""
+    # Thin lines.
+    PLAIN
+    # Thin lines, rounded corners.
+    ROUNDED
+    DOUBLE
+    THICK
+    # ASCII `-`, `|` and `+`.
+    ASCII
+
+task _line_set(kind: BorderKind) -> List[str]:
+    """A border kind's horizontal, vertical, and the four corners from the
+    top left, clockwise."""
+    if kind == BorderKind.ROUNDED:
+        return ["─", "│", "╭", "╮", "╯", "╰"]
+    if kind == BorderKind.DOUBLE:
+        return ["═", "║", "╔", "╗", "╝", "╚"]
+    if kind == BorderKind.THICK:
+        return ["━", "┃", "┏", "┓", "┛", "┗"]
+    if kind == BorderKind.ASCII:
+        return ["-", "|", "+", "+", "+", "+"]
+    return ["─", "│", "┌", "┐", "┘", "└"]
+
+struct Block:
+    """A panel: its area painted in `style`, the `borders` sides drawn in
+    `border_style` with `kind` lines, and a title on the top row in
+    `title_style`, each over `style` (`over`). Draw the content at
+    `inner(area)`."""
+    title: str
+    borders: Border
+    kind: BorderKind
+    style: term.Style
+    border_style: term.Style
+    title_style: term.Style
+    title_align: Align
+
+    def inner(self, area: Rect) -> Rect:
+        """`area` less the borders."""
+        mut x: int = area.x
+        mut y: int = area.y
+        mut w: int = area.width
+        mut h: int = area.height
+        if Border.LEFT in self.borders:
+            x = x + 1
+            w = w - 1
+        if Border.RIGHT in self.borders:
+            w = w - 1
+        if Border.TOP in self.borders:
+            y = y + 1
+            h = h - 1
+        if Border.BOTTOM in self.borders:
+            h = h - 1
+        return Rect(x, y, max(w, 0), max(h, 0))
+
+    def render(self, area: Rect, mut buf: Buffer) -> None:
+        """Paints the area, then the borders and the title."""
+        if area.width <= 0 or area.height <= 0:
+            return
+        buf.fill(area, " ", self.style)
+        ls: List[str] = _line_set(self.kind)
+        x0: int = area.x
+        y0: int = area.y
+        x1: int = area.right() - 1
+        y1: int = area.bottom() - 1
+        bs: term.Style = over(self.style, self.border_style)
+        top: bool = Border.TOP in self.borders
+        bottom: bool = Border.BOTTOM in self.borders
+        left: bool = Border.LEFT in self.borders
+        right: bool = Border.RIGHT in self.borders
+        if top:
+            buf.fill(Rect(x0, y0, area.width, 1), ls[0], bs)
+        if bottom:
+            buf.fill(Rect(x0, y1, area.width, 1), ls[0], bs)
+        if left:
+            buf.fill(Rect(x0, y0, 1, area.height), ls[1], bs)
+        if right:
+            buf.fill(Rect(x1, y0, 1, area.height), ls[1], bs)
+        if top and left:
+            buf.put(x0, y0, ls[2], bs)
+        if top and right:
+            buf.put(x1, y0, ls[3], bs)
+        if bottom and right:
+            buf.put(x1, y1, ls[4], bs)
+        if bottom and left:
+            buf.put(x0, y1, ls[5], bs)
+        if len(self.title) > 0:
+            mut tx: int = x0
+            mut tw: int = area.width
+            if left:
+                tx = tx + 1
+                tw = tw - 1
+            if right:
+                tw = tw - 1
+            t: str = truncate(self.title, tw)
+            gap: int = tw - text_width(t)
+            if self.title_align == Align.CENTER:
+                tx = tx + gap // 2
+            elif self.title_align == Align.RIGHT:
+                tx = tx + gap
+            end: int = buf.put_str(tx, y0, t, over(self.style, self.title_style))
+
+task block(title: str = "", borders: Border = Border.ALL,
+           kind: BorderKind = BorderKind.PLAIN,
+           style: term.Style = term.style(),
+           border_style: term.Style = term.style(),
+           title_style: term.Style = term.style(),
+           title_align: Align = Align.LEFT) -> Block:
+    """A Block; see its fields."""
+    return Block(title, borders, kind, style, border_style, title_style,
+                 title_align)
+
+struct Span:
+    """A run of text in one style, a piece of a paragraph: the style goes
+    `over` the paragraph's, so a default colour shows the paragraph's."""
+    text: str
+    style: term.Style
+
+task span(text: str, style: term.Style = term.style()) -> Span:
+    """A Span."""
+    return Span(text, style)
+
+task _escape_end(text: str, k: int) -> int:
+    """The index after the escape that starts at `text[k]` (an ESC): a CSI
+    to its final byte; a string escape (OSC, DCS, SOS, PM, APC) to its BEL
+    or ST; any other through its intermediate bytes (0x20-0x2F) to its final
+    byte; `len(text)` for one cut off by the end."""
+    n: int = len(text)
+    if k + 1 >= n:
+        return n
+    kind: str = text[k + 1]
+    if kind == "[":
+        mut j: int = k + 2
+        while j < n and ord(text[j]) >= 32 and ord(text[j]) < 64:
+            j = j + 1
+        if j >= n:
+            return n
+        return j + 1
+    if kind == "]" or kind == "P" or kind == "X" or kind == "^" or kind == "_":
+        mut j: int = k + 2
+        while j < n:
+            if ord(text[j]) == 7:
+                return j + 1
+            if ord(text[j]) == 27 and j + 1 < n and text[j + 1] == "\\":
+                return j + 2
+            j = j + 1
+        return n
+    mut j: int = k + 1
+    while j < n and ord(text[j]) >= 32 and ord(text[j]) < 48:
+        j = j + 1
+    if j >= n:
+        return n
+    return j + 1
+
+task _is_sgr(esc: str) -> bool:
+    """`esc` is a whole SGR escape: `ESC [`, digits and `;`, then `m`."""
+    n: int = len(esc)
+    if n < 3 or esc[1] != "[" or esc[n - 1] != "m":
+        return False
+    for i in range(2, n - 1):
+        c: int = ord(esc[i])
+        if not ((c >= 48 and c <= 57) or c == 59):
+            return False
+    return True
+
+task _ansi_walk(text: str, style: term.Style, mut out: List[Span]) -> term.Style:
+    """`ansi_spans` and `ansi_style` in one pass: the runs go to `out`, the
+    answer is the style in force after `text`."""
+    mut st: term.Style = style.deepcopy()
+    mut cur: str = ""
+    mut col: int = 0
+    mut start: int = 0
+    n: int = len(text)
+    mut k: int = 0
+    while k < n:
+        c: int = ord(text[k])
+        if c >= 128:
+            size: int = _scalar_len(text, k)
+            if _scalar_at(text, k, size) < 160:
+                cur = cur + text[start:k]
+                start = k + size
+            k = k + size
+        elif c >= 32 and c != 127:
+            k = k + 1
+        else:
+            cur = cur + text[start:k]
+            if c == 9:
+                cur = cur + _spaces(8 - (col + text_width(cur)) % 8)
+                k = k + 1
+            elif c == 27:
+                j: int = _escape_end(text, k)
+                esc: str = text[k:j]
+                if _is_sgr(esc):
+                    if len(cur) > 0:
+                        out.append(Span(cur, st))
+                        col = col + text_width(cur)
+                        cur = ""
+                    st = _sgr_apply(st, _params(esc[2:len(esc) - 1]))
+                k = j
+            else:
+                k = k + 1
+            start = k
+    cur = cur + text[start:n]
+    if len(cur) > 0:
+        out.append(Span(cur, st))
+    return st
+
+task ansi_spans(text: str, style: term.Style = term.style()) -> List[Span]:
+    """One line of program output as spans: the printable runs of `text` in
+    the styles its SGR escapes set, from `style`. Every other escape (a
+    cursor move, an erase, an OSC title) and every control character is
+    dropped, but a tab, which becomes the spaces to the next multiple of 8;
+    an escape cut off by the end of `text` is dropped too."""
+    mut out: List[Span] = []
+    _ = _ansi_walk(text, style, out)
+    return out
+
+task ansi_style(text: str, style: term.Style = term.style()) -> term.Style:
+    """The style in force after `text` when it starts in `style`: what the
+    next line of the same output starts in."""
+    mut out: List[Span] = []
+    return _ansi_walk(text, style, out)
+
+task _spans_split(spans: List[Span], at: int) -> List[List[Span]]:
+    """`spans` cut `at` bytes into their text: the part before, the part
+    after."""
+    mut left: List[Span] = []
+    mut right: List[Span] = []
+    mut seen: int = 0
+    for sp in spans:
+        n: int = len(sp.text)
+        if seen + n <= at:
+            left.append(sp)
+        elif seen >= at:
+            right.append(sp)
+        else:
+            k: int = at - seen
+            left.append(Span(sp.text[0:k], sp.style))
+            right.append(Span(sp.text[k:n], sp.style))
+        seen = seen + n
+    return [left, right]
+
+task _spans_text(spans: List[Span]) -> str:
+    """The text of `spans`, joined."""
+    mut parts: List[str] = []
+    for sp in spans:
+        parts.append(sp.text)
+    return "".join(parts)
+
+task _span_lines(spans: List[Span]) -> List[List[Span]]:
+    """`spans` cut into lines at each `\n`."""
+    mut out: List[List[Span]] = []
+    mut line: List[Span] = []
+    for sp in spans:
+        pieces: List[str] = sp.text.split("\n")
+        for i in range(len(pieces)):
+            if i > 0:
+                out.append(line)
+                line = []
+            if len(pieces[i]) > 0:
+                line.append(Span(pieces[i], sp.style))
+    out.append(line)
+    return out
+
+task _span_words(line: List[Span]) -> List[List[Span]]:
+    """A line's words, each the spans it is made of (a word may cross
+    spans); the blanks between words are dropped, the style of each word's
+    first blank before it kept as a span of one blank at its start."""
+    mut words: List[List[Span]] = []
+    mut word: List[Span] = []
+    mut gap: term.Style = term.style()
+    mut gapped: bool = False
+    for sp in line:
+        pieces: List[str] = sp.text.split(" ")
+        for i in range(len(pieces)):
+            if i > 0:
+                if len(word) > 0:
+                    words.append(word)
+                    word = []
+                if not gapped:
+                    gap = sp.style
+                    gapped = True
+            if len(pieces[i]) > 0:
+                if len(word) == 0 and len(words) > 0:
+                    word.append(Span(" ", gap))
+                gapped = False
+                word.append(Span(pieces[i], sp.style))
+    if len(word) > 0:
+        words.append(word)
+    return words
+
+task wrap_spans(spans: List[Span], width: int) -> List[List[Span]]:
+    """`wrap` over styled text: the same lines, each a list of spans, every
+    character keeping its span's style; a blank between two words keeps the
+    style of the span it was in."""
+    mut out: List[List[Span]] = []
+    if width <= 0:
+        return out
+    for para in _span_lines(spans):
+        mut line: List[Span] = []
+        mut used: int = 0
+        for w in _span_words(para):
+            mut word: List[Span] = w
+            mut lead: List[Span] = []
+            if len(word) > 0 and word[0].text == " ":
+                lead.append(word[0])
+                word = word[1:len(word)]
+            mut ww: int = text_width(_spans_text(word))
+            if used > 0 and used + 1 + ww <= width:
+                for sp in lead:
+                    line.append(sp)
+                for sp in word:
+                    line.append(sp)
+                used = used + 1 + ww
+                continue
+            if used > 0:
+                out.append(line)
+                line = []
+                used = 0
+            while ww > width:
+                text: str = _spans_text(word)
+                mut cut: int = _prefix_bytes(text, width)
+                if cut == 0:
+                    cut = _cell_step(text, 0) // 8
+                halves: List[List[Span]] = _spans_split(word, cut)
+                out.append(halves[0])
+                word = halves[1]
+                ww = text_width(_spans_text(word))
+            if len(word) > 0:
+                for sp in word:
+                    line.append(sp)
+                used = ww
+        out.append(line)
+    return out
+
+struct Paragraph:
+    """Text in `style`: each line placed by `align`, cut at the area's edge
+    or, with `wrap`, wrapped (`wrap()`), the first `scroll` lines skipped.
+    With `spans` the text is theirs instead, each run in its own style over
+    `style` (`wrap_spans`). Only the cells the text takes are drawn."""
+    text: str
+    style: term.Style
+    align: Align
+    wrap: bool
+    scroll: int
+    spans: List[Span]
+
+    def lines(self, width: int) -> List[str]:
+        """The lines shown at `width`, before scrolling."""
+        if len(self.spans) > 0:
+            mut out: List[str] = []
+            for line in self._span_rows(width):
+                out.append(_spans_text(line))
+            return out
+        if self.wrap:
+            return wrap(self.text, width)
+        return self.text.split("\n")
+
+    def _span_rows(self, width: int) -> List[List[Span]]:
+        """The spans' lines at `width`, before scrolling."""
+        if self.wrap:
+            return wrap_spans(self.spans, width)
+        return _span_lines(self.spans)
+
+    def _render_spans(self, area: Rect, mut buf: Buffer) -> None:
+        """Draws the spans' lines that fit, each run in its style."""
+        rows: List[List[Span]] = self._span_rows(area.width)
+        for row in range(area.height):
+            i: int = row + max(self.scroll, 0)
+            if i >= len(rows):
+                break
+            shown: int = text_width(truncate(_spans_text(rows[i]), area.width))
+            gap: int = area.width - shown
+            mut x: int = area.x
+            if self.align == Align.CENTER:
+                x = x + gap // 2
+            elif self.align == Align.RIGHT:
+                x = x + gap
+            # The cells `shown` measured, and no more: a wide character the
+            # edge cut ends the row, as it ends a plain one.
+            limit: int = x + shown
+            for sp in rows[i]:
+                piece: str = truncate(sp.text, max(limit - x, 0))
+                if len(piece) > 0:
+                    x = buf.put_str(x, area.y + row, piece,
+                                    over(self.style, sp.style))
+                if len(piece) < len(sp.text):
+                    break
+
+    def render(self, area: Rect, mut buf: Buffer) -> None:
+        """Draws the lines that fit."""
+        if area.width <= 0 or area.height <= 0:
+            return
+        if len(self.spans) > 0:
+            self._render_spans(area, buf)
+            return
+        ls: List[str] = self.lines(area.width)
+        for row in range(area.height):
+            i: int = row + max(self.scroll, 0)
+            if i >= len(ls):
+                break
+            t: str = truncate(ls[i], area.width)
+            gap: int = area.width - text_width(t)
+            mut x: int = area.x
+            if self.align == Align.CENTER:
+                x = x + gap // 2
+            elif self.align == Align.RIGHT:
+                x = x + gap
+            end: int = buf.put_str(x, area.y + row, t, self.style)
+
+task paragraph(text: str, style: term.Style = term.style(),
+               align: Align = Align.LEFT, wrap: bool = False,
+               scroll: int = 0, spans: List[Span] = []) -> Paragraph:
+    """A Paragraph; see its fields."""
+    return Paragraph(text, style, align, wrap, scroll, spans)
+
+struct Clear:
+    """Blanks every cell of its area in `style`: drawn under a popup, it
+    hides what the frame drew there before."""
+    style: term.Style
+
+    def render(self, area: Rect, mut buf: Buffer) -> None:
+        """Blanks the area."""
+        buf.fill(area, " ", self.style)
+
+task clear(style: term.Style = term.style()) -> Clear:
+    """A Clear; see its field."""
+    return Clear(style)
+
+task list_offset(offset: int, selected: int | None, height: int,
+                count: int) -> int:
+    """The first item a list `height` rows high shows, starting from the
+    program's `offset` and moved as little as keeps `selected` (None: no
+    selection) in view; never past the point where the last item reaches the
+    bottom."""
+    mut off: int = offset
+    if selected is not None and height > 0:
+        if selected < off:
+            off = selected
+        if selected >= off + height:
+            off = selected - height + 1
+    return max(min(off, count - height), 0)
+
+struct ListView:
+    """A column of `items`, one a row, from `list_offset`; the `selected`
+    item (None: no selection) in `highlight_style` across the row, after
+    `highlight_symbol` (the other rows indented as far)."""
+    items: List[str]
+    selected: int | None
+    offset: int
+    style: term.Style
+    highlight_style: term.Style
+    highlight_symbol: str
+
+    def render(self, area: Rect, mut buf: Buffer) -> None:
+        """Draws the items in view."""
+        if area.width <= 0 or area.height <= 0:
+            return
+        n: int = len(self.items)
+        off: int = list_offset(self.offset, self.selected, area.height, n)
+        indent: str = _spaces(text_width(self.highlight_symbol))
+        for row in range(area.height):
+            i: int = off + row
+            if i >= n:
+                break
+            y: int = area.y + row
+            mut st: term.Style = self.style
+            mut lead: str = indent
+            if i == self.selected:
+                st = self.highlight_style
+                lead = self.highlight_symbol
+                buf.fill(Rect(area.x, y, area.width, 1), " ", st)
+            end: int = buf.put_str(area.x, y,
+                                   truncate(lead + self.items[i], area.width),
+                                   st)
+
+task list_view(items: List[str], selected: int | None = None, offset: int = 0,
+               style: term.Style = term.style(),
+               highlight_style: term.Style = term.style(mods=term.Modifier.REVERSE),
+               highlight_symbol: str = "") -> ListView:
+    """A ListView; see its fields."""
+    return ListView(items, selected, offset, style, highlight_style,
+                    highlight_symbol)
+
+struct Row:
+    """A table row: one string a column, in `style` (the table's when
+    plain)."""
+    cells: List[str]
+    style: term.Style
+
+task row(cells: List[str], style: term.Style = term.style()) -> Row:
+    """A Row."""
+    return Row(cells, style)
+
+struct Column:
+    """A table column: its `width` in the table's horizontal layout and how
+    its cells are placed in it."""
+    width: Constraint
+    align: Align
+
+task column(width: Constraint, align: Align = Align.LEFT) -> Column:
+    """A Column."""
+    return Column(width, align)
+
+struct Table:
+    """Rows in `columns` (a horizontal layout of the area less the highlight
+    symbol by the columns' widths, `spacing` cells apart); the `header` row
+    (a list of none or one) in `header_style` above the rows, which scroll
+    as a ListView's do; the `selected` row (None: no selection) in
+    `highlight_style`. Each cell is cut at its column's edge and placed by
+    its column's `align`; a cell past the last column is not drawn."""
+    header: List[Row]
+    rows: List[Row]
+    columns: List[Column]
+    spacing: int
+    selected: int | None
+    offset: int
+    style: term.Style
+    header_style: term.Style
+    highlight_style: term.Style
+    highlight_symbol: str
+
+    def _line(self, cols: List[Rect], y: int, cells: List[str], st: term.Style,
+              mut buf: Buffer):
+        """One row of cells at row `y`."""
+        for c in range(min(min(len(cells), len(cols)), len(self.columns))):
+            end: int = buf.put_str(cols[c].x, y,
+                                   pad(cells[c], cols[c].width,
+                                       self.columns[c].align), st)
+
+    def render(self, area: Rect, mut buf: Buffer) -> None:
+        """Draws the header and the rows in view."""
+        if area.width <= 0 or area.height <= 0:
+            return
+        lead: int = text_width(self.highlight_symbol)
+        mut widths: List[Constraint] = []
+        for col in self.columns:
+            widths.append(col.width)
+        cols: List[Rect] = split(Rect(area.x + lead, area.y,
+                                      max(area.width - lead, 0), 1),
+                                 Direction.HORIZONTAL, widths, self.spacing)
+        mut y: int = area.y
+        for hd in self.header:
+            buf.fill(Rect(area.x, y, area.width, 1), " ", self.header_style)
+            self._line(cols, y, hd.cells, self.header_style, buf)
+            y = y + 1
+        h: int = area.bottom() - y
+        n: int = len(self.rows)
+        off: int = list_offset(self.offset, self.selected, h, n)
+        for r in range(max(h, 0)):
+            i: int = off + r
+            if i >= n:
+                break
+            mut st: term.Style = self.style
+            if not _is_plain(self.rows[i].style):
+                st = self.rows[i].style
+            if i == self.selected:
+                st = self.highlight_style
+                buf.fill(Rect(area.x, y, area.width, 1), " ", st)
+                end: int = buf.put_str(area.x, y,
+                                       truncate(self.highlight_symbol, area.width),
+                                       st)
+            self._line(cols, y, self.rows[i].cells, st, buf)
+            y = y + 1
+
+task table(rows: List[Row], columns: List[Column], header: List[Row] = [],
+           spacing: int = 1, selected: int | None = None, offset: int = 0,
+           style: term.Style = term.style(),
+           header_style: term.Style = term.style(mods=term.Modifier.BOLD),
+           highlight_style: term.Style = term.style(mods=term.Modifier.REVERSE),
+           highlight_symbol: str = "") -> Table:
+    """A Table; see its fields."""
+    return Table(header, rows, columns, spacing, selected, offset,
+                 style, header_style, highlight_style, highlight_symbol)
+
+struct Gauge:
+    """A bar `value` of `total` full: the full part in `filled_style`, the
+    rest in `style`, every row of the area, and `label` (empty: the
+    percentage) centred on the middle row in the style of the cells under
+    it."""
+    value: int
+    total: int
+    label: str
+    style: term.Style
+    filled_style: term.Style
+
+    def percent(self) -> int:
+        """`value` of `total` in whole percent, 0..100."""
+        if self.total <= 0:
+            return 0
+        return max(min(self.value * 100 // self.total, 100), 0)
+
+    def render(self, area: Rect, mut buf: Buffer) -> None:
+        """Draws the bar and the label."""
+        if area.width <= 0 or area.height <= 0:
+            return
+        mut full: int = 0
+        if self.total > 0:
+            full = max(min(self.value * area.width // self.total, area.width), 0)
+        buf.fill(Rect(area.x, area.y, full, area.height), " ", self.filled_style)
+        buf.fill(Rect(area.x + full, area.y, area.width - full, area.height), " ",
+                 self.style)
+        mut text: str = self.label
+        if len(text) == 0:
+            text = f"{self.percent()}%"
+        t: str = truncate(text, area.width)
+        lx: int = area.x + (area.width - text_width(t)) // 2
+        ly: int = area.y + (area.height - 1) // 2
+        cut: int = _prefix_bytes(t, max(area.x + full - lx, 0))
+        e1: int = buf.put_str(lx, ly, t[0:cut], self.filled_style)
+        e2: int = buf.put_str(e1, ly, t[cut:len(t)], self.style)
+
+task gauge(value: int, total: int, label: str = "",
+           style: term.Style = term.style(),
+           filled_style: term.Style = term.style(mods=term.Modifier.REVERSE)) -> Gauge:
+    """A Gauge; see its fields."""
+    return Gauge(value, total, label, style, filled_style)
+
+struct Tabs:
+    """A row of `titles`, each with a space either side, `divider` between
+    them, the `selected` one in `highlight_style`, on the area's top row."""
+    titles: List[str]
+    selected: int
+    style: term.Style
+    highlight_style: term.Style
+    divider: str
+
+    def render(self, area: Rect, mut buf: Buffer) -> None:
+        """Draws the titles that fit."""
+        if area.width <= 0 or area.height <= 0:
+            return
+        right: int = area.right()
+        mut x: int = area.x
+        for i in range(len(self.titles)):
+            if i > 0:
+                x = buf.put_str(x, area.y, truncate(self.divider, right - x),
+                                self.style)
+            mut st: term.Style = self.style
+            if i == self.selected:
+                st = self.highlight_style
+            x = buf.put_str(x, area.y,
+                            truncate(" " + self.titles[i] + " ", right - x), st)
+            if x >= right:
+                break
+
+task tabs(titles: List[str], selected: int = 0,
+          style: term.Style = term.style(),
+          highlight_style: term.Style = term.style(mods=term.Modifier.REVERSE),
+          divider: str = "│") -> Tabs:
+    """Tabs; see the fields."""
+    return Tabs(titles, selected, style, highlight_style, divider)
+
+struct Scrollbar:
+    """Where a view of `viewport` items starting at `position` lies in
+    `total`: a `track` along the area's right column (`Direction.VERTICAL`)
+    or bottom row, and a `thumb` over the part in view, each cut to one
+    cell."""
+    total: int
+    position: int
+    viewport: int
+    direction: Direction
+    style: term.Style
+    thumb_style: term.Style
+    track: str
+    thumb: str
+
+    def render(self, area: Rect, mut buf: Buffer) -> None:
+        """Draws the track and the thumb."""
+        if area.width <= 0 or area.height <= 0:
+            return
+        mut length: int = area.width
+        if self.direction == Direction.VERTICAL:
+            length = area.height
+        mut size: int = length
+        mut start: int = 0
+        if self.total > self.viewport and self.viewport >= 0:
+            size = max(length * self.viewport // self.total, 1)
+            most: int = self.total - self.viewport
+            at: int = max(min(self.position, most), 0)
+            start = (length - size) * at // most
+        for i in range(length):
+            mut sym: str = self.track
+            mut st: term.Style = self.style
+            if i >= start and i < start + size:
+                sym = self.thumb
+                st = self.thumb_style
+            if self.direction == Direction.VERTICAL:
+                buf.put(area.right() - 1, area.y + i, truncate(sym, 1), st)
+            else:
+                buf.put(area.x + i, area.bottom() - 1, truncate(sym, 1), st)
+
+task scrollbar(total: int, position: int, viewport: int,
+              direction: Direction = Direction.VERTICAL,
+               style: term.Style = term.style(),
+               thumb_style: term.Style = term.style(), track: str = "",
+               thumb: str = "█") -> Scrollbar:
+    """A Scrollbar; an empty `track` is `│` upright and `─` across."""
+    mut tr: str = track
+    if len(tr) == 0:
+        if direction == Direction.VERTICAL:
+            tr = "│"
+        else:
+            tr = "─"
+    return Scrollbar(total, position, viewport, direction, style, thumb_style,
+                     tr, thumb)
+
+struct Input:
+    """One line of editable text: `cursor` is a byte offset at a character
+    boundary (one past the text is read as its end). Drawn on the area's top row in `style`, scrolled so the cursor
+    shows, the cursor's cell in `cursor_style`."""
+    text: str
+    cursor: int
+    style: term.Style
+    cursor_style: term.Style
+
+    def _at(self) -> int:
+        """The cursor, held inside the text."""
+        return max(min(self.cursor, len(self.text)), 0)
+
+    def _back(self) -> int:
+        """Where the character before the cursor starts."""
+        mut k: int = self._at() - 1
+        while k > 0 and (ord(self.text[k]) & 192) == 128:
+            k = k - 1
+        return max(k, 0)
+
+    def _fwd(self) -> int:
+        """Where the character after the cursor ends."""
+        at: int = self._at()
+        if at >= len(self.text):
+            return len(self.text)
+        return at + _scalar_len(self.text, at)
+
+    def insert(mut self, s: str):
+        """Puts `s` at the cursor and the cursor after it."""
+        at: int = self._at()
+        self.text = self.text[0:at] + s + self.text[at:len(self.text)]
+        self.cursor = at + len(s)
+
+    def backspace(mut self):
+        """Deletes the character before the cursor."""
+        at: int = self._at()
+        if at > 0:
+            b: int = self._back()
+            self.text = self.text[0:b] + self.text[at:len(self.text)]
+            self.cursor = b
+
+    def delete(mut self):
+        """Deletes the character at the cursor."""
+        at: int = self._at()
+        f: int = self._fwd()
+        self.text = self.text[0:at] + self.text[f:len(self.text)]
+        self.cursor = at
+
+    def left(mut self):
+        """The cursor one character back."""
+        self.cursor = self._back()
+
+    def right(mut self):
+        """The cursor one character on."""
+        self.cursor = self._fwd()
+
+    def home(mut self):
+        """The cursor to the start."""
+        self.cursor = 0
+
+    def end(mut self):
+        """The cursor to the end."""
+        self.cursor = len(self.text)
+
+    def _word_start(self) -> int:
+        """Where the word before the cursor starts, blanks before it
+        skipped: what Ctrl-W deletes back to."""
+        mut k: int = self._at()
+        while k > 0 and (self.text[k - 1] == " " or self.text[k - 1] == "\t"):
+            k = k - 1
+        while k > 0 and self.text[k - 1] != " " and self.text[k - 1] != "\t":
+            k = k - 1
+        return k
+
+    def _word_end(self) -> int:
+        """Where the word after the cursor ends, blanks before it skipped."""
+        mut k: int = self._at()
+        n: int = len(self.text)
+        while k < n and (self.text[k] == " " or self.text[k] == "\t"):
+            k = k + 1
+        while k < n and self.text[k] != " " and self.text[k] != "\t":
+            k = k + 1
+        return k
+
+    def word_left(mut self):
+        """The cursor to the start of the word before it."""
+        self.cursor = self._word_start()
+
+    def word_right(mut self):
+        """The cursor to the end of the word after it."""
+        self.cursor = self._word_end()
+
+    def delete_to_end(mut self):
+        """Deletes from the cursor to the end."""
+        self.text = self.text[0:self._at()]
+
+    def delete_to_start(mut self):
+        """Deletes from the start to the cursor."""
+        self.text = self.text[self._at():len(self.text)]
+        self.cursor = 0
+
+    def delete_word_before(mut self):
+        """Deletes the word before the cursor, and the blanks after it."""
+        at: int = self._at()
+        w: int = self._word_start()
+        self.text = self.text[0:w] + self.text[at:len(self.text)]
+        self.cursor = w
+
+    def handle(mut self, k: term.Key) -> bool:
+        """Edits by key: a character without Ctrl or Alt goes in; Backspace,
+        Delete, the arrows, Home and End edit and move, and so do emacs's
+        keys: Ctrl-A and Ctrl-E (start, end), Ctrl-B and Ctrl-F (a character
+        back, on), Alt-B and Alt-F (a word), Ctrl-D (delete), Ctrl-K and
+        Ctrl-U (delete to the end, to the start), Ctrl-W (the word before).
+        False for a key it does not take."""
+        ctrl: bool = (k.mods & term.KeyModifier.CTRL) != term.KeyModifier.NONE
+        alt: bool = (k.mods & term.KeyModifier.ALT) != term.KeyModifier.NONE
+        match k.code:
+            case term.Char(c) if ctrl and not alt and c >= 'a' and c <= 'z':
+                return self._control(c)
+            case term.Char('b') if alt and not ctrl:
+                self.word_left()
+            case term.Char('f') if alt and not ctrl:
+                self.word_right()
+            case term.Char('\x7f'):
+                self.backspace()
+            case term.Char(c) if int(c) >= 32 and not ctrl and not alt:
+                self.insert(str(c))
+            case term.Special(term.SpecialKey.BACKSPACE):
+                self.backspace()
+            case term.Special(term.SpecialKey.DELETE):
+                self.delete()
+            case term.Special(term.SpecialKey.LEFT):
+                self.left()
+            case term.Special(term.SpecialKey.RIGHT):
+                self.right()
+            case term.Special(term.SpecialKey.HOME):
+                self.home()
+            case term.Special(term.SpecialKey.END):
+                self.end()
+            case _:
+                return False
+        return True
+
+    def _control(mut self, c: char) -> bool:
+        """Ctrl and letter `c`, as `handle` says."""
+        match c:
+            case 'a':
+                self.home()
+            case 'e':
+                self.end()
+            case 'b':
+                self.left()
+            case 'f':
+                self.right()
+            case 'd':
+                self.delete()
+            case 'k':
+                self.delete_to_end()
+            case 'u':
+                self.delete_to_start()
+            case 'w':
+                self.delete_word_before()
+            case _:
+                return False
+        return True
+
+    def render(self, area: Rect, mut buf: Buffer) -> None:
+        """Draws the text in view and the cursor."""
+        if area.width <= 0 or area.height <= 0:
+            return
+        at: int = self._at()
+        mut under: str = " "
+        if at < len(self.text):
+            under = self.text[at:self._fwd()]
+            if text_width(under) == 0:
+                under = " "
+        col: int = text_width(self.text[0:at])
+        # Room for the cursor's whole cell, two for a wide character.
+        uw: int = max(text_width(under), 1)
+        from_col: int = max(col + uw - area.width, 0)
+        skip: int = _skip_bytes(self.text, from_col)
+        shown: str = self.text[skip:len(self.text)]
+        skipped: int = text_width(self.text[0:skip])
+        end: int = buf.put_str(area.x, area.y, truncate(shown, area.width),
+                               self.style)
+        cx: int = area.x + col - skipped
+        if cx < area.right():
+            e2: int = buf.put_str(cx, area.y, truncate(under, area.right() - cx),
+                                  self.cursor_style)
+
+task input(text: str = "", style: term.Style = term.style(),
+           cursor_style: term.Style = term.style(mods=term.Modifier.REVERSE)) -> Input:
+    """An Input holding `text`, the cursor at its end."""
+    return Input(text, len(text), style, cursor_style)
+
+# ---- the app loop -----------------------------------------------------------
+#
+# A full-screen program is a loop: draw the state, receive one event, update
+# the state (docs/tui-design.md, *The app loop*). `Terminal` holds the modes
+# and the screen; `ticker` sends `term.Tick` at a rate onto the channel
+# `term.events` sends to. A program with results of its own declares its own
+# sum (`type AppEvent = TermEvent | Done`) and a forwarder task moves the
+# terminal's events onto that channel.
+
+struct Terminal:
+    """The modes a program entered and the screen it draws on (the terminal,
+    or a test screen)."""
+    screen: Screen
+    modes: term.Mode
+
+    def frame(self) -> Buffer:
+        """A blank buffer the screen's size, to draw the next frame in."""
+        return self.screen.frame()
+
+    def area(self) -> Rect:
+        """The whole screen."""
+        return Rect(0, 0, self.screen.width, self.screen.height)
+
+    def handle(mut self, ev: term.Event) -> bool:
+        """Takes the events the terminal itself needs, a resize: the next
+        frame is the new size and redraws everything. False for any other
+        event, which is the program's."""
+        match ev:
+            case term.Resize(cols, rows):
+                self.screen.resize(cols, rows)
+                return True
+            case _:
+                return False
+        return False
+
+# errno ENOTTY: no terminal to enter a mode on.
+const _enotty: int = 25
+
+task open_terminal(modes: term.Mode = term.Mode.FULL_SCREEN) -> Terminal ! IoError:
+    """Enters `modes` on this task's terminal and opens a screen over it.
+    Fails, changing nothing, where they cannot be entered (no terminal).
+    `close_terminal` leaves them."""
+    if not term.enter(modes):
+        fail IoError("term", _enotty)
+    return Terminal(terminal_screen(), modes)
+
+task test_terminal(width: int, height: int,
+                   level: term.ColorLevel = term.ColorLevel.NONE) -> Terminal:
+    """A Terminal over a test screen (`test_screen`), entering no mode."""
+    return Terminal(test_screen(width, height, level), term.Mode.NONE)
+
+task draw(mut t: Terminal, frame: Buffer) -> None:
+    """Writes what changed since the terminal's last frame."""
+    draw_screen(t.screen, frame)
+
+task close_terminal(t: Terminal) -> None:
+    """Leaves the modes `open_terminal` entered."""
+    if t.modes != term.Mode.NONE:
+        term.leave(t.modes)
+
+task ticker(ch: Chan[term.Event], every_ms: int) -> None:
+    """Sends `term.Tick(1)`, `Tick(2)`, ... to `ch` every `every_ms`
+    milliseconds, the first one period after it starts, until its domain is
+    cancelled. The ticks keep a fixed rate (periodic.every); a tick a slow
+    receiver held up takes the place of the ones it passed (COLLAPSE), so a
+    stall is followed by one tick, not a burst, and the numbers run on with
+    no gap."""
+    time.sleep(every_ms)
+    mut k: int = 0
+    for t in periodic.every(every_ms):
+        k = k + 1
+        send(ch, term.Tick(k))

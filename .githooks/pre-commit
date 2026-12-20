@@ -1,0 +1,306 @@
+#!/bin/sh
+# Velo pre-commit gate — deterministic, mechanical checks only (the CLAUDE.md
+# rules that tooling can enforce). Judgment-based review is the velo-reviewer
+# subagent's job and is not run here. Enable with:
+#     git config core.hooksPath .githooks
+# Emergency bypass:
+#     VELO_SKIP_HOOKS=1 git commit ...
+set -eu
+
+[ "${VELO_SKIP_HOOKS:-0}" = "1" ] && exit 0
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+# Staged, present C/H files (added/copied/modified).
+staged=$(git diff --cached --name-only --diff-filter=ACM -- '*.c' '*.h' '*.inc' || true)
+
+fail=0
+
+# 1. clang-format must be a no-op on every staged source file.
+if [ -n "$staged" ] && command -v clang-format >/dev/null 2>&1; then
+    for f in $staged; do
+        [ -f "$f" ] || continue
+        if ! clang-format --dry-run -Werror "$f" >/dev/null 2>&1; then
+            echo "pre-commit: clang-format would change $f (fix: clang-format -i $f)" >&2
+            fail=1
+        fi
+    done
+fi
+
+# 2. Core-header weight guardrails.
+if ! sh scripts/check-header-weight.sh; then
+    fail=1
+fi
+
+# 3. The mangling joint stays owned by mangle_reserved.h, not spelled per-site.
+if ! sh scripts/check-mangle-joint.sh; then
+    fail=1
+fi
+
+# 3b. No staged line is a git conflict marker (gitea #1857).
+if ! sh tools/check_conflict_markers.sh --cached "$root"; then
+    fail=1
+fi
+
+# 4. Build, tests, and clang-tidy — only when a build tree already exists.
+#
+# Find clang-tidy-diff FIRST: the tidy rung is launched in the background
+# behind ctest below, so its tool has to be resolved before that point. It
+# ships under several names (bare, .py, versioned like clang-tidy-diff-21.py) —
+# a bare-name guard finds none of the packaged spellings on Debian-family
+# systems and SILENTLY skipped this step once.
+tidy_diff=""
+for c in clang-tidy-diff clang-tidy-diff.py \
+    $(ls /usr/bin/clang-tidy-diff-*.py 2>/dev/null | sort -rV); do
+    if command -v "$c" >/dev/null 2>&1; then
+        tidy_diff=$c
+        break
+    fi
+done
+
+# THE GREEN-TREE STAMP. tools/verify.sh writes scripts/green-stamp.sh's output
+# to build/.velo-green-stamp when its whole ladder passes. If the stamp still
+# describes these exact bits, this hook would be repeating work that just
+# passed on the same inputs — 7 minutes of it, measured (serial ctest 247s +
+# tidy 175s) — so it skips the build/ctest/tidy rungs and SAYS SO. The cheap
+# rungs above always run.
+#
+# Two conditions, both required, and both erring toward doing the work:
+#   - the stamp matches (same files tracked AND untracked, same CMake cache,
+#     same compiler / clang-tidy / clang-format versions);
+#   - the worktree has NO unstaged tracked changes, so the bits being committed
+#     are the bits verify.sh actually built and tested. verify.sh tests the
+#     WORKTREE, so without this a partially-staged commit could be certified by
+#     a run that never saw that combination.
+# Anything unexpected — no stamp, unreadable stamp, no git — falls through to
+# the full ladder. A wrong skip is worse than a slow hook.
+# A DOCS-TIER stamp (`docs-only-head=`, verify.sh's docs tier, gitea #1253)
+# is recomputed the same way, so it matches only while HEAD is the commit it
+# was proved on top of, AND only when the STAGED diff is docs-only: the stamp
+# hashes tracked and untracked files alike, so `git rm --cached` of a code
+# file leaves its bits unchanged but makes the commit a code diff.
+#
+# THE DOCS TIER: a staged diff whose every path is docs-only
+# (tools/ladder_paths.tsv) runs the doc gates and the tests that read a changed
+# doc, as verify.sh's docs tier does, and builds only when a `docs-bin-*` row
+# wakes. A planner failure is a code diff (the full ladder).
+docs_plan=""
+if [ -d build ]; then
+    docs_plan=$(sh tools/ladder_paths.sh --cached 2>/dev/null || echo "")
+    printf '%s\n' "$docs_plan" | grep -q '^tier: docs-only' || docs_plan=""
+fi
+rest="the full ladder"
+[ -n "$docs_plan" ] && rest="the docs tier"
+skip_heavy=0
+if [ -d build ] && [ -f build/.velo-green-stamp ]; then
+    want=$(cat build/.velo-green-stamp 2>/dev/null || echo "")
+    smode=""
+    case $want in *" docs-only-head="*) smode=--docs-only ;; esac
+    have=$(sh scripts/green-stamp.sh $smode build 2>/dev/null || echo "")
+    [ -n "$smode" ] && [ -z "$docs_plan" ] && have=""
+    if [ -n "$want" ] && [ "$want" = "$have" ]; then
+        if git diff --quiet 2>/dev/null; then
+            skip_heavy=1
+            echo "pre-commit: GREEN-TREE STAMP matches — build, tests and"
+            echo "            clang-tidy were already proved on these exact"
+            echo "            bits by tools/verify.sh; SKIPPING those rungs."
+            echo "            (force them: rm build/.velo-green-stamp)"
+        else
+            echo "pre-commit: green stamp matches, but the worktree has"
+            echo "            unstaged changes — running $rest."
+        fi
+    else
+        echo "pre-commit: no green stamp for these exact bits — running"
+        echo "            $rest."
+    fi
+fi
+
+if [ "$skip_heavy" = "1" ]; then
+    : # proved already; the stamp said which bits and how
+elif [ -n "$docs_plan" ]; then
+    docs_re=$(printf '%s\n' "$docs_plan" | sed -n 's/^docs-regex: *//p')
+    docs_run=$(printf '%s\n' "$docs_plan" | sed -n 's/^docs-run: //p' | tr '\n' ' ')
+    echo "pre-commit: docs-only commit — running the docs tier (${docs_run% });"
+    echo "            no suite, no clang-tidy."
+    if printf '%s\n' "$docs_plan" | grep -q '^docs-build: yes' &&
+        ! cmake --build build >/dev/null; then
+        echo "pre-commit: build failed (run: cmake --build build)" >&2
+        fail=1
+    elif [ -z "$docs_re" ] || ! sh "$root/tools/ctest_floor.sh"; then
+        fail=1
+    elif ! env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_PREFIX \
+        -u GIT_OBJECT_DIRECTORY -u GIT_COMMON_DIR \
+        ctest --test-dir build --no-tests=error -R "$docs_re" >/dev/null 2>&1; then
+        echo "pre-commit: docs-tier ctest failed (run: ctest --test-dir build -R '$docs_re' --output-on-failure)" >&2
+        fail=1
+    fi
+elif [ -d build ]; then
+    if ! cmake --build build >/dev/null; then
+        echo "pre-commit: build failed (run: cmake --build build)" >&2
+        fail=1
+    else
+        # Diff-scoped clang-tidy, in the BACKGROUND behind ctest: it needs only
+        # compile_commands.json, so the two overlap — the same arrangement
+        # tools/verify.sh documents, worth ~122s of the ~175s tidy costs here.
+        # Launched strictly AFTER the build rung, because two build-tool
+        # invocations in one build dir can race and ctest does not invoke the
+        # build tool.
+        #
+        # Only staged lines are judged, so the gate does not trip on
+        # pre-existing legacy findings. codegen_driver.c is a TEMPLATE fragment
+        # appended to generated C (it references the generated program's
+        # symbols), so it can never lint as a standalone TU — excluded, as the
+        # tree-wide tidy target already does; its correctness gate is the
+        # codegen-parity suite, which compiles and RUNS it against every
+        # example. tests/cmake_lib/ is excluded for the same reason in a new
+        # coat: its host.c includes a header GENERATED inside the nested
+        # sample project's build, so it can never lint as a standalone TU —
+        # its correctness gate is the velo_cmake_library ctest case, which
+        # configures, builds and RUNS it. modules/*/*.gen.c is excluded for
+        # the same reason as the tree-wide target's IMPLICIT exclusion of it
+        # (that target's anchored regex only walks src/, tests/ and bench/,
+        # so a generated module unit never reaches it at all —
+        # same emitter-normal-classes reasoning as .clang-format-ignore's
+        # identical glob) — a staged diff has no such boundary, so it needs
+        # the exclusion spelled out. src/velo/lang/passes/*.gen.{c,h} (gitea
+        # #351: compiler passes written in velo, checked in as `--emit-lib`
+        # pairs) are excluded for the same reason — and, unlike modules/,
+        # they DO sit under the tree-wide target's src/ regex, which
+        # excludes `.gen.c` explicitly (CMakeLists.txt's tidy target).
+        # The log lives in build/, NOT $TMPDIR: /tmp here is a 7.5 GB tmpfs
+        # that has already killed a session, and verify.sh records the failure
+        # mode a full one produces — a log truncated by ENOSPC yields zero
+        # findings and a green gate.
+        tidy_log="build/.velo-tidy-diff.log"
+        # A staged .c absent from the compile database is NOT linted (guessed
+        # flags fail on a platform-only unit): tools/tidy_diff_filter.py, the
+        # filter verify.sh's diff-scoped tidy uses, drops it and leaves a note
+        # here, printed below.
+        tidy_skip="build/.velo-tidy-diff.skip"
+        rm -f "$tidy_skip"
+        tidy_bg_pid=""
+        if [ -z "$tidy_diff" ]; then
+            # LOUDLY, not silently: this step was once skipped in silence
+            # because a bare-name guard found none of the packaged spellings,
+            # which is why the resolver above exists.
+            echo "pre-commit: WARNING — no clang-tidy-diff found; the tidy" >&2
+            echo "            check did NOT run for this commit." >&2
+        elif ! : >"$tidy_log" 2>/dev/null; then
+            echo "pre-commit: WARNING — cannot write $tidy_log; the tidy" >&2
+            echo "            check did NOT run for this commit." >&2
+            tidy_log=""
+        fi
+        if [ -n "$tidy_diff" ] && [ -n "$tidy_log" ]; then
+            (git diff --cached -U0 --diff-filter=ACM -- '*.c' '*.h' \
+                ':!tests/system/codegen_driver.c' ':!tests/cmake_lib/*' \
+                ':!modules/*/*.gen.c' ':!src/velo/lang/passes/*.gen.c' \
+                ':!src/velo/lang/passes/*.gen.h' ':!src/velo/lib/zlib/*' ':!src/velo/lib/stb/*' \
+                ':!src/velo/lib/sodium/*' |
+                { if command -v python3 >/dev/null 2>&1; then
+                    python3 "$root/tools/tidy_diff_filter.py" build "$tidy_skip"
+                  else
+                    echo "tidy: no python3, compile-database filter off" >"$tidy_skip"
+                    cat
+                  fi; } |
+                "$tidy_diff" -p1 -path build -quiet >"$tidy_log" 2>/dev/null
+                # One-TU fragments (*.inc, docs/dev/conventions.md) are not
+                # TUs, so the diff above cannot select them; a staged one
+                # tidies each parent .c that includes it, WHOLE
+                # (.clang-tidy's HeaderFilterRegex reports fragment findings
+                # through the parent, which the full gate holds at zero, so
+                # this judges the fragment, not legacy).
+                for frag in $(git diff --cached --name-only \
+                    --diff-filter=ACM -- 'src/velo/*.inc' ':!*.gen.inc'); do
+                    # The parent is a .c in the fragment's own directory.
+                    base=$(basename "$frag" | sed 's/\./\\./g')
+                    parents=$(grep -lE "#[[:space:]]*include[[:space:]]*\"([^\"]*/)?${base}\"" \
+                        "$(dirname "$frag")"/*.c 2>/dev/null)
+                    if [ -z "$parents" ]; then
+                        echo "pre-commit: WARNING — no parent .c includes $frag; it was NOT tidied." >>"$tidy_log"
+                    fi
+                    for parent in $parents; do
+                        clang-tidy -p build --quiet "$parent" \
+                            >>"$tidy_log" 2>/dev/null
+                    done
+                done) &
+            tidy_bg_pid=$!
+        fi
+        # DERIVED FROM THE HOST — half the hardware threads, floor 2 — by
+        # the SAME rule and for the same reasons as tools/verify.sh, which
+        # carries the measurements. Keep the two spellings identical: they
+        # gate the same suite in the same configuration (tests running
+        # against a concurrent tidy), and a hook that tested at a different
+        # width from the ladder would certify something the ladder never ran.
+        # Override for one commit: VELO_VERIFY_CTEST_J=n git commit ...
+        # When this rung runs (no matching stamp) it runs every ctest case, the
+        # nightly set included; a stamp from a ladder that deferred the set skips
+        # it (docs/dev/verify-ladder.md#ladder-tiers).
+        if [ -z "${VELO_VERIFY_CTEST_J:-}" ]; then
+            ctest_j=$(( $(nproc 2>/dev/null || echo 4) / 2 ))
+            if [ "$ctest_j" -lt 2 ]; then
+                ctest_j=2
+            fi
+        else
+            ctest_j=$VELO_VERIFY_CTEST_J
+        fi
+        # git exports GIT_INDEX_FILE (and may export GIT_DIR/GIT_WORK_TREE)
+        # to this hook. ctest must not inherit them: a test that builds its
+        # own throwaway repo would otherwise write THIS commit's index — a
+        # self-test's `git add -A` once left the index holding 3 files and
+        # the commit deleting the other ~980 (2026-10-01, caught before
+        # push; pinned by bench_report_tooling's case 8). verify.sh runs
+        # ctest with none of these set, so this is also what keeps the hook
+        # testing the same configuration the ladder does.
+        if ! sh "$root/tools/ctest_floor.sh"; then
+            fail=1
+        elif ! env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_PREFIX \
+            -u GIT_OBJECT_DIRECTORY -u GIT_COMMON_DIR \
+            ctest --test-dir build -j"$ctest_j" >/dev/null 2>&1; then
+            echo "pre-commit: ctest failed (run: ctest --test-dir build --output-on-failure)" >&2
+            fail=1
+        fi
+        tidy_rc=0
+        if [ -n "$tidy_bg_pid" ]; then
+            wait "$tidy_bg_pid" || tidy_rc=$?
+        fi
+        if [ -s "$tidy_skip" ]; then
+            echo "pre-commit: $(cat "$tidy_skip")" >&2
+        fi
+        # Judge by FINDINGS in the output, not the tool's exit status — the
+        # exit code is version-unreliable for the clean-diff case (verify.sh
+        # documents the same), and trusting it could false-abort a clean
+        # commit. The `warning:`/`error:` colon forms do not match the
+        # "N warnings generated" noise line.
+        if [ -n "$tidy_log" ] && grep -qE 'warning:|error:' "$tidy_log"; then
+            echo "pre-commit: clang-tidy flagged new issues in changed lines:" >&2
+            grep -E 'warning:|error:' "$tidy_log" >&2
+            echo "(reproduce: git diff --cached -U0 --diff-filter=ACM -- '*.c' '*.h' \
+                 ':!tests/system/codegen_driver.c' ':!tests/cmake_lib/*' \
+                 ':!modules/*/*.gen.c' ':!src/velo/lang/passes/*.gen.c' \
+                 ':!src/velo/lang/passes/*.gen.h' ':!src/velo/lib/zlib/*' ':!src/velo/lib/stb/*' \
+                 ':!src/velo/lib/sodium/*' |
+                 python3 tools/tidy_diff_filter.py build /dev/stderr |
+                 $tidy_diff -p1 -path build)" >&2
+            fail=1
+        elif [ -n "$tidy_log" ] && [ "$tidy_rc" != "0" ] &&
+            [ ! -s "$tidy_log" ]; then
+            # No findings AND a non-zero exit AND an empty log is not "clean" —
+            # it is "tidy did not run": a missing compile DB, a crash, a
+            # truncated write. The findings-not-exit-status rule exists because
+            # the exit code is unreliable for the CLEAN case, not to make a
+            # silent non-run indistinguishable from a pass.
+            echo "pre-commit: clang-tidy produced no output and exited $tidy_rc" >&2
+            echo "            — treating that as a FAILED check, not a clean one." >&2
+            fail=1
+        fi
+    fi
+else
+    echo "pre-commit: no build/ dir — skipping build, tests, clang-tidy" >&2
+fi
+
+if [ "$fail" != "0" ]; then
+    echo "pre-commit: checks failed; commit aborted (bypass: VELO_SKIP_HOOKS=1)" >&2
+    exit 1
+fi
+exit 0

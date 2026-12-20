@@ -1,0 +1,714 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# landq_daemon: the queue's one owner (gitea #1569, docs/landq-design.md
+# sections 3 and 9). A module of apps-velo/landq.velo.
+#
+# It serves the queue a batch at a time (docs section 6), in the landing
+# worktree. Before each phase it rewrites `<state>/batch`, so a
+# restart knows what was in flight: a batch whose pushed head is an
+# ancestor of the remote's master landed; any other ticket left `landing`
+# (with or without a batch file) goes back to the queue with its number,
+# once: a second crash bounces it. The end of a batch writes its tickets'
+# states first and removes the batch file last. Every job appends one row to
+# `<state>/measure.tsv`. Progress goes to stderr; stdout stays empty.
+"""landq_daemon: serve the queue, resume a crashed batch, measure."""
+
+import fs
+import sys
+from landq_land import Config, Prepared, append_log, beat_path, bounded_git, failure_files, fetch
+from landq_land import git_line, git_ok, net_ms, reset, stack, verify
+from landq_lease import Box, Request, beat_default_s, cancel_request, grant_pass, hostname, is_open
+from landq_lease import load_boxes, load_requests, meets, new_request, number_of, release, wait_granted
+from landq_store import Answer, Entry, State, Taken, Ticket, archive_locked, field, int_of, iso, load, lock, move
+from landq_store import touch, unlock
+from landq_store import now_s, read_or_empty, take
+from landq_growth import last_week, measure_trend, write_report
+import time
+
+# A daemon lock whose heartbeat is older than this many polls is stale.
+const _stale_polls: int = 3
+# The bound on the best-effort mirror push.
+const _mirror_ms: int = 60000
+# The daemon measures at least this often while idle (docs 9.3).
+const _measure_gap_s: int = 600
+# The file whose presence marks a worktree as the daemon's to reset
+# (`git rev-parse --git-path`), so it never resets anyone's work tree.
+const worktree_mark: str = "landq-worktree"
+
+
+struct Job:
+    """One row of `measure.tsv` (docs section 9.1): the tickets
+    (comma-separated, oldest first), their tags, the tier, the head and
+    base ("" for none), the oldest ticket's wait, the seconds from the
+    batch's start to the job's end, the ladder's seconds (-1 when it did
+    not run) and the result (`landed`, `bounced`, `retry`, `dropped`, or
+    `split` for a red batch sent to bisection)."""
+    nums: str
+    who: str
+    tier: str
+    head: str
+    base: str
+    wait_s: int
+    land_s: int
+    ladder_s: int
+    result: str
+
+
+struct Served:
+    """What one batch printed, and whether the daemon must stop (a state it
+    could not write: the batch file stays for the next start)."""
+    line: str
+    stop: bool
+
+
+struct Ran:
+    """What one group of a batch did: the lines it printed, its tickets a
+    red ladder sent to bisection (comma-separated, "" for none), and
+    whether the daemon must stop."""
+    lines: List[str]
+    split: str
+    stop: bool
+
+
+task batch_path(dir: str) -> str:
+    """The batch in flight."""
+    return dir + "/batch"
+
+
+task write_batch(dir: str, nums: str, phase: str, base: str, head: str, started: int) -> bool:
+    """Records the batch in flight (its tickets comma-separated); whether it
+    was written."""
+    match fs.write_file(batch_path(dir), f"tickets {nums}\nphase {phase}\nbase {base}\nhead {head}\nstarted_s {started}\n"):
+        case IoError(ep, code):
+            print(f"landq: cannot write {batch_path(dir)}: code {code}", file=stderr())
+            return False
+        case ok:
+            return True
+
+
+task drop_batch(dir: str) -> None:
+    """No batch in flight."""
+    match fs.remove_file(batch_path(dir)):
+        case IoError(ep, code):
+            pass
+        case ok:
+            pass
+    return None
+
+
+task in_batch(nums: str, n: int) -> bool:
+    """Ticket `n` is one of the comma-separated `nums`."""
+    return f"{n}" in nums.split(",")
+
+
+task nums_of(es: List[Entry]) -> str:
+    """The tickets' numbers, comma-separated."""
+    mut out: List[str] = []
+    for e in es:
+        out.append(f"{e.ticket.number}")
+    return ",".join(out)
+
+
+task tags_of(es: List[Entry]) -> str:
+    """The tickets' tags, comma-separated."""
+    mut out: List[str] = []
+    for e in es:
+        out.append(e.ticket.tag)
+    return ",".join(out)
+
+
+task entries_in(es: List[Entry], nums: str) -> List[Entry]:
+    """The entries of `es` whose tickets `nums` names, in `es`'s order."""
+    mut out: List[Entry] = []
+    for e in es:
+        if in_batch(nums, e.ticket.number):
+            out.append(e)
+    return out
+
+
+task on_master(cfg: Config, head: str) -> bool:
+    """`head` is an ancestor of the remote's master, as last fetched (the
+    push went through, perhaps with later pushes on top)."""
+    return head != "" and git_ok(cfg.worktree, ["merge-base", "--is-ancestor", head, f"refs/remotes/{cfg.remote}/master"])
+
+
+task short(sha: str) -> str:
+    """A commit as `ladder_stats.sh ident` spells a clean tree's, "-" for
+    none, so a row joins ladder-stats.tsv."""
+    return sha[0:10] if sha != "" else "-"
+
+
+task first_word(path: str) -> str:
+    """The first word of the file `path`, "-" where it cannot be read."""
+    t: str = read_or_empty(path)
+    return t.split(" ")[0].strip() if t != "" else "-"
+
+
+task mem_available_g() -> str:
+    """/proc/meminfo's MemAvailable in GiB to one decimal, "-" without it."""
+    for line in read_or_empty("/proc/meminfo").split("\n"):
+        if line.startswith("MemAvailable:"):
+            kb: int = int_of(line[13:].strip().split(" ")[0])
+            if kb >= 0:
+                return f"{kb / 1048576.0:.1f}"
+    return "-"
+
+
+task measure(cfg: Config, j: Job, load_start: str, mem_start: str) -> None:
+    """Appends the job's row to `measure.tsv` (docs section 9.1)."""
+    tickets: List[str] = j.nums.split(",")
+    row: str = (f"{iso(now_s())}\tland-{tickets[0]}\tlanding\t{cfg.executor}\t{j.tier}\t{j.who}\t{j.nums}\t"
+                + f"{len(tickets)}\t{short(j.head)}\t{short(j.base)}\t{j.wait_s}\t{j.land_s}\t{j.ladder_s}\t"
+                + f"{load_start}\t{mem_start}\t{j.result}\n")
+    match fs.append_file(cfg.state + "/measure.tsv", row):
+        case IoError(ep, code):
+            print(f"landq: cannot append measure.tsv: code {code}", file=stderr())
+        case ok:
+            pass
+    return None
+
+
+task result_of(st: State) -> str:
+    """A ticket's result in a measure row: a ticket sent back to the queue
+    ran a job all the same."""
+    return "retry" if st.state == "queued" else st.state
+
+
+task again(old: State, end: int, why: str) -> State:
+    """A ticket sent back to the queue once (a `retried` note, which `take`
+    keeps), or bounced when it already was."""
+    if old.note.startswith("retried"):
+        return State("bounced", end, why, "", old.wait_s, -1, old.batch, old.shas)
+    return State("queued", end, "retried: " + why, "", -1, -1, "", "")
+
+
+task settle(cfg: Config, e: Entry, batch: str) -> str:
+    """Settles ticket `e`, left `landing` by a daemon that died: landed when
+    `batch` (the batch file, "" for none) names it, is pushing, and its
+    head is on the remote's master, else queued again once. "" once
+    written, else why not."""
+    n: int = e.ticket.number
+    now: int = now_s()
+    head: str = field(batch, "head")
+    nums: str = field(batch, "tickets")
+    mut st: State = again(e.state, now, "a crash while landing")
+    if in_batch(nums, n) and field(batch, "phase") == "pushing" and on_master(cfg, head):
+        started: int = int_of(field(batch, "started_s"))
+        st = State("landed", now, "resumed: the push had gone through", head,
+                   e.state.wait_s, now - started, e.state.batch, e.state.shas)
+    why: str = move(cfg.state, n, "landing", st)
+    if why != "":
+        return why
+    print(f"ticket {n} {st.state} (resumed)", file=stderr())
+    measure(cfg, Job(f"{n}", e.ticket.tag, e.ticket.tier, head, field(batch, "base"), st.wait_s, st.land_s, -1,
+                     result_of(st)), "-", "-")
+    return ""
+
+
+task resume(cfg: Config) -> bool:
+    """Settles every ticket a dead daemon left `landing` (the batch file's,
+    those of its batch still waiting for their turn in a bisection, and
+    any taken before the batch file was written); whether the daemon may
+    go on (it cannot when the remote cannot be fetched or a state not
+    written)."""
+    batch: str = read_or_empty(batch_path(cfg.state))
+    mut left: List[Entry] = []
+    for e in load(cfg.state):
+        if e.state.state == "landing":
+            left.append(e)
+    if batch == "" and len(left) == 0:
+        return True
+    if not fetch(cfg):
+        print(f"landq: cannot fetch {cfg.remote} to settle a crashed batch", file=stderr())
+        return False
+    for e in left:
+        why: str = settle(cfg, e, batch)
+        if why != "":
+            print(why, file=stderr())
+            return False
+    drop_batch(cfg.state)
+    reset(cfg)
+    return True
+
+
+task keep_failure(cfg: Config, logs: str) -> None:
+    """Copies a red ladder's failure files into the ticket's log directory
+    (`verify` removed an earlier ladder's first)."""
+    for src in failure_files(cfg.worktree):
+        match fs.copy_file(src, logs + "/" + src.split("/")[-1]):
+            case IoError(ep, code):
+                pass
+            case ok:
+                pass
+    return None
+
+
+task push(cfg: Config, base: str, head: str) -> str:
+    """Pushes the worktree's HEAD as the remote's master: "" once it is
+    there (a push that failed or ran out of time but whose head the remote
+    holds counts), else why not. Then the mirror, best effort and bounded:
+    its failure is printed only (the next landing's push catches it up)."""
+    status: int = bounded_git(cfg.worktree, ["push", "-q", cfg.remote, "HEAD:refs/heads/master"], net_ms, beat_path(cfg))
+    if status != 0:
+        if not fetch(cfg):
+            return f"retry: push failed (exit {status}) and the remote cannot be fetched"
+        if not on_master(cfg, head):
+            if git_line(cfg.worktree, ["rev-parse", f"refs/remotes/{cfg.remote}/master"]) != base:
+                return "retry: push refused: master moved"
+            return "retry: push timed out" if status == -2 else f"retry: push failed (exit {status})"
+    if cfg.mirror != "":
+        if bounded_git(cfg.worktree, ["push", "-q", cfg.mirror, "HEAD:refs/heads/master"], _mirror_ms, beat_path(cfg)) != 0:
+            print(f"landq: mirror {cfg.mirror} push FAILED (non-fatal; the next landing catches up)", file=stderr())
+    return ""
+
+
+task line_of(n: int, st: State) -> str:
+    """What the daemon prints for a ticket's end."""
+    return f"ticket {n} {st.state}" + (f": {st.note}" if st.note != "" else "")
+
+
+task end_all(cfg: Config, es: List[Entry], sts: List[State], j: Job, load_start: str, mem_start: str) -> Ran:
+    """Moves each ticket of `es` from landing to its state in `sts`, then
+    appends the job's row; stops at the first state it cannot write."""
+    mut lines: List[str] = []
+    mut i: int = 0
+    while i < len(es):
+        n: int = es[i].ticket.number
+        why: str = move(cfg.state, n, "landing", sts[i])
+        if why != "":
+            lines.append(f"ticket {n}: {why}; the batch file stays for the next start")
+            return Ran(lines, "", True)
+        lines.append(line_of(n, sts[i]))
+        i += 1
+    measure(cfg, j, load_start, mem_start)
+    return Ran(lines, "", False)
+
+
+task again_all(cfg: Config, es: List[Entry], why: str, base: str, head: str, started: int,
+               ladder_s: int, load_start: str, mem_start: str) -> Ran:
+    """Every ticket of `es` back to the queue once (`why` without its
+    `retry: `), measured as one job."""
+    end: int = now_s()
+    mut sts: List[State] = []
+    for e in es:
+        sts.append(again(e.state, end, why[7:] if why.startswith("retry: ") else why))
+    j: Job = Job(nums_of(es), tags_of(es), es[0].ticket.tier, head, base, es[0].state.wait_s, end - started,
+                 ladder_s, "retry")
+    return end_all(cfg, es, sts, j, load_start, mem_start)
+
+
+struct Off:
+    """A ticket that could not be stacked: its new state and the result its
+    measure row gives."""
+    st: State
+    result: str
+
+
+task off_stack(e: Entry, p: Prepared, later: bool, logs: str, started: int) -> Off:
+    """Ticket `e`'s end when it could not be stacked: back to the queue
+    once when git failed; back to the head of the queue, its retry
+    unspent, when it conflicts with the batch's tickets before it or its
+    picks are already among theirs (`later`; the next batch tries it on
+    master alone); else bounced."""
+    end: int = now_s()
+    why: str = p.why + ("; " + p.notes if p.notes != "" else "")
+    if p.why.startswith("retry:"):
+        st: State = again(e.state, end, p.why[7:])
+        return Off(st, result_of(st))
+    if later and (p.why.startswith("conflict") or p.why.startswith("empty")):
+        kept: str = e.state.note if e.state.note.startswith("retried") else ""
+        return Off(State("queued", end, kept if kept != "" else "dropped from a batch: " + why, "", -1, -1, "", ""),
+                   "dropped")
+    return Off(State("bounced", end, why, logs, e.state.wait_s, end - started, e.state.batch, p.shas), "bounced")
+
+
+task run_group(cfg: Config, grp: List[Entry], started: int, load_start: str, mem_start: str) -> Ran:
+    """One group of a batch (all of it, or a half in a bisection): stacks
+    its tickets on the remote's master, runs ONE ladder and pushes when it
+    is green. A red group of several tickets is returned for bisection, its
+    tickets still `landing`; a red single ticket bounces with its logs."""
+    first: int = grp[0].ticket.number
+    logs: str = f"{cfg.state}/logs/{first}"
+    match fs.make_dir(logs, parents=True):
+        case IoError(ep, code):
+            pass
+        case ok:
+            pass
+    log: str = logs + "/verify.log"
+    append_log(log, f"landq: tickets {nums_of(grp)} at {iso(now_s())}\n")
+    if not write_batch(cfg.state, nums_of(grp), "picking", "", "", started):
+        return again_all(cfg, grp, "cannot record the batch", "", "", started, -1, load_start, mem_start)
+    base: str = reset(cfg)
+    if base == "":
+        return again_all(cfg, grp, "git cannot reset the worktree", "", "", started, -1, load_start, mem_start)
+    mut lines: List[str] = []
+    mut kept: List[Entry] = []
+    mut picked: List[Prepared] = []
+    mut under: str = base
+    for e in grp:
+        p: Prepared = stack(cfg, e.ticket, under, log)
+        if p.why == "":
+            kept.append(e)
+            picked.append(p)
+            under = p.head
+        else:
+            off: Off = off_stack(e, p, len(kept) > 0, logs, started)
+            r: Ran = end_all(cfg, [e], [off.st], Job(f"{e.ticket.number}", e.ticket.tag, e.ticket.tier, "", base,
+                                                     e.state.wait_s, now_s() - started, -1, off.result),
+                             load_start, mem_start)
+            lines += r.lines
+            if r.stop:
+                return Ran(lines, "", True)
+    if len(kept) == 0:
+        return Ran(lines, "", False)
+    nums: str = nums_of(kept)
+    mut i: int = 0
+    while i < len(kept):
+        s: State = kept[i].state
+        why: str = move(cfg.state, kept[i].ticket.number, "landing",
+                        State("landing", s.at, s.note, "", s.wait_s, -1, s.batch, picked[i].shas))
+        if why != "":
+            lines.append(why)
+            r2: Ran = again_all(cfg, kept, "cannot record the batch", base, under, started, -1, load_start, mem_start)
+            return Ran(lines + r2.lines, "", r2.stop)
+        i += 1
+    if not write_batch(cfg.state, nums, "verifying", base, under, started):
+        r3: Ran = again_all(cfg, kept, "cannot record the batch", base, under, started, -1, load_start, mem_start)
+        return Ran(lines + r3.lines, "", r3.stop)
+    tier: str = kept[0].ticket.tier
+    t0: int = now_s()
+    status: int = verify(cfg, base, tier, log)
+    ladder_s: int = now_s() - t0
+    if status != 0 and len(kept) > 1:
+        measure(cfg, Job(nums, tags_of(kept), tier, under, base, kept[0].state.wait_s, now_s() - started,
+                         ladder_s, "split"), load_start, mem_start)
+        lines.append(f"tickets {nums} red (ladder exit {status}): bisecting")
+        return Ran(lines, nums, False)
+    end: int = now_s()
+    mut sts: List[State] = []
+    if status != 0:
+        keep_failure(cfg, logs)
+        p0: Prepared = picked[0]
+        note: str = f"red: ladder exit {status}" + ("; " + p0.notes if p0.notes != "" else "")
+        sts.append(State("bounced", end, note, logs, kept[0].state.wait_s, end - started, kept[0].state.batch, p0.shas))
+        r4: Ran = end_all(cfg, kept, sts, Job(nums, tags_of(kept), tier, under, base, kept[0].state.wait_s,
+                                              end - started, ladder_s, "bounced"), load_start, mem_start)
+        return Ran(lines + r4.lines, "", r4.stop)
+    if not write_batch(cfg.state, nums, "pushing", base, under, started):
+        r5: Ran = again_all(cfg, kept, "cannot record the batch", base, under, started, ladder_s, load_start, mem_start)
+        return Ran(lines + r5.lines, "", r5.stop)
+    pushed: str = push(cfg, base, under)
+    if pushed != "":
+        r6: Ran = again_all(cfg, kept, pushed, base, under, started, ladder_s, load_start, mem_start)
+        return Ran(lines + r6.lines, "", r6.stop)
+    end2: int = now_s()
+    i = 0
+    while i < len(kept):
+        s2: State = kept[i].state
+        sts.append(State("landed", end2, picked[i].notes, under, s2.wait_s, end2 - started, s2.batch, picked[i].shas))
+        i += 1
+    r7: Ran = end_all(cfg, kept, sts, Job(nums, tags_of(kept), tier, under, base, kept[0].state.wait_s,
+                                          end2 - started, ladder_s, "landed"), load_start, mem_start)
+    return Ran(lines + r7.lines, "", r7.stop)
+
+
+task serve_batch(cfg: Config, taken: List[Entry]) -> Served:
+    """Lands the batch `take` moved to landing (a crash before its batch
+    file is written is settled by `resume` all the same). A red group of
+    several tickets splits in halves, the older half first, each landing
+    on what the one before pushed (docs section 6.2)."""
+    started: int = now_s()
+    load_start: str = first_word("/proc/loadavg")
+    mem_start: str = mem_available_g()
+    mut todo: List[str] = [nums_of(taken)]
+    mut lines: List[str] = []
+    while len(todo) > 0:
+        nums: str = todo[0]
+        todo = todo[1:]
+        r: Ran = run_group(cfg, entries_in(taken, nums), started, load_start, mem_start)
+        lines += r.lines
+        if r.stop:
+            return Served("\n".join(lines), True)
+        if r.split != "":
+            parts: List[str] = r.split.split(",")
+            half: int = len(parts) // 2
+            mut next: List[str] = [",".join(parts[0:half]), ",".join(parts[half:])]
+            next += todo
+            todo = next
+    drop_batch(cfg.state)
+    reset(cfg)
+    return Served("\n".join(lines), False)
+
+
+task age_s(path: str) -> int:
+    """Seconds since `path` was modified, -1 when it cannot be read."""
+    match fs.stat(path):
+        case IoError(ep, code):
+            return -1
+        case st:
+            return now_s() - st.modified_ns // 1000000000
+
+
+task daemon_lock(cfg: Config) -> str:
+    """Claims the daemon lock, taking over one whose heartbeat (or, before
+    its first beat, the lock itself) is older than `_stale_polls` polls:
+    "" once held, else why not. Two daemons starting at once over one
+    stale lock can both take it over (no owner token until a pid exists)."""
+    d: str = cfg.state + "/daemon.lock"
+    match fs.make_dir(d):
+        case IoError(ep, code):
+            if fs.error_kind(IoError(ep, code)) != fs.ErrorKind.EXISTS:
+                return f"landq: cannot make {d} (code {code})"
+            mut age: int = age_s(beat_path(cfg))
+            if age < 0:
+                age = age_s(d)
+            if age < 0 or age <= _stale_polls * cfg.poll_s:
+                return f"landq: another daemon holds {d}"
+        case ok:
+            pass
+    touch(beat_path(cfg))
+    return ""
+
+
+task daemon_unlock(cfg: Config) -> None:
+    """Drops the daemon lock."""
+    match fs.remove_file(beat_path(cfg)):
+        case IoError(ep, code):
+            pass
+        case ok:
+            pass
+    match fs.remove_dir(cfg.state + "/daemon.lock"):
+        case IoError(ep, code):
+            pass
+        case ok:
+            pass
+    return None
+
+
+task binary_ns(path: str) -> int:
+    """`path`'s modification time in nanoseconds, -1 without it."""
+    match fs.stat(path):
+        case IoError(ep, code):
+            return -1
+        case st:
+            return st.modified_ns
+
+
+task replaced(bin: str, born: int) -> bool:
+    """The daemon's own binary `bin` (tools/landq.sh's `LANDQ_SELF`; ""
+    off) is no longer the one of modification time `born` it started
+    from: it runs older rules than the queue's sources."""
+    return bin != "" and binary_ns(bin) != born
+
+
+task usable(cfg: Config) -> str:
+    """Why the worktree is not the daemon's to reset ("" when it is): it
+    must carry the mark (`touch "$(git -C WT rev-parse --git-path
+    landq-worktree)"`), name `remote` as a configured remote, and the
+    registry must hold a linux row of the executor's id for its leases."""
+    mark: str = git_line(cfg.worktree, ["rev-parse", "--git-path", worktree_mark])
+    if mark == "":
+        return f"landq: {cfg.worktree} is not a git work tree"
+    path: str = mark if mark.startswith("/") else cfg.worktree + "/" + mark
+    match fs.stat(path):
+        case IoError(ep, code):
+            return f"landq: {cfg.worktree} is not marked as the daemon's (touch {path})"
+        case st:
+            pass
+    if not git_ok(cfg.worktree, ["remote", "get-url", cfg.remote]):
+        return f"landq: {cfg.remote} is not a remote of {cfg.worktree}"
+    for b in load_boxes(cfg.state, cfg.executor):
+        if meets(b, f"linux,box:{cfg.executor}"):
+            return ""
+    return f"landq: no linux row {cfg.executor} in {cfg.state}/boxes.tsv for the landing leases"
+
+
+task end_own_leases(cfg: Config) -> None:
+    """Ends every open request naming this daemon's heartbeat: a dead
+    daemon's, which the new heartbeat would otherwise keep alive (docs
+    7.6)."""
+    for h in load_requests(cfg.state):
+        if is_open(h.st.state) and h.req.beat == beat_path(cfg):
+            n: int = h.req.number
+            a: Answer = (release(cfg.state, n, "crashed", -1, cfg.executor) if h.st.state == "granted"
+                         else cancel_request(cfg.state, n))
+            print(f"landq: a dead daemon's lease: {a.text}", file=stderr())
+    return None
+
+
+task landing_lease(cfg: Config) -> int:
+    """The lease of the next batch (docs 7.6): requested for the head of
+    the queue, `needs linux,box:<executor>`, beaten by the daemon's
+    heartbeat, waited for; its number, 0 when nothing is queued, -1 when
+    it could not be had."""
+    mut first: int = -1
+    mut tier: str = "land"
+    for e in load(cfg.state):
+        if first < 0 and e.state.state == "queued":
+            first = e.ticket.number
+            tier = e.ticket.tier
+    if first < 0:
+        return 0
+    r: Request = Request(0, "landing", f"land-{first}", f"linux,box:{cfg.executor}", False, 1, "-", tier, "-",
+                         "", "", 0, 0, False, beat_default_s, beat_path(cfg), hostname(), now_s())
+    a: Answer = new_request(cfg.state, r, -1, cfg.executor)
+    if a.code != 0:
+        print(a.text, file=stderr())
+        return -1
+    n: int = number_of(a.text)
+    w: Answer = wait_granted(cfg.state, n, cfg.executor)
+    if w.code != 0:
+        print(f"landq: the landing lease: {w.text}", file=stderr())
+        return -1
+    return n
+
+
+task end_lease(cfg: Config, n: int, result: str) -> None:
+    """Releases the batch's lease; one that expired meanwhile is printed."""
+    a: Answer = release(cfg.state, n, result, -1, cfg.executor)
+    if a.code != 0:
+        print(f"landq: the landing lease: {a.text}", file=stderr())
+    return None
+
+
+task archive_idle(cfg: Config) -> None:
+    """Archives the old tickets while nothing is queued (a take does it
+    otherwise), under the submit lock."""
+    if lock(cfg.state) != "":
+        return None
+    match archive_locked(cfg.state, now_s()):
+        case IoError(ep, code):
+            print(f"landq: cannot archive: {ep}: code {code}", file=stderr())
+        case ok:
+            pass
+    unlock(cfg.state)
+    return None
+
+
+task after_jobs(cfg: Config, last: int, force: bool) -> int:
+    """Measures (`--stats`: the trend, the growth and budget flags, the
+    capacity file) after a batch (`force`) or when the last measurement is
+    `_measure_gap_s` old, and with `--reports` writes last week's report
+    once; when it last measured."""
+    now: int = now_s()
+    if (cfg.stats == "" and cfg.reports == "") or (not force and now - last < _measure_gap_s):
+        return last
+    if cfg.stats != "":
+        a: Answer = measure_trend(cfg.state, cfg.stats, cfg.worktree, cfg.executor)
+        for line in a.text.split("\n"):
+            if a.code != 0 or line.startswith("flag "):
+                print(line, file=stderr())
+    if cfg.reports != "":
+        week: str = last_week(now)
+        if read_or_empty(f"{cfg.reports}/{week}.md") == "":
+            r: Answer = write_report(cfg.state, cfg.reports, week, cfg.worktree, cfg.executor)
+            print(f"landq: the weekly report: {r.text}", file=stderr())
+    return now
+
+
+struct Turn:
+    """One turn of the daemon's loop: the loop's exit status once it ends
+    (`code` 0 or more, else -1), when it last measured, and whether it
+    sleeps a poll before the next turn."""
+    code: int
+    measured: int
+    idle: bool
+
+
+task serve_turn(cfg: Config, measured: int) -> Turn:
+    """One turn of `serve_locked`: land the next batch under its lease, or
+    archive and measure when nothing was taken."""
+    touch(beat_path(cfg))
+    n: int = landing_lease(cfg)
+    if n < 0:
+        return Turn(1, measured, False)
+    mut taken: int = 0
+    mut m: int = measured
+    if n > 0:
+        t: Taken = take(cfg.state)
+        if t.why != "":
+            print(t.why, file=stderr())
+            end_lease(cfg, n, "stopped")
+            return Turn(1, m, False)
+        taken = len(t.entries)
+        if taken > 0:
+            s: Served = serve_batch(cfg, t.entries)
+            print(s.line, file=stderr())
+            end_lease(cfg, n, "stopped" if s.stop else "ok")
+            if s.stop:
+                return Turn(1, m, False)
+            m = after_jobs(cfg, m, True)
+        else:
+            end_lease(cfg, n, "empty")
+    # Nothing taken: a ticket submitted after the lease's look at the
+    # queue waits for the next poll. The archive moves on all the same.
+    if n == 0:
+        archive_idle(cfg)
+    if taken == 0:
+        m = after_jobs(cfg, m, False)
+        if cfg.once and n == 0:
+            return Turn(0, m, False)
+        grant_pass(cfg.state, cfg.executor, False)
+        return Turn(-1, m, True)
+    return Turn(-1, m, False)
+
+
+task serve_locked(cfg: Config, bin: str, born: int) -> int:
+    """The daemon's loop, holding the daemon lock: resume, then land the
+    next batch under its lease, again and again (with `once`, until the
+    queue is empty); 1 when it had to stop, 75 on an idle turn once its
+    binary `bin`, of modification time `born` when the daemon started, was
+    rebuilt (its service restarts it on the new rules).
+    Each turn runs in a child task of its own, so what it reads dies with
+    it: a daemon of weeks stays flat."""
+    if not resume(cfg):
+        return 1
+    end_own_leases(cfg)
+    mut measured: int = 0
+    while True:
+        mut turn: Turn = Turn(1, measured, False)
+        with Domain() as d:
+            c = spawn serve_turn(cfg, measured) inside d
+            turn = await c
+        if turn.code >= 0:
+            return turn.code
+        measured = turn.measured
+        if turn.idle:
+            if replaced(bin, born):
+                print(f"landq: {bin} was rebuilt since this daemon started: exit 75 for a restart on the new rules",
+                      file=stderr())
+                return 75
+            time.sleep(cfg.poll_s * 1000)
+    return 0
+
+
+task serve(cfg: Config) -> int:
+    """`landq daemon`: the single instance's loop, watching the binary
+    tools/landq.sh names in `LANDQ_SELF` (see `serve_as`)."""
+    return serve_as(cfg, sys.getenv("LANDQ_SELF"))
+
+
+task serve_as(cfg: Config, bin: str) -> int:
+    """The daemon's loop as the binary `bin` ("": none to watch); 2 when
+    the worktree is not one it may reset. A signal stops it gracefully: the
+    lock is dropped, a batch in flight stays for the next start."""
+    # Before anything that can park: a rebuild during the start-up (a
+    # resume can settle a crashed batch for minutes) still counts.
+    born: int = binary_ns(bin)
+    bad: str = usable(cfg)
+    if bad != "":
+        print(bad, file=stderr())
+        return 2
+    match fs.make_dir(cfg.state + "/tickets", parents=True):
+        case IoError(ep, code):
+            print(f"landq: cannot make {cfg.state}/tickets: code {code}", file=stderr())
+            return 1
+        case ok:
+            pass
+    held: str = daemon_lock(cfg)
+    if held != "":
+        print(held, file=stderr())
+        return 1
+    defer:
+        daemon_unlock(cfg)
+    return serve_locked(cfg, bin, born)

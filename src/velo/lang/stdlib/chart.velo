@@ -1,0 +1,724 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `chart` standard-library module: a chart is a value (`Chart`, its kind
+# a static sum `Kind = Line | Bar | Sparkline`) and `render` writes it as SVG
+# text, which embeds directly in an HTML page, scales through its viewBox and
+# golden-diffs cleanly in a test.
+#
+# The SVG is built as an `html` tree, so every piece of text (a title, a
+# label, a series name) is escaped by html's one rule per context, and an
+# attribute value cannot break out of its quotes.
+#
+# DETERMINISTIC: the same chart renders the same bytes on both backends and
+# every platform. Coordinates are fixed-point, rounded here (at most two
+# decimals, half away from zero, trailing zeros dropped), tick values are
+# integer multiples of a power of ten built from exact products, never
+# `log10`, and nothing reads a clock or a locale.
+#
+# NEVER A NaN COORDINATE: a NaN or infinite value (or one beyond 1e300) is a
+# GAP, skipped; no values renders the axes over 0..1; all-equal values widen
+# to a range around them; a plot area too small for its margins keeps a
+# minimum size.
+#
+# Colours come from CSS custom properties with fallbacks, in a stylesheet
+# scoped to `svg.velo-chart`: series N (1..8, cycling) is
+# `var(--chart-N, <fallback>)`, text `var(--chart-fg, currentColor)`, axes
+# `var(--chart-axis, currentColor)` and grid lines `var(--chart-grid,
+# currentColor)` at low opacity. An embedding page sets the properties per
+# theme; with none set, text and axes follow the page's own text colour, so
+# light and dark themes both read.
+"""SVG charts: line, bar (grouped or stacked) and sparkline charts as typed
+values, rendered to deterministic SVG text.
+
+@author Velo"""
+import html
+import math
+
+
+struct Series:
+    """One named run of values, one per x position. A NaN or infinite value
+    is a gap: a line breaks there and a bar is left out."""
+    name: str
+    values: List[float]
+
+
+struct Line:
+    """A line chart: one line per series over evenly spaced x positions;
+    `markers` draws a dot on every point (a point with no neighbour always
+    gets one)."""
+    markers: bool = False
+
+
+struct Bar:
+    """A bar chart: per label one bar per series side by side, or with
+    `stacked` one bar whose segments stack, positive values up from zero and
+    negative ones down."""
+    stacked: bool = False
+
+
+struct Sparkline:
+    """A sparkline: the first series as a small line with no axes, ticks,
+    labels or legend; `dot` marks the last value."""
+    dot: bool = True
+
+
+# What a chart draws, and that kind's own options.
+type Kind = Line | Bar | Sparkline
+
+
+struct Chart:
+    """A chart: its kind, the x labels, the series and the decorations.
+    `width` and `height` are the SVG's size in user units (its viewBox);
+    `legend` shows the series names when any series has one. Build one with
+    `line`, `bar` or `sparkline` and add series with `add`."""
+    kind: Kind
+    labels: List[str]
+    series: List[Series]
+    title: str = ""
+    x_label: str = ""
+    y_label: str = ""
+    width: int = 640
+    height: int = 320
+    legend: bool = True
+
+    def add(mut self, name: str, values: List[float]) -> Chart:
+        """Append a series named `name` (shown in the legend) holding
+        `values`, one per x position; returns the chart, so calls chain."""
+        self.series.append(Series(name, _floats(values)))
+        return self
+
+
+task _strs(xs: List[str]) -> List[str]:
+    """A new list of the strings of `xs`: a chart keeps its own data, so
+    the caller's list stays the caller's (and need not be `mut`)."""
+    mut out: List[str] = []
+    for x in xs:
+        out.append(x)
+    return out
+
+
+task _floats(xs: List[float]) -> List[float]:
+    """A new list of the values of `xs`, as `_strs`."""
+    mut out: List[float] = []
+    for x in xs:
+        out.append(x)
+    return out
+
+
+task line(labels: List[str], *, title: str = "", x_label: str = "",
+          y_label: str = "", width: int = 640, height: int = 320,
+          markers: bool = False, legend: bool = True) -> Chart:
+    """A line chart over x positions named by `labels` (fewer labels than
+    points leaves the rest unnamed); add its series with `Chart.add`."""
+    return Chart(Line(markers), _strs(labels), [], title, x_label, y_label,
+                 width, height, legend)
+
+
+task bar(labels: List[str], *, stacked: bool = False, title: str = "",
+         x_label: str = "", y_label: str = "", width: int = 640,
+         height: int = 320, legend: bool = True) -> Chart:
+    """A bar chart with one group (or with `stacked` one stacked bar) per
+    label; add its series with `Chart.add`. The y range always holds zero."""
+    return Chart(Bar(stacked), _strs(labels), [], title, x_label, y_label,
+                 width, height, legend)
+
+
+task sparkline(values: List[float], *, width: int = 100, height: int = 20,
+               dot: bool = True, title: str = "") -> Chart:
+    """A sparkline of `values`: a small line with no axes. `title` is the
+    SVG's accessible name, not drawn."""
+    return Chart(Sparkline(dot), [], [Series("", _floats(values))], title,
+                 "", "", width, height, False)
+
+
+struct _Frame:
+    """The plot area in SVG units and the y range it maps."""
+    x0: float
+    x1: float
+    y0: float
+    y1: float
+    lo: float
+    hi: float
+
+
+struct _Nice:
+    """A nice number: `nf` (1, 2 or 5) times ten to the `e`."""
+    nf: int
+    e: int
+
+
+struct _Ticks:
+    """The y axis: the range the ticks span, the tick values, and how many
+    decimals each label prints."""
+    lo: float
+    hi: float
+    values: List[float]
+    decimals: int
+
+
+task _finite(v: float) -> bool:
+    """Whether `v` is drawable: not NaN, not infinite, within 1e300 (so a
+    difference of two never overflows)."""
+    return v == v and v <= 1.0e300 and v >= -1.0e300
+
+
+task _scaled(m: int, e: int) -> float:
+    """`m` times ten to the `e`, from exact products (one rounding for a
+    negative `e`): the same bits on every platform, unlike `log10`."""
+    mut p: float = 1.0
+    mut k: int = e
+    if k < 0:
+        k = -k
+    while k > 0:
+        p = p * 10.0
+        k -= 1
+    if e < 0:
+        return float(m) / p
+    return float(m) * p
+
+
+task _nice(x: float, round_up: bool) -> _Nice:
+    """The nice number near `x` > 0 (Heckbert): rounded to the nearest of
+    1, 2, 5 times a power of ten, or with `round_up` the next one up."""
+    mut e: int = 0
+    while x >= _scaled(10, e):
+        e += 1
+    while x < _scaled(1, e):
+        e -= 1
+    f: float = x / _scaled(1, e)
+    mut nf: int = 10
+    if round_up:
+        if f <= 1.0:
+            nf = 1
+        elif f <= 2.0:
+            nf = 2
+        elif f <= 5.0:
+            nf = 5
+    else:
+        if f < 1.5:
+            nf = 1
+        elif f < 3.0:
+            nf = 2
+        elif f < 7.0:
+            nf = 5
+    if nf == 10:
+        return _Nice(1, e + 1)
+    return _Nice(nf, e)
+
+
+task _ticks(lo: float, hi: float, want: int) -> _Ticks:
+    """About `want` nice tick values covering `lo` < `hi`."""
+    span: _Nice = _nice(hi - lo, True)
+    st: _Nice = _nice(_scaled(span.nf, span.e) / float(want - 1), False)
+    step: float = _scaled(st.nf, st.e)
+    k0: int = math.floor(lo / step)
+    k1: int = math.ceil(hi / step)
+    mut vals: List[float] = []
+    mut k: int = k0
+    while k <= k1:
+        vals.append(_scaled(k * st.nf, st.e))
+        k += 1
+    mut dec: int = 0
+    if st.e < 0:
+        dec = -st.e
+    return _Ticks(vals[0], vals[len(vals) - 1], vals, dec)
+
+
+task _num(x: float) -> str:
+    """`x` as a coordinate: at most two decimals, rounded half away from
+    zero here rather than by the C library's `%.2f` (whose ties differ
+    between libraries), trailing zeros dropped, never `-0`."""
+    a: float = abs(x)
+    if a >= 1.0e15:
+        return f"{x:.0f}"
+    n: int = math.floor(a * 100.0 + 0.5)
+    if n == 0:
+        return "0"
+    mut s: str = str(n // 100)
+    frac: int = n % 100
+    if frac != 0:
+        if frac < 10:
+            s += ".0" + str(frac)
+        else:
+            s += "." + str(frac).rstrip("0")
+    if x < 0.0:
+        return "-" + s
+    return s
+
+
+task _fixed(x: float, decimals: int) -> str:
+    """Tick value `x` with exactly `decimals` decimals, never `-0`."""
+    s: str = format(x, "." + str(decimals) + "f")
+    if s.startswith("-") and s.strip("-0.") == "":
+        return s[1:len(s)]
+    return s
+
+
+task _width_of(s: str, px: float) -> float:
+    """The estimated width of text `s` at `px` per character."""
+    return float(len(s)) * px
+
+
+task _el(tag: str, cls: str) -> html.Element:
+    """An SVG element `tag` with class `cls` ("" for none)."""
+    mut e = html.element(tag)
+    if cls != "":
+        e.attr("class", cls)
+    return e
+
+
+task _text(x: float, y: float, anchor: str, cls: str, s: str) -> html.Element:
+    """A `<text>` at (`x`, `y`) anchored `anchor`, holding `s` escaped."""
+    mut e = _el("text", cls)
+    e.attr("x", _num(x)).attr("y", _num(y))
+    if anchor != "start":
+        e.attr("text-anchor", anchor)
+    return e.text(s)
+
+
+task _line_el(cls: str, x1: float, y1: float, x2: float,
+              y2: float) -> html.Element:
+    """A `<line>` of class `cls`."""
+    mut e = _el("line", cls)
+    return e.attr("x1", _num(x1)).attr("y1", _num(y1)).attr(
+        "x2", _num(x2)).attr("y2", _num(y2))
+
+
+task _rect(cls: str, x: float, y: float, w: float, h: float) -> html.Element:
+    """A `<rect>` of class `cls`."""
+    mut e = _el("rect", cls)
+    return e.attr("x", _num(x)).attr("y", _num(y)).attr(
+        "width", _num(w)).attr("height", _num(h))
+
+
+task _dot(cls: str, x: float, y: float, r: float) -> html.Element:
+    """A `<circle>` of class `cls`."""
+    mut e = _el("circle", cls)
+    return e.attr("cx", _num(x)).attr("cy", _num(y)).attr("r", _num(r))
+
+
+task _series_cls(i: int) -> str:
+    """The class of series `i` (0-based): `s1` .. `s8`, cycling."""
+    return "s" + str(i % 8 + 1)
+
+
+task _fallback(i: int) -> str:
+    """The fallback colour of series class `s<i+1>`: mid tones that read on
+    a light and a dark background alike."""
+    if i == 0:
+        return "#4e79a7"
+    if i == 1:
+        return "#f28e2b"
+    if i == 2:
+        return "#e15759"
+    if i == 3:
+        return "#76b7b2"
+    if i == 4:
+        return "#59a14f"
+    if i == 5:
+        return "#edc948"
+    if i == 6:
+        return "#b07aa1"
+    return "#9c755f"
+
+
+task _style(nseries: int) -> str:
+    """The chart's stylesheet, scoped to `.velo-chart`, with a rule for each
+    series class in use."""
+    mut parts: List[str] = [
+        ".velo-chart text{fill:var(--chart-fg,currentColor);" +
+        "font:11px sans-serif}",
+        ".velo-chart .title{font-size:13px;font-weight:bold}",
+        ".velo-chart .axis{stroke:var(--chart-axis,currentColor);" +
+        "stroke-opacity:.6}",
+        ".velo-chart .grid{stroke:var(--chart-grid,currentColor);" +
+        "stroke-opacity:.15}"]
+    mut n: int = nseries
+    if n > 8:
+        n = 8
+    mut i: int = 0
+    while i < n:
+        c: str = "var(--chart-" + str(i + 1) + "," + _fallback(i) + ")"
+        parts.append(".velo-chart ." + _series_cls(i) + "{fill:" + c +
+                     ";stroke:" + c + "}")
+        i += 1
+    parts.append(".velo-chart .line{fill:none;stroke-width:2;" +
+                 "stroke-linejoin:round;stroke-linecap:round}")
+    parts.append(".velo-chart .spark{stroke-width:1.5}")
+    parts.append(".velo-chart .bar,.velo-chart .dot{stroke:none}")
+    return "".join(parts)
+
+
+task _points(c: Chart) -> int:
+    """How many x positions the chart has: its labels or its longest
+    series, whichever is more."""
+    mut n: int = len(c.labels)
+    for s in c.series:
+        if len(s.values) > n:
+            n = len(s.values)
+    return n
+
+
+task _value(s: Series, i: int) -> float:
+    """Value `i` of `s`, NaN past its end (a gap)."""
+    if i < len(s.values):
+        return s.values[i]
+    return math.nan
+
+
+task _has_data(c: Chart) -> bool:
+    """Whether any series holds a drawable value."""
+    for s in c.series:
+        for v in s.values:
+            if _finite(v):
+                return True
+    return False
+
+
+task _range(c: Chart, stacked: bool, with_zero: bool) -> List[float]:
+    """The data's [lo, hi] over finite values (stacked: per x position the
+    sums of the positive and of the negative values), [0, 0] for none;
+    `with_zero` makes the range hold zero."""
+    mut lo: float = 0.0
+    mut hi: float = 0.0
+    mut any: bool = with_zero
+    n: int = _points(c)
+    mut i: int = 0
+    while i < n:
+        mut pos: float = 0.0
+        mut neg: float = 0.0
+        for s in c.series:
+            v: float = _value(s, i)
+            if _finite(v):
+                if stacked:
+                    if v >= 0.0:
+                        pos += v
+                    else:
+                        neg += v
+                else:
+                    if not any or v < lo:
+                        lo = v
+                    if not any or v > hi:
+                        hi = v
+                    any = True
+        if stacked:
+            if neg < lo:
+                lo = neg
+            if pos > hi:
+                hi = pos
+        i += 1
+    return [lo, hi]
+
+
+task _widen(lo: float, hi: float, with_zero: bool) -> List[float]:
+    """[lo, hi] widened to a drawable range when it is empty or too thin to
+    tick: around zero to 0..1 (with_zero) or -1..1, around any other value
+    by a tenth of it each way. Values within 1e-290 of zero count as zero,
+    so a tick step never needs a power of ten past the double range."""
+    mut big: float = hi
+    if -lo > big:
+        big = -lo
+    if hi - lo > big * 1.0e-9 and hi - lo > 1.0e-290:
+        return [lo, hi]
+    if big <= 1.0e-290:
+        if with_zero:
+            return [0.0, 1.0]
+        return [-1.0, 1.0]
+    d: float = big * 0.1
+    if with_zero:
+        if hi > 0.0:
+            return [0.0, hi + d]
+        return [lo - d, 0.0]
+    return [lo - d, hi + d]
+
+
+task _legend_rows(c: Chart, avail: float) -> List[int]:
+    """The legend's row per series (0-based) for a row `avail` wide, or an
+    empty list when the chart shows no legend."""
+    mut rows: List[int] = []
+    mut named: bool = False
+    for s in c.series:
+        if s.name != "":
+            named = True
+    if not c.legend or not named:
+        return rows
+    mut row: int = 0
+    mut used: float = 0.0
+    for s in c.series:
+        w: float = 18.0 + _width_of(s.name, 6.5) + 12.0
+        if used > 0.0 and used + w > avail:
+            row += 1
+            used = 0.0
+        rows.append(row)
+        used += w
+    return rows
+
+
+task _y(f: _Frame, v: float) -> float:
+    """The SVG y of value `v`."""
+    return f.y1 - (v - f.lo) / (f.hi - f.lo) * (f.y1 - f.y0)
+
+
+task _line_x(f: _Frame, n: int, i: int) -> float:
+    """The SVG x of point `i` of `n` on a line chart."""
+    if n <= 1:
+        return (f.x0 + f.x1) / 2.0
+    return f.x0 + float(i) * (f.x1 - f.x0) / float(n - 1)
+
+
+task _bar_x(f: _Frame, n: int, i: int) -> float:
+    """The SVG x of the middle of band `i` of `n` on a bar chart."""
+    return f.x0 + (float(i) + 0.5) * (f.x1 - f.x0) / float(n)
+
+
+task _draw_line(mut svg: html.Element, f: _Frame, s: Series, i: int, n: int,
+                markers: bool, cls: str, r: float) -> None:
+    """Series `s` (series number `i`) as a path over `n` x positions, broken
+    at each gap; a dot on every point with `markers`, else on each point with
+    no neighbour."""
+    mut d: List[str] = []
+    mut pen: bool = False
+    mut dots: List[html.Element] = []
+    mut k: int = 0
+    while k < n:
+        v: float = _value(s, k)
+        if _finite(v):
+            x: float = _line_x(f, n, k)
+            y: float = _y(f, v)
+            if pen:
+                d.append("L" + _num(x) + "," + _num(y))
+            else:
+                d.append("M" + _num(x) + "," + _num(y))
+            alone: bool = (not pen and
+                           not (k + 1 < n and _finite(_value(s, k + 1))))
+            if markers or alone:
+                dots.append(_dot("dot " + _series_cls(i), x, y, r))
+            pen = True
+        else:
+            pen = False
+        k += 1
+    if len(d) > 0:
+        mut p = _el("path", cls + " " + _series_cls(i))
+        svg.add(p.attr("d", " ".join(d)))
+    for e in dots:
+        svg.add(e)
+    return None
+
+
+task _draw_bars(mut svg: html.Element, f: _Frame, c: Chart, n: int,
+                stacked: bool) -> None:
+    """The bars of every series: per x band a group, or with `stacked` one
+    bar of stacked segments, each a rect from its base to its value."""
+    m: int = len(c.series)
+    if m == 0 or n == 0:
+        return None
+    band: float = (f.x1 - f.x0) / float(n)
+    inner: float = band * 0.8
+    mut bw: float = inner
+    if not stacked:
+        bw = inner / float(m)
+    mut i: int = 0
+    while i < n:
+        left: float = f.x0 + float(i) * band + (band - inner) / 2.0
+        mut pos: float = 0.0
+        mut neg: float = 0.0
+        mut j: int = 0
+        for s in c.series:
+            v: float = _value(s, i)
+            if _finite(v):
+                mut base: float = 0.0
+                if stacked:
+                    if v >= 0.0:
+                        base = pos
+                        pos += v
+                    else:
+                        base = neg
+                        neg += v
+                ya: float = _y(f, base)
+                yb: float = _y(f, base + v)
+                mut top: float = ya
+                if yb < top:
+                    top = yb
+                mut x: float = left
+                if not stacked:
+                    x = left + float(j) * bw
+                svg.add(_rect("bar " + _series_cls(j), x, top, bw,
+                              abs(ya - yb)))
+            j += 1
+        i += 1
+    return None
+
+
+task _spark(c: Chart, mut svg: html.Element, w: float, h: float,
+           dot: bool) -> None:
+    """The sparkline's line and its last-value dot, inside a small pad of
+    a `w` by `h` chart."""
+    if len(c.series) == 0:
+        return None
+    s: Series = c.series[0]
+    mut lo: float = 0.0
+    mut hi: float = 0.0
+    mut any: bool = False
+    mut last: int = -1
+    mut k: int = 0
+    while k < len(s.values):
+        v: float = s.values[k]
+        if _finite(v):
+            if not any or v < lo:
+                lo = v
+            if not any or v > hi:
+                hi = v
+            any = True
+            last = k
+        k += 1
+    if not any:
+        return None
+    wr: List[float] = _widen(lo, hi, False)
+    lo = wr[0]
+    hi = wr[1]
+    pad: float = 2.5
+    mut f = _Frame(pad, w - pad, pad, h - pad, lo, hi)
+    if f.x1 < f.x0:
+        f.x1 = f.x0
+    if f.y1 < f.y0:
+        f.y1 = f.y0
+    _draw_line(svg, f, s, 0, len(s.values), False, "line spark", 1.5)
+    alone: bool = last == 0 or not _finite(s.values[last - 1])
+    if dot and not alone:
+        x: float = _line_x(f, len(s.values), last)
+        svg.add(_dot("dot s1", x, _y(f, s.values[last]), 2.0))
+    return None
+
+
+task _axes(c: Chart, mut svg: html.Element, w: float, h: float, bars: bool,
+           stacked: bool) -> _Frame:
+    """The title, the grid, the axes, their ticks and labels and the
+    legend of a `w` by `h` chart; returns the plot area the series draw
+    into."""
+    rows: List[int] = _legend_rows(c, w - 20.0)
+    mut nrows: int = 0
+    if len(rows) > 0:
+        nrows = rows[len(rows) - 1] + 1
+    mut top: float = 10.0
+    if c.title != "":
+        top += 20.0
+    mut bottom: float = 26.0 + 16.0 * float(nrows)
+    if c.x_label != "":
+        bottom += 16.0
+    y0: float = top
+    mut y1: float = h - bottom
+    if y1 < y0 + 10.0:
+        y1 = y0 + 10.0
+    r: List[float] = _range(c, stacked, bars)
+    wr: List[float] = _widen(r[0], r[1], bars or not _has_data(c))
+    mut want: int = math.floor((y1 - y0) / 30.0) + 1
+    if want < 3:
+        want = 3
+    if want > 6:
+        want = 6
+    t: _Ticks = _ticks(wr[0], wr[1], want)
+    mut labels: List[str] = []
+    mut widest: float = 0.0
+    for v in t.values:
+        tl: str = _fixed(v, t.decimals)
+        if _width_of(tl, 6.5) > widest:
+            widest = _width_of(tl, 6.5)
+        labels.append(tl)
+    mut left: float = widest + 14.0
+    if c.y_label != "":
+        left += 18.0
+    x0: float = left
+    mut x1: float = w - 12.0
+    if x1 < x0 + 10.0:
+        x1 = x0 + 10.0
+    f = _Frame(x0, x1, y0, y1, t.lo, t.hi)
+    if c.title != "":
+        svg.add(_text(w / 2.0, 20.0, "middle", "title", c.title))
+    mut i: int = 0
+    while i < len(t.values):
+        y: float = _y(f, t.values[i])
+        svg.add(_line_el("grid", x0, y, x1, y))
+        svg.add(_text(x0 - 6.0, y + 4.0, "end", "", labels[i]))
+        i += 1
+    svg.add(_line_el("axis", x0, y0, x0, y1))
+    mut base: float = y1
+    if t.lo < 0.0 and t.hi > 0.0:
+        base = _y(f, 0.0)
+    svg.add(_line_el("axis", x0, base, x1, base))
+    n: int = _points(c)
+    if n > 0:
+        mut widest_x: float = 0.0
+        for xl in c.labels:
+            if _width_of(xl, 6.5) > widest_x:
+                widest_x = _width_of(xl, 6.5)
+        fit: int = math.floor((x1 - x0) / (widest_x + 8.0))
+        mut every: int = 1
+        if fit >= 1 and n > fit:
+            every = math.ceil(float(n) / float(fit))
+        elif fit < 1:
+            every = n
+        mut k: int = 0
+        while k < len(c.labels) and k < n:
+            if k % every == 0:
+                mut x: float = _line_x(f, n, k)
+                if bars:
+                    x = _bar_x(f, n, k)
+                svg.add(_text(x, y1 + 15.0, "middle", "", c.labels[k]))
+            k += 1
+    if c.x_label != "":
+        svg.add(_text((x0 + x1) / 2.0, y1 + 31.0, "middle", "label",
+                      c.x_label))
+    if c.y_label != "":
+        mid: float = (y0 + y1) / 2.0
+        mut yl = _text(12.0, mid, "middle", "label", c.y_label)
+        svg.add(yl.attr("transform", "rotate(-90 12 " + _num(mid) + ")"))
+    if nrows > 0:
+        mut ly: float = h - 16.0 * float(nrows) - 2.0
+        mut lx: float = 10.0
+        mut row: int = 0
+        mut j: int = 0
+        for s in c.series:
+            if rows[j] != row:
+                row = rows[j]
+                lx = 10.0
+                ly += 16.0
+            svg.add(_rect(_series_cls(j), lx, ly, 10.0, 10.0))
+            svg.add(_text(lx + 14.0, ly + 9.0, "start", "", s.name))
+            lx += 18.0 + _width_of(s.name, 6.5) + 12.0
+            j += 1
+    return f
+
+
+task render(c: Chart) -> str:
+    """`c` as SVG text: an `<svg>` with a viewBox, its size, a scoped
+    stylesheet and the chart drawn in it. Every text is escaped; the same
+    chart gives the same bytes on every backend and platform."""
+    mut w: int = c.width
+    if w < 1:
+        w = 1
+    mut h: int = c.height
+    if h < 1:
+        h = 1
+    mut svg = html.element("svg")
+    svg.attr("xmlns", "http://www.w3.org/2000/svg").attr("class", "velo-chart")
+    svg.attr("viewBox", "0 0 " + str(w) + " " + str(h))
+    svg.attr("width", str(w)).attr("height", str(h)).attr("role", "img")
+    if c.title != "":
+        svg.attr("aria-label", c.title)
+        svg.add(html.element("title").text(c.title))
+    mut style = html.element("style")
+    svg.add(style.text(_style(len(c.series))))
+    match c.kind:
+        case Line(markers):
+            lf: _Frame = _axes(c, svg, float(w), float(h), False, False)
+            n: int = _points(c)
+            mut i: int = 0
+            for s in c.series:
+                _draw_line(svg, lf, s, i, n, markers, "line", 3.0)
+                i += 1
+        case Bar(stacked):
+            bf: _Frame = _axes(c, svg, float(w), float(h), True, stacked)
+            _draw_bars(svg, bf, c, _points(c), stacked)
+        case Sparkline(dot):
+            _spark(c, svg, float(w), float(h), dot)
+    return html.render(svg)

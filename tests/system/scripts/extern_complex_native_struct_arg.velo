@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+"""scheduler-scale Slice A: a native (transparent) @extern struct
+ARGUMENT to a runtime="complex" '@extern' now LOWERS — the
+velo_extcpx_ dispatch wrapper embeds it BY VALUE in the arg block
+(velo__cpxa_stamp), packs it field-by-field on the CALLING thread, and
+the trampoline passes the embedded copy's address to the real C
+symbol on the TIER thread, exactly mirroring the runtime="noreturn"
+admission (see extern_noreturn_struct_arg.velo and
+noreturn_extern_signature_ok's doc in codegen_classify_call.c).
+
+THIS IS THE DIVERGENCE-CATCHING FIXTURE (DEC-CX-3), and it is the
+reason a first attempt at this slice was reverted. `timespec_get`
+MUTATES its `struct timespec *` argument (it fills in `tv_sec` and
+`tv_nsec`), and this program reads `t.tv_sec` back AFTER the call and
+prints it — a fixture that skips that read is structurally blind to
+the bug: native's complex-dispatch job frees its whole packed-copy arg
+block on the TIER THREAD immediately after fulfilling the future
+(`velo_extern_pool_dispatch_complex` — "the block: args dead, result
+copied into the cell"), before the awaiting caller can ever resume and
+read a mutation back out of it, so NATIVE NEVER WRITES THE MUTATION
+BACK — it never touched the caller's own struct in the first place,
+only its own embedded copy. Left unaddressed, the VM's existing
+post-await `velo_lang_extern_dispatch_result` -> `extern_unmarshal`
+DOES write a struct arg's C-mutated fields back into the caller's velo
+struct (the same writeback the sync wrapper performs), which would
+silently diverge from native on exactly this program (measured before
+the fix: native prints `t`'s field UNCHANGED from what it was
+constructed with, the VM prints the real wall-clock time in its
+place).
+
+THE FIX (ruled, DEC-CX-3): input-only means input-only on BOTH sides —
+`velo_lang_extern_dispatch_result`'s call into `extern_unmarshal` now
+passes `struct_arg_writeback=false`, so the VM ALSO never writes a
+complex call's struct-arg mutation back. Both backends therefore print
+the value `t` was CONSTRUCTED with, never observed to change — this is
+the semantics graduating: a complex @extern's struct ARG is
+INPUT-ONLY, exactly like a noreturn one; a real writeback needs the
+job-lifecycle redesign parked as Slice C. The SYNC wrapper
+(`velo_lang_extern_call`, unaffected by this slice) still writes back —
+see `extern_complex_native_struct_result.velo`'s docstring for the
+different shape a struct RESULT is: it needed no such writeback ruling
+(Slice B, DEC-CX-2), only a SIZE bound (admitted up to the future's
+inline VELO_CONFIG_PAYLOAD_MAX byte payload cell, declining above it —
+DEC-CX-5).
+
+`t` is constructed with NON-ZERO fields (`TS(7, 11)`, not `TS(0, 0)`)
+deliberately (review Should-fix): a zero-valued struct cannot tell "left
+alone" apart from "zeroed" or "never written" — a bug that happened to
+leave the buffer at its zero-initialised default would pass a
+`TS(0, 0)` fixture by accident. `TS(7, 11)` makes "printed unchanged"
+the only way to pass.
+
+`struct timespec`'s exact two members, `tv_sec` then `tv_nsec` — the
+real C struct's complete leading run, in the header's own order (the
+modelled-offset contract, docs/lang/README.md's handle-VIEW section
+and the S7b-3 struct-tm-reorder lesson in docs/scheduler-scale.md): a
+declared subset or reordering corrupts the VM's marshal buffer
+silently, and this program's writeback-suppression fix does nothing to
+guard against THAT class of bug — it is a separate contract, still
+enforced by hand-declaring the real leading run here."""
+
+@extern[header="<time.h>", name="struct timespec"]
+struct TS:
+    tv_sec: i64
+    tv_nsec: c_long
+
+@extern[header="<time.h>", name="timespec_get", lib="c", runtime="complex"]
+task stamp(t: TS, base: i32) -> i32
+
+task main() -> int:
+    """Call with TIME_UTC (1); timespec_get mutates `t` internally, but
+    neither backend ever writes that mutation back into THIS `t` — so
+    the field read below must print the value `t` was constructed
+    with (7, 11 — deliberately non-zero, see the module docstring),
+    unchanged, on both native and the VM."""
+    t: TS = TS(7, 11)
+    v: int = stamp(t, 1)
+    print(f"v={v} t.tv_sec={t.tv_sec} t.tv_nsec={t.tv_nsec}")
+    return 0

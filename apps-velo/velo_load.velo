@@ -1,0 +1,527 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# velo-load: the box's load governor for flake testing (gitea #1713). One
+# per box: lanes REQUEST a load factor (a multiple of nproc), the requests
+# combine as their maximum (never their sum), and the governor holds the
+# box near that load, counting what other work already carries, with CPU
+# burners it sizes each tick (apps-velo/velo_load_ctl.velo holds the rules).
+# Every piece of state is a file under the state directory (default
+# $VELO_SCRATCH/loadgov); tools/velo_load.sh builds this program and starts
+# the governor.
+#
+#   velo-load request <factor> [--ttl DUR] [--who NAME] [--pid PID] [--state DIR]
+#   velo-load release <number> | --who NAME [--state DIR]
+#   velo-load status [--state DIR]
+#   velo-load live [--state DIR]
+#   velo-load daemon [--state DIR] [--max N] [--landq DIR]
+#
+# A request ends at its TTL (default 30m, at most 12h; `<n>[smh]`), when it
+# is released, or when its owner dies: the process --pid names (default
+# this program's parent; 0 for none), checked by pid AND start time, since
+# pids are reused. `request` prints the request's number.
+#
+# `daemon` is the governor; tools/velo_load.sh runs it as a transient
+# systemd user service (one memory-capped cgroup: its burners are its
+# children there, and the service's end stops every one of them). It takes
+# the `governor` file (one governor per state directory) and every
+# `tick_s` reads the load, drops the requests that ended and re-sizes the
+# burners: at most nproc, all of them one process tree the subprocess
+# launcher stops on a re-size or on the governor's death. A burner also
+# ends by itself within a second once the `beat` file names another
+# governor or generation, or its deadline passes (the governor rewrites it
+# every tick), so a hung governor leaves nothing burning for long. --max
+# caps the burners below nproc. With no request left it stops its burners
+# at once and exits after `idle_s`. With --landq (landq's state
+# directory) it stands its burners down while a landing ladder holds a
+# landq lease on this box (the requests stay; the burners come back after
+# it), so a landing never runs under a flake hunt's load. One governor
+# runs per STATE DIRECTORY: a second --state is a second governor, so the
+# box's lanes share the default one.
+# `live` exits 0 when a governor runs. `status` prints the target, the
+# load, the burners and the live requests.
+#
+# Exit: 0; 1 a failure (the store unreadable, its lock held, no such
+# request or owner); 2 usage.
+"""velo-load: one load governor per box, requests combined as their maximum."""
+
+import fs
+import subprocess
+import sys
+from datetime import now
+from velo_load_ctl import Ctl, Reading, Request, fresh_ctl, field, int_of, live_requests, nproc_of, owner_alive
+from velo_load_ctl import parse_factor
+from velo_load_ctl import parse_ttl, proc_start, read_box, read_or_empty, request_line, request_of, request_text
+from velo_load_ctl import landing_holds, stat_fields, status_text, step, target_of, tick_s, ttl_default_s
+import time
+
+const usage_text: str = """usage: velo-load request <factor> [--ttl DUR] [--who NAME] [--pid PID] [--state DIR]
+       velo-load release <number> | --who NAME [--state DIR]
+       velo-load status [--state DIR]
+       velo-load live [--state DIR]
+       velo-load daemon [--state DIR] [--max N] [--landq DIR]"""
+
+# A lock with no owner file yet, older than this, was left by a holder
+# that died between making it and naming itself.
+const lock_stale_s: int = 5
+const lock_tries: int = 200
+# With no request left the governor exits after this long.
+const idle_s: int = 15
+# A burner outlives the governor's last beat by at most this long.
+const beat_grace_s: int = 30
+# A burner group: $1 burners of the token $2 (the governor's pid and the
+# generation) reading the beat file $3. Each busy-loops about half a
+# second at a time, then ends once the file names another token or its
+# deadline has passed.
+const burner_script: str = """i=0
+while [ "$i" -lt "$1" ]; do
+    (
+        while :; do
+            j=0
+            while [ "$j" -lt 1000000 ]; do j=$((j + 1)); done
+            read -r d g <"$3" || exit 0
+            [ "$g" = "$2" ] && [ "$(date +%s)" -lt "$d" ] || exit 0
+        done
+    ) &
+    i=$((i + 1))
+done
+wait"""
+
+
+struct Answer:
+    """A command's exit status and what it prints."""
+    code: int
+    text: str
+
+
+struct Options:
+    """The parsed command line: the command, its words, the options and a
+    problem ("" when it parsed)."""
+    command: str
+    words: List[str]
+    state: str
+    ttl: str
+    who: str
+    pid: str
+    max: str
+    landq: str
+    problem: str
+
+
+struct Ids:
+    """This process's pid, its parent's and its start time (-1 unread)."""
+    pid: int
+    ppid: int
+    start: int
+
+
+task now_s() -> int:
+    """Seconds since the epoch."""
+    return now().timestamp()
+
+
+task default_state() -> str:
+    """$VELO_SCRATCH/loadgov, else /var/tmp/velo-scratch/loadgov."""
+    root: str = sys.getenv("VELO_SCRATCH")
+    return (root if root != "" else "/var/tmp/velo-scratch") + "/loadgov"
+
+
+task self_ids() -> Ids:
+    """This process's ids from /proc/self/stat."""
+    head: str = read_or_empty("/proc/self/stat").split(" ")[0]
+    f: List[str] = stat_fields("/proc", "self")
+    if len(f) < 20:
+        return Ids(-1, -1, -1)
+    return Ids(int_of(head), int_of(f[1]), int_of(f[19]))
+
+
+task requests_dir(state: str) -> str:
+    """Where the requests live, a file each named by its number."""
+    return state + "/requests"
+
+
+task ignore(r: None ! IoError) -> None:
+    """Drops a best-effort file operation's error."""
+    match r:
+        case IoError(ep, code):
+            pass
+        case ok:
+            pass
+    return None
+
+
+task lock(state: str) -> str:
+    """Takes the state's lock: "" once held, else why not. The lock names
+    its holder (`owner`: pid and start time); a lock whose holder is gone
+    is taken over by renaming it away first, which only one waiter can
+    do."""
+    p: str = state + "/lock"
+    me: Ids = self_ids()
+    mut tries: int = 0
+    while tries < lock_tries:
+        match fs.make_dir(p):
+            case IoError(ep, code):
+                if fs.error_kind(IoError(ep, code)) != fs.ErrorKind.EXISTS:
+                    return f"velo-load: cannot make {p} (code {code})"
+            case ok:
+                ignore(fs.write_file(p + "/owner", f"pid={me.pid}\nstart={me.start}\n"))
+                return ""
+        if lock_stale(p):
+            gone: str = f"{p}.stale.{me.pid}"
+            match fs.rename(p, gone):
+                case IoError(ep, code):
+                    pass
+                case ok:
+                    ignore(fs.remove_file(gone + "/owner"))
+                    ignore(fs.remove_dir(gone))
+        tries += 1
+        time.sleep(50)
+    return f"velo-load: {p} stays held"
+
+
+task lock_stale(p: str) -> bool:
+    """Whether the lock `p` was left by a holder that is gone: its owner
+    no longer runs, or it names none and is older than `lock_stale_s`."""
+    text: str = read_or_empty(p + "/owner")
+    pid: int = int_of(field(text, "pid"))
+    if pid > 0:
+        return not owner_alive("/proc", pid, int_of(field(text, "start")))
+    match fs.stat(p):
+        case IoError(ep, code):
+            return False
+        case st:
+            return now_s() - st.modified_ns // 1000000000 > lock_stale_s
+    return False
+
+
+task unlock(state: str) -> None:
+    """Drops the state's lock, if this process holds it."""
+    p: str = state + "/lock"
+    if int_of(field(read_or_empty(p + "/owner"), "pid")) == self_ids().pid:
+        ignore(fs.remove_file(p + "/owner"))
+        ignore(fs.remove_dir(p))
+    return None
+
+
+task load_requests(state: str) -> List[Request]:
+    """Every request file, live or not."""
+    mut out: List[Request] = []
+    match fs.list_dir(requests_dir(state)):
+        case IoError(ep, code):
+            return out
+        case entries:
+            for e in entries:
+                n: int = int_of(e.name)
+                if n > 0:
+                    out.append(request_of(n, read_or_empty(requests_dir(state) + "/" + e.name)))
+    return out
+
+
+task prune_locked(state: str, now: int) -> List[Request]:
+    """The live requests, under the lock; the files of the ended ones are
+    removed."""
+    all: List[Request] = load_requests(state)
+    live: List[Request] = live_requests(all, now, "/proc")
+    mut kept: List[int] = []
+    for k in live:
+        kept.append(k.number)
+    for r in all:
+        if r.number not in kept:
+            ignore(fs.remove_file(f"{requests_dir(state)}/{r.number}"))
+    return live
+
+
+task governor_live(state: str) -> int:
+    """The pid of the governor that runs for `state`, 0 for none."""
+    text: str = read_or_empty(state + "/governor")
+    pid: int = int_of(field(text, "pid"))
+    if pid > 0 and owner_alive("/proc", pid, int_of(field(text, "start"))):
+        return pid
+    return 0
+
+
+task request(o: Options) -> Answer:
+    """Writes a request and prints its number."""
+    if len(o.words) != 1:
+        return Answer(2, usage_text)
+    f: float = parse_factor(o.words[0])
+    if f < 0.0:
+        return Answer(2, f"velo-load: the factor is a number from 0.01 to 4 (got '{o.words[0]}')")
+    ttl: int = parse_ttl(o.ttl) if o.ttl != "" else ttl_default_s
+    if ttl < 0:
+        return Answer(2, f"velo-load: the TTL is <n>[smh], 1s to 12h (got '{o.ttl}')")
+    pid: int = int_of(o.pid) if o.pid != "" else self_ids().ppid
+    if pid < 0:
+        return Answer(2, f"velo-load: --pid is a process id, or 0 for none (got '{o.pid}')")
+    start: int = proc_start("/proc", pid) if pid > 0 else 0
+    if pid > 0 and start < 0:
+        return Answer(1, f"velo-load: no process {pid} to own the request")
+    match fs.make_dir(requests_dir(o.state), parents=True):
+        case IoError(ep, code):
+            if fs.error_kind(IoError(ep, code)) != fs.ErrorKind.EXISTS:
+                return Answer(1, f"velo-load: cannot make {requests_dir(o.state)} (code {code})")
+        case ok:
+            pass
+    why: str = lock(o.state)
+    if why != "":
+        return Answer(1, why)
+    # The counter, but past every request on file: a lost `next` never
+    # reuses a live number.
+    mut n: int = max(1, int_of(read_or_empty(o.state + "/next")))
+    for old in load_requests(o.state):
+        n = max(n, old.number + 1)
+    t: int = now_s()
+    who: str = o.who if o.who != "" else "-"
+    r: Request = Request(n, f, who.replace("\n", " "), pid, start, t, t + ttl)
+    mut a: Answer = Answer(0, f"{n}")
+    comm: str = read_or_empty("/proc/" + str(pid) + "/comm").strip()
+    owner: str = "no owner (the TTL ends it)" if pid == 0 else f"owner pid {pid} ({comm})"
+    match fs.write_file(f"{requests_dir(o.state)}/{n}", request_text(r)):
+        case IoError(ep, code):
+            a = Answer(1, f"velo-load: cannot write request {n} (code {code})")
+        case ok:
+            ignore(fs.write_file(o.state + "/next", f"{n + 1}\n"))
+            # On stderr, so a request owned by a process about to exit
+            # (a wrapper, a one-shot shell) is visible as such.
+            print(f"velo-load: request {n}: {owner}", file=stderr())
+    unlock(o.state)
+    return a
+
+
+task release(o: Options) -> Answer:
+    """Removes a request by number, or every request of --who."""
+    if (len(o.words) == 1) == (o.who != ""):
+        return Answer(2, usage_text)
+    why: str = lock(o.state)
+    if why != "":
+        return Answer(1, why)
+    mut gone: int = 0
+    for r in load_requests(o.state):
+        if (len(o.words) == 1 and f"{r.number}" == o.words[0]) or (o.who != "" and r.who == o.who):
+            match fs.remove_file(f"{requests_dir(o.state)}/{r.number}"):
+                case IoError(ep, code):
+                    pass
+                case ok:
+                    gone += 1
+    unlock(o.state)
+    if gone == 0:
+        return Answer(1, "velo-load: no such request")
+    return Answer(0, f"released {gone}")
+
+
+task status(o: Options) -> Answer:
+    """The governor, its last tick and the live requests."""
+    t: int = now_s()
+    pid: int = governor_live(o.state)
+    s: str = read_or_empty(o.state + "/status")
+    mut out: List[str] = []
+    if pid == 0:
+        out.append("governor: not running")
+    elif field(s, "at") == "":
+        out.append(f"governor: pid {pid}, no tick yet")
+    else:
+        out.append("governor: pid " + f"{pid}, " + field(s, "nproc") + " cpus (burners at most " + field(s, "cap") + "), last tick " + str(t - int_of(field(s, "at"))) + "s ago")
+        out.append("target: " + field(s, "target") + "  load: " + field(s, "load1") + " (1 min; other work " + field(s, "other") + ", bias " + field(s, "bias") + ")  paused: " + field(s, "paused") + "  burners: " + field(s, "burners") + "  cpu pressure: " + field(s, "psi10") + "% (10 s)")
+    live: List[Request] = live_requests(load_requests(o.state), t, "/proc")
+    out.append(f"requests: {len(live)}")
+    for r in live:
+        out.append(request_line(r, t))
+    return Answer(0, "\n".join(out))
+
+
+task write_beat(state: str, deadline: int, token: str) -> None:
+    """The burners' beat: the deadline they burn until and the token of
+    their governor and generation."""
+    ignore(fs.write_file(state + "/beat", f"{deadline} {token}\n"))
+    return None
+
+
+task burn(n: int, token: str, beat: str) -> None:
+    """Runs `n` burners of the generation `token` until this task ends: the
+    end closes the Process, and the launcher stops its whole tree."""
+    match subprocess.start(["sh", "-c", burner_script, "burners", f"{n}", token, beat]):
+        case IoError(ep, code):
+            print(f"velo-load: cannot start the burners (code {code})", file=stderr())
+        case p:
+            close(p.stdin)
+            close(p.stdout)
+            close(p.stderr)
+            match subprocess.wait(p):
+                case IoError(ep, code):
+                    pass
+                case st:
+                    pass
+    return None
+
+
+task retire(state: str, me: int) -> bool:
+    """Under the lock: with no live request, gives the governor file up
+    (a request made meanwhile then starts a new governor) and answers True;
+    False while a request stands or the lock cannot be had."""
+    if lock(state) != "":
+        return False
+    mut done: bool = False
+    if len(prune_locked(state, now_s())) == 0:
+        if int_of(field(read_or_empty(state + "/governor"), "pid")) == me:
+            ignore(fs.remove_file(state + "/governor"))
+        done = True
+    unlock(state)
+    return done
+
+
+task landing_lease(landq: str, box: str) -> int:
+    """The number of a landq landing lease granted on `box`, 0 for none
+    ("" landq: never)."""
+    if landq == "":
+        return 0
+    match fs.list_dir(landq + "/requests"):
+        case IoError(ep, code):
+            return 0
+        case entries:
+            for e in entries:
+                d: str = landq + "/requests/" + e.name
+                st: str = read_or_empty(d + "/state")
+                # The request file only for a lease granted here.
+                if st.startswith("state granted") and landing_holds(read_or_empty(d + "/request"), st, box):
+                    return max(1, int_of(e.name))
+    return 0
+
+
+task serve(state: str, most: int, landq: str) -> int:
+    """The governor, at most `most` burners (0: nproc), paused for a
+    landing lease of `landq`: runs until no request has stood for
+    `idle_s`."""
+    me: Ids = self_ids()
+    if me.pid <= 0:
+        print("velo-load: cannot read /proc/self/stat", file=stderr())
+        return 1
+    ignore(fs.make_dir(requests_dir(state), parents=True))
+    why: str = lock(state)
+    if why != "":
+        print(why, file=stderr())
+        return 1
+    other: int = governor_live(state)
+    if other == 0:
+        ignore(fs.write_file(state + "/governor", f"pid={me.pid}\nstart={me.start}\n"))
+    unlock(state)
+    if other != 0:
+        return 0
+    # landq names a box without a registry row by the full hostname too.
+    box: str = read_or_empty("/proc/sys/kernel/hostname").strip()
+    cpus: int = nproc_of("/proc")
+    nproc: int = min(cpus, most) if most > 0 else cpus
+    mut c: Ctl = fresh_ctl()
+    mut idle_from: int = now_s()
+    mut running: bool = True
+    # A tick that cannot take the lock keeps the last target.
+    mut target: float = 0.0
+    while running:
+        gen: int = c.gen
+        token: str = f"{me.pid}.{me.start}.{gen}"
+        write_beat(state, now_s() + beat_grace_s, token)
+        with Domain() as d:
+            if c.burners > 0:
+                spawn burn(c.burners, token, state + "/beat") inside d
+            while running and c.gen == gen:
+                time.sleep(tick_s * 1000)
+                t: int = now_s()
+                if lock(state) == "":
+                    reqs: List[Request] = prune_locked(state, t)
+                    unlock(state)
+                    target = target_of(reqs, cpus)
+                    if len(reqs) > 0:
+                        idle_from = t
+                r: Reading = read_box("/proc")
+                landing: int = landing_lease(landq, box)
+                paused: str = f"landing {landing}" if landing > 0 else "-"
+                # An unread load, or a landing, gives no burners.
+                asked: float = target if r.load1 >= 0.0 and landing == 0 else 0.0
+                c = step(c, r.load1 if r.load1 >= 0.0 else 0.0, asked, nproc)
+                write_beat(state, t + beat_grace_s, token)
+                ignore(fs.write_file(state + "/status", status_text(c, r, target, cpus, nproc, t, paused)))
+                if c.burners == 0 and t - idle_from >= idle_s and retire(state, me.pid):
+                    running = False
+            d.cancel()
+    return 0
+
+
+task parse(argv: List[str]) -> Options:
+    """The options of `argv` (the program's own arguments)."""
+    if len(argv) < 1:
+        return Options("", [], "", "", "", "", "", "", "no command")
+    mut state: str = default_state()
+    mut ttl: str = ""
+    mut who: str = ""
+    mut pid: str = ""
+    mut most: str = ""
+    mut landq: str = ""
+    mut words: List[str] = []
+    mut i: int = 1
+    while i < len(argv):
+        a: str = argv[i]
+        if (a == "--state" or a == "--ttl" or a == "--who" or a == "--pid" or a == "--max" or a == "--landq") and i + 1 < len(argv):
+            v: str = argv[i + 1]
+            if a == "--state":
+                state = v
+            elif a == "--ttl":
+                ttl = v
+            elif a == "--who":
+                who = v
+            elif a == "--max":
+                most = v
+            elif a == "--landq":
+                landq = v
+            else:
+                pid = v
+            i += 2
+        elif a.startswith("--"):
+            return Options(argv[0], words, state, ttl, who, pid, most, landq, f"unknown option {a}, or no value")
+        else:
+            words.append(a)
+            i += 1
+    return Options(argv[0], words, state, ttl, who, pid, most, landq, "")
+
+
+task stray_option(o: Options) -> str:
+    """An option the command does not take, "" for none."""
+    if o.command != "request" and (o.ttl != "" or o.pid != ""):
+        return "--ttl" if o.ttl != "" else "--pid"
+    if o.command != "request" and o.command != "release" and o.who != "":
+        return "--who"
+    if o.command != "daemon" and (o.max != "" or o.landq != ""):
+        return "--max" if o.max != "" else "--landq"
+    return ""
+
+
+task dispatch(o: Options) -> Answer:
+    """Runs the parsed command."""
+    if o.problem != "":
+        return Answer(2, f"velo-load: {o.problem}\n{usage_text}")
+    stray: str = stray_option(o)
+    if stray != "":
+        return Answer(2, f"velo-load: {o.command} takes no {stray}\n{usage_text}")
+    if o.command == "request":
+        return request(o)
+    if o.command == "release":
+        return release(o)
+    if o.command == "status" and len(o.words) == 0:
+        return status(o)
+    if o.command == "live" and len(o.words) == 0:
+        pid: int = governor_live(o.state)
+        return Answer(0 if pid > 0 else 1, f"{pid}" if pid > 0 else "")
+    if o.command == "daemon" and len(o.words) == 0:
+        most: int = int_of(o.max) if o.max != "" else 0
+        if most < 0:
+            return Answer(2, f"velo-load: --max is a burner count (got '{o.max}')")
+        return Answer(serve(o.state, most, o.landq), "")
+    return Answer(2, usage_text)
+
+
+task main(argv: List[str]) -> int:
+    """Runs one command line; its exit status."""
+    a: Answer = dispatch(parse(argv))
+    if a.code != 0:
+        if a.text != "":
+            print(a.text, file=stderr())
+    elif a.text != "":
+        print(a.text)
+    return a.code

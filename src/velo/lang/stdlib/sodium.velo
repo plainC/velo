@@ -1,0 +1,1117 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `sodium` standard-library module: modern, misuse-resistant
+# cryptography over the vendored libsodium (docs/sodium-design.md).
+#
+# A secret key keeps its bytes in an Array[U8] minted SENSITIVE
+# (`_secret_array`): the arena, or the VM's pool, zeroes them when it gives
+# them back: when the loop pass holding it rewinds or its task ends, not the
+# moment it is dropped (a pass that parks keeps its keys until the task
+# ends), so `wipe()`, which zeroes a key at once, is the prompt erasure
+# (DEC-SODIUM-5). A deep copy (a spawn argument, a channel send) is a second
+# key, sensitive too; `.copy()` is refused (`@nocopy`), and nothing prints
+# or compares its bytes.
+#
+# Argon2 (the `_pwhash_*` rows) runs on the offload pool, its task parked,
+# where the call is a park site: each row call below sits alone in its own
+# statement (`x = _row(...)`), and so must every call of the task around it.
+# TODO(#2190): one call elsewhere runs every such call in place.
+"""sodium: modern, misuse-resistant cryptography over libsodium:
+authenticated encryption, secretbox, public-key boxes and sealed boxes,
+Ed25519 signatures and key exchange, Argon2id password hashing and kdf
+subkeys, BLAKE2b keyed hashing, with secret keys that do not linger.
+
+@author Velo"""
+
+from secrets import compare_digest
+
+# Builtin-registry `@native` rows over velo/lang/sodiumlang.h: the VM calls
+# each row's C function directly and the emitted C calls the same one.
+@native[module="sodium", name="secret_array"]
+task _secret_array(n: int) -> Array[U8]
+
+@native[module="sodium", name="random_fill"]
+task _random_fill(mut k: Array[U8]) -> int
+
+@native[module="sodium", name="copy_in"]
+task _copy_in(mut k: Array[U8], b: bytes) -> int
+
+@native[module="sodium", name="copy_out"]
+task _copy_out(k: Array[U8]) -> bytes
+
+@native[module="sodium", name="wipe"]
+task _wipe(mut k: Array[U8]) -> int
+
+@native[module="sodium", name="aead_encrypt"]
+task _aead_encrypt(k: Array[U8], m: bytes, ad: bytes) -> bytes
+
+@native[module="sodium", name="aead_decrypt"]
+task _aead_decrypt(k: Array[U8], c: bytes, ad: bytes,
+                   mut st: Array[I64]) -> bytes
+
+@native[module="sodium", name="secretbox"]
+task _secretbox(k: Array[U8], m: bytes) -> bytes
+
+@native[module="sodium", name="secretbox_open"]
+task _secretbox_open(k: Array[U8], c: bytes, mut st: Array[I64]) -> bytes
+
+@native[module="sodium", name="sign_public"]
+task _sign_public(k: Array[U8]) -> bytes
+
+@native[module="sodium", name="sign"]
+task _sign(k: Array[U8], m: bytes, combined: int) -> bytes
+
+@native[module="sodium", name="verify"]
+task _verify(pk: bytes, m: bytes, sig: bytes) -> int
+
+@native[module="sodium", name="open_signed"]
+task _open_signed(pk: bytes, sm: bytes, mut st: Array[I64]) -> bytes
+
+@native[module="sodium", name="x25519_public"]
+task _x25519_public(k: Array[U8]) -> bytes
+
+@native[module="sodium", name="seed_key"]
+task _seed_key(kind: int, mut k: Array[U8], seed: bytes) -> int
+
+@native[module="sodium", name="public_ok"]
+task _public_ok(pk: bytes) -> int
+
+@native[module="sodium", name="box"]
+task _box(k: Array[U8], m: bytes, pk: bytes) -> bytes
+
+@native[module="sodium", name="box_open"]
+task _box_open(k: Array[U8], c: bytes, pk: bytes,
+               mut st: Array[I64]) -> bytes
+
+@native[module="sodium", name="seal"]
+task _seal(m: bytes, pk: bytes) -> bytes
+
+@native[module="sodium", name="seal_open"]
+task _seal_open(k: Array[U8], c: bytes, mut st: Array[I64]) -> bytes
+
+@native[module="sodium", name="kx_session"]
+task _kx_session(server: int, mut rx: Array[U8], mut tx: Array[U8],
+                 k: Array[U8], peer: bytes) -> int
+
+@native[module="sodium", name="pwhash_params"]
+task _pwhash_params(h: str, mut p: Array[I64]) -> int
+
+@native[module="sodium", name="pwhash_str"]
+task _pwhash_str(pw: str, ops: int, mem: int) -> str
+
+@native[module="sodium", name="pwhash_verify"]
+task _pwhash_verify(h: str, pw: str) -> int
+
+@native[module="sodium", name="pwhash_derive"]
+task _pwhash_derive(pw: str, salt: bytes, ops: int, mem: int) -> Array[U8]
+
+@native[module="sodium", name="gh_init"]
+task _gh_init(k: Array[U8], keyed: int, mut st: Array[U8], size: int) -> int
+
+@native[module="sodium", name="gh_update"]
+task _gh_update(mut st: Array[U8], data: bytes) -> int
+
+@native[module="sodium", name="gh_digest"]
+task _gh_digest(st: Array[U8], size: int) -> bytes
+
+@native[module="sodium", name="kdf"]
+task _kdf(k: Array[U8], subkey_id: int, context: str,
+          mut out: Array[U8]) -> int
+
+@native[module="sodium", name="stream_init_push"]
+task _stream_init_push(k: Array[U8], mut st: Array[U8]) -> bytes
+
+@native[module="sodium", name="stream_init_pull"]
+task _stream_init_pull(k: Array[U8], mut st: Array[U8], header: bytes) -> int
+
+@native[module="sodium", name="stream_push"]
+task _stream_push(mut st: Array[U8], m: bytes, ad: bytes, tag: int,
+                  mut rc: Array[I64]) -> bytes
+
+@native[module="sodium", name="stream_pull"]
+task _stream_pull(mut st: Array[U8], c: bytes, ad: bytes,
+                  mut rc: Array[I64]) -> bytes
+
+
+error struct CryptoError:
+    """Why a cryptographic check or an import failed: `code` is one of the
+    `err_*` constants."""
+    msg: str
+    code: int
+
+
+# `CryptoError.code`: authentication failed (wrong key, wrong ad, tampered).
+const err_forged: int = 1
+# `CryptoError.code`: a signature did not verify.
+const err_bad_signature: int = 2
+# `CryptoError.code`: an imported key or seed has the wrong size.
+const err_key_length: int = 3
+# `CryptoError.code`: an imported box or kx public key is of small order.
+const err_bad_key: int = 4
+# `CryptoError.code`: a ciphertext or signed message shorter than its overhead.
+const err_too_short: int = 5
+# `CryptoError.code`: `verify_password`: the password does not match.
+const err_password: int = 6
+# `CryptoError.code`: a password hash string is malformed or not Argon2id.
+const err_bad_hash: int = 7
+# `CryptoError.code`: a stored hash asks for more memory or time than allowed.
+const err_too_costly: int = 8
+# `CryptoError.code`: a secretstream ended before its FINAL chunk.
+const err_truncated: int = 9
+
+const _KEY_BYTES: int = 32
+# The nonce (24) and tag (16) every sealed message carries.
+const _OVERHEAD: int = 40
+const _SIG_BYTES: int = 64
+# A sealed box's ephemeral public key (32) and MAC (16).
+const _SEAL_OVERHEAD: int = 48
+# `_seed_key`'s derivations (VELO_SODIUMLANG_SEED_*).
+const _SEED_BOX: int = 0
+const _SEED_KX: int = 1
+# `verify_password`'s default limits on a stored hash (DEC-SODIUM-10 (a)):
+# libsodium itself reads up to 4 TiB and 2^32 passes from the string.
+const _MAX_MEMORY: int = 1073741824
+const _MAX_OPS: int = 8
+const _MAX_LANES: int = 1
+const _SALT_BYTES: int = 16
+# libsodium's Argon2id limits (crypto_pwhash_argon2id_*_MIN / _MAX).
+const _OPS_MIN: int = 1
+const _OPS_MAX: int = 4294967295
+const _MEMORY_MIN: int = 8192
+const _MEMORY_MAX: int = 4398046510080
+const _KDF_CONTEXT_BYTES: int = 8
+const _KDF_MIN: int = 16
+const _KDF_MAX: int = 64
+# A secretstream's array, header and per-chunk overhead
+# (VELO_SODIUMLANG_STREAM_*), its tags, and the rows' refusals.
+const _STREAM_STATE_BYTES: int = 88
+const _STREAM_HEADER_BYTES: int = 24
+const _STREAM_ABYTES: int = 17
+const _TAG_MESSAGE: int = 0
+const _TAG_REKEY: int = 1
+const _TAG_FINAL: int = 2
+const _ST_MOVED: int = -2
+const _ST_FINISHED: int = -3
+
+
+task _misuse(msg: str):
+    """FAULTS: the program used the module wrongly."""
+    fault(f"sodium: {msg}")
+
+
+task _fresh_key() -> Array[U8]:
+    """A zeroed, sensitive key-sized array."""
+    return _secret_array(_KEY_BYTES)
+
+
+task _key_from(b: bytes, kind: str) -> Array[U8] ! CryptoError:
+    """A sensitive key array holding `b`, which must be 32 bytes long."""
+    if len(b) != _KEY_BYTES:
+        fail CryptoError(f"a {kind} is {_KEY_BYTES} bytes, got {len(b)}",
+                         err_key_length)
+    mut k: Array[U8] = _fresh_key()
+    if _copy_in(k, b) != 0:
+        _misuse("a key could not be made")
+    return k
+
+
+task _random_key() -> Array[U8]:
+    """A sensitive key array of random bytes."""
+    mut k: Array[U8] = _fresh_key()
+    if _random_fill(k) != 0:
+        _misuse("a key could not be made")
+    return k
+
+
+task _wipe_key(mut k: Array[U8]):
+    """Zero a key array now."""
+    if _wipe(k) != 0:
+        _misuse("a key could not be wiped")
+
+
+task _bytes_of(k: Array[U8], wiped: bool) -> Array[U8]:
+    """A key's bytes, for the module's rows only (a method would be
+    reachable from user code). FAULTS after the key's `wipe()`."""
+    if wiped:
+        _misuse("key was wiped")
+    return k
+
+
+task _ran(out: bytes, want: int, what: str) -> bytes:
+    """`out`, the answer of a row that has no status, which is `want` bytes
+    long; any other length means the row refused (a misused key, libsodium
+    not ready), which FAULTS."""
+    if len(out) != want:
+        _misuse(f"{what} could not run")
+    return out
+
+
+task _status() -> Array[I64]:
+    """A row's status slot."""
+    return Array[I64](1)
+
+
+task _opened(out: bytes, st: Array[I64], what: str) -> bytes ! CryptoError:
+    """`out`, or the CryptoError its row's status names."""
+    code = st[0]
+    if code == err_too_short:
+        fail CryptoError(f"{what} is shorter than its overhead", err_too_short)
+    if code == err_forged:
+        fail CryptoError(f"{what} did not authenticate", err_forged)
+    if code == err_bad_signature:
+        fail CryptoError("the signature did not verify", err_bad_signature)
+    if code != 0:
+        _misuse(f"{what} could not be opened (status {code})")
+    return out
+
+
+task _seeded(seed: bytes, kind: int, what: str) -> Array[U8] ! CryptoError:
+    """A sensitive key array holding the secret key libsodium derives from
+    the 32-byte `seed` for `kind` (`_SEED_*`)."""
+    if len(seed) != _KEY_BYTES:
+        n = len(seed)
+        fail CryptoError(f"a {what} seed is {_KEY_BYTES} bytes, got {n}",
+                         err_key_length)
+    mut k: Array[U8] = _fresh_key()
+    if _seed_key(kind, k, seed) != 0:
+        _misuse("a key could not be made")
+    return k
+
+
+task _x25519_public_key(k: Array[U8], wiped: bool) -> bytes:
+    """The X25519 public key of a box or kx secret key. FAULTS after the
+    key's `wipe()`."""
+    return _ran(_x25519_public(_bytes_of(k, wiped)), _KEY_BYTES, "public_key")
+
+
+task _x25519_import(b: bytes, what: str) -> bytes ! CryptoError:
+    """`b` as an X25519 public key: 32 bytes, canonically encoded (one key,
+    one name), not a point of small order (whose shared secret would not
+    depend on the other side's key)."""
+    if len(b) != _KEY_BYTES:
+        fail CryptoError(f"a {what} is {_KEY_BYTES} bytes, got {len(b)}",
+                         err_key_length)
+    if _public_ok(b) == 0:
+        fail CryptoError(f"the {what} is of small order or not canonical",
+                         err_bad_key)
+    return b
+
+
+task _shown(name: str, b: bytes) -> str:
+    """`Name(9f2c...e1)`: a public key's type and the ends of its hex."""
+    h = b.hex()
+    return f"{name}({h[0:4]}...{h[len(h) - 2:len(h)]})"
+
+
+@nocopy
+struct SecretKey:
+    """A 32-byte secret key. Its bytes are wiped when it is dropped; `wipe()`
+    wipes them now, after which any use FAULTS. Never printed, never
+    compared by value; `secret_bytes()` is the one way out."""
+    _k: Array[U8]
+    _wiped: bool
+
+    @staticmethod
+    def generate() -> SecretKey:
+        """A fresh random key, from the operating system's CSPRNG."""
+        return SecretKey(_random_key(), False)
+
+    @staticmethod
+    def from_bytes(b: bytes) -> SecretKey ! CryptoError:
+        """The key whose bytes are `b`, which must be 32 bytes long. The
+        caller still owns `b`, which is not wiped."""
+        return SecretKey(_key_from(b, "SecretKey")!, False)
+
+    def secret_bytes(self) -> bytes:
+        """The key's bytes as an ordinary `bytes`, to store the key: the
+        program then owns that copy, which nothing wipes. FAULTS after
+        `wipe()`."""
+        return _copy_out(_bytes_of(self._k, self._wiped))
+
+    def wipe(mut self) -> None:
+        """Zero the key now; any later use FAULTS. Wiping twice is
+        harmless."""
+        _wipe_key(self._k)
+        self._wiped = True
+        return None
+
+    def __str__(self) -> str:
+        """`SecretKey(<secret>)`: no byte of the key."""
+        return "SecretKey(<secret>)"
+
+
+struct SignPublicKey:
+    """An Ed25519 public key (32 bytes): `verify` and `open_signed` check
+    its holder's signatures. Shown and compared by its bytes, so it can key
+    a dict."""
+    _b: bytes
+
+    @staticmethod
+    def from_bytes(b: bytes) -> SignPublicKey ! CryptoError:
+        """The public key whose bytes are `b`, which must be 32 bytes
+        long."""
+        if len(b) != _KEY_BYTES:
+            fail CryptoError(
+                f"a SignPublicKey is {_KEY_BYTES} bytes, got {len(b)}",
+                err_key_length)
+        return SignPublicKey(b)
+
+    def to_bytes(self) -> bytes:
+        """The key's 32 bytes."""
+        return self._b
+
+    def __eq__(self, other: SignPublicKey) -> bool:
+        """Equal when the bytes are, compared in constant time."""
+        return compare_digest(self._b, other._b)
+
+    def __hash__(self) -> int:
+        """The hash of the key's bytes, consistent with `__eq__`."""
+        return hash(self._b)
+
+    def __str__(self) -> str:
+        """`SignPublicKey(9f2c...e1)`: a public key may be shown."""
+        return _shown("SignPublicKey", self._b)
+
+
+@nocopy
+struct SignSecretKey:
+    """An Ed25519 signing key: its bytes are the 32-byte seed (RFC 8032's
+    private key, PyNaCl's `SigningKey.encode()`). Wiped like `SecretKey`;
+    never printed, never compared by value."""
+    _k: Array[U8]
+    _wiped: bool
+
+    @staticmethod
+    def generate() -> SignSecretKey:
+        """A fresh random signing key, from the operating system's
+        CSPRNG."""
+        return SignSecretKey(_random_key(), False)
+
+    @staticmethod
+    def from_seed(seed: bytes) -> SignSecretKey ! CryptoError:
+        """The signing key of the 32-byte `seed` (the same key every time).
+        The caller still owns `seed`, which is not wiped."""
+        return SignSecretKey(_key_from(seed, "SignSecretKey seed")!, False)
+
+    @staticmethod
+    def from_bytes(b: bytes) -> SignSecretKey ! CryptoError:
+        """The signing key whose bytes (`secret_bytes()`, the seed) are
+        `b`."""
+        return SignSecretKey(_key_from(b, "SignSecretKey")!, False)
+
+    @property
+    def public_key(self) -> SignPublicKey:
+        """The public half, which verifies this key's signatures."""
+        k = _bytes_of(self._k, self._wiped)
+        return SignPublicKey(_ran(_sign_public(k), _KEY_BYTES, "public_key"))
+
+    def secret_bytes(self) -> bytes:
+        """The key's 32-byte seed as an ordinary `bytes`, to store the key:
+        the program then owns that copy, which nothing wipes. FAULTS after
+        `wipe()`."""
+        return _copy_out(_bytes_of(self._k, self._wiped))
+
+    def wipe(mut self) -> None:
+        """Zero the key now; any later use FAULTS. Wiping twice is
+        harmless."""
+        _wipe_key(self._k)
+        self._wiped = True
+        return None
+
+    def __str__(self) -> str:
+        """`SignSecretKey(<secret>)`: no byte of the key."""
+        return "SignSecretKey(<secret>)"
+
+
+struct BoxPublicKey:
+    """An X25519 public key (32 bytes) for `box` and `seal`: what a sender
+    needs to write to its holder. Shown and compared by its bytes, so it
+    can key a dict."""
+    _b: bytes
+
+    @staticmethod
+    def from_bytes(b: bytes) -> BoxPublicKey ! CryptoError:
+        """The public key whose bytes are `b`: 32 bytes (`err_key_length`),
+        canonical and not of small order (`err_bad_key`)."""
+        return BoxPublicKey(_x25519_import(b, "BoxPublicKey")!)
+
+    def to_bytes(self) -> bytes:
+        """The key's 32 bytes."""
+        return self._b
+
+    def __eq__(self, other: BoxPublicKey) -> bool:
+        """Equal when the bytes are, compared in constant time."""
+        return compare_digest(self._b, other._b)
+
+    def __hash__(self) -> int:
+        """The hash of the key's bytes, consistent with `__eq__`."""
+        return hash(self._b)
+
+    def __str__(self) -> str:
+        """`BoxPublicKey(9f2c...e1)`: a public key may be shown."""
+        return _shown("BoxPublicKey", self._b)
+
+
+@nocopy
+struct BoxSecretKey:
+    """An X25519 secret key (32 bytes) for `box_open` and `seal_open`, and
+    for sending with `box` (PyNaCl's `PrivateKey`). Wiped like `SecretKey`;
+    never printed, never compared by value."""
+    _k: Array[U8]
+    _wiped: bool
+
+    @staticmethod
+    def generate() -> BoxSecretKey:
+        """A fresh random key, from the operating system's CSPRNG."""
+        return BoxSecretKey(_random_key(), False)
+
+    @staticmethod
+    def from_seed(seed: bytes) -> BoxSecretKey ! CryptoError:
+        """The key libsodium's `crypto_box_seed_keypair` (and PyNaCl's
+        `PrivateKey.from_seed`) derives from the 32-byte `seed`: the same
+        key every time. The caller still owns `seed`, which is not wiped."""
+        return BoxSecretKey(_seeded(seed, _SEED_BOX, "BoxSecretKey")!, False)
+
+    @staticmethod
+    def from_bytes(b: bytes) -> BoxSecretKey ! CryptoError:
+        """The key whose bytes (`secret_bytes()`) are `b`, which must be 32
+        bytes long."""
+        return BoxSecretKey(_key_from(b, "BoxSecretKey")!, False)
+
+    @property
+    def public_key(self) -> BoxPublicKey:
+        """The public half, which others `box` and `seal` to."""
+        return BoxPublicKey(_x25519_public_key(self._k, self._wiped))
+
+    def secret_bytes(self) -> bytes:
+        """The key's 32 bytes as an ordinary `bytes`, to store the key: the
+        program then owns that copy, which nothing wipes. FAULTS after
+        `wipe()`."""
+        return _copy_out(_bytes_of(self._k, self._wiped))
+
+    def wipe(mut self) -> None:
+        """Zero the key now; any later use FAULTS. Wiping twice is
+        harmless."""
+        _wipe_key(self._k)
+        self._wiped = True
+        return None
+
+    def __str__(self) -> str:
+        """`BoxSecretKey(<secret>)`: no byte of the key."""
+        return "BoxSecretKey(<secret>)"
+
+
+struct KxPublicKey:
+    """An X25519 public key (32 bytes) for `client_session` and
+    `server_session`. Shown and compared by its bytes, so it can key a
+    dict."""
+    _b: bytes
+
+    @staticmethod
+    def from_bytes(b: bytes) -> KxPublicKey ! CryptoError:
+        """The public key whose bytes are `b`: 32 bytes (`err_key_length`),
+        canonical and not of small order (`err_bad_key`)."""
+        return KxPublicKey(_x25519_import(b, "KxPublicKey")!)
+
+    def to_bytes(self) -> bytes:
+        """The key's 32 bytes."""
+        return self._b
+
+    def __eq__(self, other: KxPublicKey) -> bool:
+        """Equal when the bytes are, compared in constant time."""
+        return compare_digest(self._b, other._b)
+
+    def __hash__(self) -> int:
+        """The hash of the key's bytes, consistent with `__eq__`."""
+        return hash(self._b)
+
+    def __str__(self) -> str:
+        """`KxPublicKey(9f2c...e1)`: a public key may be shown."""
+        return _shown("KxPublicKey", self._b)
+
+
+@nocopy
+struct KxSecretKey:
+    """An X25519 secret key (32 bytes) for key exchange: `client_session`
+    and `server_session`. Kept apart from `BoxSecretKey` (one key, one
+    protocol). Wiped like `SecretKey`; never printed, never compared by
+    value."""
+    _k: Array[U8]
+    _wiped: bool
+
+    @staticmethod
+    def generate() -> KxSecretKey:
+        """A fresh random key, from the operating system's CSPRNG."""
+        return KxSecretKey(_random_key(), False)
+
+    @staticmethod
+    def from_seed(seed: bytes) -> KxSecretKey ! CryptoError:
+        """The key libsodium's `crypto_kx_seed_keypair` derives from the
+        32-byte `seed`: the same key every time. The caller still owns
+        `seed`, which is not wiped."""
+        return KxSecretKey(_seeded(seed, _SEED_KX, "KxSecretKey")!, False)
+
+    @staticmethod
+    def from_bytes(b: bytes) -> KxSecretKey ! CryptoError:
+        """The key whose bytes (`secret_bytes()`) are `b`, which must be 32
+        bytes long."""
+        return KxSecretKey(_key_from(b, "KxSecretKey")!, False)
+
+    @property
+    def public_key(self) -> KxPublicKey:
+        """The public half, which the other side's session call takes."""
+        return KxPublicKey(_x25519_public_key(self._k, self._wiped))
+
+    def secret_bytes(self) -> bytes:
+        """The key's 32 bytes as an ordinary `bytes`, to store the key: the
+        program then owns that copy, which nothing wipes. FAULTS after
+        `wipe()`."""
+        return _copy_out(_bytes_of(self._k, self._wiped))
+
+    def wipe(mut self) -> None:
+        """Zero the key now; any later use FAULTS. Wiping twice is
+        harmless."""
+        _wipe_key(self._k)
+        self._wiped = True
+        return None
+
+    def __str__(self) -> str:
+        """`KxSecretKey(<secret>)`: no byte of the key."""
+        return "KxSecretKey(<secret>)"
+
+
+@nocopy
+struct Session:
+    """The two keys a key exchange ends with: `rx` opens what the other
+    side sends, `tx` seals what this side sends (the client's `tx` is the
+    server's `rx`). Both go straight into `encrypt` and `decrypt`."""
+    rx: SecretKey
+    tx: SecretKey
+
+
+@nocopy
+struct KdfKey:
+    """A 32-byte master key from which `derive_key` and `derive_bytes`
+    derive any number of subkeys (libsodium's `crypto_kdf`). Wiped like
+    `SecretKey`; never printed, never compared by value."""
+    _k: Array[U8]
+    _wiped: bool
+
+    @staticmethod
+    def generate() -> KdfKey:
+        """A fresh random master key, from the operating system's CSPRNG."""
+        return KdfKey(_random_key(), False)
+
+    @staticmethod
+    def from_bytes(b: bytes) -> KdfKey ! CryptoError:
+        """The master key whose bytes are `b`, which must be 32 bytes long.
+        The caller still owns `b`, which is not wiped."""
+        return KdfKey(_key_from(b, "KdfKey")!, False)
+
+    def secret_bytes(self) -> bytes:
+        """The key's 32 bytes as an ordinary `bytes`, to store the key: the
+        program then owns that copy, which nothing wipes. FAULTS after
+        `wipe()`."""
+        return _copy_out(_bytes_of(self._k, self._wiped))
+
+    def wipe(mut self) -> None:
+        """Zero the key now; any later use FAULTS. Wiping twice is
+        harmless."""
+        _wipe_key(self._k)
+        self._wiped = True
+        return None
+
+    def __str__(self) -> str:
+        """`KdfKey(<secret>)`: no byte of the key."""
+        return "KdfKey(<secret>)"
+
+
+enum Strength:
+    """What a `hash_password` hash costs to make and to check (libsodium's
+    Argon2id presets): `INTERACTIVE` 64 MiB and 2 passes, for a login;
+    `MODERATE` 256 MiB and 3; `SENSITIVE` 1 GiB and 4."""
+    INTERACTIVE = 0
+    MODERATE = 1
+    SENSITIVE = 2
+
+
+task encrypt(key: SecretKey, msg: bytes, *, ad: bytes = b"") -> bytes:
+    """`msg` encrypted and authenticated under `key` (XChaCha20-Poly1305):
+    a fresh random nonce (24 bytes) || the ciphertext || the tag (16), 40
+    bytes longer than `msg`. `ad`, associated data, is authenticated but not
+    encrypted: `decrypt` needs the same `ad`. FAULTS for a wiped key."""
+    return _ran(_aead_encrypt(_bytes_of(key._k, key._wiped), msg, ad),
+                len(msg) + _OVERHEAD, "encrypt")
+
+
+task decrypt(key: SecretKey, ct: bytes, *,
+            ad: bytes = b"") -> bytes ! CryptoError:
+    """The message `encrypt(key, msg, ad=ad)` sealed. Fails
+    `err_too_short` for input under 40 bytes and `err_forged` for a wrong
+    key, a wrong `ad` or any tampering, never saying which."""
+    mut st: Array[I64] = _status()
+    out = _aead_decrypt(_bytes_of(key._k, key._wiped), ct, ad, st)
+    return _opened(out, st, "the ciphertext")!
+
+
+task secretbox(key: SecretKey, msg: bytes) -> bytes:
+    """`msg` in NaCl's secretbox (XSalsa20-Poly1305): a fresh random nonce
+    (24) || the MAC (16) || the ciphertext, the bytes PyNaCl's
+    `SecretBox.encrypt` makes. For talking to NaCl programs; new code uses
+    `encrypt`. FAULTS for a wiped key."""
+    return _ran(_secretbox(_bytes_of(key._k, key._wiped), msg),
+                len(msg) + _OVERHEAD, "secretbox")
+
+
+task secretbox_open(key: SecretKey, ct: bytes) -> bytes ! CryptoError:
+    """The message `secretbox(key, msg)` sealed (or PyNaCl's
+    `SecretBox.encrypt`). Fails `err_too_short` for input under 40 bytes and
+    `err_forged` for a wrong key or any tampering."""
+    mut st: Array[I64] = _status()
+    out = _secretbox_open(_bytes_of(key._k, key._wiped), ct, st)
+    return _opened(out, st, "the secretbox")!
+
+
+task sign(key: SignSecretKey, msg: bytes) -> bytes:
+    """The Ed25519 signature of `msg` (64 bytes, detached): the same bytes
+    every time for one key and message. FAULTS for a wiped key."""
+    return _ran(_sign(_bytes_of(key._k, key._wiped), msg, 0), _SIG_BYTES,
+                "sign")
+
+
+task sign_combined(key: SignSecretKey, msg: bytes) -> bytes:
+    """`msg` signed: the signature (64) || `msg`, libsodium's and PyNaCl's
+    signed-message form, which `open_signed` checks. FAULTS for a wiped
+    key."""
+    return _ran(_sign(_bytes_of(key._k, key._wiped), msg, 1),
+                len(msg) + _SIG_BYTES, "sign_combined")
+
+
+task verify(key: SignPublicKey, msg: bytes, sig: bytes) -> None ! CryptoError:
+    """None when `sig` is `key`'s signature of `msg`; fails
+    `err_bad_signature` otherwise (a wrong-sized `sig` included)."""
+    rc = _verify(key._b, msg, sig)
+    if rc < 0:
+        _misuse("verify was handed a misused public key")
+    if rc != 0:
+        fail CryptoError("the signature did not verify", err_bad_signature)
+    return None
+
+
+task open_signed(key: SignPublicKey, signed: bytes) -> bytes ! CryptoError:
+    """The message of `sign_combined`'s output, once its signature checks
+    against `key`. Fails `err_too_short` under 64 bytes and
+    `err_bad_signature` for a signature that does not verify."""
+    mut st: Array[I64] = _status()
+    out = _open_signed(key._b, signed, st)
+    return _opened(out, st, "the signed message")!
+
+
+task box(msg: bytes, *, to: BoxPublicKey, sender: BoxSecretKey) -> bytes:
+    """`msg` boxed from `sender` to `to` (X25519, XSalsa20-Poly1305): a
+    fresh random nonce (24) || the MAC (16) || the ciphertext, PyNaCl's
+    `Box.encrypt` bytes. Only `to`'s secret key opens it, and opening proves
+    `sender` sent it. FAULTS for a wiped key."""
+    return _ran(_box(_bytes_of(sender._k, sender._wiped), msg, to._b),
+                len(msg) + _OVERHEAD, "box")
+
+
+task box_open(ct: bytes, *, sender: BoxPublicKey,
+              to: BoxSecretKey) -> bytes ! CryptoError:
+    """The message `box(msg, to=..., sender=...)` sealed, opened by its
+    recipient `to`. Fails `err_too_short` for input under 40 bytes and
+    `err_forged` when `sender` did not box it to `to`, or for any
+    tampering."""
+    mut st: Array[I64] = _status()
+    out = _box_open(_bytes_of(to._k, to._wiped), ct, sender._b, st)
+    return _opened(out, st, "the box")!
+
+
+task seal(msg: bytes, *, to: BoxPublicKey) -> bytes:
+    """`msg` in a sealed box to `to` from a fresh, forgotten ephemeral key:
+    its public key (32) || the MAC (16) || the ciphertext, 48 bytes longer
+    than `msg` (PyNaCl's `SealedBox`). Only `to`'s secret key opens it; it
+    says nothing about who sent it."""
+    return _ran(_seal(msg, to._b), len(msg) + _SEAL_OVERHEAD, "seal")
+
+
+task seal_open(ct: bytes, *, to: BoxSecretKey) -> bytes ! CryptoError:
+    """The message of `seal(msg, to=...)`'s output, opened by `to`. Fails
+    `err_too_short` for input under 48 bytes and `err_forged` for a box to
+    another key or any tampering."""
+    mut st: Array[I64] = _status()
+    out = _seal_open(_bytes_of(to._k, to._wiped), ct, st)
+    return _opened(out, st, "the sealed box")!
+
+
+task _session(server: int, key: KxSecretKey, peer: KxPublicKey) -> Session:
+    """libsodium's kx session keys, as the server or the client."""
+    k = _bytes_of(key._k, key._wiped)
+    mut rx: Array[U8] = _fresh_key()
+    mut tx: Array[U8] = _fresh_key()
+    if _kx_session(server, rx, tx, k, peer._b) != 0:
+        _misuse("the session keys could not be made")
+    return Session(SecretKey(rx, False), SecretKey(tx, False))
+
+
+task client_session(key: KxSecretKey, server: KxPublicKey) -> Session:
+    """The client's session keys with `server`: its `tx` is the server's
+    `rx` and its `rx` the server's `tx` (libsodium's `crypto_kx`). FAULTS
+    for a wiped key."""
+    return _session(0, key, server)
+
+
+task server_session(key: KxSecretKey, client: KxPublicKey) -> Session:
+    """The server's session keys with `client`, the mirror of
+    `client_session`. FAULTS for a wiped key."""
+    return _session(1, key, client)
+
+
+task _strength_ops(strength: Strength) -> int:
+    """The passes `strength` asks for (crypto_pwhash_argon2id_OPSLIMIT_*)."""
+    if strength == Strength.SENSITIVE:
+        return 4
+    if strength == Strength.MODERATE:
+        return 3
+    return 2
+
+
+task _strength_memory(strength: Strength) -> int:
+    """The bytes `strength` asks for (crypto_pwhash_argon2id_MEMLIMIT_*)."""
+    if strength == Strength.SENSITIVE:
+        return 1073741824
+    if strength == Strength.MODERATE:
+        return 268435456
+    return 67108864
+
+
+task _stored_params(stored: str) -> Array[I64]:
+    """The memory (bytes), passes and lanes the stored hash `stored` names,
+    or three zeros for one that is not an Argon2id hash."""
+    mut p: Array[I64] = Array[I64](3)
+    if _pwhash_params(stored, p) != 0:
+        p[0] = 0
+        p[1] = 0
+        p[2] = 0
+    return p
+
+
+task hash_password(password: str, *,
+                   strength: Strength = Strength.INTERACTIVE) -> str:
+    """`password`'s Argon2id hash under a fresh random salt, as a string to
+    store: `$argon2id$v=19$m=65536,t=2,p=1$<salt>$<hash>`, which carries
+    its own salt and cost, so `verify_password` needs nothing else. Runs on
+    the offload pool, the calling task parked, where the call is a park
+    site. FAULTS when Argon2 cannot get its memory."""
+    ops = _strength_ops(strength)
+    memory = _strength_memory(strength)
+    h = _pwhash_str(password, ops, memory)
+    if len(h) == 0:
+        _misuse("hash_password could not run (out of memory)")
+    return h
+
+
+task verify_password(stored: str, password: str, *,
+                     max_memory: int = _MAX_MEMORY, max_ops: int = _MAX_OPS,
+                     max_lanes: int = _MAX_LANES) -> None ! CryptoError:
+    """Succeeds when `password` is the one `stored` (a `hash_password`
+    string, or any Argon2id v19 string) was made from. Fails `err_password`
+    when it is not, `err_bad_hash` for a string that is not an Argon2id
+    hash, and `err_too_costly`, before running Argon2, for one asking for
+    more than `max_memory` bytes, `max_ops` passes or `max_lanes` lanes: a
+    stored hash an attacker could write is otherwise a memory and CPU bomb.
+    Runs where `hash_password` does. FAULTS when Argon2 cannot get its
+    memory."""
+    p = _stored_params(stored)
+    if p[1] == 0:
+        fail CryptoError("the stored hash is not an Argon2id hash",
+                         err_bad_hash)
+    if p[0] > max_memory or p[1] > max_ops or p[2] > max_lanes:
+        m = p[0]
+        t = p[1]
+        lanes = p[2]
+        fail CryptoError(f"the stored hash asks for {m} bytes, {t} passes "
+                         + f"and {lanes} lanes: over the limit",
+                         err_too_costly)
+    code = _pwhash_verify(stored, password)
+    if code == err_password:
+        fail CryptoError("the password does not match", err_password)
+    if code == err_bad_hash:
+        fail CryptoError("the stored hash is not an Argon2id hash",
+                         err_bad_hash)
+    if code != 0:
+        _misuse("verify_password could not run (out of memory)")
+    return None
+
+
+task needs_rehash(stored: str, *,
+                  strength: Strength = Strength.INTERACTIVE) -> bool:
+    """True when `stored` was not made at `strength` (its memory, passes or
+    lanes differ), or is not an Argon2id hash at all: after a successful
+    `verify_password`, store `hash_password(password, strength=strength)`
+    in its place. Only reads the string."""
+    p = _stored_params(stored)
+    return (p[0] != _strength_memory(strength)
+            or p[1] != _strength_ops(strength) or p[2] != 1)
+
+
+task derive_key_from_password(password: str, salt: bytes, *, ops: int,
+                              memory: int) -> SecretKey:
+    """The `SecretKey` Argon2id derives from `password` and the 16-byte
+    `salt` (`secrets.token_bytes(16)`, stored beside what the key protects)
+    at `ops` passes over `memory` bytes: the same key for the same four,
+    PyNaCl's `argon2id.kdf`. There are no defaults: a default that moved
+    would change every key. Runs where `hash_password` does. FAULTS for a
+    salt of another size, `ops` outside 1..2^32-1, `memory` outside 8 KiB..4
+    TiB, or when Argon2 cannot get that memory."""
+    if len(salt) != _SALT_BYTES:
+        _misuse(f"a salt is {_SALT_BYTES} bytes, got {len(salt)}")
+    if ops < _OPS_MIN or ops > _OPS_MAX:
+        _misuse(f"ops is {_OPS_MIN}..{_OPS_MAX}, got {ops}")
+    if memory < _MEMORY_MIN or memory > _MEMORY_MAX:
+        _misuse(f"memory is {_MEMORY_MIN}..{_MEMORY_MAX} bytes, got {memory}")
+    k = _pwhash_derive(password, salt, ops, memory)
+    if len(k) != _KEY_BYTES:
+        _misuse("derive_key_from_password could not run (out of memory)")
+    return SecretKey(k, False)
+
+
+task _subkey(key: KdfKey, subkey_id: int, context: str, mut out: Array[U8]):
+    """Fill `out` with `key`'s subkey `subkey_id` under `context`."""
+    n = len(context.encode())
+    if n != _KDF_CONTEXT_BYTES:
+        _misuse(f"a kdf context is {_KDF_CONTEXT_BYTES} bytes, got {n}")
+    if subkey_id < 0:
+        _misuse(f"a subkey id is 0 or more, got {subkey_id}")
+    if _kdf(_bytes_of(key._k, key._wiped), subkey_id, context, out) != 0:
+        _misuse("a subkey could not be derived")
+
+
+task derive_key(key: KdfKey, subkey_id: int, context: str) -> SecretKey:
+    """`key`'s subkey number `subkey_id` (0 up) as a `SecretKey`, under
+    `context`, a program constant of exactly 8 bytes naming what the
+    subkeys are for ("messages"): libsodium's `crypto_kdf_derive_from_key`,
+    so the same three give the same key, and two contexts never do. FAULTS
+    for a context of another size, a negative id or a wiped key."""
+    mut k: Array[U8] = _fresh_key()
+    _subkey(key, subkey_id, context, k)
+    return SecretKey(k, False)
+
+
+task derive_bytes(key: KdfKey, subkey_id: int, context: str,
+                  size: int) -> bytes:
+    """`derive_key`'s derivation as `size` (16..64) ordinary bytes, for a
+    key some other library takes: the program owns them, and nothing wipes
+    them. FAULTS as `derive_key` does, and for a size out of range."""
+    if size < _KDF_MIN or size > _KDF_MAX:
+        _misuse(f"a derived size is {_KDF_MIN}..{_KDF_MAX} bytes, got {size}")
+    mut out: Array[U8] = Array[U8](size)
+    _subkey(key, subkey_id, context, out)
+    return _copy_out(out)
+
+
+# hashlib's BLAKE2b state (velo_hashliblang_state_bytes; a C test pins it).
+const _GH_STATE_BYTES: int = 384
+
+
+@nocopy
+struct GenericHasher:
+    """A streaming `generichash`: `update` feeds it, `digest` and
+    `hexdigest` answer the digest of everything fed so far and feeding may
+    go on. A keyed one's state holds its `SecretKey`'s bytes: never printed,
+    zeroed when its memory is given back or now by `wipe()`. `.copy()` does
+    not compile; `.deepcopy()` forks a common prefix."""
+    _st: Array[U8]
+    _size: int
+    _wiped: bool
+
+    def update(mut self, data: bytes) -> None:
+        """Feed `data`. FAULTS after `wipe()`."""
+        _gh_live(self._wiped)
+        if _gh_update(self._st, data) != 0:
+            _misuse("the hasher could not be fed")
+        return None
+
+    def digest(self) -> bytes:
+        """The digest of everything fed so far. FAULTS after `wipe()`."""
+        _gh_live(self._wiped)
+        return _ran(_gh_digest(self._st, self._size), self._size, "generichash")
+
+    def hexdigest(self) -> str:
+        """`digest()` as lowercase hex."""
+        return self.digest().hex()
+
+    def wipe(mut self) -> None:
+        """Zero the state (and the key in it) now; any later `update` or
+        `digest` FAULTS. Wiping twice is harmless."""
+        _ = _wipe(self._st)
+        self._wiped = True
+        return None
+
+    def __str__(self) -> str:
+        """`GenericHasher(<size>)`: never the state."""
+        return f"GenericHasher({self._size})"
+
+
+task _gh_live(wiped: bool) -> None:
+    """FAULTS for a wiped hasher, as a wiped key does."""
+    if wiped:
+        _misuse("hasher was wiped")
+    return None
+
+
+task generichash_hasher(*, key: SecretKey | None = None,
+                        size: int = 32) -> GenericHasher:
+    """A streaming `generichash` of `size` bytes (1..64), keyed by `key`
+    when one is given. FAULTS for a size out of range or a wiped key."""
+    if size < 1 or size > _KDF_MAX:
+        _misuse(f"size is 1..{_KDF_MAX}, got {size}")
+    mut st: Array[U8] = _secret_array(_GH_STATE_BYTES)
+    mut rc: int = 0
+    match key:
+        case None:
+            # the key argument is unread when keyed is 0
+            rc = _gh_init(st, 0, st, size)
+        case k:
+            rc = _gh_init(_bytes_of(k._k, k._wiped), 1, st, size)
+    if rc != 0:
+        _misuse("the hasher could not be started")
+    return GenericHasher(st, size, False)
+
+
+task generichash(data: bytes, *, key: SecretKey | None = None,
+                 size: int = 32) -> bytes:
+    """libsodium's `crypto_generichash`: the BLAKE2b digest of `data`,
+    `size` bytes (1..64, libsodium's 32 by default), keyed by `key` when
+    one is given, so the key never sits in plain bytes (a bytes key is
+    `hashlib.blake2b`'s, the same digest). Its streaming form is
+    `generichash_hasher`. FAULTS for a size out of range or a wiped key."""
+    mut h = generichash_hasher(key=key, size=size)
+    h.update(data)
+    out = h.digest()
+    h.wipe()
+    return out
+
+
+task _stream_refused(rc: int, what: str):
+    """FAULTS for a stream row's refusal that is the program's mistake."""
+    if rc == _ST_MOVED:
+        _misuse(f"{what}: the stream was handed on (a copy took it over: "
+                + "a deepcopy, a spawn, a channel send or a parallel "
+                + "for); a stream lives in one place")
+    if rc == _ST_FINISHED:
+        _misuse(f"{what}: the stream already pushed its final chunk")
+    _misuse(f"{what} could not run (status {rc})")
+
+
+@nocopy
+struct Encryptor:
+    """The encrypting end of a secretstream (libsodium's
+    `crypto_secretstream_xchacha20poly1305`): `header()` first, then one
+    `push` per chunk, the last with `final=True`. Each chunk is 17 bytes
+    longer than its plaintext and carries no length: framing chunks on a
+    byte stream is the caller's. Its state holds the key: never printed,
+    wiped when dropped, and it lives in one place (two copies would reuse
+    its nonces): `.copy()` does not compile, and any other copy (a
+    `.deepcopy()`, a spawn argument or result, a channel send, a
+    `parallel for` body's capture) TAKES the
+    stream, so this value FAULTS at its next use."""
+    _st: Array[U8]
+    _header: bytes
+
+    def header(self) -> bytes:
+        """The stream's 24-byte header, which the decrypting end needs
+        first; not secret."""
+        return self._header
+
+    def push(mut self, chunk: bytes, *, final: bool = False,
+             rekey: bool = False, ad: bytes = b"") -> bytes:
+        """`chunk` encrypted as the stream's next chunk, authenticated with
+        `ad`. `final=True` marks the last chunk: `pull` reports it and a
+        stream that ends without one fails `err_truncated`. `rekey=True`
+        changes the stream's key after this chunk (forward secrecy for
+        what came before). FAULTS after a final chunk and for a copied
+        stream."""
+        mut tag: int = _TAG_MESSAGE
+        if final:
+            tag = _TAG_FINAL
+        elif rekey:
+            tag = _TAG_REKEY
+        mut rc: Array[I64] = _status()
+        out = _stream_push(self._st, chunk, ad, tag, rc)
+        if rc[0] != 0:
+            _stream_refused(rc[0], "push")
+        return out
+
+    def __str__(self) -> str:
+        """`Encryptor(<secret>)`: no byte of its state."""
+        return "Encryptor(<secret>)"
+
+
+@nocopy
+struct Decryptor:
+    """The decrypting end of a secretstream: one `pull` per chunk, in the
+    order they were pushed, then `finish()`, which fails unless the final
+    chunk was seen. Never printed, wiped when dropped, never copied (see
+    `Encryptor`)."""
+    _st: Array[U8]
+    _final: bool
+
+    def pull(mut self, chunk: bytes, *, ad: bytes = b"") -> bytes ! CryptoError:
+        """The plaintext of the stream's next chunk. Fails `err_too_short`
+        for a chunk under 17 bytes and `err_forged` for a wrong key or
+        `ad`, a chunk out of order, from another stream, tampered with, or
+        any chunk after the final one; a failed chunk leaves the stream
+        where it was. FAULTS for a copied stream."""
+        mut rc: Array[I64] = Array[I64](2)
+        out = _stream_pull(self._st, chunk, ad, rc)
+        code = rc[0]
+        if code == _ST_FINISHED:
+            fail CryptoError("a chunk came after the stream's final chunk",
+                             err_forged)
+        if code == err_too_short:
+            fail CryptoError("the chunk is shorter than its overhead",
+                             err_too_short)
+        if code == err_forged:
+            fail CryptoError("the chunk did not authenticate", err_forged)
+        if code != 0:
+            _stream_refused(code, "pull")
+        if rc[1] == 1:
+            self._final = True
+        return out
+
+    def finish(self) -> None ! CryptoError:
+        """Succeeds once the stream's final chunk was pulled; fails
+        `err_truncated` before it (the stream was cut short)."""
+        if not self._final:
+            fail CryptoError("the stream ended before its final chunk",
+                             err_truncated)
+        return None
+
+    def __str__(self) -> str:
+        """`Decryptor(<secret>)`: no byte of its state."""
+        return "Decryptor(<secret>)"
+
+
+task encryptor(key: SecretKey) -> Encryptor:
+    """A new secretstream encrypting under `key`, with a fresh random
+    header. FAULTS for a wiped key."""
+    mut st: Array[U8] = _secret_array(_STREAM_STATE_BYTES)
+    h = _ran(_stream_init_push(_bytes_of(key._k, key._wiped), st),
+             _STREAM_HEADER_BYTES, "encryptor")
+    return Encryptor(st, h)
+
+
+task decryptor(key: SecretKey, header: bytes) -> Decryptor ! CryptoError:
+    """The decrypting end of the stream whose `header()` is `header`.
+    Fails `err_too_short` for a header that is not 24 bytes (a wrong key
+    or header shows at the first `pull`). FAULTS for a wiped key."""
+    if len(header) != _STREAM_HEADER_BYTES:
+        n = len(header)
+        fail CryptoError(
+            f"a secretstream header is {_STREAM_HEADER_BYTES} bytes, got {n}",
+            err_too_short)
+    mut st: Array[U8] = _secret_array(_STREAM_STATE_BYTES)
+    if _stream_init_pull(_bytes_of(key._k, key._wiped), st, header) != 0:
+        _misuse("decryptor could not run")
+    return Decryptor(st, False)

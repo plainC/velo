@@ -1,0 +1,1560 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: awaits inside expressions,
+# `select` arms, unannotated awaits, call priorities and the sync send
+# loops, split out of
+# 06_domain_spawn_select.velo.
+
+# @case native_domain_binop_await
+"""`r = r + await h` — an await in EXPRESSION position (the highest-friction
+gate left after #65: it forced every such program into an artificial
+`w = await h; r = r + w`). Lowered by the substitution seam: park on the
+named future FIRST, read the value into a transient, then lower the whole
+statement through the sync path with the AWAIT node substituted. Evaluation
+order is the invariant: the VM parks MID-expression (its left part evaluates
+before the park), so the gate admits only park-order-insensitive
+surroundings — idents, literals, scalar operators — whose values cannot
+differ across the park."""
+import time
+task slow(x: int) -> int:
+    """d"""
+    time.sleep(1)
+    return x * 2
+
+task main() -> int:
+    """25 = 5 + 20."""
+    mut r: int = 5
+    with Domain() as d:
+        h = spawn slow(10) inside d
+        r = r + await h
+    print(r)
+    return 0
+
+# @case native_domain_await_left
+"""The await on the LEFT of a non-commutative operator — `await h - 2` —
+pins the operand ORDER through the substitution (a swapped emission would
+answer -18)."""
+import time
+task slow(x: int) -> int:
+    """d"""
+    time.sleep(1)
+    return x * 2
+
+task main() -> int:
+    """18 = 20 - 2."""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn slow(10) inside d
+        r = await h - 2
+    print(r)
+    return 0
+
+# @case native_domain_await_scrutinee
+"""`match await h:` — the await as a match SCRUTINEE (filed beside the binop
+form after #65; distinct from native_domain_match_await, which parks in the
+ARMS of an await-free match). The scrutinee parks into the transient and the whole match
+lowers as the SYNC match on it, inside the same no-park scope — which is why
+the gate requires park-free, escape-free arms."""
+import time
+task slow(x: int) -> int:
+    """d"""
+    time.sleep(1)
+    return x * 2
+
+task main() -> int:
+    """1: the 20 arm."""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn slow(10) inside d
+        match await h:
+            case 20:
+                r = 1
+            case _:
+                r = 2
+    print(r)
+    return 0
+
+# @case native_tryprop_escape_joins_and_interleaves_defers
+"""`!` whose error edge LEAVES a `with Domain()` — the FAIL edge's mechanical
+twin, finally admitted by the TRYPROP preamble split (#42b): hoist the
+operand union, store the re-wrapped error, then leave every open scope
+innermost-first with its ERROR-exit defers ahead of its join, and jump. The
+printed ORDER is the pin: `worker finished` (the escape JOINS — it waits,
+never cancels) before `outer defer` (defers interleave per scope, never all-
+before-any), before `handled` (the caller matched the propagated union).
+Unlike fail, the escape is CONDITIONAL — the joins live inside the error
+arm, and the ok path falls through to the block's own end-join (its twin
+case below)."""
+import time
+task worker() -> int:
+    """d"""
+    time.sleep(200)
+    print("worker finished")
+    return 7
+
+task risky() -> int ! IoError:
+    """d"""
+    fail IoError("nope", 3)
+
+task collect() -> int ! IoError:
+    """d"""
+    defer:
+        print("outer defer")
+    with Domain() as d:
+        spawn worker() inside d
+        v: int = risky() !
+        print(v)
+    return 1
+
+task main() -> int:
+    """3: the handler's answer."""
+    with Domain() as outer:
+        h = spawn collect() inside outer
+        res = await h
+    match res:
+        case IoError(path, code):
+            print("handled")
+            return 3
+        case n:
+            return n
+
+# @case native_tryprop_escape_ok_path
+"""The CONDITIONAL half of the `!` escape: when the operand succeeds, the ok
+value binds (through the one lower_eu_tryprop_ok_bind spelling) and the
+block runs to its own end-join — nothing escapes, nothing cancels. BOTH
+admitted root spellings are exercised — the LET (`v: int = ... !`) and the
+plain-`=` ASSIGN (`v2 = ... !`) — because the gate and walker arms each
+match the pair, and a regression narrowing either back to LET-only would
+otherwise stay suite-green (review-required row). 33 = 20 + 6 + worker's
+7."""
+import time
+task worker() -> int:
+    """d"""
+    time.sleep(1)
+    return 7
+
+task risky(x: int) -> int ! IoError:
+    """d"""
+    if x < 0:
+        fail IoError("neg", 1)
+    return x * 2
+
+task collect() -> int ! IoError:
+    """d"""
+    mut r: int = 0
+    mut v2: int = 0
+    with Domain() as d:
+        h = spawn worker() inside d
+        v: int = risky(10) !
+        v2 = risky(3) !
+        w: int = await h
+        r = v + v2 + w
+    return r
+
+task main() -> int:
+    """33."""
+    mut out: int = 0
+    with Domain() as g:
+        c = spawn collect() inside g
+        res = await c
+    match res:
+        case IoError(path, code):
+            out = 99
+        case n:
+            out = n
+    print(out)
+    return 0
+
+# @case native_multi_await_expr
+"""TWO awaits in ONE expression — `r = await a + await b`, the multi-await
+widening the persisted-slot machinery exists for. The first await's value
+must SURVIVE the second park: it spills into the task struct's
+velo__xaw_slots union (int-family rides velo__i, float velo__f) and is
+restored into a typed transient before the statement lowers once with both
+awaits substituted. Parks run in source order — the VM's evaluation
+order — and the slow FIRST future makes the second read genuinely arrive
+after a resume, so a slot that failed to persist would return garbage
+here, not a lucky pass."""
+import time
+task ma_slow(x: int) -> int:
+    """Parks so the value must persist across the second await."""
+    time.sleep(1)
+    return x * 2
+
+task ma_quick(x: int) -> int:
+    """No park."""
+    return x * 3
+
+task main() -> int:
+    """26 = 8 + 18."""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn ma_slow(4) inside d
+        b = spawn ma_quick(6) inside d
+        r = await a + await b
+    print(r)
+    return 0
+
+# @case native_multi_await_three_mixed
+"""THREE awaits with non-commutative operators (`await a - await b +
+await c`) and the SLOW future in the MIDDLE: slots 0 and 1 are both live
+across the middle park, and operand order pins that the substitution maps
+each await to ITS transient (a swapped mapping changes the sign of the
+answer, it does not crash)."""
+import time
+task m3_id(x: int) -> int:
+    """No park."""
+    return x
+
+task m3_slow(x: int) -> int:
+    """Parks mid-sequence."""
+    time.sleep(1)
+    return x
+
+task main() -> int:
+    """83 = 100 - 20 + 3."""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn m3_id(100) inside d
+        b = spawn m3_slow(20) inside d
+        c = spawn m3_id(3) inside d
+        r = await a - await b + await c
+    print(r)
+    return 0
+
+# @case native_multi_await_float
+"""Float multi-await: the persisted slot is a UNION and a float value must
+ride velo__f — an int-slot spill of a double bit-pattern would print
+nonsense, not merely a wrong sum. (The int cases cannot see this member
+choice by construction.)"""
+import time
+task mf_slow() -> float:
+    """Parks; 1.5."""
+    time.sleep(1)
+    return 1.5
+
+task mf_quick() -> float:
+    """2.25."""
+    return 2.25
+
+task main() -> int:
+    """3.75."""
+    mut r: float = 0.0
+    with Domain() as d:
+        a = spawn mf_slow() inside d
+        b = spawn mf_quick() inside d
+        r = await a + await b
+    print(r)
+    return 0
+
+# @case native_multi_await_match
+"""A match whose SCRUTINEE holds two awaits (`match await a + await b:`) —
+the widened decode's match arm with the multi form, arms park-free as the
+gate requires."""
+import time
+task mm_one() -> int:
+    """1."""
+    return 1
+
+task mm_two() -> int:
+    """Parks; 2."""
+    time.sleep(1)
+    return 2
+
+task main() -> int:
+    """30."""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn mm_one() inside d
+        b = spawn mm_two() inside d
+        match await a + await b:
+            case 3:
+                r = 30
+            case _:
+                r = -1
+    print(r)
+    return 0
+
+# @case native_select_arm_parks
+"""A PARK inside a select arm body (the arm unification: bodies lower
+through emit_async_branch, so an arm's sleep is a real resume state whose
+label sits inside the arm's if-block — the dispatch's goto-into-blocks
+contract). The VM allowed this all along; the native gate declined it with
+"no walker arm here" until the walker was threaded."""
+import time
+task sap_slow(x: int) -> int:
+    """Parks."""
+    time.sleep(5ms)
+    return x
+
+task main() -> int:
+    """7."""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn sap_slow(7) inside d
+        select:
+            case v = await a:
+                time.sleep(3ms)
+                r = v
+    print(r)
+    return 0
+
+# @case native_select_arm_tryprop_ok
+"""A `!` inside a select arm, OK path: the operand succeeds, the value
+binds, the arm falls through to the select's done label and the Domain
+joins normally. 6 = may(3) * 2."""
+import time
+error struct SelErr:
+    code: int
+
+task sel_may(x: int) -> int ! SelErr:
+    """Fails on 0."""
+    if x == 0:
+        fail SelErr(7)
+    return x * 2
+
+task sel_slow(x: int) -> int:
+    """Parks, then reports — the report ORDER is the escape case's pin."""
+    time.sleep(5ms)
+    print("sibling done")
+    return x
+
+task sel_quick(x: int) -> int:
+    """No park: the winning child."""
+    return x
+
+task sel_owner(first: int) -> int ! SelErr:
+    """Domain owner: two children, the faster one's arm runs `!`."""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn sel_quick(first) inside d
+        b = spawn sel_slow(9) inside d
+        select:
+            case v = await a:
+                r = sel_may(v) !
+            case w = await b:
+                r = w
+    return r
+
+task main() -> int:
+    """sibling done, then 6 (the arm's may(3)=6)."""
+    mut out: int = 0
+    with Domain() as g:
+        c = spawn sel_owner(3) inside g
+        res = await c
+    match res:
+        case SelErr(code):
+            out = code
+        case n:
+            out = n
+    print(out)
+    return 0
+
+# @case native_select_arm_tryprop_escapes
+"""A `!` inside a select arm, ESCAPE path — the shape whose HEAD-era
+lowering SILENTLY ORPHANED the sibling child (native `3` against the VM's
+`slow done / 3`, the measured divergence the old arm guard closed). The
+walker's escape arm now emits the Domain join, so the sibling COMPLETES
+AND REPORTS before the error leaves the block: the pin is the ORDER —
+"sibling done" printed by the still-running child, then the error code.
+An escape WAITS, never cancels (the escape-join epic's rule)."""
+import time
+error struct EscErr:
+    code: int
+
+task esc_may(x: int) -> int ! EscErr:
+    """Fails on 0."""
+    if x == 0:
+        fail EscErr(7)
+    return x * 2
+
+task esc_slow(x: int) -> int:
+    """Parks longer than the winner, then reports."""
+    time.sleep(5ms)
+    print("sibling done")
+    return x
+
+task esc_quick(x: int) -> int:
+    """No park: the winning child."""
+    return x
+
+task esc_owner() -> int ! EscErr:
+    """The winning arm's `!` fails: joins the sibling, then escapes."""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn esc_quick(0) inside d
+        b = spawn esc_slow(9) inside d
+        select:
+            case v = await a:
+                r = esc_may(v) !
+            case w = await b:
+                r = w
+    return r
+
+task main() -> int:
+    """sibling done, then 7 (the escaped error's code)."""
+    mut out: int = 0
+    with Domain() as g:
+        c = spawn esc_owner() inside g
+        res = await c
+    match res:
+        case EscErr(code):
+            out = code
+        case n:
+            out = n
+    print(out)
+    return 0
+
+# @case native_select_arm_send
+"""An (unbounded) send inside a select arm — GRADUATED from
+test_codegen_nested_send_boundary_declines when the arm unification made
+arm bodies walker-lowered: a non-parking send in an arm is a plain
+statement now. Kept exercised in the suite that compiles and RUNS it, per
+the recorded graduation convention. 7."""
+
+task sas_producer(ch: Chan[int]) -> int:
+    """s"""
+    send(ch, 7)
+    return 7
+
+task main() -> int:
+    """7."""
+    out: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as g:
+        a = spawn sas_producer(out) inside g
+        select:
+            case v = await a:
+                send(out, v)
+                r = v
+    return r
+
+# @case native_recv_forwarder_bounded
+"""#52's BOUNDED twin — the forwarder whose tail send PARKS on a full
+channel. The pin is the ORDER, not the values: without the send park the
+core channel grows on demand, every value still arrives and the total is
+identical — only BACKPRESSURE is lost, and the measured divergence was
+the interleaving (VM `F S F S F S F S`, parkless native
+`F F F F S S S S`, same sum; two value-checking probes passed against
+it). The cap-1 channel plus the slow sink force the forwarder's second
+send to park, so each F must wait for its S."""
+import time
+task fb_forwarder(src: Chan[int], out: Chan[int], k: int) -> int:
+    """Forwards k values through a cap-1 channel, printing F per send."""
+    mut i: int = 0
+    while i < k:
+        v: int = recv(src)
+        send(out, v)
+        print("F")
+        i = i + 1
+    return i
+
+task fb_sink(out: Chan[int], k: int) -> int:
+    """Slow sink: sleeps before each recv, printing S per value."""
+    mut total: int = 0
+    mut i: int = 0
+    while i < k:
+        time.sleep(3ms)
+        got: int = recv(out)
+        print("S")
+        total = total + got
+        i = i + 1
+    return total
+
+task main() -> int:
+    """F S F S F S F S then 10."""
+    src: Chan[int] = Chan()
+    out: Chan[int] = Chan(1)
+    send(src, 1)
+    send(src, 2)
+    send(src, 3)
+    send(src, 4)
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn fb_forwarder(src, out, 4) inside d
+        c = spawn fb_sink(out, 4) inside d
+        t = await c
+    print(t)
+    return 0
+
+# @case native_recv_forwarder_bounded_inline
+"""#52's bounded twin at the OTHER call site into while_is_recv_loop: the
+recv-loop INLINE in the owner's Domain body (the spawned form is
+native_recv_forwarder_bounded — different gate arms, one emitter, the
+recorded two-call-site convention). Same order pin: F S F S then 3."""
+import time
+task fbi_producer(ch: Chan[int]) -> None:
+    """Feeds two values."""
+    send(ch, 1)
+    send(ch, 2)
+
+task fbi_sink(out: Chan[int], k: int) -> int:
+    """Slow sink, printing S per value."""
+    mut total: int = 0
+    mut i: int = 0
+    while i < k:
+        time.sleep(3ms)
+        got: int = recv(out)
+        print("S")
+        total = total + got
+        i = i + 1
+    return total
+
+task main() -> int:
+    """F S F S then 3."""
+    inb: Chan[int] = Chan()
+    outb: Chan[int] = Chan(1)
+    mut t: int = 0
+    with Domain() as g:
+        spawn fbi_producer(inb) inside g
+        c = spawn fbi_sink(outb, 2) inside g
+        mut n: int = 0
+        while n < 2:
+            v: int = recv(inb)
+            send(outb, v)
+            print("F")
+            n = n + 1
+        t = await c
+    print(t)
+    return 0
+
+# @case native_recv_forwarder_bounded_byref
+"""#52's bounded twin over a BY-REF element (str): the region+envelope
+build per iteration now has a PARK between the recv's region reclaim and
+the send's fresh region — the allocation-across-park half the scalar
+bounded cases cannot see (the unbounded widening shipped
+native_recv_forwarder_byref for the same reason). Order pin as the scalar
+twins: F S F S then 2."""
+import time
+task fbb_source(ch: Chan[str], n: int) -> None:
+    """Feeds n one-char strings."""
+    mut i: int = 0
+    while i < n:
+        send(ch, "v")
+        i = i + 1
+
+task fbb_sink(out: Chan[str], n: int) -> int:
+    """Slow sink: sleeps, recvs, prints S, counts chars."""
+    mut total: int = 0
+    mut i: int = 0
+    while i < n:
+        time.sleep(3ms)
+        s: str = recv(out)
+        print("S")
+        total = total + len(s)
+        i = i + 1
+    return total
+
+task main() -> int:
+    """F S F S then 2."""
+    inp: Chan[str] = Chan()
+    outb: Chan[str] = Chan(1)
+    mut r: int = 0
+    with Domain() as d:
+        spawn fbb_source(inp, 2) inside d
+        h = spawn fbb_sink(outb, 2) inside d
+        mut i: int = 0
+        while i < 2:
+            v: str = recv(inp)
+            send(outb, v)
+            print("F")
+            i = i + 1
+        r = await h
+    print(r)
+    return 0
+
+# @case native_select_arm_return
+"""A statement-level `return` in a select arm — the JOINT LIFT: the VM
+compiler's "not supported yet" fence and the native gate's were lifted
+together (they refused together; lifting one side alone was measured as
+a parity DIVERGE). The escape JOINS first: the still-running sibling's
+print must precede main's output — same order pin as the `!` escape
+case."""
+import time
+task srt_fast() -> int:
+    """Wins immediately."""
+    return 5
+
+task srt_sib() -> int:
+    """Parks, then reports — BEFORE main's output."""
+    time.sleep(5ms)
+    print("sibling done")
+    return 9
+
+task srt_owner() -> int:
+    """The winning arm returns; the escape joins the sibling."""
+    with Domain() as d:
+        a = spawn srt_fast() inside d
+        b = spawn srt_sib() inside d
+        select:
+            case v = await a:
+                return v + 100
+            case w = await b:
+                return w
+    return 0
+
+task main() -> int:
+    """sibling done, then 105."""
+    mut r: int = 0
+    with Domain() as g:
+        c = spawn srt_owner() inside g
+        r = await c
+    print(r)
+    return 0
+
+# @case native_select_arm_return_timeout
+"""A `return` in a select TIMEOUT body — the same joint lift's other arm
+kind: no case ready, the deadline fires, the timeout body returns and the
+escape joins the still-running child (its print precedes)."""
+import time
+task srr_slow() -> int:
+    """Slower than the timeout; must still report before main's output."""
+    time.sleep(30ms)
+    print("late child")
+    return 1
+
+task srr_owner() -> int:
+    """Times out and returns from the timeout body."""
+    with Domain() as d:
+        a = spawn srr_slow() inside d
+        select:
+            case v = await a:
+                return v
+            timeout 5ms:
+                return 77
+    return 0
+
+task main() -> int:
+    """late child, then 77."""
+    mut r: int = 0
+    with Domain() as g:
+        c = spawn srr_owner() inside g
+        r = await c
+    print(r)
+    return 0
+
+# @case native_call_ignores_callee_priority
+"""A CALL of a `@priority[DEFERRED]` task is a frame in the caller's task
+(gitea #999): `@priority` names the band of a task's SPAWNED instances, so
+the callee runs in `main`'s band and the closed gate does not hold it.
+Natively the call lowers to a hidden child, which must not take the
+callee's band (else the gated child never runs and the program ends at the
+deadlock settle). The gate is reopened before main returns: 2."""
+from velo.core import set_deferred_enabled
+import time
+@priority[DEFERRED]
+task cp_late() -> int:
+    """Parks once; called, not spawned."""
+    time.sleep(1ms)
+    return 2
+
+task main() -> int:
+    """2."""
+    set_deferred_enabled(False)
+    x: int = cp_late()
+    set_deferred_enabled(True)
+    return x
+
+# @case native_call_runs_in_caller_band
+"""The other half of a call's band (gitea #999): a parking callee called
+from a DEFERRED task runs in that DEFERRED band, so once it closes the
+gate it resumes only after `cb_opener` reopens it, and reads the gate
+open: 10 + 1 = 11. A hidden child that took the default band would wake
+at its 5 ms sleep with the gate still closed: 21."""
+from velo.core import deferred_enabled, set_deferred_enabled
+import time
+task cb_helper() -> int:
+    """Closes the gate, parks, then reports whether it is open."""
+    set_deferred_enabled(False)
+    time.sleep(5ms)
+    return 10 if deferred_enabled() else 20
+
+@priority[DEFERRED]
+task cb_worker() -> int:
+    """Runs cb_helper as a frame of its own DEFERRED task."""
+    return cb_helper()
+
+task cb_opener() -> int:
+    """Reopens the gate long after cb_helper's sleep."""
+    time.sleep(50ms)
+    set_deferred_enabled(True)
+    return 1
+
+task main() -> int:
+    """11."""
+    mut t: int = 0
+    with Domain() as d:
+        a = spawn cb_worker() inside d
+        b = spawn cb_opener() inside d
+        t = await a + await b
+    return t
+
+# @case native_call_set_priority_rebands_caller
+"""A `set_priority` in a called task re-bands its CALLER (gitea #1024): on
+the VM the callee is frames of the caller's task, so `sr_worker` goes on in
+DEFERRED after the call; once it closes the gate its 5 ms sleep wakes only
+after `sr_opener` reopens it, and it reads the gate open: 10 + 1 = 11.
+Natively the call is a hidden child; a caller that did not take the child's
+final band would wake in NORMAL with the gate still closed: 21."""
+from velo.core import TaskPriority, deferred_enabled, set_deferred_enabled
+import time
+task sr_rebander() -> None:
+    """Re-bands its task to DEFERRED and parks once."""
+    set_priority(TaskPriority.DEFERRED)
+    time.sleep(1ms)
+
+task sr_worker() -> int:
+    """Calls the rebander, closes the gate, parks, reads the gate."""
+    sr_rebander()
+    set_deferred_enabled(False)
+    time.sleep(5ms)
+    return 10 if deferred_enabled() else 20
+
+task sr_opener() -> int:
+    """Reopens the gate long after sr_worker's sleep."""
+    time.sleep(50ms)
+    set_deferred_enabled(True)
+    return 1
+
+task main() -> int:
+    """11."""
+    mut t: int = 0
+    with Domain() as d:
+        a = spawn sr_worker() inside d
+        b = spawn sr_opener() inside d
+        t = await a + await b
+    return t
+
+# @case native_call_set_priority_lifts_caller
+"""The other direction (gitea #1024): a callee that closes the gate and
+lifts its DEFERRED caller to NORMAL lets the caller go on at once after the
+call, as the VM's caller task does, so it reads the gate still closed:
+20 + 1 = 21. A caller woken in its old DEFERRED band would wait for
+`sl_opener` and read it open: 11."""
+from velo.core import TaskPriority, deferred_enabled, set_deferred_enabled
+import time
+task sl_lifter() -> None:
+    """Closes the gate, re-bands its task to NORMAL, parks once."""
+    set_deferred_enabled(False)
+    set_priority(TaskPriority.NORMAL)
+    time.sleep(1ms)
+
+@priority[DEFERRED]
+task sl_worker() -> int:
+    """Calls the lifter, then reads the gate and reopens it."""
+    sl_lifter()
+    r: int = 10 if deferred_enabled() else 20
+    set_deferred_enabled(True)
+    return r
+
+task sl_opener() -> int:
+    """Reopens the gate long after sl_lifter's sleep."""
+    time.sleep(50ms)
+    set_deferred_enabled(True)
+    return 1
+
+task main() -> int:
+    """21."""
+    mut t: int = 0
+    with Domain() as d:
+        a = spawn sl_worker() inside d
+        b = spawn sl_opener() inside d
+        t = await a + await b
+    return t
+
+# @case native_call_starts_past_closed_gate
+"""A DEFERRED caller that closes the gate itself and then calls a parking
+task (gitea #1035): on the VM the callee is frames of the caller's task, so
+it starts in the caller's slice and reads the gate closed (100); its 5 ms
+sleep then wakes in DEFERRED and waits for `gp_opener`, so it reads the gate
+open (10): 100 + 10 + 1 = 111. A hidden child queued on the gated band would
+start only after the reopen: 211; one that kept an ungated band past its
+first dispatch would wake with the gate still closed: 121."""
+from velo.core import deferred_enabled, set_deferred_enabled
+import time
+task gp_callee() -> int:
+    """Reads the gate at its start and after its park."""
+    s: int = 200 if deferred_enabled() else 100
+    time.sleep(5ms)
+    return s + (10 if deferred_enabled() else 20)
+
+@priority[DEFERRED]
+task gp_worker() -> int:
+    """Closes the gate, then calls the parking callee."""
+    set_deferred_enabled(False)
+    return gp_callee()
+
+task gp_opener() -> int:
+    """Reopens the gate long after gp_callee's sleep."""
+    time.sleep(50ms)
+    set_deferred_enabled(True)
+    return 1
+
+task main() -> int:
+    """111."""
+    mut t: int = 0
+    with Domain() as d:
+        a = spawn gp_worker() inside d
+        b = spawn gp_opener() inside d
+        t = await a + await b
+    return t
+
+# @case native_call_starts_before_background_sibling
+"""The gate-open half of native_call_starts_past_closed_gate (gitea #1035):
+a DEFERRED caller spawns a BACKGROUND sibling and then calls a parking
+task. On the VM the callee is frames of the caller, so it sends first (1)
+and the sibling runs only at the callee's park (2): 12. A hidden child
+queued at the head of DEFERRED would run after the queued sibling: 21."""
+import time
+@priority[BACKGROUND]
+task bs_bg(ch: Chan[int]) -> None:
+    """Sends 2 when it runs."""
+    send(ch, 2)
+
+task bs_callee(ch: Chan[int]) -> None:
+    """Sends 1 at its start, then parks."""
+    send(ch, 1)
+    time.sleep(5ms)
+
+@priority[DEFERRED]
+task bs_worker() -> int:
+    """Spawns the BACKGROUND sibling, then calls the callee."""
+    ch: Chan[int] = Chan(2)
+    mut r: int = 0
+    with Domain() as d:
+        spawn bs_bg(ch) inside d
+        bs_callee(ch)
+        a: int = recv(ch)
+        b: int = recv(ch)
+        r = a * 10 + b
+    return r
+
+task main() -> int:
+    """12."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn bs_worker() inside d
+        t = await h
+    return t
+
+# @case native_call_nested_starts_past_closed_gate
+"""The nested twin of native_call_starts_past_closed_gate (gitea #1035):
+the callee calls a second parking task before its own first park, so both
+start in the caller's slice with the gate closed (100, 1000) and the inner
+one's sleep wakes only after the reopen (10): 1110 + 1 = 1111. A gated
+start of either level reads the gate open there: 1211 or 2211."""
+from velo.core import deferred_enabled, set_deferred_enabled
+import time
+task gn_inner() -> int:
+    """Reads the gate at its start and after its park."""
+    s: int = 2000 if deferred_enabled() else 1000
+    time.sleep(5ms)
+    return s + (10 if deferred_enabled() else 20)
+
+task gn_mid() -> int:
+    """Reads the gate, then calls the inner task."""
+    s: int = 200 if deferred_enabled() else 100
+    x: int = gn_inner()
+    return s + x
+
+@priority[DEFERRED]
+task gn_worker() -> int:
+    """Closes the gate, then calls."""
+    set_deferred_enabled(False)
+    return gn_mid()
+
+task gn_opener() -> int:
+    """Reopens the gate long after gn_inner's sleep."""
+    time.sleep(50ms)
+    set_deferred_enabled(True)
+    return 1
+
+task main() -> int:
+    """1111."""
+    mut t: int = 0
+    with Domain() as d:
+        a = spawn gn_worker() inside d
+        b = spawn gn_opener() inside d
+        t = await a + await b
+    return t
+
+# @case native_call_yield_past_closed_gate
+"""The yield half of native_call_starts_past_closed_gate (gitea #1035): a
+callee that starts in its DEFERRED caller's slice with the gate closed
+(100) and then coop-yields is held by the gate at its first yield, as the
+VM's caller task is, so its loop finishes only after `gy_opener` reopens it
+(10): 100 + 10 + 1 = 111. A child left in an ungated band runs its loop
+to the end with the gate closed: 121."""
+from velo.core import deferred_enabled, set_deferred_enabled
+import time
+task gy_callee() -> int:
+    """Reads the gate at its start and at its loop's last iteration."""
+    s: int = 200 if deferred_enabled() else 100
+    mut last: int = 0
+    coop for i in range(0, 200000):
+        last = 10 if deferred_enabled() else 20
+    return s + last
+
+@priority[DEFERRED]
+task gy_worker() -> int:
+    """Closes the gate, then calls the yielding callee."""
+    set_deferred_enabled(False)
+    return gy_callee()
+
+task gy_opener() -> int:
+    """Reopens the gate after the callee's first yield."""
+    time.sleep(50ms)
+    set_deferred_enabled(True)
+    return 1
+
+task main() -> int:
+    """111."""
+    mut t: int = 0
+    with Domain() as d:
+        a = spawn gy_worker() inside d
+        b = spawn gy_opener() inside d
+        t = await a + await b
+    return t
+
+# @case native_priority_eight_bands_order
+"""The 8-band ladder's NEW bands order correctly around the old three
+(gitea #31): URGENT above HIGH, UTILITY between HIGH and NORMAL,
+BACKGROUND below LOW. All children are queued before main parks on its
+first await, so the BAND — not the spawn order (deliberately reversed) —
+decides the print order. Bands are SIGNED with NORMAL = 0. (The ABSOLUTE
+ladder pin is examples/priority.velo's ordered-regex row — this
+differential case alone passes with band-blind backends, measured.)"""
+
+@priority[BACKGROUND]
+task pb_bg() -> int:
+    """Last."""
+    print("background")
+    return 1
+
+@priority[LOW]
+task pb_low() -> int:
+    """Fifth."""
+    print("low")
+    return 1
+
+task pb_normal() -> int:
+    """Fourth (the unbanded default)."""
+    print("normal")
+    return 1
+
+@priority[UTILITY]
+task pb_util() -> int:
+    """Third."""
+    print("utility")
+    return 1
+
+@priority[HIGH]
+task pb_high() -> int:
+    """Second."""
+    print("high")
+    return 1
+
+@priority[URGENT]
+task pb_urgent() -> int:
+    """First."""
+    print("urgent")
+    return 1
+
+task main() -> int:
+    """urgent high utility normal low background, then 6."""
+    mut total: int = 0
+    with Domain() as d:
+        a = spawn pb_bg() inside d
+        b = spawn pb_low() inside d
+        c = spawn pb_normal() inside d
+        e = spawn pb_util() inside d
+        f = spawn pb_high() inside d
+        g = spawn pb_urgent() inside d
+        total = await a + await b
+        total = total + await c + await e
+        total = total + await f + await g
+    print(total)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# gitea #599: a `send` counts as a park source (node_has_async), yet a
+# send-only task lowers SYNC (a latched send in a plain C function — a spawned
+# producer's run_fn calls that function, #53b). The resumable loop's synthetic
+# persisted temps (an indexed loop's `<v>___I___k`, a computed range's
+# `<v>___I___stop`) were minted by collect_locals, which the sync emitter
+# also reads, so the plain C function declared them and never read them:
+# -Werror=unused-variable, native did not compile. One case per loop shape;
+# absolute stdout each.
+# ---------------------------------------------------------------------------
+
+# @case sync_send_loop_struct_list
+"""The issue's repro: a spawned producer sends each element of a List of
+structs."""
+
+struct Flat:
+    """One int."""
+    i: int
+
+task producer(ch: Chan[Flat], xs: List[Flat]) -> None:
+    """Sends every element."""
+    for x in xs:
+        send(ch, x)
+
+task main() -> int:
+    """Sums what the producer sent."""
+    ch: Chan[Flat] = Chan()
+    xs: List[Flat] = [Flat(1), Flat(2)]
+    mut acc: int = 0
+    with Domain() as d:
+        spawn producer(ch, xs) inside d
+        for j in range(2):
+            y: Flat = recv(ch)
+            acc += y.i
+    print(acc)
+    return 0
+
+# @case sync_send_loop_range
+"""A computed-stop range loop in a spawned producer (the STOP-role temp)."""
+
+task producer(ch: Chan[int], n: int) -> None:
+    """Sends 0 .. 2n-1."""
+    for k in range(n * 2):
+        send(ch, k)
+
+task main() -> int:
+    """Sums what the producer sent."""
+    ch: Chan[int] = Chan()
+    mut acc: int = 0
+    with Domain() as d:
+        spawn producer(ch, 2) inside d
+        for j in range(4):
+            y: int = recv(ch)
+            acc += y
+    print(acc)
+    return 0
+
+# @case sync_send_loop_str_set
+"""A str loop and a Set loop in a spawned producer (two K-role temps)."""
+
+task producer(ch: Chan[str], s: str, st: Set[int]) -> None:
+    """Sends each char, then each set member as text."""
+    for c in s:
+        send(ch, c)
+    for v in st:
+        send(ch, f"{v}")
+
+task main() -> int:
+    """Concatenates what the producer sent."""
+    ch: Chan[str] = Chan()
+    st: Set[int] = {7}
+    mut acc: str = ""
+    with Domain() as d:
+        spawn producer(ch, "ab", st) inside d
+        for j in range(3):
+            y: str = recv(ch)
+            acc = acc + y
+    print(acc)
+    return 0
+
+# @case sync_send_loop_method
+"""A struct method's list loop and computed range loop, each sending."""
+
+struct Box:
+    """A list to pump."""
+    xs: List[int]
+
+    def pump(self, ch: Chan[int]) -> None:
+        """Sends every element, then every index."""
+        for x in self.xs:
+            send(ch, x)
+        for k in range(len(self.xs)):
+            send(ch, k)
+
+task producer(ch: Chan[int], b: Box) -> None:
+    """Calls the method."""
+    b.pump(ch)
+
+task main() -> int:
+    """Sums what the method sent."""
+    ch: Chan[int] = Chan()
+    b: Box = Box([5, 6])
+    mut acc: int = 0
+    with Domain() as d:
+        spawn producer(ch, b) inside d
+        for j in range(4):
+            y: int = recv(ch)
+            acc += y
+    print(acc)
+    return 0
+
+# @case domain_deadline_parking_call
+"""m"""
+task w(n: int) -> int:
+    """d"""
+    time.sleep(1)
+    return n
+
+task main() -> int:
+    """gitea #711 (F4), #1800: the Domain deadline is a call to a PARKING
+    task. The park hoist binds it ahead of the Domain, where the deadline is
+    evaluated once at entry on the VM too, so it lowers natively."""
+    mut t: int = 0
+    with Domain(w(5000)) as d:
+        f = spawn w(4) inside d
+        t = await f
+    return t
+import time
+# gitea #715 (#546 G6, F7): an UNANNOTATED await bind (`v = await f`, or
+# `mut v = await f`) is typed by the checker's recorded await type, so it
+# lowers natively exactly as the annotated bind does (domain_await_ok used to
+# decline it as "native type is unknown"). One case per result kind the
+# boundary admits, plus the loop / async-task / LET / inline contexts; each
+# is pinned with ABSOLUTE stdout on both backends.
+# A str result.
+# @case await_unannotated_str
+"""m"""
+task s(n: int) -> str:
+    """d"""
+    time.sleep(1)
+    return "ab" + str(n)
+
+task main() -> int:
+    """an unannotated await bind of a str."""
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn s(3) inside d
+        v = await f
+        t = len(v)
+        print(v)
+    return t
+import time
+# An int result.
+# @case await_unannotated_int
+"""m"""
+task w(n: int) -> int:
+    """d"""
+    time.sleep(1)
+    return n * 7
+
+task main() -> int:
+    """unannotated int await bind."""
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn w(6) inside d
+        v = await f
+        t = v + 1
+    print(t)
+    return t
+import time
+# A float result.
+# @case await_unannotated_float
+"""m"""
+task w(n: int) -> float:
+    """d"""
+    time.sleep(1)
+    return 1.5 * n
+
+task main() -> int:
+    """unannotated float await bind."""
+    mut t: float = 0.0
+    with Domain() as d:
+        f = spawn w(3) inside d
+        v = await f
+        t = v * 1.5
+    print(t)
+    return 0
+import time
+# A struct result with a str field.
+# @case await_unannotated_struct
+"""m"""
+struct Point:
+    x: int
+    name: str
+
+task mk(n: int) -> Point:
+    """d"""
+    time.sleep(1)
+    return Point(n, "p" + str(n))
+
+task main() -> int:
+    """unannotated struct await bind."""
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn mk(4) inside d
+        p = await f
+        t = p.x
+        print(p.name)
+    print(t)
+    return t
+import time
+# A sum-type result (the velo_cgproto cell).
+# @case await_unannotated_sum
+"""m"""
+struct Circle:
+    r: int
+struct Rect:
+    w: int
+    h: int
+type Shape = Circle | Rect
+
+task mk(kind: int) -> Shape:
+    """d"""
+    time.sleep(1)
+    if kind == 0:
+        return Circle(7)
+    return Rect(4, 5)
+
+task main() -> int:
+    """unannotated sum await bind."""
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn mk(1) inside d
+        s = await f
+        match s:
+            case Circle(r):
+                t = r
+            case Rect(w, h):
+                t = w * h
+    print(t)
+    return t
+import time
+# A protocol result (the velo_cgproto cell).
+# @case await_unannotated_protocol
+"""m"""
+protocol Shape:
+    def area(self) -> int
+struct Circle:
+    r: int
+    def area(self) -> int:
+        """d"""
+        return self.r * self.r
+struct Rect:
+    w: int
+    h: int
+    def area(self) -> int:
+        """d"""
+        return self.w * self.h
+task mk(kind: int) -> Shape:
+    """d"""
+    time.sleep(1)
+    if kind == 0:
+        return Circle(7)
+    return Rect(4, 5)
+task main() -> int:
+    """unannotated protocol await bind."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn mk(1) inside d
+        s = await h
+        t = s.area()
+    print(t)
+    return t
+import time
+# A List[str] result.
+# @case await_unannotated_list
+"""m"""
+task mk(n: int) -> List[str]:
+    """d"""
+    time.sleep(1)
+    mut xs: List[str] = []
+    for i in range(n):
+        xs.append("x" + str(i))
+    return xs
+
+task main() -> int:
+    """unannotated List await bind."""
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn mk(3) inside d
+        xs = await f
+        t = len(xs)
+        print(xs[2])
+    print(t)
+    return t
+import time
+# A heterogeneous tuple result.
+# @case await_unannotated_tuple
+"""m"""
+task mk(n: int) -> Tuple[int, str]:
+    """d"""
+    time.sleep(1)
+    return (n, "t" + str(n))
+
+task main() -> int:
+    """unannotated tuple await bind."""
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn mk(9) inside d
+        p = await f
+        t = p[0]
+        print(p[1])
+    print(t)
+    return t
+import time
+# A function-value result capturing a child List (#567 S4).
+# @case await_unannotated_func
+"""m"""
+task make() -> (int) -> int:
+    """a closure capturing a child List"""
+    time.sleep(1)
+    xs: List[int] = [10, 20, 30]
+    return lambda i: xs[i]
+
+task main() -> int:
+    """unannotated function-value await bind."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn make() inside d
+        g = await h
+        t = g(2)
+    print(t)
+    return t
+import time
+# An await inside a park loop.
+# @case await_unannotated_loop
+"""m"""
+task s(n: int) -> str:
+    """d"""
+    time.sleep(1)
+    return "k" + str(n)
+
+task main() -> int:
+    """unannotated await bind inside a loop."""
+    mut t: int = 0
+    with Domain() as d:
+        for i in range(4):
+            f = spawn s(i) inside d
+            v = await f
+            t = t + len(v)
+            print(v)
+    print(t)
+    return t
+import time
+# An await inside a spawned async task.
+# @case await_unannotated_async_task
+"""m"""
+task s(n: int) -> List[int]:
+    """d"""
+    time.sleep(1)
+    return [n, n + 1]
+
+task worker(n: int) -> int:
+    """an async task awaiting with an unannotated bind."""
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn s(n) inside d
+        v = await f
+        t = v[0] + v[1]
+    return t
+
+task main() -> int:
+    """the inner async task is spawned too."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn worker(20) inside d
+        r: int = await h
+        t = r
+    print(t)
+    return t
+import time
+# A `mut v = await f` LET (no annotation), then a reassignment.
+# @case await_unannotated_let_mut
+"""m"""
+task s(n: int) -> str:
+    """d"""
+    time.sleep(1)
+    return "q" + str(n)
+
+task main() -> int:
+    """defining then reassigning await binds."""
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn s(1) inside d
+        g = spawn s(22) inside d
+        mut v = await f
+        t = len(v)
+        v = await g
+        t = t + len(v)
+        print(v)
+    print(t)
+    return t
+import time
+# An unannotated LET of an int, used in float arithmetic.
+# @case await_unannotated_let_widen
+"""m"""
+task w(n: int) -> int:
+    """d"""
+    time.sleep(1)
+    return n
+
+task main() -> int:
+    """await an int then rebinding to float is a checker matter."""
+    mut t: float = 0.0
+    with Domain() as d:
+        f = spawn w(3) inside d
+        mut v = await f
+        v = v + 1
+        t = v * 1.5
+    print(t)
+    return 0
+import time
+# An inline `await (spawn ...)`.
+# @case await_unannotated_inline
+"""m"""
+task s(n: int) -> str:
+    """d"""
+    time.sleep(1)
+    return "z" + str(n)
+
+task main() -> int:
+    """inline spawn unannotated await."""
+    mut t: int = 0
+    with Domain() as d:
+        v = await (spawn s(123) inside d)
+        t = len(v)
+        print(v)
+    print(t)
+    return t
+import time
+# An unannotated LET of a fallible (`str ! Bad`) result, then a reassignment.
+# @case await_unannotated_let_errunion
+"""m"""
+error struct Bad:
+    code: int
+
+task s(n: int) -> str ! Bad:
+    """d"""
+    time.sleep(1)
+    if n < 0:
+        fail Bad(n)
+    return "e" + str(n)
+
+task main() -> int:
+    """an unannotated LET of a fallible result, then a reassignment."""
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn s(5) inside d
+        g = spawn s(-3) inside d
+        mut r = await f
+        match r:
+            case Bad(c):
+                t = c
+            case v:
+                print(v)
+                t = len(v)
+        r = await g
+        match r:
+            case Bad(c):
+                print("bad", c)
+                t = t + c
+            case v:
+                print(v)
+    print(t)
+    return 0
+import time
+# An unannotated LET of a tuple result, then a reassignment.
+# @case await_unannotated_let_tuple
+"""m"""
+task mk(n: int) -> Tuple[int, str]:
+    """d"""
+    time.sleep(1)
+    return (n, "t" + str(n))
+
+task main() -> int:
+    """an unannotated LET of a tuple, then a reassignment."""
+    mut t: int = 0
+    with Domain() as d:
+        a = spawn mk(6) inside d
+        b = spawn mk(11) inside d
+        mut p = await a
+        t = p[0]
+        print(p[1])
+        p = await b
+        t = t + p[0]
+        print(p[1])
+    print(t)
+    return t
+import time
+# gitea #795: `match` on a sync call to an async callee lowers natively
+# INSIDE the Domain body (the branch emitter's call arm) and AFTER the `with`
+# at a Domain-bearing task's top level (below; the task's implicit nursery).
+# @case domain_match_sync_async_call_in_body
+"""m"""
+import time
+error struct Bad:
+    """b"""
+    code: int
+
+task slow(n: int) -> int ! Bad:
+    """async callee"""
+    time.sleep(2ms)
+    if n < 0:
+        fail Bad(n)
+    return n * 2
+
+task worker(n: int) -> int:
+    """child"""
+    time.sleep(1ms)
+    return n + 100
+
+task owner(n: int) -> int:
+    """owns a Domain, matches on a sync call to an async callee"""
+    mut total = 0
+    with Domain() as g:
+        f = spawn worker(n) inside g
+        total = total + await f
+        match slow(n):
+            case Bad(code):
+                total = total + 1000 + code
+            case v:
+                total = total + v
+    return total
+
+task main() -> int:
+    """x"""
+    r1 = owner(3)
+    r2 = owner(-1)
+    return r1 + r2 * 10
+
+# @case domain_match_sync_async_call_outside
+"""m"""
+import time
+error struct Bad:
+    """b"""
+    code: int
+
+task slow(n: int) -> int ! Bad:
+    """async callee"""
+    time.sleep(2ms)
+    if n < 0:
+        fail Bad(n)
+    return n * 2
+
+task worker(n: int) -> int:
+    """child"""
+    time.sleep(1ms)
+    return n + 100
+
+task owner(n: int) -> int:
+    """owns a Domain, matches on a sync call to an async callee"""
+    mut total = 0
+    with Domain() as g:
+        f = spawn worker(n) inside g
+        total = total + await f
+    match slow(n):
+        case Bad(code):
+            total = total + 1000 + code
+        case v:
+            total = total + v
+    return total
+
+task main() -> int:
+    """x"""
+    r1 = owner(3)
+    r2 = owner(-1)
+    return r1 + r2 * 10

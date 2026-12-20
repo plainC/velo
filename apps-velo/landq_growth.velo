@@ -1,0 +1,788 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# landq_growth: ladder times never grow silently (gitea #1569 L7,
+# docs/landq-design.md sections 9.2, 9.3 and 9.5). A module of
+# apps-velo/landq.velo.
+#
+# `fold` reads only what ladder-stats.tsv gained since the last call (the
+# byte offset and the file's first line are kept in `<state>/trend/offset`,
+# so a rotated file is read again from the start) and keeps, per (tier,
+# context, check), the last `keep_runs` passing runs (`trend/runs.tsv`),
+# and per (tier, context) the wall time of each green ladder
+# (`trend/ladders.tsv`; a ladder still running at the end of a read waits
+# in `trend/open.tsv`). The detectors read those files, never the stats
+# file whole: a check whose median over its last `window` runs grew past
+# +10% and +2 s against the `window` runs before it is flagged with the
+# commit where it changed; a tier's median of its last ten ladders past
+# its budget (`budgets.tsv`), or its week's median past +10% of the week
+# before, is flagged. A flag is written once (`write_flag`, `raised`).
+"""landq_growth: per-check growth, ladder budgets, the weekly report."""
+
+import fs
+import subprocess
+from landq_capacity import Capacity, Flag, Row, flag_of, model_over, num, read_flags, rows_of, span
+from landq_capacity import capacity_answer, executors, models, over
+from landq_lease import Box, load_boxes
+from landq_store import Answer, days_from_civil, flat, int_of, iso, now_s, read_or_empty, utc_s, write_flag
+
+# DEC-LANDQ-4 (a), ruled: the runs each window holds, the growth that is a
+# flag (both must hold), and the ladders a budget's median is over.
+const window: int = 30
+const growth_pct: float = 10.0
+const growth_s: float = 2.0
+const budget_runs: int = 10
+# The runs kept per check (two windows) and the ladders per tier.
+const keep_runs: int = 60
+const keep_ladders: int = 400
+# A row's seconds past this (about 115 days) are not a check's time.
+const max_secs: float = 10000000.0
+# A read of the stats file takes at most this much at a time.
+const chunk: int = 1048576
+# The budgets a fresh state starts from (DEC-LANDQ-4 (a)): a landing 5
+# minutes, a lane ladder 40.
+const default_budgets: str = "# tier\tcontext\tseconds (docs/landq-design.md 9.3)\nland\tlanding\t300\nfull\tlane\t2400\n"
+# The contexts whose check times are compared: a hand run's are not
+# comparable with each other.
+const watched: List[str] = ["landing", "lane", "nightly"]
+
+
+struct Run:
+    """One passing run of a check: when it ended, the commit as
+    `ladder_stats.sh ident` spells it, and its seconds."""
+    at: int
+    commit: str
+    secs: float
+
+
+struct Trend:
+    """What `fold` keeps: the series keys (`tier<TAB>context<TAB>check`
+    for a check, `tier<TAB>context` for a ladder) and their runs, the
+    ladders still open (`commit<TAB>tier<TAB>context`, when the first rung
+    started, whether every rung so far passed)."""
+    keys: List[str]
+    runs: List[List[Run]]
+    ladder_keys: List[str]
+    ladders: List[List[Run]]
+    open_keys: List[str]
+    open_at: List[int]
+    open_ok: List[bool]
+
+
+struct Growth:
+    """One check's two windows: its series (an index into the trend's
+    keys), the medians of the older and the newer, the change point (its
+    run's index in the series, and when it ran) and whether it is a flag.
+    It names its series and run by index, so it shares no text with the
+    trend."""
+    series: int
+    old: float
+    new: float
+    run: int
+    at: int
+    flagged: bool
+
+
+task secs_of(s: str) -> float:
+    """`s` as seconds, -1.0 when it is not a number of them: a NaN, an
+    infinity or anything past `max_secs` is not a check's time."""
+    match float(s.strip()):
+        case ValueError(m, c):
+            return -1.0
+        case x:
+            return x if x == x and x >= 0.0 and x <= max_secs else -1.0
+
+
+task median_f(xs: List[float]) -> float:
+    """The median of `xs` (the lower middle), -1.0 for none."""
+    if len(xs) == 0:
+        return -1.0
+    s: List[float] = sorted(xs)
+    return s[(len(s) - 1) // 2]
+
+
+task trend_dir(dir: str) -> str:
+    """Where the trend lives."""
+    return dir + "/trend"
+
+
+task runs_text(keys: List[str], runs: List[List[Run]], keep: int) -> str:
+    """A series file: one `key<TAB>at<TAB>commit<TAB>secs` line per run,
+    the last `keep` of each series."""
+    mut parts: List[str] = []
+    for i in range(len(keys)):
+        for r in runs[i][max(0, len(runs[i]) - keep):]:
+            parts.append(f"{keys[i]}\t{r.at}\t{r.commit}\t{r.secs:.2f}\n")
+    return "".join(parts)
+
+
+struct Series:
+    """A series file read back: its keys and their runs."""
+    keys: List[str]
+    runs: List[List[Run]]
+
+
+task series_of(text: str, fields: int) -> Series:
+    """A series file whose key has `fields` cells."""
+    mut keys: List[str] = []
+    mut runs: List[List[Run]] = []
+    mut at: Dict[str, int] = {}
+    for line in text.split("\n"):
+        c: List[str] = line.split("\t")
+        if len(c) == fields + 3:
+            k: str = "\t".join(c[0:fields])
+            if k not in at:
+                at[k] = len(keys)
+                keys.append(k)
+                runs.append([])
+            runs[at[k]].append(Run(int_of(c[fields]), c[fields + 1], secs_of(c[fields + 2])))
+    return Series(keys, runs)
+
+
+task load_trend(dir: str) -> Trend:
+    """The trend files, empty without them."""
+    t: str = trend_dir(dir)
+    checks: Series = series_of(read_or_empty(t + "/runs.tsv"), 3)
+    ladders: Series = series_of(read_or_empty(t + "/ladders.tsv"), 2)
+    mut ok: List[str] = []
+    mut oa: List[int] = []
+    mut oo: List[bool] = []
+    for line in read_or_empty(t + "/open.tsv").split("\n"):
+        c: List[str] = line.split("\t")
+        if len(c) == 5:
+            ok.append("\t".join(c[0:3]))
+            oa.append(int_of(c[3]))
+            oo.append(c[4] == "yes")
+    return Trend(checks.keys, checks.runs, ladders.keys, ladders.runs, ok, oa, oo)
+
+
+task save_trend(dir: str, tr: Trend) -> bool:
+    """Writes the trend files; whether all were written."""
+    t: str = trend_dir(dir)
+    mut open_text: str = ""
+    for i in range(len(tr.open_keys)):
+        open_text += f"{tr.open_keys[i]}\t{tr.open_at[i]}\t" + ("yes" if tr.open_ok[i] else "no") + "\n"
+    mut ok: bool = True
+    for pair in [["runs.tsv", runs_text(tr.keys, tr.runs, keep_runs)], ["ladders.tsv", runs_text(tr.ladder_keys, tr.ladders, keep_ladders)],
+                 ["open.tsv", open_text]]:
+        match fs.write_file(t + "/" + pair[0], pair[1]):
+            case IoError(ep, code):
+                print(f"landq: cannot write {t}/{pair[0]}: code {code}", file=stderr())
+                ok = False
+            case done:
+                pass
+    return ok
+
+
+task trimmed(xs: List[Run], keep: int) -> List[Run]:
+    """The last `keep` of `xs`."""
+    return xs[len(xs) - keep:] if len(xs) > keep else xs
+
+
+task push(mut series: List[List[Run]], i: int, mut r: Run, keep: int) -> None:
+    """Appends `r` to series `i`, cut back to its last `keep` runs once it
+    holds twice that (so a run is copied at most once per `keep` appends)."""
+    series[i].append(r)
+    if len(series[i]) >= 2 * keep:
+        series[i] = trimmed(series[i], keep)
+    return None
+
+
+struct Folder:
+    """A fold in progress: the trend and where each key's series is."""
+    tr: Trend
+    at: Dict[str, int]
+    ladder_at: Dict[str, int]
+
+
+task prune_open(mut tr: Trend, since: int) -> None:
+    """Drops the open ladders that started before `since`: a red ladder
+    stops before its last rung and never closes."""
+    mut ks: List[str] = []
+    mut ats: List[int] = []
+    mut oks: List[bool] = []
+    for i in range(len(tr.open_keys)):
+        if tr.open_at[i] >= since:
+            ks.append(tr.open_keys[i])
+            ats.append(tr.open_at[i])
+            oks.append(tr.open_ok[i])
+    tr.open_keys = ks
+    tr.open_at = ats
+    tr.open_ok = oks
+    return None
+
+
+task fold_line(mut f: Folder, line: str) -> int:
+    """Folds one ladder-stats row into `f`; 1 when it was a row. A row
+    merged from another box (an eighth cell, its host) is not this box's
+    time and is skipped. A check's passing run joins its series in a
+    `watched` context; a ladder opens at its `rung:format` and closes,
+    green or not, at its `rung:tidy` (every tier writes one last)."""
+    c: List[str] = line.split("\t")
+    if len(c) != 7:
+        return 0
+    at: int = utc_s(c[0])
+    secs: float = secs_of(c[5])
+    if at < 0 or secs < 0.0 or c[4] == "rung:tidy-tus":
+        return 0
+    if c[4].startswith("rung:"):
+        ok: str = c[1] + "\t" + c[2] + "\t" + c[3]
+        mut j: int = -1
+        for i in range(len(f.tr.open_keys)):
+            if f.tr.open_keys[i] == ok:
+                j = i
+        if c[4] == "rung:format":
+            prune_open(f.tr, at - 86400)
+            j = -1
+            for i in range(len(f.tr.open_keys)):
+                if f.tr.open_keys[i] == ok:
+                    j = i
+            if j < 0:
+                f.tr.open_keys.append(ok)
+                f.tr.open_at.append(0)
+                f.tr.open_ok.append(True)
+                j = len(f.tr.open_keys) - 1
+            f.tr.open_at[j] = at - int(secs)
+            f.tr.open_ok[j] = c[6] != "fail"
+        elif j >= 0:
+            if c[6] == "fail":
+                f.tr.open_ok[j] = False
+            if c[4] == "rung:tidy":
+                if f.tr.open_ok[j]:
+                    lk: str = c[2] + "\t" + c[3]
+                    if lk not in f.ladder_at:
+                        f.ladder_at[lk] = len(f.tr.ladder_keys)
+                        f.tr.ladder_keys.append(lk)
+                        f.tr.ladders.append([])
+                    push(f.tr.ladders, f.ladder_at[lk], Run(at, c[1], (at - f.tr.open_at[j]) * 1.0), keep_ladders)
+                f.tr.open_keys = f.tr.open_keys[0:j] + f.tr.open_keys[j + 1:]
+                f.tr.open_at = f.tr.open_at[0:j] + f.tr.open_at[j + 1:]
+                f.tr.open_ok = f.tr.open_ok[0:j] + f.tr.open_ok[j + 1:]
+    if c[6] == "pass" and c[3] in watched:
+        k: str = c[2] + "\t" + c[3] + "\t" + c[4]
+        if k not in f.at:
+            f.at[k] = len(f.tr.keys)
+            f.tr.keys.append(k)
+            f.tr.runs.append([])
+        push(f.tr.runs, f.at[k], Run(at, c[1], secs), keep_runs)
+    return 1
+
+
+task index_of(keys: List[str]) -> Dict[str, int]:
+    """Each key's place in `keys`."""
+    mut out: Dict[str, int] = {}
+    for i in range(len(keys)):
+        out[keys[i]] = i
+    return out
+
+
+task first_line_of(file: str) -> str:
+    """The first line of `file` (at most one chunk), "" when it cannot be
+    read."""
+    match open(file):
+        case IoError(ep, code):
+            return ""
+        case f:
+            match fs.read_at(f, 0, 4096):
+                case IoError(ep2, code2):
+                    close(f)
+                    return ""
+                case text:
+                    close(f)
+                    cut: int = text.find("\n")
+                    return text[0:cut] if cut >= 0 else text
+
+
+task field_value(text: str, key: str) -> str:
+    """The value of the `key value` line `key` of `text`, "" without one."""
+    for line in text.split("\n"):
+        if line.startswith(key + " "):
+            return line[len(key) + 1:]
+    return ""
+
+
+task fold(dir: str, stats: str) -> int:
+    """Folds what the stats file gained since the last fold into the
+    trend; the rows folded, -1 when the trend could not be kept, -2 when
+    the stats file cannot be read. Only whole lines are read: a partial
+    last line waits for the next fold. Each trend file is replaced whole
+    (written aside and renamed), the offset last, so a crash between two
+    of them folds some rows twice at worst. Two folds at once are not
+    locked against each other: the daemon and a hand run should not
+    overlap."""
+    match fs.make_dir(trend_dir(dir), parents=True):
+        case IoError(ep, code):
+            return -1
+        case ok:
+            pass
+    state: str = read_or_empty(trend_dir(dir) + "/offset")
+    head: str = first_line_of(stats)
+    mut offset: int = 0
+    for line in state.split("\n"):
+        if line.startswith("offset "):
+            offset = max(0, int_of(line[7:]))
+    mut size: int = 0
+    match fs.stat(stats):
+        case IoError(ep, code):
+            return -2
+        case st:
+            size = st.size
+    mut tr: Trend = load_trend(dir)
+    if state.find("\nhead " + head + "\n") < 0 or size < offset:
+        # A new file (rotated or replaced): read it again from the start.
+        offset = 0
+        tr = Trend([], [], [], [], [], [], [])
+    mut f: Folder = Folder(tr, index_of(tr.keys), index_of(tr.ladder_keys))
+    mut n: int = 0
+    match open(stats):
+        case IoError(ep, code):
+            return -2
+        case file:
+            mut pos: int = offset
+            mut carry: str = ""
+            mut more: bool = pos < size
+            while more:
+                match fs.read_at(file, pos, chunk):
+                    case IoError(ep2, code2):
+                        more = False
+                    case piece:
+                        if piece == "":
+                            more = False
+                        else:
+                            pos += len(piece.encode())
+                            text: str = carry + piece
+                            cut: int = text.rfind("\n")
+                            if cut < 0:
+                                carry = text
+                            else:
+                                for line in text[0:cut].split("\n"):
+                                    n += fold_line(f, line)
+                                carry = text[cut + 1:]
+            close(file)
+            offset = pos - len(carry.encode())
+    if n == 0 and offset == max(0, int_of(field_value(state, "offset"))):
+        return 0
+    if not save_trend(dir, f.tr):
+        return -1
+    match fs.write_file(trend_dir(dir) + "/offset", f"offset {offset}\nhead {head}\n"):
+        case IoError(ep, code):
+            return -1
+        case ok2:
+            pass
+    return n
+
+
+task growth_of(series: int, runs: List[Run]) -> Growth:
+    """The two windows of a check's last `2 * window` runs: the medians, the
+    change point and whether the growth is a flag (DEC-LANDQ-4 (a)). With
+    fewer runs nothing is a flag."""
+    if len(runs) < 2 * window:
+        return Growth(series, -1.0, -1.0, -1, -1, False)
+    rs: List[Run] = runs[len(runs) - 2 * window:]
+    mut olds: List[float] = []
+    mut news: List[float] = []
+    for i in range(len(rs)):
+        if i < window:
+            olds.append(rs[i].secs)
+        else:
+            news.append(rs[i].secs)
+    m0: float = median_f(olds)
+    m1: float = median_f(news)
+    flagged: bool = m1 > m0 * (1.0 + growth_pct / 100.0) and m1 - m0 > growth_s
+    mid: float = m0 + (m1 - m0) / 2.0
+    # The change point is the split that leaves the most runs on their own
+    # side of the midpoint (the first such): one slow run before the step
+    # cannot take the blame.
+    mut below: List[int] = [0]
+    for r in rs:
+        below.append(below[len(below) - 1] + (1 if r.secs <= mid else 0))
+    total_below: int = below[len(rs)]
+    mut cp: int = 1
+    mut best: int = -1
+    for i in range(1, len(rs)):
+        above_after: int = (len(rs) - i) - (total_below - below[i])
+        score: int = above_after + below[i]
+        if score > best:
+            best = score
+            cp = i
+    return Growth(series, m0, m1, len(runs) - 2 * window + cp, rs[cp].at, flagged)
+
+
+task growths(keys: List[str], runs: List[List[Run]]) -> List[Growth]:
+    """Every check's growth (the trend's `keys` and `runs`), the most grown
+    (in seconds) first."""
+    mut out: List[Growth] = []
+    for i in range(len(keys)):
+        g: Growth = growth_of(i, runs[i])
+        if g.old >= 0.0:
+            mut at: int = len(out)
+            while at > 0 and out[at - 1].new - out[at - 1].old < g.new - g.old:
+                at -= 1
+            out = out[0:at] + [g] + out[at:]
+    return out
+
+
+task flag_id(key: str) -> str:
+    """A series key as a flag file's id: its cells joined by dots, no
+    slash."""
+    return key.replace("\t", ".").replace("/", "_")
+
+
+task stamp_s(name: str) -> int:
+    """The time a flag's file name starts with (`YYYYMMDDTHHMMSSZ`), -1
+    for none."""
+    if len(name) < 16 or name[8:9] != "T" or name[15:16] != "Z":
+        return -1
+    return utc_s(f"{name[0:4]}-{name[4:6]}-{name[6:8]}T{name[9:11]}:{name[11:13]}:{name[13:15]}Z")
+
+
+task raised(dir: str, rule: str, id: str, since: int) -> bool:
+    """A flag of (`rule`, `id`) waits in `flags/`, or one in `flags/done/`
+    was raised at or after `since`: no new one is written (section 9.3)."""
+    tail: str = f"-{rule}-{id}"
+    for sub in ["/flags", "/flags/done"]:
+        match fs.list_dir(dir + sub):
+            case IoError(ep, code):
+                pass
+            case es:
+                for e in es:
+                    if e.kind == fs.FileType.FILE and e.name.endswith(tail) and len(e.name) == 16 + len(tail):
+                        if sub == "/flags" or stamp_s(e.name) >= since:
+                            return True
+    return False
+
+
+task short_commit(c: str) -> str:
+    """An ident's commit: the ident without a dirty tree's `+hash`."""
+    p: int = c.find("+")
+    return c[0:p] if p >= 0 else c
+
+
+task is_hex(s: str) -> bool:
+    """`s` is 7 to 40 lowercase hex digits (a commit, never an option)."""
+    if len(s) < 7 or len(s) > 40:
+        return False
+    for i in range(len(s)):
+        ch: str = s[i:i + 1]
+        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
+            return False
+    return True
+
+
+task subject_of(repo: str, commit: str) -> str:
+    """The commit's subject in `repo`, "" when there is none or no repo
+    (or the ident is no commit: it comes from the stats file)."""
+    c: str = short_commit(commit)
+    if repo == "" or not is_hex(c):
+        return ""
+    match subprocess.run(["git", "-C", repo, "log", "-1", "--format=%s", c, "--"]):
+        case IoError(ep, code):
+            return ""
+        case done:
+            return flat(done.stdout.strip()) if subprocess.ok(done) else ""
+
+
+task growth_what(key: str, g: Growth, commit: str, subject: str) -> str:
+    """A growth flag's one line: the check of the series `key` grew, from
+    `commit` (`subject`)."""
+    k: List[str] = key.split("\t")
+    pct: float = (g.new - g.old) * 100.0 / g.old if g.old > 0.0 else 0.0
+    return (f"{k[2]} ({k[0]}/{k[1]}) grew {pct:.0f}% ({g.old:.1f} s to {g.new:.1f} s) from {short_commit(commit)}"
+            + (": " + subject if subject != "" else ""))
+
+
+struct Budget:
+    """A ladder budget: the tier, the context and its seconds."""
+    tier: str
+    context: str
+    secs: int
+
+
+task load_budgets(dir: str) -> List[Budget]:
+    """`budgets.tsv`'s rows; a state without one gets the defaults
+    written."""
+    mut text: str = read_or_empty(dir + "/budgets.tsv")
+    if text == "":
+        text = default_budgets
+        match fs.write_file(dir + "/budgets.tsv", text):
+            case IoError(ep, code):
+                pass
+            case ok:
+                pass
+    mut out: List[Budget] = []
+    for line in text.split("\n"):
+        c: List[str] = line.split("\t")
+        if len(c) == 3 and not line.startswith("#") and int_of(c[2]) > 0:
+            out.append(Budget(c[0], c[1], int_of(c[2])))
+    return out
+
+
+task ladder_series(tr: Trend, tier: str, context: str) -> int:
+    """The index of (`tier`, `context`)'s green ladders in the trend, -1
+    for none."""
+    for i in range(len(tr.ladder_keys)):
+        if tr.ladder_keys[i] == tier + "\t" + context:
+            return i
+    return -1
+
+
+task walls_between(ls: List[Run], start: int, end: int) -> List[float]:
+    """The wall times of the ladders that ended in [`start`, `end`)."""
+    mut out: List[float] = []
+    for l in ls:
+        if l.at >= start and l.at < end:
+            out.append(l.secs)
+    return out
+
+
+task last_walls(ls: List[Run], n: int) -> List[float]:
+    """The wall times of the last `n` ladders."""
+    mut out: List[float] = []
+    for l in ls[max(0, len(ls) - n):]:
+        out.append(l.secs)
+    return out
+
+
+task detect(dir: str, repo: str, now: int) -> List[str]:
+    """Runs the three detectors of section 9.3 that read the trend (per
+    check, per ladder against its budget, per ladder week on week), writing
+    each new flag; the lines saying what was flagged and where each budget
+    stands. It loads the trend itself: a borrowed one handed to its sync
+    callees could not lower natively in this parking task."""
+    tr: Trend = load_trend(dir)
+    mut out: List[str] = []
+    for g in growths(tr.keys, tr.runs):
+        key: str = tr.keys[g.series]
+        if g.flagged and not raised(dir, "growth", flag_id(key), g.at):
+            commit: str = tr.runs[g.series][g.run].commit
+            subject: str = subject_of(repo, commit)
+            what: str = growth_what(key, g, commit, subject)
+            write_flag(dir, "growth", flag_id(key), f"what {what}\nold_median_s {g.old:.2f}\nnew_median_s {g.new:.2f}\n"
+                       + f"commit {commit}\nsubject {subject}\nsince {iso(g.at)}\n", now)
+            out.append(f"flag growth {flag_id(key)}: {what}")
+    for b in load_budgets(dir):
+        li: int = ladder_series(tr, b.tier, b.context)
+        ls: List[Run] = tr.ladders[li] if li >= 0 else []
+        last: List[float] = last_walls(ls, budget_runs)
+        m: float = median_f(last)
+        id: str = flag_id(b.tier + "\t" + b.context)
+        out.append(f"ladder {b.tier}/{b.context}: median of the last {len(last)} " + (span(int(m)) if m >= 0.0 else "-") + f", budget {span(b.secs)}")
+        if len(last) == budget_runs and m > b.secs * 1.0:
+            since: int = ls[len(ls) - budget_runs].at
+            if not raised(dir, "budget", id, since):
+                what2: str = f"{b.tier} ladders ({b.context}) take {span(int(m))}, over their budget of {span(b.secs)}"
+                write_flag(dir, "budget", id, f"what {what2}\nmedian_s {m:.0f}\nbudget_s {b.secs}\nladders {budget_runs}\n", now)
+                out.append(f"flag budget {id}: {what2}")
+        week: float = median_f(walls_between(ls, now - 7 * 86400, now + 1))
+        before: float = median_f(walls_between(ls, now - 14 * 86400, now - 7 * 86400))
+        if week >= 0.0 and before > 0.0 and week > before * (1.0 + growth_pct / 100.0):
+            if not raised(dir, "trend", id, now - 7 * 86400):
+                what3: str = f"{b.tier} ladders ({b.context}) grew {(week - before) * 100.0 / before:.0f}% in a week ({span(int(before))} to {span(int(week))})"
+                write_flag(dir, "trend", id, f"what {what3}\nweek_median_s {week:.0f}\nweek_before_s {before:.0f}\n", now)
+                out.append(f"flag trend {id}: {what3}")
+    return out
+
+
+task capacity_flag(dir: str, c: Capacity, now: int) -> List[str]:
+    """The OVER CAPACITY flag of section 9.4 for one executor (or `all`),
+    at most once a day once the orchestrator has acted on it."""
+    if not over(c) or raised(dir, "over-capacity", c.executor, now - 86400):
+        return []
+    what: str = (f"OVER CAPACITY on {c.executor}: utilisation " + (f"{c.utilisation * 100.0:.0f}%" if c.utilisation >= 0.0 else "-")
+                 + f", queue wait p90 {span(c.queue_p90)}, sustainable lanes {num(c.sustainable)}")
+    write_flag(dir, "over-capacity", c.executor, f"what {what}\nutilisation {c.utilisation:.2f}\nqueue_p90_s {c.queue_p90}\n", now)
+    return [f"flag over-capacity {c.executor}: {what}"]
+
+
+task measure_trend(dir: str, stats: str, repo: str, default_box: str) -> Answer:
+    """`landq measure`: folds the stats file, runs the detectors and the
+    capacity check, rewrites `DIR/capacity` and where each tier's ladders
+    stand against their budget (`trend/ladders.status`, which the board
+    shows), and says what it found (docs 9.2-9.4)."""
+    now: int = now_s()
+    n: int = fold(dir, stats) if stats != "" else 0
+    mut lines: List[str] = []
+    mut code: int = 0
+    if n == -2:
+        lines.append(f"landq: cannot read {stats}")
+        code = 1
+    elif n < 0:
+        lines.append(f"landq: cannot keep {trend_dir(dir)}")
+        code = 1
+    else:
+        tr: Trend = load_trend(dir)
+        lines.append(f"trend: {n} rows folded, {len(tr.keys)} checks, {len(tr.ladder_keys)} ladder kinds")
+        found: List[str] = detect(dir, repo, now)
+        lines += found
+        mut status: str = ""
+        for line in found:
+            if line.startswith("ladder "):
+                status += line[7:] + "\n"
+        match fs.write_file(trend_dir(dir) + "/ladders.status", status):
+            case IoError(ep, wc):
+                lines.append(f"landq: cannot write {trend_dir(dir)}/ladders.status: code {wc}")
+            case ok:
+                pass
+    # The capacity model reads measure.tsv, not the stats: it is kept fresh
+    # (the orchestrator's lane cap) even when the trend could not be.
+    boxes: List[Box] = load_boxes(dir, default_box)
+    rows: List[Row] = rows_of(read_or_empty(dir + "/measure.tsv"), now - 86400)
+    for c in models(rows, boxes, now):
+        lines += capacity_flag(dir, c, now)
+    cap: Answer = capacity_answer(dir, default_box)
+    if cap.code != 0:
+        lines.append(cap.text)
+        code = 1
+    return Answer(code, "\n".join(lines))
+
+
+# --- the weekly report (section 9.5) -------------------------------------------
+
+task civil_year(days: int) -> int:
+    """The proleptic Gregorian year of day `days` since 1970-01-01."""
+    z: int = days + 719468
+    era: int = (z if z >= 0 else z - 146096) // 146097
+    doe: int = z - era * 146097
+    yoe: int = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    doy: int = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp: int = (5 * doy + 2) // 153
+    m: int = mp + 3 if mp < 10 else mp - 9
+    return yoe + era * 400 + (1 if m <= 2 else 0)
+
+
+task iso_week(t: int) -> str:
+    """The ISO 8601 week of the time `t`, `YYYY-Www`."""
+    days: int = t // 86400
+    thursday: int = days - (days + 3) % 7 + 3
+    y: int = civil_year(thursday)
+    w: int = (thursday - days_from_civil(y, 1, 1)) // 7 + 1
+    return f"{y}-W" + (f"0{w}" if w < 10 else f"{w}")
+
+
+task week_start(week: str) -> int:
+    """The Monday 00:00 UTC that starts ISO week `YYYY-Www`, -1 when it is
+    not one."""
+    if len(week) != 8 or week[4:6] != "-W":
+        return -1
+    y: int = int_of(week[0:4])
+    w: int = int_of(week[6:8])
+    if y < 1970 or w < 1 or w > 53:
+        return -1
+    jan4: int = days_from_civil(y, 1, 4)
+    start: int = (jan4 - (jan4 + 3) % 7 + (w - 1) * 7) * 86400
+    return start if iso_week(start) == week else -1
+
+
+task cells(xs: List[str]) -> str:
+    """One Markdown table row."""
+    return "| " + " | ".join(xs) + " |\n"
+
+
+task report_text(dir: str, week: str, repo: str, default_box: str, now: int) -> str:
+    """The weekly capacity report of `week` (section 9.5): ladder wall
+    time per tier against its budget, the top ten growing checks with
+    their change point, jobs, waits and utilisation per executor, the
+    sustainable lane count and the flags raised in the week. It loads what
+    it reads itself, as `detect` does."""
+    start: int = week_start(week)
+    end: int = start + 7 * 86400
+    tr: Trend = load_trend(dir)
+    rows: List[Row] = rows_of(read_or_empty(dir + "/measure.tsv"), start - 86400)
+    boxes: List[Box] = load_boxes(dir, default_box)
+    flags: List[Flag] = all_flags(dir)
+    mut out: str = (f"# landq weekly capacity report {week}\n\n{iso(start)[0:10]} to {iso(end - 86400)[0:10]} (UTC), "
+                    + f"written {iso(now)} by `landq report`.\n\n## Ladder wall time against its budget\n\n")
+    out += cells(["tier", "context", "ladders", "median", "p90", "budget", "week before", "change"])
+    out += cells(["---", "---", "---:", "---:", "---:", "---:", "---:", "---:"])
+    for b in load_budgets(dir):
+        li: int = ladder_series(tr, b.tier, b.context)
+        ls: List[Run] = tr.ladders[li] if li >= 0 else []
+        ws: List[float] = walls_between(ls, start, end)
+        before: float = median_f(walls_between(ls, start - 7 * 86400, start))
+        m: float = median_f(ws)
+        mut p90: float = -1.0
+        if len(ws) > 0:
+            s: List[float] = sorted(ws)
+            p90 = s[(len(s) * 9 + 9) // 10 - 1]
+        mut change: str = "-"
+        if m >= 0.0 and before > 0.0:
+            pct: float = (m - before) * 100.0 / before
+            change = ("+" if pct >= 0.0 else "") + f"{pct:.0f}%"
+        verdict: str = " (over)" if m > b.secs * 1.0 else ""
+        out += cells([b.tier, b.context, str(len(ws)), (span(int(m)) if m >= 0.0 else "-") + verdict,
+                      span(int(p90)) if p90 >= 0.0 else "-", span(b.secs), span(int(before)) if before >= 0.0 else "-", change])
+    out += "\n## The ten checks that grew most\n\n"
+    out += f"Each check's median over its last {window} passing runs against the {window} before; a flag past +{growth_pct:.0f}% and +{growth_s:.0f} s.\n\n"
+    out += cells(["check", "tier/context", "before", "now", "growth", "since", "commit", "flag"])
+    out += cells(["---", "---", "---:", "---:", "---:", "---", "---", "---"])
+    mut shown: int = 0
+    for g in growths(tr.keys, tr.runs):
+        if shown < 10 and g.new > g.old:
+            k: List[str] = tr.keys[g.series].split("\t")
+            commit: str = tr.runs[g.series][g.run].commit
+            subject: str = subject_of(repo, commit)
+            out += cells([f"`{k[2]}`", f"{k[0]}/{k[1]}", f"{g.old:.1f} s", f"{g.new:.1f} s", f"+{g.new - g.old:.1f} s",
+                          iso(g.at)[0:10], short_commit(commit) + (" " + subject.replace("|", "/") if subject != "" else ""),
+                          "yes" if g.flagged else "-"])
+            shown += 1
+    if shown == 0:
+        out += cells(["(none grew)", "", "", "", "", "", "", ""])
+    out += "\n## Jobs, waits and utilisation per executor\n\n"
+    out += cells(["executor", "slots", "jobs", "capacity", "demand", "utilisation", "wait p50", "wait p90", "sustainable lanes"])
+    out += cells(["---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:"])
+    mut es: List[str] = executors(boxes, rows)
+    es.append("all")
+    for e in es:
+        c: Capacity = model_over(rows, boxes, e, start, end)
+        out += cells([e, str(c.slots), str(c.rows), num(c.capacity) + " jobs/h", num(c.demand) + " jobs/h",
+                      f"{c.utilisation * 100.0:.0f}%" if c.utilisation >= 0.0 else "-", span(c.wait_p50), span(c.wait_p90), num(c.sustainable)])
+    total: Capacity = model_over(rows, boxes, "all", start, end)
+    out += f"\nSustainable lane count over the week: **{num(total.sustainable)}**.\n\n## Flags raised in the week\n\n"
+    mut any: bool = False
+    for f in flags:
+        t: int = stamp_s(f.name)
+        if t >= start and t < end:
+            out += f"- {f.rule} `{f.id}`: {f.what}\n"
+            any = True
+    if not any:
+        out += "- none\n"
+    return out
+
+
+task all_flags(dir: str) -> List[Flag]:
+    """The flags waiting and those acted on (`flags/done/`)."""
+    mut out: List[Flag] = read_flags(dir)
+    match fs.list_dir(dir + "/flags/done"):
+        case IoError(ep, code):
+            pass
+        case es:
+            for e in es:
+                if e.kind == fs.FileType.FILE:
+                    f: Flag = flag_of(e.name, read_or_empty(dir + "/flags/done/" + e.name))
+                    if f.rule != "":
+                        out.append(f)
+    return out
+
+
+task write_report(dir: str, out_dir: str, week: str, repo: str, default_box: str) -> Answer:
+    """`landq report`: writes `<out_dir>/<week>.md`; its path."""
+    start: int = week_start(week)
+    if start < 0:
+        return Answer(2, f"landq: a week is YYYY-Www (got '{week}')")
+    match fs.make_dir(out_dir, parents=True):
+        case IoError(ep, code):
+            return Answer(1, f"landq: cannot make {out_dir}: code {code}")
+        case ok:
+            pass
+    text: str = report_text(dir, week, repo, default_box, now_s())
+    file: str = f"{out_dir}/{week}.md"
+    match fs.write_file(file, text):
+        case IoError(ep, code):
+            return Answer(1, f"landq: cannot write {file}: code {code}")
+        case ok2:
+            pass
+    return Answer(0, file)
+
+
+task last_week(now: int) -> str:
+    """The ISO week before the one `now` is in."""
+    return iso_week(now - 7 * 86400)

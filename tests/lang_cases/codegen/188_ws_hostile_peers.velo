@@ -1,0 +1,425 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# the websocket client against hostile loopback peers, the docs/dos-census.md
+# W rows a fix pins (one case per row).
+# tests/unit/test_lang_codegen_dos.c holds the absolute output.
+
+# @case ws_connect_timeout_zero_fault
+"""DEC-TIMEOUT-5 (gitea #2004): `ws_connect`'s `io_timeout=0` faults in the
+call."""
+from websocket import ws_connect, WsError
+
+task main() -> int:
+    """Faults before it dials."""
+    zero: int = 0
+    match ws_connect("127.0.0.1", 1, io_timeout=zero):
+        case WsError(m, code, io):
+            return code
+        case s:
+            close(s)
+    return 0
+
+# @case ws_control_frame_cap
+"""docs/dos-census.md row W4, DEC-DOS-8 (a) (gitea #1974): a raw client
+sends N masked pings and then a masked "hi". At the default
+`max_control_frames=64`, 65 pings fail the connection with 1008 (+1) and 64
+do not (+10: the TEXT comes back); `max_control_frames=0` takes 500 (+10).
+Both backends: 21."""
+from websocket import ws_recv, WsError, TEXT
+
+task flood(p: int, pings: int) -> int:
+    """Connect, send `pings` masked empty pings and then a masked "hi"."""
+    match connect("127.0.0.1", p):
+        case IoError(path, code):
+            return -1
+        case c:
+            mut i: int = 0
+            mut frames: bytes = b""
+            while i < pings:
+                frames = frames + b"\x89\x80\x00\x00\x00\x00"
+                i += 1
+            frames = frames + b"\x81\x82\x00\x00\x00\x00hi"
+            w = sock_write_bytes(c, frames)
+            got = sock_read_bytes(c, 65536, timeout=2000)
+            close(c)
+    return 0
+
+task serve_one(ready: Chan[int], cap: int) -> int ! IoError:
+    """Accept one client; 1 when ws_recv failed 1008, 10 on its TEXT."""
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    s: Socket = accept(l)!
+    mut r: int = 0
+    match ws_recv(s, io_timeout=2000, max_control_frames=cap):
+        case WsError(m, cc, io):
+            if cc == 1008:
+                r = 1
+        case msg:
+            if msg.kind == TEXT and msg.text == "hi":
+                r = 10
+    close(s)
+    close(l)
+    return r
+
+task one(cap: int, pings: int) -> int:
+    """One server/client round."""
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain(10000ms) as d:
+        srv = spawn serve_one(ready, cap) inside d
+        p: int = recv(ready)
+        cl = spawn flood(p, pings) inside d
+        match await srv:
+            case IoError(q, qc):
+                r = -100
+            case v:
+                r = v
+        cr = await cl
+    return r
+
+task main() -> int:
+    """21: 65 pings past the default 64 fail 1008; 64 pass; cap 0 none."""
+    a: int = one(64, 65)
+    b: int = one(64, 64)
+    c: int = one(0, 500)
+    return a + b + c
+
+# @case ws_message_and_close_timeout
+"""Row W5, DEC-DOS-8 (a) (gitea #1974): a raw client starts a TEXT message and
+drips one-byte continuations 50 ms apart, a ping between each two, every
+gap inside `io_timeout`. `message_timeout=400` fails the 2 s message with
+1008 / 1504 (+1) although the pings keep arriving; None assembles it (+10).
+After our `ws_close`, `ws_recv(closing=True, close_timeout=400)` against a
+peer that only sends data fails 0 / 1504 (+2), and against one that sends a
+message and then its Close drops the message and returns the CLOSE (+20);
+`close_timeout=0` still reads a Close already buffered and returns it (+20:
+0 polls, it does not fail before reading).
+Both backends: 53."""
+from websocket import ws_recv, ws_close, WsError, TEXT, CLOSE
+import time
+task drain(c: Socket) -> int:
+    """Read until the server closes (or is silent for 2 s). Closing with the
+    server's pongs unread resets the connection, and Windows then drops the
+    frames the server had received but not yet read."""
+    mut more: bool = True
+    while more:
+        match sock_read_bytes(c, 65536, timeout=2000):
+            case IoError(rp, rc):
+                more = False
+            case got:
+                more = len(got) > 0
+    return 0
+
+task drip(p: int, frames: int, close_after: bool) -> int:
+    """Start a masked TEXT message and drip `frames` one-byte continuations
+    50 ms apart, a ping between each two, then the FIN (and a Close when
+    `close_after`); a negative `frames` sends only the Close."""
+    match connect("127.0.0.1", p):
+        case IoError(path, code):
+            return -1
+        case c:
+            mut alive: bool = True
+            if frames < 0:
+                wc = sock_write_bytes(c, b"\x88\x82\x00\x00\x00\x00\x03\xe8")
+                got0 = drain(c)
+                close(c)
+                return 0
+            w0 = sock_write_bytes(c, b"\x01\x81\x00\x00\x00\x00a")
+            mut i: int = 0
+            while i < frames and alive:
+                time.sleep(50ms)
+                match sock_write_bytes(c, b"\x89\x80\x00\x00\x00\x00\x00\x81\x00\x00\x00\x00b"):
+                    case IoError(wp, wc):
+                        alive = False
+                    case n:
+                        pass
+                i += 1
+            if alive:
+                if close_after:
+                    w1 = sock_write_bytes(c, b"\x80\x81\x00\x00\x00\x00c\x88\x82\x00\x00\x00\x00\x03\xe8")
+                else:
+                    w2 = sock_write_bytes(c, b"\x80\x81\x00\x00\x00\x00c")
+            got = drain(c)
+            close(c)
+    return 0
+
+task serve_one(ready: Chan[int], mt: int | None, closing: bool, ct: int,
+               wait_ms: int) -> int ! IoError:
+    """Accept one client, wait `wait_ms`; 1 on a 1008/1504 failure, 2 on a
+    close-wait timeout, 10 on the whole TEXT, 20 on the peer's CLOSE."""
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    s: Socket = accept(l)!
+    mut r: int = 0
+    if wait_ms > 0:
+        time.sleep(wait_ms * 1ms)
+    if closing:
+        sent = ws_close(s)
+    match ws_recv(s, io_timeout=1000, message_timeout=mt, closing=closing, close_timeout=ct):
+        case WsError(m, cc, io):
+            if cc == 1008 and io == 1504:
+                r = 1
+            if cc == 0 and io == 1504:
+                r = 2
+        case msg:
+            if msg.kind == TEXT and len(msg.text) == 22:
+                r = 10
+            if msg.kind == CLOSE and msg.close_code == 1000:
+                r = 20
+    close(s)
+    close(l)
+    return r
+
+task one(mt: int | None, frames: int, closing: bool, close_after: bool,
+        ct: int, wait_ms: int) -> int:
+    """One round."""
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain(10000ms) as d:
+        srv = spawn serve_one(ready, mt, closing, ct, wait_ms) inside d
+        p: int = recv(ready)
+        cl = spawn drip(p, frames, close_after) inside d
+        match await srv:
+            case IoError(q, qc):
+                r = -100
+            case v:
+                r = v
+        cr = await cl
+    return r
+
+task main() -> int:
+    """53: 1 10 2 20 20."""
+    a: int = one(400, 40, False, False, 400, 0)
+    b: int = one(None, 20, False, False, 400, 0)
+    c: int = one(None, 40, True, False, 400, 0)
+    e: int = one(None, 3, True, True, 2000, 0)
+    f: int = one(None, -1, True, True, 0, 300)
+    return a + b + c + e + f
+
+# @case ws_handshake_head_deadline
+"""Row W5, DEC-DOS-8 (a) (gitea #1974): a raw server answers the upgrade with a
+valid 101 head, one byte per 20 ms (about 2.6 s): `ws_connect(io_timeout=400)`
+fails 1504 though each byte comes well inside 400 ms (+1); with
+`io_timeout=None` a 5 ms drip connects (+10). Both backends: 11."""
+from http import accept_key
+from websocket import ws_connect, WsError
+import time
+task key_of(req: str) -> str:
+    """The Sec-WebSocket-Key of a request head."""
+    for line in req.split("\r\n"):
+        if line.lower().startswith("sec-websocket-key:"):
+            return line[18:len(line)].strip()
+    return ""
+
+task drip_server(ready: Chan[int], gap_ms: int) -> int ! IoError:
+    """Answer one upgrade with a valid 101 head, one byte per `gap_ms`."""
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    c: Socket = accept(l)!
+    req: str = sock_read(c, 4096) !
+    head: str = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                 + "Connection: Upgrade\r\nSec-WebSocket-Accept: "
+                 + accept_key(key_of(req)) + "\r\n\r\n")
+    mut i: int = 0
+    mut alive: bool = True
+    while i < len(head) and alive:
+        time.sleep(gap_ms * 1ms)
+        match sock_write(c, head[i:i + 1]):
+            case IoError(wp, wc):
+                alive = False
+            case n:
+                pass
+        i += 1
+    got = sock_read(c, 16, timeout=500)
+    close(c)
+    close(l)
+    return 0
+
+task one(gap_ms: int, io: int | None) -> int:
+    """1 when ws_connect timed out (1504), 10 when it connected."""
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn drip_server(ready, gap_ms) inside d
+        p: int = recv(ready)
+        match ws_connect("127.0.0.1", p, io_timeout=io):
+            case WsError(m, cc, ic):
+                if ic == 1504:
+                    r = 1
+            case s:
+                r = 10
+                close(s)
+        sr = await srv
+    return r
+
+task main() -> int:
+    """11: a 400 ms head bound cuts a 20 ms/byte drip (~2.5 s) that each
+    read's bound alone lets through; None waits for it."""
+    a: int = one(20, 400)
+    b: int = one(5, None)
+    return a + b
+
+# @case ws_tls_bounds
+"""Rows W4 / W5 over a real TLS session (the fixture pair as args): 65 pings
+fail `ws_recv_tls` with 1008 (+1), and `ws_recv_tls(closing=True,
+close_timeout=300)` against a peer that only sends data fails 0 / 1504
+(+10), and a message dripped in one-byte continuations with pings between
+them fails `message_timeout=400` with 1008 / 1504 (+100). Both backends:
+111."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls_bytes, write_tls_bytes
+from tls import close_conn
+from websocket import ws_recv_tls, ws_close_tls, WsError
+import time
+task server(cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Three sessions: a ping flood (1008: +1), a close wait the client never
+    answers (0/1504: +10), a dripped message (1008/1504: +100)."""
+    ctx: TlsContext = server_context(cert, key)
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    mut out: int = 0
+    mut k: int = 0
+    while k < 3:
+        c: Socket = accept(s)!
+        match accept_tls(ctx, c):
+            case TlsError(m, d):
+                return -1
+            case tc:
+                match handshake_tls(tc, timeout=5000):
+                    case TlsError(hm, hd):
+                        return -2
+                    case ok:
+                        pass
+                if k == 0:
+                    match ws_recv_tls(tc, io_timeout=2000):
+                        case WsError(wm, cc, io):
+                            if cc == 1008:
+                                out += 1
+                        case msg:
+                            out += 1000
+                elif k == 1:
+                    sent = ws_close_tls(tc)
+                    match ws_recv_tls(tc, io_timeout=2000, closing=True, close_timeout=300):
+                        case WsError(wm2, cc2, io2):
+                            if cc2 == 0 and io2 == 1504:
+                                out += 10
+                        case msg2:
+                            out += 1000
+                else:
+                    match ws_recv_tls(tc, io_timeout=2000, message_timeout=400):
+                        case WsError(wm3, cc3, io3):
+                            if cc3 == 1008 and io3 == 1504:
+                                out += 100
+                        case msg3:
+                            out += 1000
+                close_conn(tc)
+        close(c)
+        k += 1
+    close_context(ctx)
+    close(s)
+    return out
+
+task client(cert: str, port: int, round: int) -> int:
+    """Round 0: 65 masked pings; round 1: a masked text every 50 ms; round 2:
+    a started message, then a ping and a one-byte continuation every 50 ms."""
+    ctx: TlsContext = client_context(cert)
+    mut r: int = 0
+    match connect("127.0.0.1", port):
+        case IoError(p, code):
+            r = -10
+        case c:
+            match connect_tls(ctx, c, "localhost"):
+                case TlsError(m, dd):
+                    r = -11
+                case tc:
+                    match handshake_tls(tc, timeout=5000):
+                        case TlsError(hm, hd):
+                            r = -12
+                        case ok:
+                            if round == 0:
+                                mut frames: bytes = b""
+                                mut i: int = 0
+                                while i < 65:
+                                    frames = frames + b"\x89\x80\x00\x00\x00\x00"
+                                    i += 1
+                                w = write_tls_bytes(tc, frames, timeout=2000)
+                            elif round == 2:
+                                w0 = write_tls_bytes(tc, b"\x01\x81\x00\x00\x00\x00a", timeout=2000)
+                                mut d: int = 0
+                                mut up: bool = True
+                                while d < 40 and up:
+                                    time.sleep(50ms)
+                                    match write_tls_bytes(tc, b"\x89\x80\x00\x00\x00\x00\x00\x81\x00\x00\x00\x00b", timeout=2000):
+                                        case TlsError(dm, dd2):
+                                            up = False
+                                        case dn:
+                                            pass
+                                    d += 1
+                            else:
+                                mut j: int = 0
+                                mut alive: bool = True
+                                while j < 30 and alive:
+                                    match write_tls_bytes(tc, b"\x81\x81\x00\x00\x00\x00x", timeout=2000):
+                                        case TlsError(em, ed):
+                                            alive = False
+                                        case n:
+                                            pass
+                                    time.sleep(50ms)
+                                    j += 1
+                            got = read_tls_bytes(tc, 65536, timeout=1000)
+                    close_conn(tc)
+            close(c)
+    close_context(ctx)
+    return r
+
+task main() -> int:
+    """111."""
+    a: List[str] = args()
+    ready: Chan[int] = Chan()
+    mut out: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn server(a[0], a[1], ready) inside d
+        port: int = recv(ready)
+        c0: int = client(a[0], port, 0)
+        c1: int = client(a[0], port, 1)
+        c2: int = client(a[0], port, 2)
+        match await srv:
+            case IoError(q, qc):
+                out = -100
+            case v:
+                out = v + c0 + c1 + c2
+    return out
+
+# @case ws_recv_message_timeout_zero_fault
+"""DEC-DOS-8 (a) (gitea #1974), the DEC-TIMEOUT-3 rule: `ws_recv`'s
+`message_timeout=0` faults in the call (every message would be late)."""
+from websocket import ws_recv, WsError
+
+task main() -> int ! IoError:
+    """Faults before it reads."""
+    l: Socket = listen(0) !
+    zero: int = 0
+    match ws_recv(l, message_timeout=zero):
+        case WsError(m, code, io):
+            return code
+        case msg:
+            return 1
+    return 0
+
+# @case ws_recv_control_frames_negative_fault
+"""DEC-DOS-8 (a) (gitea #1974): a negative `max_control_frames` faults in the
+call; 0 is no cap."""
+from websocket import ws_recv, WsError
+
+task main() -> int ! IoError:
+    """Faults before it reads."""
+    l: Socket = listen(0) !
+    match ws_recv(l, max_control_frames=-1):
+        case WsError(m, code, io):
+            return code
+        case msg:
+            return 1
+    return 0

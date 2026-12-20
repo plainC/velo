@@ -1,0 +1,4138 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# tools/fuzz/gen.velo -- the differential fuzzer's generator + printer
+# (gitea #322 v1, gitea #372 v2). Builds a random, well-typed velo program
+# as values of the curated `ast` stdlib module (src/velo/lang/stdlib/
+# ast.velo) and prints it as velo source on stdout, so tools/fuzz.sh can
+# feed it straight to tools/parity.sh (VM vs native backend comparison).
+#
+# WHAT IS GENUINELY RANDOM vs WHAT IS TEMPLATED, AND WHY (read before
+# extending): the fixed-shape pieces every run needs -- the side-effecting
+# "tag" helper tasks, the mutation-receiver struct, and the exit-edge
+# family's declarations (error structs, the `Shape` sum) -- are written
+# here as plain velo text templates with seed-driven constants substituted
+# in (`helper_task_text`, `pair_struct_text`, `edge_decls_text`). Only
+# their CONSTANTS vary by seed, not their shape; the curated `ast` surface
+# prints declarations only as tasks. Everything else -- `main`'s own
+# statement sequence, the exit-edge tasks (`rand_edge_task`), `mayfail`,
+# `mk_shape` -- is built as genuine `ast.Expr`/`ast.Stmt`/`ast.TaskDecl`
+# VALUES (real recursion, bounded by a depth budget) and printed by the
+# `ast` stdlib module's own printer (`task_to_source`, gitea #323 S2). See
+# docs/fuzzer.md for the shape coverage of each slice. Since slice 3 the
+# generator and concurrency families also need statements the curated
+# surface lacks (`yield`, `spawn`, `await`, `select`, `cancel`): their task
+# bodies are spliced from `ast`-printed statements and raw source lines
+# (`put` / `raw`), and what the `ast` walk cannot see is counted as a
+# `Shape.<name>` coverage key.
+#
+# AST-KIND COVERAGE (gitea #372): `cov_task` walks every task this file
+# builds and `rand_program` appends the keys as the program's last line,
+# `# fuzz-coverage: ...`, which tools/fuzz.sh --coverage aggregates. A new
+# `ast` variant needs an arm in `cov_expr`/`cov_stmt` (tools/fuzz.sh
+# reports a missing one as a WALKER GAP).
+#
+# Knobs: `--seed N` (default 1) selects the SplitMix64 stream (random.velo);
+# `--size N` (default 3, clamped to [1, 8]) scales the number of randomly
+# chosen top-level statements in `main` and loop trip counts; `--conc N`
+# (default 0 = off) adds the concurrency family for a run at N cores;
+# `--gens S`, `--ext S`, `--fnval S` (default off; S = `all` or a comma list
+# of shape numbers) add the convergence families of gitea #568 S7, #569 S6
+# and #567 S6, each from its own random stream (see `parse_shapes`); `--flow S`
+# adds the checker-soundness family of gitea #745 the same way (some of its
+# programs are deliberately ILLEGAL and carry a `# fuzz-expect:` line). Every seed
+# therefore reproducibly determines one program -- re-running the same
+# `--seed`/`--size` pair always prints byte-identical source, which is what
+# lets tools/fuzz.sh name a finding by its seed and tools/fuzz_min.sh re-run
+# a specific one while shrinking it.
+#
+# EVERY GENERATED PROGRAM MUST TYPE-CHECK. A program the checker rejects is a
+# GENERATOR bug (counted separately by tools/fuzz.sh, which does a dry-run
+# `--emit-c` and inspects the diagnostic before handing the output to
+# tools/parity.sh -- see that script's own header for exactly how it tells a
+# checker rejection apart from a whole-program native decline) -- not a
+# backend finding. To keep that true by construction: no division/modulo
+# outside the numeric family (whose zero divisors, out-of-range shift
+# counts and zero steps are deliberate, rare FAULT edges -- a runtime
+# fault, never a checker rejection; see its section header), every
+# list/dict index is a literal or a bounded
+# loop variable, every `while` is bounded by its own dedicated counter, and
+# nested blocks (`if`/`while`/`for` bodies) only ASSIGN existing variables or
+# call a helper for effect -- never introduce a new binding that would have
+# to be reasoned about for definite-assignment across branches. The exit-edge
+# family's own rules are in its section header below.
+#
+# #34 (genetic programming) alignment: `rand_int_expr`/`rand_bool_expr`/
+# `rand_top_stmt`/`rand_block_stmt`/`rand_program` are free functions over an explicit
+# `Random` + scope, not methods on some generator object and not entangled
+# with `main` -- a future mutation/crossover operator can call them directly
+# on a sub-expression of an EXISTING program value (re-roll one `Expr` node
+# in place) without going through this file's CLI at all. See docs/
+# fuzzer.md's "#34 alignment" section.
+
+"""fuzz/gen: build a random well-typed velo program from the curated `ast`
+module and print it as velo source."""
+
+from ast import *
+from random import seeded, Random
+
+
+# ---------------------------------------------------------------------------
+# Printer: moved to the `ast` stdlib module itself (gitea #323 S2) --
+# `task_to_source`, imported above, is the only one this file calls
+# directly (the rest, `type_to_source`/`expr_to_source`/`stmt_to_source`/
+# `block_to_source`/`params_to_source`, are its own internals; `_join`/
+# `_indent` are module-private, naming.md's leading-`_` convention, so this
+# file joins lines with the builtin `sep.join(xs)` directly instead); see
+# ast.velo's printer section for the full, now-GENERAL printer this file's
+# own copy generalised into.
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Generator: real recursion over a bounded expression/statement grammar.
+# ---------------------------------------------------------------------------
+
+task rand_int_leaf(mut r: Random, helpers: List[str], scope: List[str]) -> Expr:
+    """A non-recursive int expression: a small literal, a read of an
+    existing int-scoped variable, or a call to one of the int-typed
+    side-effecting helper tasks (whose own body prints its tag, so the
+    ORDER two leaves are evaluated in is observable on stdout)."""
+    choice: int = r.randint(0, 2)
+    if choice == 0:
+        v: int = r.randint(-9, 9)
+        return Int(str(v))
+    if choice == 1 and len(scope) > 0:
+        idx: int = r.randint(0, len(scope) - 1)
+        return Ident(scope[idx])
+    hidx: int = r.randint(0, len(helpers) - 1)
+    arg: int = r.randint(-5, 5)
+    return Call(Ident(helpers[hidx]), [Int(str(arg))])
+
+
+task rand_int_expr(mut r: Random, helpers: List[str], scope: List[str], depth: int) -> Expr:
+    """A bounded-depth int expression tree: ADD/SUB/MUL/BITAND/BITOR/
+    BITXOR, a unary NEG, or a conditional `a if c else b` (gitea #372) --
+    never DIV/FLOORDIV/MOD/POW/shifts,
+    since this generator must never produce a divide-by-zero or an
+    undefined shift amount (ast.velo's `binop_to_source` itself now prints
+    every `BinOp` member; the restriction is this GENERATOR's own, not the
+    printer's)."""
+    if depth <= 0:
+        return rand_int_leaf(r, helpers, scope)
+    op_choice: int = r.randint(0, 7)
+    lhs: Expr = rand_int_expr(r, helpers, scope, depth - 1)
+    rhs: Expr = rand_int_expr(r, helpers, scope, depth - 1)
+    if op_choice == 6:
+        return Unary(UnOp.NEG, lhs)
+    if op_choice == 7:
+        return Cond(rand_cmp_expr(r, helpers, scope), lhs, rhs)
+    mut op: BinOp = BinOp.ADD
+    if op_choice == 0:
+        op = BinOp.ADD
+    elif op_choice == 1:
+        op = BinOp.SUB
+    elif op_choice == 2:
+        op = BinOp.MUL
+    elif op_choice == 3:
+        op = BinOp.BITAND
+    elif op_choice == 4:
+        op = BinOp.BITOR
+    else:
+        op = BinOp.BITXOR
+    return Binary(op, lhs, rhs)
+
+
+task rand_bool_expr(mut r: Random, helpers: List[str], scope: List[str]) -> Expr:
+    """A condition: one comparison (`rand_cmp_expr`), or two joined by
+    AND/OR, or one negated by NOT (gitea #372 -- v1 had only the single
+    comparison). Short-circuiting is observable: both sides may call a
+    tag-printing helper."""
+    choice: int = r.randint(0, 5)
+    if choice == 0:
+        return Binary(BinOp.AND, rand_cmp_expr(r, helpers, scope), rand_cmp_expr(r, helpers, scope))
+    if choice == 1:
+        return Binary(BinOp.OR, rand_cmp_expr(r, helpers, scope), rand_cmp_expr(r, helpers, scope))
+    if choice == 2:
+        return Unary(UnOp.NOT, rand_cmp_expr(r, helpers, scope))
+    return rand_cmp_expr(r, helpers, scope)
+
+
+task rand_cmp_expr(mut r: Random, helpers: List[str], scope: List[str]) -> Expr:
+    """A comparison (LT/LE/GT/GE/NE/EQ, chosen uniformly) between two
+    depth-1 int expressions."""
+    lhs: Expr = rand_int_expr(r, helpers, scope, 1)
+    rhs: Expr = rand_int_expr(r, helpers, scope, 1)
+    cmp_choice: int = r.randint(0, 5)
+    mut op: BinOp = BinOp.LT
+    if cmp_choice == 0:
+        op = BinOp.LT
+    elif cmp_choice == 1:
+        op = BinOp.LE
+    elif cmp_choice == 2:
+        op = BinOp.GT
+    elif cmp_choice == 3:
+        op = BinOp.GE
+    elif cmp_choice == 4:
+        op = BinOp.EQ
+    else:
+        op = BinOp.NE
+    return Binary(op, lhs, rhs)
+
+
+task rand_block_stmt(mut r: Random, helpers: List[str], scope: List[str]) -> Stmt:
+    """A statement legal INSIDE a nested block (`if`/`while`/`for` body):
+    either reassigns an existing scope variable or calls a helper purely for
+    its side effect -- never introduces a new binding (see the module
+    docstring's definite-assignment note)."""
+    if len(scope) > 0 and r.randint(0, 1) == 0:
+        idx: int = r.randint(0, len(scope) - 1)
+        val: Expr = rand_int_expr(r, helpers, scope, 1)
+        return Assign(Ident(scope[idx]), AssignOp.SET, val)
+    hidx: int = r.randint(0, len(helpers) - 1)
+    arg: Expr = rand_int_expr(r, helpers, scope, 0)
+    return ExprStmt(Call(Ident(helpers[hidx]), [arg]))
+
+
+task rand_top_stmt(mut r: Random, helpers: List[str], mut scope: List[str], depth: int, trip: int, idx: int) -> List[Stmt]:
+    """One "slot" of top-level statements in `main`'s random section: a new
+    `Let` (appends to `scope`), a bounded `if`/`else`, or a bounded
+    `while`/`for` whose body is one `rand_block_stmt`. Returns a LIST
+    because the `while` shape needs two sibling statements (a fresh
+    dedicated counter `Let`, then the loop itself) to stay self-contained --
+    `main`'s own build loop simply appends every element it gets back.
+    `trip` bounds every loop's own trip count so the generated program
+    always terminates -- PROVIDED the counter never re-enters `scope`
+    (fixed by a real finding during this slice's own fuzz run, see
+    docs/fuzzer.md's "generator bugs found and fixed" section: an earlier
+    revision added the `while` counter to `scope`, so `rand_block_stmt`
+    could randomly reassign it back below `trip` from inside the loop body
+    and the generated program never terminated). `idx` is this call's own
+    0-based slot number in `main`'s random section -- used only to keep
+    `while`/`for` loop-variable names unique across slots, deliberately
+    NOT derived from `len(scope)` for the same reason."""
+    choice: int = r.randint(0, 3)
+    if choice == 0:
+        name: str = "gv" + str(len(scope))
+        init: Expr = rand_int_expr(r, helpers, scope, depth)
+        scope.append(name)
+        return [Let(name, True, True, Type("int", []), True, init)]
+    if choice == 1:
+        cond: Expr = rand_bool_expr(r, helpers, scope)
+        then1: Stmt = rand_block_stmt(r, helpers, scope)
+        else1: Stmt = rand_block_stmt(r, helpers, scope)
+        return [If(cond, [then1], [else1])]
+    if choice == 2:
+        wname: str = "wc" + str(idx)
+        body: Stmt = rand_block_stmt(r, helpers, scope)
+        bump: Stmt = Assign(Ident(wname), AssignOp.ADD, Int("1"))
+        wl: Stmt = While(Binary(BinOp.LT, Ident(wname), Int(str(trip))), [body, bump], False, "")
+        return [Let(wname, True, True, Type("int", []), True, Int("0")), wl]
+    fvar: str = "fi" + str(idx)
+    fbody: Stmt = rand_block_stmt(r, helpers, scope)
+    return [For(fvar, False, Type("", []), Call(Ident("range"), [Int(str(trip))]), [fbody], False, "")]
+
+
+# ---------------------------------------------------------------------------
+# Exit-edge family (gitea #372 slice 1, the #563 convergence plan's
+# instrument; #545's hunt, automated). Each `edgeN(p)` task is a random
+# nest of obligations -- `defer`/`errdefer` bodies, loops (labelled or not),
+# `match` arms, nested `if`s -- with GUARDED exits threaded through it:
+# `return`, `fail`, postfix `!` (via the fallible `mayfail` helper), and
+# `break`/`continue` naming any enclosing loop. Every obligation prints its
+# own tag and most also mutate `acc`, the value the task returns, so the
+# ORDER the exits run the obligations in -- and whether a return value is
+# captured before or after a defer mutates it -- is visible on stdout.
+#
+# Well-typedness by construction: an exit is always the only statement of
+# an `if` (never dead code after it); `break`/`continue` only inside a loop
+# of this task and never inside a defer body; `fail`/`!`/`errdefer` only in
+# a fallible task (`-> int ! EdgeErr | OtherErr`); `acc` is the only
+# variable ever assigned (loop variables and match captures are read-only,
+# `while` counters are bumped FIRST so a `continue` cannot skip the bump).
+# A `with Domain()` scope is generated only in `main` (`main_domain_stmts`):
+# a task holding one lowers as a state machine and cannot be called
+# synchronously, and an exit buried below a Domain body's top level
+# declines natively today (so would waste the seed).
+# ---------------------------------------------------------------------------
+
+struct Counter:
+    """A fresh-name counter threaded through the edge builders, keeping
+    labels, loop variables, captures and tags unique within one program."""
+    n: int
+
+
+task fresh(mut c: Counter, prefix: str) -> str:
+    """The next unique name with `prefix`."""
+    c.n = c.n + 1
+    return prefix + str(c.n)
+
+
+task tag_stmt(tag: str) -> Stmt:
+    """`print("<tag>")`: an obligation's observable trace line."""
+    return ExprStmt(Call(Ident("print"), [Str("\"" + tag + "\"")]))
+
+
+task int_type() -> Type:
+    """The `int` annotation."""
+    return Type("int", [])
+
+
+task copy_strs(xs: List[str], extra: str) -> List[str]:
+    """`xs` plus `extra` (when non-empty), as a fresh list -- a nested
+    block's own view of the enclosing loops/variables."""
+    mut out: List[str] = []
+    for x in xs:
+        out.append(x)
+    if len(extra) > 0:
+        out.append(extra)
+    return out
+
+
+task rand_exit(mut r: Random, mut c: Counter, helpers: List[str], fallible: bool, loops: List[str], vars: List[str]) -> Stmt:
+    """One exit statement: `return <expr>`, `fail EdgeErr/OtherErr(<expr>)`
+    (fallible only), or `break`/`continue` (inside a loop only) -- naming a
+    random enclosing labelled loop, or unlabelled (innermost)."""
+    mut kinds: List[int] = [0]
+    if fallible:
+        kinds.append(1)
+    if len(loops) > 0:
+        kinds.append(2)
+        kinds.append(3)
+        kinds.append(2)
+        kinds.append(3)
+    k: int = kinds[r.randint(0, len(kinds) - 1)]
+    if k == 0:
+        return Return(True, rand_int_expr(r, helpers, vars, 1))
+    if k == 1:
+        mut ename: str = "EdgeErr"
+        if r.randint(0, 1) == 0:
+            ename = "OtherErr"
+        return Fail(Call(Ident(ename), [rand_int_expr(r, helpers, vars, 0)]))
+    li: int = r.randint(0, len(loops) - 1)
+    label: str = loops[li]
+    has_label: bool = len(label) > 0 and r.randint(0, 2) > 0
+    mut lab: str = ""
+    if has_label:
+        lab = label
+    if k == 2:
+        return Break(has_label, lab)
+    return Continue(has_label, lab)
+
+
+task rand_obligation(mut r: Random, mut c: Counter, helpers: List[str], tag: str, on_error: bool, vars: List[str]) -> Stmt:
+    """A `defer:` (or `errdefer:`) whose body prints a fresh tag and, half
+    the time, mutates `acc` -- the latter makes the return-value capture
+    rule observable (a `return acc` must report the value from BEFORE the
+    defer ran)."""
+    mut body: List[Stmt] = [tag_stmt(fresh(c, tag + ":d"))]
+    if r.randint(0, 1) == 0:
+        body.append(Assign(Ident("acc"), AssignOp.ADD, Int(str(r.randint(1, 50) * 10))))
+    return Defer(body, on_error)
+
+
+task rand_int_match(mut r: Random, mut c: Counter, helpers: List[str], tag: str, fallible: bool, loops: List[str], vars: List[str], depth: int) -> Stmt:
+    """`match <int expr>:` with a literal-or arm, a guarded capture arm and
+    (usually) a wildcard arm, each body a nested edge block."""
+    subject: Expr = rand_int_expr(r, helpers, vars, 0)
+    mut arms: List[MatchArm] = []
+    k1: int = r.randint(-2, 3)
+    mut lit: Pattern = Pattern(PatKind.LITERAL, "", [Int(str(k1))], [])
+    if r.randint(0, 1) == 0:
+        lit = Pattern(PatKind.OR, "", [], [lit, Pattern(PatKind.LITERAL, "", [Int(str(k1 + 1))], [])])
+    arms.append(MatchArm(lit, False, Int("0"), rand_edge_block(r, c, helpers, tag, fallible, loops, vars, depth - 1)))
+    cap: str = fresh(c, "m")
+    inner: List[str] = copy_strs(vars, cap)
+    guard: Expr = Binary(BinOp.GT, Ident(cap), Int(str(r.randint(-3, 3))))
+    arms.append(MatchArm(Pattern(PatKind.CAPTURE, cap, [], []), True, guard, rand_edge_block(r, c, helpers, tag, fallible, loops, inner, depth - 1)))
+    if r.randint(0, 3) > 0:
+        arms.append(MatchArm(Pattern(PatKind.WILDCARD, "", [], []), False, Int("0"), rand_edge_block(r, c, helpers, tag, fallible, loops, vars, depth - 1)))
+    return Match(subject, arms)
+
+
+task rand_shape_match(mut r: Random, mut c: Counter, helpers: List[str], tag: str, fallible: bool, loops: List[str], vars: List[str], depth: int) -> Stmt:
+    """`match mk_shape(<expr>):` over the `Shape = Sq | Circ` sum: a
+    (sometimes guarded) `Sq(s)` arm, a `Circ(_)` arm, and sometimes a
+    wildcard."""
+    subject: Expr = Call(Ident("mk_shape"), [rand_int_expr(r, helpers, vars, 0)])
+    sname: str = fresh(c, "s")
+    sq: Pattern = Pattern(PatKind.STRUCT, "Sq", [], [Pattern(PatKind.CAPTURE, sname, [], [])])
+    has_guard: bool = r.randint(0, 1) == 0
+    guard: Expr = Binary(BinOp.GT, Ident(sname), Int(str(r.randint(-2, 2))))
+    mut arms: List[MatchArm] = []
+    arms.append(MatchArm(sq, has_guard, guard, rand_edge_block(r, c, helpers, tag, fallible, loops, copy_strs(vars, sname), depth - 1)))
+    circ: Pattern = Pattern(PatKind.STRUCT, "Circ", [], [Pattern(PatKind.WILDCARD, "", [], [])])
+    arms.append(MatchArm(circ, False, Int("0"), rand_edge_block(r, c, helpers, tag, fallible, loops, vars, depth - 1)))
+    if r.randint(0, 1) == 0:
+        arms.append(MatchArm(Pattern(PatKind.WILDCARD, "", [], []), False, Int("0"), [Pass()]))
+    return Match(subject, arms)
+
+
+task rand_edge_stmt(mut r: Random, mut c: Counter, helpers: List[str], tag: str, fallible: bool, loops: List[str], vars: List[str], depth: int) -> List[Stmt]:
+    """One statement slot of an edge block (a list, because a `while` needs
+    its counter's `Let` beside it). Leaf choices at depth 0: a tag print,
+    an `acc` update, a defer/errdefer obligation, a guarded exit, a
+    propagating `acc = mayfail(...)!`. Above depth 0 also: a nested
+    `if`/`else`, a `for`/`while` loop (labelled or not), an int `match` or
+    a `Shape` `match`."""
+    mut top: int = 5
+    if depth > 0:
+        top = 11
+    choice: int = r.randint(0, top)
+    if choice == 0:
+        return [tag_stmt(fresh(c, tag + ":t"))]
+    if choice == 1:
+        mut op: AssignOp = AssignOp.ADD
+        if r.randint(0, 1) == 0:
+            op = AssignOp.SUB
+        return [Assign(Ident("acc"), op, rand_int_expr(r, helpers, vars, 1))]
+    if choice == 2:
+        return [rand_obligation(r, c, helpers, tag, False, vars)]
+    if choice == 3:
+        return [rand_obligation(r, c, helpers, tag, fallible, vars)]
+    if choice == 4:
+        return [If(rand_bool_expr(r, helpers, vars), [rand_exit(r, c, helpers, fallible, loops, vars)], [])]
+    if choice == 5:
+        if fallible:
+            return [Assign(Ident("acc"), AssignOp.SET, Propagate(Call(Ident("mayfail"), [rand_int_expr(r, helpers, vars, 0)])))]
+        return [tag_stmt(fresh(c, tag + ":t"))]
+    if choice == 6:
+        then_b: List[Stmt] = rand_edge_block(r, c, helpers, tag, fallible, loops, vars, depth - 1)
+        mut else_b: List[Stmt] = []
+        if r.randint(0, 1) == 0:
+            else_b = rand_edge_block(r, c, helpers, tag, fallible, loops, vars, depth - 1)
+        return [If(rand_bool_expr(r, helpers, vars), then_b, else_b)]
+    if choice == 7:
+        fvar: str = fresh(c, "i")
+        mut flabel: str = ""
+        if r.randint(0, 2) > 0:
+            flabel = fresh(c, "l")
+        mut floops: List[str] = copy_strs(loops, "")
+        floops.append(flabel)
+        fbody: List[Stmt] = rand_edge_block(r, c, helpers, tag, fallible, floops, copy_strs(vars, fvar), depth - 1)
+        trip: Expr = Call(Ident("range"), [Int(str(r.randint(1, 3)))])
+        return [For(fvar, False, Type("", []), trip, fbody, len(flabel) > 0, flabel)]
+    if choice == 8:
+        wvar: str = fresh(c, "w")
+        mut wlabel: str = ""
+        if r.randint(0, 2) > 0:
+            wlabel = fresh(c, "l")
+        mut wloops: List[str] = copy_strs(loops, "")
+        wloops.append(wlabel)
+        mut wbody: List[Stmt] = [Assign(Ident(wvar), AssignOp.ADD, Int("1"))]
+        for st in rand_edge_block(r, c, helpers, tag, fallible, wloops, vars, depth - 1):
+            wbody.append(st)
+        wcond: Expr = Binary(BinOp.LT, Ident(wvar), Int(str(r.randint(1, 3))))
+        return [Let(wvar, True, True, int_type(), True, Int("0")), While(wcond, wbody, len(wlabel) > 0, wlabel)]
+    if choice == 9:
+        return [rand_int_match(r, c, helpers, tag, fallible, loops, vars, depth)]
+    if choice == 10:
+        return [rand_shape_match(r, c, helpers, tag, fallible, loops, vars, depth)]
+    return rand_loop_pair(r, c, helpers, tag, fallible, loops, vars, depth)
+
+
+task rand_loop_pair(mut r: Random, mut c: Counter, helpers: List[str], tag: str, fallible: bool, loops: List[str], vars: List[str], depth: int) -> List[Stmt]:
+    """A labelled loop around an inner loop whose body holds a guarded
+    `break`/`continue` naming the OUTER label -- the multi-level exit,
+    which an unlabelled exit (or one that happens to name the innermost
+    loop) cannot tell apart from a single-level one. The exit sits before
+    or after the inner block, and the outer body has a tag after the inner
+    loop so a wrong target is visible."""
+    olabel: str = fresh(c, "l")
+    ovar: str = fresh(c, "i")
+    ivar: str = fresh(c, "i")
+    mut ilabel: str = ""
+    if r.randint(0, 1) == 0:
+        ilabel = fresh(c, "l")
+    mut oloops: List[str] = copy_strs(loops, "")
+    oloops.append(olabel)
+    mut iloops: List[str] = copy_strs(oloops, "")
+    iloops.append(ilabel)
+    ivars: List[str] = copy_strs(copy_strs(vars, ovar), ivar)
+    mut ex: Stmt = Break(True, olabel)
+    if r.randint(0, 1) == 0:
+        ex = Continue(True, olabel)
+    guarded: Stmt = If(rand_bool_expr(r, helpers, ivars), [ex], [])
+    mut ibody: List[Stmt] = []
+    block: List[Stmt] = rand_edge_block(r, c, helpers, tag, fallible, iloops, ivars, depth - 1)
+    if r.randint(0, 1) == 0:
+        ibody.append(guarded)
+    for st in block:
+        ibody.append(st)
+    if len(ibody) == len(block):
+        ibody.append(guarded)
+    inner: Stmt = For(ivar, False, Type("", []), Call(Ident("range"), [Int(str(r.randint(2, 3)))]), ibody, len(ilabel) > 0, ilabel)
+    obody: List[Stmt] = [inner, tag_stmt(fresh(c, tag + ":o"))]
+    return [For(ovar, False, Type("", []), Call(Ident("range"), [Int(str(r.randint(2, 3)))]), obody, True, olabel)]
+
+
+task rand_edge_block(mut r: Random, mut c: Counter, helpers: List[str], tag: str, fallible: bool, loops: List[str], vars: List[str], depth: int) -> List[Stmt]:
+    """A nested block of 1-3 edge statements."""
+    mut out: List[Stmt] = []
+    n: int = r.randint(1, 3)
+    mut i: int = 0
+    while i < n:
+        for st in rand_edge_stmt(r, c, helpers, tag, fallible, loops, vars, depth):
+            out.append(st)
+        i = i + 1
+    return out
+
+
+task edge_ret_type(fallible: bool) -> Type:
+    """`int`, or `int ! EdgeErr | OtherErr` for a fallible edge task."""
+    if fallible:
+        return Type("int", [], [], [Type("EdgeErr", []), Type("OtherErr", [])])
+    return int_type()
+
+
+task rand_edge_task(mut r: Random, mut c: Counter, helpers: List[str], name: str, fallible: bool, depth: int) -> TaskDecl:
+    """One `edgeN(p: int) -> int [! EdgeErr | OtherErr]` task: `acc`
+    starts at `p`, then a random edge block, then `return acc`."""
+    mut body: List[Stmt] = [Let("acc", True, True, int_type(), True, Ident("p"))]
+    for st in rand_edge_block(r, c, helpers, name, fallible, [], ["p", "acc"], depth):
+        body.append(st)
+    body.append(Return(True, Ident("acc")))
+    return TaskDecl(name, [Param("p", int_type())], True, edge_ret_type(fallible), body, "\"\"\"Generated exit-edge task (tools/fuzz/gen.velo).\"\"\"")
+
+
+task mayfail_task(limit: int) -> TaskDecl:
+    """`mayfail(n) -> int ! EdgeErr`: prints its tag, fails above `limit`,
+    otherwise returns `n + 1` -- the source of every postfix `!`."""
+    tag: Expr = Binary(BinOp.ADD, Str("\"mayfail:\""), Call(Ident("str"), [Ident("n")]))
+    body: List[Stmt] = [ExprStmt(Call(Ident("print"), [tag])),
+                        If(Binary(BinOp.GT, Ident("n"), Int(str(limit))), [Fail(Call(Ident("EdgeErr"), [Ident("n")]))], []),
+                        Return(True, Binary(BinOp.ADD, Ident("n"), Int("1")))]
+    ret: Type = Type("int", [], [], [Type("EdgeErr", [])])
+    return TaskDecl("mayfail", [Param("n", int_type())], True, ret, body, "\"\"\"Fallible helper: fails above a seed-chosen limit.\"\"\"")
+
+
+task mk_shape_task(split: int) -> TaskDecl:
+    """`mk_shape(n) -> Shape`: a `Circ` above `split`, else a `Sq`."""
+    body: List[Stmt] = [If(Binary(BinOp.GT, Ident("n"), Int(str(split))), [Return(True, Call(Ident("Circ"), [Ident("n")]))], []),
+                        Return(True, Call(Ident("Sq"), [Ident("n")]))]
+    return TaskDecl("mk_shape", [Param("n", int_type())], True, Type("Shape", []), body, "\"\"\"Builds one variant of the Shape sum.\"\"\"")
+
+
+task edge_decls_text() -> str:
+    """The two error structs and the `Shape` sum the edge family needs --
+    declarations, which the curated `ast` surface prints only as tasks."""
+    mut ls: List[str] = []
+    ls.append("error struct EdgeErr:")
+    ls.append("    code: int")
+    ls.append("")
+    ls.append("error struct OtherErr:")
+    ls.append("    code: int")
+    ls.append("")
+    ls.append("struct Sq:")
+    ls.append("    side: int")
+    ls.append("")
+    ls.append("struct Circ:")
+    ls.append("    r: int")
+    ls.append("")
+    ls.append("type Shape = Sq | Circ")
+    return "\n".join(ls) + "\n"
+
+
+task edge_call_stmts(mut c: Counter, name: str, fallible: bool) -> List[Stmt]:
+    """`main`'s driver for one edge task: call it for p in -2..2 and print
+    the result -- through a `match` on the error union when fallible."""
+    kv: str = fresh(c, "k")
+    arg: Expr = Binary(BinOp.SUB, Ident(kv), Int("2"))
+    call: Expr = Call(Ident(name), [arg])
+    mut body: List[Stmt] = []
+    if fallible:
+        mut arms: List[MatchArm] = []
+        for en in ["EdgeErr", "OtherErr"]:
+            cv: str = fresh(c, "c")
+            msg: Expr = Binary(BinOp.ADD, Str("\"" + name + ":" + en + ":\""), Call(Ident("str"), [Ident(cv)]))
+            arms.append(MatchArm(Pattern(PatKind.STRUCT, en, [], [Pattern(PatKind.CAPTURE, cv, [], [])]), False, Int("0"), [ExprStmt(Call(Ident("print"), [msg]))]))
+        ok: str = fresh(c, "v")
+        arms.append(MatchArm(Pattern(PatKind.CAPTURE, ok, [], []), False, Int("0"), [ExprStmt(Call(Ident("print"), [Ident(ok)]))]))
+        body.append(Match(call, arms))
+    else:
+        body.append(ExprStmt(Call(Ident("print"), [call])))
+    return [For(kv, False, Type("", []), Call(Ident("range"), [Int("5")]), body, False, "")]
+
+
+task main_domain_stmts(mut r: Random, mut c: Counter, helpers: List[str]) -> List[Stmt]:
+    """A `with Domain()` scope inside a loop, in `main`: a defer obligation
+    in the scope, a tag, then a guarded `break`/`continue` (labelled or
+    not) leaving the scope -- the scope's own exit edges, at the depth the
+    native gate lowers today."""
+    dacc: str = fresh(c, "dacc")
+    dv: str = fresh(c, "di")
+    label: str = fresh(c, "dl")
+    dname: str = fresh(c, "dd")
+    mut inner: List[Stmt] = [Defer([tag_stmt(fresh(c, "dom:d")), Assign(Ident(dacc), AssignOp.ADD, Int("1"))], False)]
+    inner.append(tag_stmt(fresh(c, "dom:t")))
+    inner.append(Assign(Ident(dacc), AssignOp.ADD, Ident(dv)))
+    cond: Expr = rand_bool_expr(r, helpers, [dv, dacc])
+    mut ex: Stmt = Break(r.randint(0, 1) == 0, label)
+    if r.randint(0, 1) == 0:
+        ex = Continue(r.randint(0, 1) == 0, label)
+    inner.append(If(cond, [ex], []))
+    inner.append(tag_stmt(fresh(c, "dom:after")))
+    scope: Stmt = With(dname, False, Int("0"), False, Bool(False), inner)
+    loop: Stmt = For(dv, False, Type("", []), Call(Ident("range"), [Int(str(r.randint(1, 3)))]), [scope], True, label)
+    return [Let(dacc, True, True, int_type(), True, Int("0")), loop, ExprStmt(Call(Ident("print"), [Ident(dacc)])), Return(True, Ident(dacc))]
+
+
+# ---------------------------------------------------------------------------
+# Numeric family (gitea #372 slice 2; docs/numeric-convergence-design.md §7).
+# Each program gets 1-3 sync `numN() -> int` tasks (`--size` is clamped to
+# 8), whose statements print one tagged value each,
+# `print("nN.j:" + str(<expr>))`, built over an EDGE-CONSTANT POOL (`int_pool`/`float_pool`: 0, +-1, 2^53+-1, the int64
+# extremes, 2^62, the shift counts 63/64/100, nan, +-inf, -0.0, 1e16/1e19/
+# 1e22, 5e-324, 2^63 as a float, ...). A pool leaf is usually routed through
+# an identity task (`nid`/`fid`/`bid`) so it is a RUNTIME value; a bare
+# literal leaf (1 in 8) keeps the constant-folding paths in reach.
+#
+# Shapes: int `+ - * // % ** << >> & | ^` and unary `-`/`~`; float `+ - * /
+# // **` and unary `-`; mixed int/float arithmetic and comparisons, NaN on
+# either side, `int in List[float]`; `int()`/`round()`/`abs()`/`float()`/
+# `min`/`max` over the pools; `range()` loops with pool start/stop/step
+# (capped at 4 iterations by a guarded `break`, so a 2^64 span terminates);
+# list and str slices with pool bounds/steps; `~` on a bool; char, bytes and
+# `None` literals.
+#
+# FAULT EDGES: a zero divisor, a shift count outside [0, 63], a negative
+# int exponent and a zero range/slice step are faults on both backends. The
+# risky operand is drawn from its SAFE set except 1 time in `fault_odds`, so
+# most programs run to the end and some end on a fault (compared by
+# tools/parity.sh as the stderr fault line). Exact-print discipline: values
+# print only through `str()` (one formatter both backends share; no format
+# spec, no f-string).
+#
+# KNOWN classes this family can reach (tests/fuzz_known_findings.txt): #429
+# (a constant-overflow fold, class 4), #581 (`~` on a runtime bool, class
+# 4); #582 (`int()`/`round()` of nan/inf/out of range) and #583 (int
+# `min`/`max` as double) are SHARED answers parity cannot see; #587 (the
+# resumable/generator range walkers wrap on a wide span) is kept out of reach
+# on purpose -- the pool `range()` loops live only in these sync tasks.
+# NumEdge coverage: every pool constant the program used is recorded as
+# `NumEdge.<name>`; tools/fuzz.sh reads the denominator from the
+# `PoolConst("<name>", ...)` rows below.
+# ---------------------------------------------------------------------------
+
+struct PoolConst:
+    """One edge constant: its coverage name and its source expression."""
+    name: str
+    value: Expr
+
+
+task int_pool() -> List[PoolConst]:
+    """The int edge constants (INT64_MIN spelled two ways)."""
+    imax: Expr = Int("9223372036854775807")
+    return [PoolConst("i0", Int("0")),
+            PoolConst("i1", Int("1")),
+            PoolConst("im1", Unary(UnOp.NEG, Int("1"))),
+            PoolConst("i2", Int("2")),
+            PoolConst("i7", Int("7")),
+            PoolConst("im7", Unary(UnOp.NEG, Int("7"))),
+            PoolConst("i2p53", Int("9007199254740992")),
+            PoolConst("i2p53p1", Int("9007199254740993")),
+            PoolConst("i2p53m1", Int("9007199254740991")),
+            PoolConst("i2p62", Int("4611686018427387904")),
+            PoolConst("imax", imax),
+            PoolConst("imin", Binary(BinOp.SUB, Unary(UnOp.NEG, imax), Int("1"))),
+            PoolConst("iminhex", Int("0x8000000000000000")),
+            PoolConst("i63", Int("63")),
+            PoolConst("i64", Int("64")),
+            PoolConst("i100", Int("100"))]
+
+
+task float_pool() -> List[PoolConst]:
+    """The float edge constants."""
+    return [PoolConst("f0", Float("0.0")),
+            PoolConst("fneg0", Unary(UnOp.NEG, Float("0.0"))),
+            PoolConst("f1", Float("1.0")),
+            PoolConst("fm1", Unary(UnOp.NEG, Float("1.0"))),
+            PoolConst("f0p1", Float("0.1")),
+            PoolConst("f0p5", Float("0.5")),
+            PoolConst("fm2p5", Unary(UnOp.NEG, Float("2.5"))),
+            PoolConst("f1e16", Float("1e16")),
+            PoolConst("f1e19", Float("1e19")),
+            PoolConst("f1e22", Float("1e22")),
+            PoolConst("f5em324", Float("5e-324")),
+            PoolConst("f2p53", Float("9007199254740992.0")),
+            PoolConst("f2p63", Binary(BinOp.POW, Float("2.0"), Int("63"))),
+            PoolConst("fnan", Call(Ident("float"), [Str("\"nan\"")])),
+            PoolConst("finf", Call(Ident("float"), [Str("\"inf\"")])),
+            PoolConst("fninf", Call(Ident("float"), [Str("\"-inf\"")]))]
+
+
+struct NumGen:
+    """The numeric builders' shared state: the pools and the odds of
+    drawing a risky operand from its FAULT set."""
+    ints: List[PoolConst]
+    floats: List[PoolConst]
+    fault_odds: int
+
+
+task pool_pick(mut r: Random, pool: List[PoolConst], names: List[str], mut seen: List[str], runtime_fn: str) -> Expr:
+    """A leaf from `pool` restricted to `names` (all of it when empty):
+    usually through the identity task `runtime_fn`, 1 time in 8 a bare
+    literal. Records `NumEdge.<name>`."""
+    mut cands: List[PoolConst] = []
+    for pc in pool:
+        if len(names) == 0:
+            cands.append(pc)
+        else:
+            for n in names:
+                if n == pc.name:
+                    cands.append(pc)
+    pick: PoolConst = cands[r.randint(0, len(cands) - 1)]
+    cov_add(seen, "NumEdge." + pick.name)
+    if r.randint(0, 7) == 0:
+        return pick.value
+    return Call(Ident(runtime_fn), [pick.value])
+
+
+task int_leaf(mut r: Random, g: NumGen, mut seen: List[str]) -> Expr:
+    """Any int pool constant."""
+    return pool_pick(r, g.ints, [], seen, "nid")
+
+
+task float_leaf(mut r: Random, g: NumGen, mut seen: List[str]) -> Expr:
+    """Any float pool constant."""
+    return pool_pick(r, g.floats, [], seen, "fid")
+
+
+task risky_int(mut r: Random, g: NumGen, mut seen: List[str], safe: List[str], fault: List[str]) -> Expr:
+    """An int operand from `safe`, or (1 in `g.fault_odds`) from `fault`."""
+    if r.randint(1, g.fault_odds) == 1:
+        return pool_pick(r, g.ints, fault, seen, "nid")
+    return pool_pick(r, g.ints, safe, seen, "nid")
+
+
+task num_int_expr(mut r: Random, g: NumGen, mut seen: List[str], depth: int) -> Expr:
+    """An int expression over the pool: every int operator, with the
+    divisor / exponent / shift count drawn from its safe set (or, rarely,
+    its fault set), unary `-`/`~`, and int-valued conversions."""
+    if depth <= 0:
+        return int_leaf(r, g, seen)
+    choice: int = r.randint(0, 13)
+    # Arms that need no `lhs` return BEFORE it is built: `pool_pick`
+    # records NumEdge at draw time, so a discarded subtree would count
+    # constants the program never contains.
+    if choice == 11:
+        mut cname: str = "int"
+        if r.randint(0, 1) == 0:
+            cname = "round"
+        arg: Expr = num_float_expr(r, g, seen, depth - 1)
+        # A call-free argument is a CONSTANT the checker folds, and it
+        # refuses `int()`/`round()` of one that does not fit (nan, inf,
+        # out of range) -- a generator bug, not a fault edge: launder it.
+        if not expr_has_call(arg):
+            return Call(Ident(cname), [Call(Ident("fid"), [arg])])
+        return Call(Ident(cname), [arg])
+    if choice == 12:
+        return Unary(UnOp.INVERT, num_bool_operand(r))
+    lhs: Expr = num_int_expr(r, g, seen, depth - 1)
+    nonzero: List[str] = ["i1", "im1", "i2", "i7", "im7", "i2p53", "i2p62", "imax", "imin", "iminhex", "i63", "i64"]
+    if choice <= 2:
+        mut op: BinOp = BinOp.ADD
+        if choice == 1:
+            op = BinOp.SUB
+        elif choice == 2:
+            op = BinOp.MUL
+        return Binary(op, lhs, num_int_expr(r, g, seen, depth - 1))
+    if choice == 3:
+        return Binary(BinOp.FLOORDIV, lhs, risky_int(r, g, seen, nonzero, ["i0"]))
+    if choice == 4:
+        return Binary(BinOp.MOD, lhs, risky_int(r, g, seen, nonzero, ["i0"]))
+    if choice == 5:
+        return Binary(BinOp.POW, lhs, risky_int(r, g, seen, ["i0", "i1", "i2", "i7", "i63", "i64", "i100"], ["im1", "im7"]))
+    if choice == 6 or choice == 7:
+        mut sop: BinOp = BinOp.SHL
+        if choice == 7:
+            sop = BinOp.SHR
+        return Binary(sop, lhs, risky_int(r, g, seen, ["i0", "i1", "i2", "i7", "i63"], ["im1", "i64", "i100", "imin"]))
+    if choice == 8:
+        mut bop: BinOp = BinOp.BITAND
+        k: int = r.randint(0, 2)
+        if k == 1:
+            bop = BinOp.BITOR
+        elif k == 2:
+            bop = BinOp.BITXOR
+        return Binary(bop, lhs, num_int_expr(r, g, seen, depth - 1))
+    if choice == 9:
+        mut uop: UnOp = UnOp.NEG
+        if r.randint(0, 1) == 0:
+            uop = UnOp.INVERT
+        return Unary(uop, lhs)
+    if choice == 10:
+        mut fname: str = "abs"
+        k2: int = r.randint(0, 2)
+        if k2 == 0:
+            return Call(Ident("abs"), [lhs])
+        if k2 == 1:
+            fname = "min"
+        else:
+            fname = "max"
+        return Call(Ident(fname), [lhs, num_int_expr(r, g, seen, depth - 1)])
+    return lhs
+
+
+task expr_has_call(e: Expr) -> bool:
+    """Whether `e` holds a call (so is not a foldable constant)."""
+    match e:
+        case Call(f, args, kw, pos):
+            return True
+        case Binary(op, lhs, rhs, pos):
+            return expr_has_call(lhs) or expr_has_call(rhs)
+        case Unary(op, operand, pos):
+            return expr_has_call(operand)
+        case _:
+            return False
+    return False
+
+
+task num_bool_operand(mut r: Random) -> Expr:
+    """A bool for `~`: a literal, or (1 in 40) a runtime `bid(...)` value
+    -- rare on purpose: `~` on a runtime bool does not compile natively
+    (gitea #581, class 4), so every such program is spent on that known
+    class (1 in 8 spent ~18% of a 250-seed run)."""
+    lit: bool = r.randint(0, 1) == 0
+    if r.randint(0, 39) == 0:
+        return Call(Ident("bid"), [Bool(lit)])
+    return Bool(lit)
+
+
+task num_float_expr(mut r: Random, g: NumGen, mut seen: List[str], depth: int) -> Expr:
+    """A float expression over the pool: `+ - * / // **`, unary `-`,
+    mixed int/float operands, `float()` of an int and float `abs`/`min`/
+    `max`. A `/` or `//` divisor is nonzero except 1 in `g.fault_odds`."""
+    if depth <= 0:
+        if r.randint(0, 5) == 0:
+            return Call(Ident("float"), [int_leaf(r, g, seen)])
+        return float_leaf(r, g, seen)
+    choice: int = r.randint(0, 9)
+    if choice == 5:
+        # int / int is a float too (built before `lhs`, which it does not use)
+        return Binary(BinOp.DIV, num_int_expr(r, g, seen, depth - 1), risky_int(r, g, seen, ["i1", "im1", "i7", "i2p53p1", "imax", "imin"], ["i0"]))
+    lhs: Expr = num_float_expr(r, g, seen, depth - 1)
+    if choice <= 2:
+        mut op: BinOp = BinOp.ADD
+        if choice == 1:
+            op = BinOp.SUB
+        elif choice == 2:
+            op = BinOp.MUL
+        if r.randint(0, 2) == 0:
+            # mixed: an int operand on a random side
+            ie: Expr = num_int_expr(r, g, seen, depth - 1)
+            if r.randint(0, 1) == 0:
+                return Binary(op, ie, lhs)
+            return Binary(op, lhs, ie)
+        return Binary(op, lhs, num_float_expr(r, g, seen, depth - 1))
+    if choice == 3 or choice == 4:
+        mut dop: BinOp = BinOp.DIV
+        if choice == 4:
+            dop = BinOp.FLOORDIV
+        nonzero: List[str] = ["f1", "fm1", "f0p1", "f0p5", "fm2p5", "f1e16", "f1e19", "f5em324", "f2p63", "fnan", "finf", "fninf"]
+        if r.randint(1, g.fault_odds) == 1:
+            return Binary(dop, lhs, pool_pick(r, g.floats, ["f0", "fneg0"], seen, "fid"))
+        return Binary(dop, lhs, pool_pick(r, g.floats, nonzero, seen, "fid"))
+    if choice == 6:
+        return Binary(BinOp.POW, lhs, pool_pick(r, g.floats, ["f0", "f1", "fm1", "f0p5", "fm2p5", "f0p1"], seen, "fid"))
+    if choice == 7:
+        return Unary(UnOp.NEG, lhs)
+    if choice == 8:
+        mut fname: str = "abs"
+        k: int = r.randint(0, 2)
+        if k == 0:
+            return Call(Ident("abs"), [lhs])
+        if k == 1:
+            fname = "min"
+        else:
+            fname = "max"
+        return Call(Ident(fname), [lhs, num_float_expr(r, g, seen, depth - 1)])
+    return lhs
+
+
+task num_cmp_expr(mut r: Random, g: NumGen, mut seen: List[str]) -> Expr:
+    """A comparison mixing int and float pool values (int/float compare
+    widens to double on both backends, DEC-548-3), or `int in
+    List[float]`."""
+    choice: int = r.randint(0, 6)
+    if choice == 6:
+        mut els: List[Expr] = []
+        n: int = r.randint(1, 3)
+        mut i: int = 0
+        while i < n:
+            els.append(float_leaf(r, g, seen))
+            i = i + 1
+        return Binary(BinOp.IN, num_int_expr(r, g, seen, 0), ListLit(els))
+    ops: List[BinOp] = [BinOp.LT, BinOp.LE, BinOp.GT, BinOp.GE, BinOp.EQ, BinOp.NE]
+    op: BinOp = ops[choice]
+    # k picks the operand kinds first, so only the operands kept are built
+    # (and recorded as NumEdge): float/float, int/int or int/float.
+    k: int = r.randint(0, 2)
+    mut lhs: Expr = Int("0")
+    mut rhs: Expr = Int("0")
+    if k == 0:
+        lhs = num_float_expr(r, g, seen, 1)
+        rhs = num_float_expr(r, g, seen, 1)
+    elif k == 1:
+        lhs = num_int_expr(r, g, seen, 1)
+        rhs = num_int_expr(r, g, seen, 1)
+    else:
+        lhs = num_int_expr(r, g, seen, 1)
+        rhs = num_float_expr(r, g, seen, 1)
+    if r.randint(0, 1) == 0:
+        return Binary(op, rhs, lhs)
+    return Binary(op, lhs, rhs)
+
+
+task num_print(tag: str, e: Expr) -> Stmt:
+    """`print("<tag>:" + str(<e>))`."""
+    return ExprStmt(Call(Ident("print"), [Binary(BinOp.ADD, Str("\"" + tag + ":\""), Call(Ident("str"), [e]))]))
+
+
+task num_range_stmts(mut r: Random, g: NumGen, mut seen: List[str], tag: str, cnt: str, last: str, v: str) -> List[Stmt]:
+    """A `for` over `range()` with pool start/stop/step, capped at 4
+    iterations, then its count and last value printed. The step is
+    nonzero except 1 in `g.fault_odds` (a runtime zero: a fault)."""
+    mut rargs: List[Expr] = []
+    form: int = r.randint(0, 2)
+    small: List[str] = ["i0", "i1", "im1", "i2", "i7", "im7", "i63"]
+    if form == 0:
+        rargs.append(pool_pick(r, g.ints, small, seen, "nid"))
+    else:
+        rargs.append(int_leaf(r, g, seen))
+        rargs.append(int_leaf(r, g, seen))
+    if form == 2:
+        if r.randint(1, g.fault_odds) == 1:
+            cov_add(seen, "NumEdge.i0")
+            rargs.append(Call(Ident("nid"), [Int("0")]))
+        else:
+            rargs.append(pool_pick(r, g.ints, ["i1", "im1", "i2", "im7", "i2p62", "imax", "imin", "iminhex"], seen, "nid"))
+    body: List[Stmt] = [Assign(Ident(cnt), AssignOp.ADD, Int("1")),
+                        Assign(Ident(last), AssignOp.SET, Ident(v)),
+                        If(Binary(BinOp.GE, Ident(cnt), Int("4")), [Break(False, "")], [])]
+    return [Assign(Ident(cnt), AssignOp.SET, Int("0")),
+            For(v, False, Type("", []), Call(Ident("range"), rargs), body, False, ""),
+            num_print(tag + "c", Ident(cnt)),
+            num_print(tag + "l", Ident(last))]
+
+
+task num_slice_stmts(mut r: Random, g: NumGen, mut seen: List[str], tag: str, cnt: str, v: str) -> List[Stmt]:
+    """A slice of the str literal `"abcde"` printed as is, or of the task's
+    `xs` list (`[1, 2, 3, 4, 5]`) folded into one decimal number
+    (`cnt = cnt * 10 + e`, so the elements AND their order print -- `str()`
+    takes no list)."""
+    if r.randint(0, 1) == 0:
+        return [num_print(tag, num_slice_expr(r, g, seen, Str("\"abcde\"")))]
+    body: List[Stmt] = [Assign(Ident(cnt), AssignOp.SET, Binary(BinOp.ADD, Binary(BinOp.MUL, Ident(cnt), Int("10")), Ident(v)))]
+    return [Assign(Ident(cnt), AssignOp.SET, Int("0")),
+            For(v, False, Type("", []), num_slice_expr(r, g, seen, Ident("xs")), body, False, ""),
+            num_print(tag, Ident(cnt))]
+
+
+task num_slice_expr(mut r: Random, g: NumGen, mut seen: List[str], base: Expr) -> Expr:
+    """`base[start:stop:step]` with pool bounds and step (each part
+    optional); a zero step (always a runtime `nid(0)`: the checker rejects
+    a literal one) only 1 in `g.fault_odds`."""
+    has_start: bool = r.randint(0, 1) == 0
+    has_stop: bool = r.randint(0, 1) == 0
+    has_step: bool = r.randint(0, 2) > 0
+    mut st: Expr = Int("0")
+    mut sp: Expr = Int("0")
+    mut sz: Expr = Int("0")
+    if has_start:
+        st = int_leaf(r, g, seen)
+    if has_stop:
+        sp = int_leaf(r, g, seen)
+    if has_step:
+        if r.randint(1, g.fault_odds) == 1:
+            # a RUNTIME zero: the checker rejects a literal zero step
+            cov_add(seen, "NumEdge.i0")
+            sz = Call(Ident("nid"), [Int("0")])
+        else:
+            sz = pool_pick(r, g.ints, ["i1", "im1", "i2", "im7", "i2p62", "imax", "imin", "iminhex"], seen, "nid")
+    return Slice(base, has_start, st, has_stop, sp, has_step, sz)
+
+
+task num_task(mut r: Random, g: NumGen, mut seen: List[str], name: str, nstmts: int) -> TaskDecl:
+    """One `numN() -> int` task: `xs`, `cnt`, `last` locals, then
+    `nstmts` tagged numeric prints (expressions, comparisons, range loops,
+    slices, `~` on a bool, literal kinds)."""
+    mut stmts: List[Stmt] = []
+    mut j: int = 0
+    while j < nstmts:
+        tag: str = name + "." + str(j)
+        choice: int = r.randint(0, 15)
+        if choice <= 2:
+            stmts.append(num_print(tag, num_int_expr(r, g, seen, r.randint(1, 2))))
+        elif choice <= 4:
+            stmts.append(num_print(tag, num_float_expr(r, g, seen, r.randint(1, 2))))
+        elif choice == 5:
+            stmts.append(num_print(tag, num_cmp_expr(r, g, seen)))
+        elif choice == 6:
+            for st in num_range_stmts(r, g, seen, tag, "cnt", "last", "v" + str(j)):
+                stmts.append(st)
+        elif choice == 7:
+            for st in num_slice_stmts(r, g, seen, tag, "cnt", "e" + str(j)):
+                stmts.append(st)
+        elif choice == 8:
+            stmts.append(num_print(tag, Unary(UnOp.INVERT, num_bool_operand(r))))
+        elif choice == 9:
+            stmts.append(num_literal_stmt(r, tag))
+        elif choice == 10:
+            for st in num_fstring_stmts(r, g, seen, tag, "fv" + str(j)):
+                stmts.append(st)
+        elif choice == 11:
+            stmts.append(num_print(tag, num_bool_bitop(r, seen)))
+        elif choice == 12:
+            cov_add(seen, "Shape.num_chr")
+            arg: Expr = risky_int(r, g, seen, ["i1", "i2", "i7", "i63", "i64", "i100"], ["im1", "imax", "imin", "i2p53"])
+            # `chr(..)` beside a char literal's `str()` (one spelling each)
+            ch: Expr = Char(pick_one(r, ["'q'", "'\\n'", "'0'", "'\\\\'"]))
+            stmts.append(num_print(tag, Binary(BinOp.ADD, Call(Ident("chr"), [arg]), Call(Ident("str"), [ch]))))
+        elif choice == 13:
+            stmts.append(num_parse_stmt(r, seen, tag, "p" + str(j)))
+        elif choice == 15:
+            for st in num_compound_stmts(r, g, seen, tag, "ca" + str(j)):
+                stmts.append(st)
+        else:
+            stmts.append(num_print(tag, num_bool_int_cmp(r, g, seen)))
+        j = j + 1
+    # Declare `xs`/`cnt`/`last` only when a statement uses them: an unused
+    # local is a C warning (-Wunused-but-set-variable, demoted) that can
+    # push a class-4 log's `error:` line out of parity.sh's 15-line
+    # excerpt (see tools/parity.sh's every-error list).
+    mut uses_xs: bool = False
+    mut uses_cnt: bool = False
+    mut uses_last: bool = False
+    for st in stmts:
+        src: str = stmt_to_source(st, 0)
+        if src.find("xs") >= 0:
+            uses_xs = True
+        if src.find("cnt") >= 0:
+            uses_cnt = True
+        if src.find("last") >= 0:
+            uses_last = True
+    mut body: List[Stmt] = []
+    if uses_xs:
+        body.append(Let("xs", False, True, Type("List", [int_type()]), True, ListLit([Int("1"), Int("2"), Int("3"), Int("4"), Int("5")])))
+    if uses_cnt:
+        body.append(Let("cnt", True, True, int_type(), True, Int("0")))
+    if uses_last:
+        body.append(Let("last", True, True, int_type(), True, Int("0")))
+    for st in stmts:
+        body.append(st)
+    body.append(Return(True, Int("0")))
+    return TaskDecl(name, [], True, int_type(), body, "\"\"\"Generated numeric-edge task (tools/fuzz/gen.velo).\"\"\"")
+
+
+task num_compound_stmts(mut r: Random, g: NumGen, mut seen: List[str], tag: str, v: str) -> List[Stmt]:
+    """A compound assignment (gitea #821): a fresh `mut` local from a pool
+    expression, one of `*=` `//=` `%=` `**=` (int target) or `/=` `//=` `**=`
+    `*=` (float target), then the local printed. The int `//=`/`%=` divisor and
+    `**=` exponent come from the safe set except 1 in `g.fault_odds` (a runtime
+    fault), the float `/=`/`//=` divisor likewise."""
+    k: int = r.randint(0, 7)
+    nonzero: List[str] = ["i1", "im1", "i2", "i7", "im7", "i2p53", "i2p62", "imax", "imin", "iminhex", "i63", "i64"]
+    fnonzero: List[str] = ["f1", "fm1", "f0p1", "f0p5", "fm2p5", "f1e16", "f1e19", "f5em324", "f2p63", "fnan", "finf", "fninf"]
+    if k <= 3:
+        init: Expr = num_int_expr(r, g, seen, 1)
+        mut iop: AssignOp = AssignOp.MUL
+        mut rhs: Expr = num_int_expr(r, g, seen, 1)
+        if k == 1:
+            iop = AssignOp.FLOORDIV
+            rhs = risky_int(r, g, seen, nonzero, ["i0"])
+        elif k == 2:
+            iop = AssignOp.MOD
+            rhs = risky_int(r, g, seen, nonzero, ["i0"])
+        elif k == 3:
+            iop = AssignOp.POW
+            rhs = risky_int(r, g, seen, ["i0", "i1", "i2", "i7", "i63", "i64", "i100"], ["im1", "im7"])
+        return [Let(v, True, True, int_type(), True, init),
+                Assign(Ident(v), iop, rhs),
+                num_print(tag, Ident(v))]
+    finit: Expr = num_float_expr(r, g, seen, 1)
+    mut fop: AssignOp = AssignOp.DIV
+    mut frhs: Expr = Int("0")
+    if k == 4 or k == 5:
+        if k == 5:
+            fop = AssignOp.FLOORDIV
+        if r.randint(1, g.fault_odds) == 1:
+            frhs = pool_pick(r, g.floats, ["f0", "fneg0"], seen, "fid")
+        else:
+            frhs = pool_pick(r, g.floats, fnonzero, seen, "fid")
+    elif k == 6:
+        fop = AssignOp.POW
+        frhs = pool_pick(r, g.floats, ["f0", "f1", "fm1", "f0p5", "fm2p5", "f0p1"], seen, "fid")
+    else:
+        fop = AssignOp.MUL
+        frhs = num_float_expr(r, g, seen, 1)
+    return [Let(v, True, True, Type("float", []), True, finit),
+            Assign(Ident(v), fop, frhs),
+            num_print(tag, Ident(v))]
+
+
+task num_literal_stmt(mut r: Random, tag: str) -> Stmt:
+    """A char, bytes or `None` literal where it type-checks: `str('q')`,
+    `len(b"..")`, a `None` `Sq` compared with `None`."""
+    k: int = r.randint(0, 2)
+    if k == 0:
+        chars: List[str] = ["'q'", "'\\n'", "'0'", "'\\\\'"]
+        return num_print(tag, Char(chars[r.randint(0, len(chars) - 1)]))
+    if k == 1:
+        bs: List[str] = ["b\"ab\"", "b\"\\x00\\xff\"", "b\"\""]
+        return num_print(tag, Call(Ident("len"), [Bytes(bs[r.randint(0, len(bs) - 1)])]))
+    return num_print(tag, Binary(BinOp.EQ, Call(Ident("nsq"), [Bool(r.randint(0, 1) == 0)]), NoneLit()))
+
+
+task num_fstring_stmts(mut r: Random, g: NumGen, mut seen: List[str], tag: str, fv: str) -> List[Stmt]:
+    """A float pool expression bound to `fv`, then printed through an
+    f-string hole (bare or with a format spec) or `format(fv, spec)`. The
+    parser desugars an f-string, so `ast` has no node for one: it is
+    printed through `Str`'s raw source text, and the bound local keeps the
+    hole free of nested quotes."""
+    specs: List[str] = ["", ".3f", ".2e", "g", "10.4f", ".17g", ".1f", ".0f", "e", "^12.3g", "<9.2e"]
+    spec: str = pick_one(r, specs)
+    bind: Stmt = Let(fv, False, True, Type("float", []), True, num_float_expr(r, g, seen, r.randint(0, 1)))
+    if len(spec) > 0 and r.randint(0, 2) == 0:
+        cov_add(seen, "Shape.num_format")
+        fmt: Expr = Call(Ident("format"), [Ident(fv), Str("\"" + spec + "\"")])
+        return [bind, print_str(Binary(BinOp.ADD, Str("\"" + tag + ":\""), fmt))]
+    cov_add(seen, "Shape.num_fstring")
+    mut hole: str = "{" + fv + "}"
+    if len(spec) > 0:
+        hole = "{" + fv + ":" + spec + "}"
+    return [bind, print_str(Str("f\"" + tag + ":" + hole + "\""))]
+
+
+task num_bool_bitop(mut r: Random, mut seen: List[str]) -> Expr:
+    """`&`, `|` or `^` over two bool operands (literals or runtime
+    `bid(..)` values)."""
+    cov_add(seen, "Shape.num_bool_bitop")
+    ops: List[BinOp] = [BinOp.BITAND, BinOp.BITOR, BinOp.BITXOR]
+    return Binary(ops[r.randint(0, 2)], num_bool_leaf(r), num_bool_leaf(r))
+
+
+task num_bool_leaf(mut r: Random) -> Expr:
+    """A bool literal, or (3 in 4) a runtime `bid(..)` of one."""
+    b: Expr = Bool(r.randint(0, 1) == 0)
+    if r.randint(0, 3) == 0:
+        return b
+    return Call(Ident("bid"), [b])
+
+
+task num_bool_int_cmp(mut r: Random, g: NumGen, mut seen: List[str]) -> Expr:
+    """A comparison between a bool and an int pool value, either side
+    first. The int is the bare literal or (1 in 2) a RUNTIME `nid(..)` of
+    it. The literal was kept out until gitea #623 (native C did not
+    compile: gcc -Werror=bool-compare / -Wtype-limits; docs/fuzzer.md slice
+    3 "Campaign")."""
+    cov_add(seen, "Shape.num_bool_int_cmp")
+    ops: List[BinOp] = [BinOp.LT, BinOp.LE, BinOp.GT, BinOp.GE, BinOp.EQ, BinOp.NE]
+    op: BinOp = ops[r.randint(0, 5)]
+    bl: Expr = num_bool_leaf(r)
+    mut il: Expr = pool_choose(r, g.ints, [], seen).value
+    if r.randint(0, 1) == 0:
+        il = Call(Ident("nid"), [il])
+    if r.randint(0, 1) == 0:
+        return Binary(op, il, bl)
+    return Binary(op, bl, il)
+
+
+task num_parse_stmt(mut r: Random, mut seen: List[str], tag: str, v: str) -> Stmt:
+    """`int(sid("<s>"))` or `float(sid("<s>"))` of an edge spelling,
+    through a `match` on its `ValueError`."""
+    mut fname: str = "int"
+    mut sp: List[str] = ["9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "0x10", " 7", "+5", "1_000", "", "-0", "1e3", "007", "-", "12a"]
+    if r.randint(0, 1) == 0:
+        fname = "float"
+        cov_add(seen, "Shape.num_parse_float")
+        sp = ["nan", "-inf", "1e400", "5e-324", "-0.0", "1e-400", "0x1p3", "1_0.5", ".5", "inf ", "NaN", "Infinity", "1e", "+.5e-3", "9007199254740993"]
+    else:
+        cov_add(seen, "Shape.num_parse_int")
+    call: Expr = Call(Ident(fname), [Call(Ident("sid"), [Str("\"" + pick_one(r, sp) + "\"")])])
+    mut arms: List[MatchArm] = []
+    ve: Pattern = Pattern(PatKind.STRUCT, "ValueError", [], [Pattern(PatKind.CAPTURE, v + "t", [], []), Pattern(PatKind.WILDCARD, "", [], [])])
+    arms.append(MatchArm(ve, False, Int("0"), [print_str(Binary(BinOp.ADD, Str("\"" + tag + ":ve:\""), Ident(v + "t")))]))
+    arms.append(MatchArm(Pattern(PatKind.CAPTURE, v, [], []), False, Int("0"), [num_print(tag, Ident(v))]))
+    return Match(call, arms)
+
+
+task num_helper_tasks() -> List[TaskDecl]:
+    """The identity tasks that make a pool leaf a runtime value (`nid`,
+    `fid`, `bid`) and `nsq(b)`, a `Sq` or `None`."""
+    doc: str = "\"\"\"Identity: hides a constant from the folder.\"\"\""
+    mut out: List[TaskDecl] = []
+    out.append(TaskDecl("nid", [Param("a", int_type())], True, int_type(), [Return(True, Ident("a"))], doc))
+    out.append(TaskDecl("fid", [Param("a", Type("float", []))], True, Type("float", []), [Return(True, Ident("a"))], doc))
+    out.append(TaskDecl("bid", [Param("a", Type("bool", []))], True, Type("bool", []), [Return(True, Ident("a"))], doc))
+    out.append(TaskDecl("sid", [Param("a", Type("str", []))], True, Type("str", []), [Return(True, Ident("a"))], doc))
+    nsq_body: List[Stmt] = [If(Ident("b"), [Return(True, NoneLit())], []), Return(True, Call(Ident("Sq"), [Int("1")]))]
+    out.append(TaskDecl("nsq", [Param("b", Type("bool", []))], True, Type("Sq", []), nsq_body, "\"\"\"A `Sq` or `None`.\"\"\""))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Text splicing (gitea #372 slice 3). The generator and concurrency families
+# need statements the curated `ast` surface does not have: `yield`, `yield
+# from`, a `-> yields T` head, `spawn ... inside d`, `await f`, `select`,
+# `d.cancel()` (SPAWN/AWAIT/SELECT/CANCEL are still uncurated; docs/fuzzer.md
+# "slice 3" says why they stay templated). Their task bodies are LISTS OF
+# SOURCE LINES: a curated statement goes in through `put` (printed by the
+# `ast` module's `stmt_to_source` and counted by the coverage walk), an
+# uncurated one through `raw`. What the coverage walk cannot see is
+# recorded as a `Shape.<name>` key (tools/fuzz.sh --coverage reads the
+# denominator from this file's `"Shape.<name>"` literals).
+# ---------------------------------------------------------------------------
+
+task put(mut ls: List[str], mut seen: List[str], st: Stmt, level: int):
+    """Append a curated statement printed at `level`, and count it."""
+    cov_stmt(st, seen)
+    ls.append(stmt_to_source(st, level))
+
+
+task raw(mut ls: List[str], level: int, text: str):
+    """Append one uncurated source line at `level`."""
+    mut ind: str = ""
+    mut i: int = 0
+    while i < level:
+        ind = ind + "    "
+        i = i + 1
+    ls.append(ind + text + "\n")
+
+
+task task_text(head: str, doc: str, body: List[str]) -> str:
+    """A task from its head line (`task name(...) -> T`), a docstring and
+    its body lines."""
+    return head + ":\n    \"\"\"" + doc + "\"\"\"\n" + "".join(body)
+
+
+task print_str(e: Expr) -> Stmt:
+    """`print(<e>)`."""
+    return ExprStmt(Call(Ident("print"), [e]))
+
+
+task cat_str(a: str, e: Expr) -> Expr:
+    """`"<a>" + str(<e>)`."""
+    return Binary(BinOp.ADD, Str("\"" + a + "\""), Call(Ident("str"), [e]))
+
+
+task pick_one(mut r: Random, xs: List[str]) -> str:
+    """A uniformly random element of `xs`."""
+    return xs[r.randint(0, len(xs) - 1)]
+
+
+# ---------------------------------------------------------------------------
+# Generator family (gitea #372 slice 3; #568, #571, #587). Each program gets
+# 1-3 generators `gN(a: int) -> yields int [! EdgeErr]`, 1-2 consumers
+# `guN() -> int [! EdgeErr]` and one coop/parking task `coN() -> int`:
+#
+# - a generator prints a start and an end tag, may arm a `defer` (whose tag
+#   shows whether an ABANDONED generator runs it), may `yield from` an
+#   earlier generator, and yields from a pool `range()` loop (#587: the
+#   generator range walker on a wide span); a fallible one `fail`s once `v`
+#   passes its argument;
+# - a consumer pulls LAZILY (`for v in gN(..)`, with `!` on a fallible
+#   generator) and leaves the loop early: a counted `break` cap (so a 2^63
+#   span terminates), and sometimes a guarded `return`, `break`, `continue`
+#   or a propagating `acc = mayfail(..)!` (#571: every escape out of a lazy
+#   pull frees the instance); a SMALL generator is also collected eagerly;
+# - `coN` runs pool `range()` loops as a `coop for` and as a PARKING `for`
+#   (a `time.sleep(0ms)` in the body), each capped by a `break` (#587).
+#
+# The resumable walkers take a POSITIVE LITERAL range step only (a
+# non-literal or negative step declines natively), so the step is a bare
+# pool literal from the positive set; start/stop are any pool leaves.
+# ---------------------------------------------------------------------------
+
+struct GenInfo:
+    """One generated generator: its name, whether it is fallible, and
+    whether its range is small enough to collect eagerly."""
+    name: str
+    fallible: bool
+    small: bool
+
+
+task pool_choose(mut r: Random, pool: List[PoolConst], names: List[str], mut seen: List[str]) -> PoolConst:
+    """A constant from `pool` restricted to `names` (all of it when
+    empty). Records `NumEdge.<name>`."""
+    mut cands: List[PoolConst] = []
+    for pc in pool:
+        if len(names) == 0:
+            cands.append(pc)
+        else:
+            for n in names:
+                if n == pc.name:
+                    cands.append(pc)
+    pick: PoolConst = cands[r.randint(0, len(cands) - 1)]
+    cov_add(seen, "NumEdge." + pick.name)
+    return pick
+
+
+task gen_range(mut r: Random, g: NumGen, mut seen: List[str], small: bool) -> Expr:
+    """A `range()` for the generator / coop / parking walkers: start and
+    stop from the int pool (`small`: from the small constants only, so the
+    range can be collected eagerly), the step a positive bare literal.
+    Half of the wide ranges are a WRAP probe (#587: the walkers wrapped
+    when the step past the last element overflows, which shows only when
+    the loop pulls past that element): a step of 2^62 or INT64_MAX and a
+    stop near INT64_MAX."""
+    if small:
+        names: List[str] = ["i0", "i1", "im1", "i2", "i7", "im7"]
+        sform: int = r.randint(0, 2)
+        mut sargs: List[Expr] = [pool_pick(r, g.ints, names, seen, "nid")]
+        if sform > 0:
+            sargs.append(pool_pick(r, g.ints, names, seen, "nid"))
+        if sform == 2:
+            sargs.append(pool_choose(r, g.ints, ["i1", "i2", "i7"], seen).value)
+        return Call(Ident("range"), sargs)
+    if r.randint(0, 1) == 0:
+        cov_add(seen, "Shape.range_wrap_probe")
+        wstart: Expr = int_leaf(r, g, seen)
+        wstop: Expr = pool_pick(r, g.ints, ["imax", "i2p62", "i2p53p1"], seen, "nid")
+        wstep: Expr = pool_choose(r, g.ints, ["i2p62", "imax", "i2p53"], seen).value
+        return Call(Ident("range"), [wstart, wstop, wstep])
+    form: int = r.randint(0, 2)
+    mut args: List[Expr] = [int_leaf(r, g, seen)]
+    if form > 0:
+        args.append(int_leaf(r, g, seen))
+    if form == 2:
+        args.append(pool_choose(r, g.ints, ["i1", "i2", "i7", "i63", "i2p62", "imax"], seen).value)
+    return Call(Ident("range"), args)
+
+
+task rand_generator(mut r: Random, g: NumGen, mut seen: List[str], name: str, fallible: bool, small: bool, prev: List[GenInfo]) -> str:
+    """One generator task (see the section header)."""
+    mut ls: List[str] = []
+    cov_add(seen, "Shape.gen")
+    put(ls, seen, tag_stmt(name + ":s"), 1)
+    if r.randint(0, 2) == 0:
+        cov_add(seen, "Shape.gen_defer")
+        put(ls, seen, Defer([tag_stmt(name + ":d")], False), 1)
+    mut deleg: List[str] = []
+    for p in prev:
+        if not p.fallible and (p.small or not small):
+            deleg.append(p.name)
+    if len(deleg) > 0 and r.randint(0, 1) == 0:
+        cov_add(seen, "Shape.gen_yield_from")
+        raw(ls, 1, "yield from " + pick_one(r, deleg) + "(a)")
+    rng: Expr = gen_range(r, g, seen, small)
+    cov_expr(rng, seen)
+    raw(ls, 1, "for v in " + expr_to_source(rng) + ":")
+    if fallible:
+        cov_add(seen, "Shape.gen_fail")
+        put(ls, seen, If(Binary(BinOp.GT, Ident("v"), Ident("a")), [Fail(Call(Ident("EdgeErr"), [Ident("v")]))], []), 2)
+    raw(ls, 2, "yield v")
+    put(ls, seen, tag_stmt(name + ":e"), 1)
+    mut head: str = "task " + name + "(a: int) -> yields int"
+    if fallible:
+        head = head + " ! EdgeErr"
+    return task_text(head, "Generated generator (tools/fuzz/gen.velo).", ls)
+
+
+task gen_arg(mut r: Random) -> Expr:
+    """A small generator argument, a literal or a runtime `nid(..)`."""
+    k: int = r.randint(-2, 3)
+    if r.randint(0, 1) == 0:
+        return Int(str(k))
+    return Call(Ident("nid"), [Int(str(k))])
+
+
+struct GenUse:
+    """A generated consumer task: its source and whether it is fallible."""
+    text: str
+    fallible: bool
+
+
+task rand_gen_consumer(mut r: Random, mut seen: List[str], name: str, gens: List[GenInfo]) -> GenUse:
+    """One consumer task (see the section header): 1-3 lazy pulls with
+    early exits, or an eager collect of a small generator."""
+    mut ls: List[str] = []
+    mut fallible: bool = False
+    put(ls, seen, Let("acc", True, True, int_type(), True, Int("0")), 1)
+    put(ls, seen, Let("cnt", True, True, int_type(), True, Int("0")), 1)
+    nloops: int = r.randint(1, 3)
+    mut j: int = 0
+    while j < nloops:
+        gi: GenInfo = gens[r.randint(0, len(gens) - 1)]
+        call: str = gi.name + "(" + expr_to_source(gen_arg(r)) + ")"
+        mut bang: str = ""
+        if gi.fallible:
+            bang = "!"
+            fallible = True
+        v: str = "v" + str(j)
+        tag: str = name + "." + str(j)
+        if gi.small and r.randint(0, 3) == 0:
+            cov_add(seen, "Shape.gen_eager")
+            raw(ls, 1, "xs" + str(j) + ": List[int] = " + call + bang)
+            put(ls, seen, print_str(cat_str(tag + ":n", Call(Ident("len"), [Ident("xs" + str(j))]))), 1)
+        else:
+            cov_add(seen, "Shape.gen_lazy")
+            if gi.fallible:
+                cov_add(seen, "Shape.gen_lazy_bang")
+            put(ls, seen, Assign(Ident("cnt"), AssignOp.SET, Int("0")), 1)
+            raw(ls, 1, "for " + v + " in " + call + bang + ":")
+            put(ls, seen, Assign(Ident("cnt"), AssignOp.ADD, Int("1")), 2)
+            put(ls, seen, print_str(cat_str(tag + ":", Ident(v))), 2)
+            put(ls, seen, Assign(Ident("acc"), AssignOp.SET, Binary(BinOp.BITXOR, Ident("acc"), Ident(v))), 2)
+            cap: Expr = Int(str(r.randint(1, 6)))
+            put(ls, seen, If(Binary(BinOp.GE, Ident("cnt"), cap), [Break(False, "")], []), 2)
+            guard: Expr = Binary(BinOp.GT, Ident(v), gen_arg(r))
+            ek: int = r.randint(0, 6)
+            if ek == 0:
+                cov_add(seen, "Shape.gen_exit_return")
+                put(ls, seen, If(guard, [Return(True, Ident("acc"))], []), 2)
+            elif ek == 1:
+                cov_add(seen, "Shape.gen_exit_break")
+                put(ls, seen, If(guard, [Break(False, "")], []), 2)
+            elif ek == 2:
+                cov_add(seen, "Shape.gen_exit_continue")
+                put(ls, seen, If(guard, [Continue(False, "")], []), 2)
+                put(ls, seen, tag_stmt(tag + ":c"), 2)
+            elif ek == 3:
+                cov_add(seen, "Shape.gen_exit_propagate")
+                fallible = True
+                put(ls, seen, Assign(Ident("acc"), AssignOp.SET, Propagate(Call(Ident("mayfail"), [Ident("cnt")]))), 2)
+        j = j + 1
+    put(ls, seen, Return(True, Ident("acc")), 1)
+    mut head: str = "task " + name + "() -> int"
+    if fallible:
+        head = head + " ! EdgeErr"
+    return GenUse(task_text(head, "Generated generator consumer (tools/fuzz/gen.velo).", ls), fallible)
+
+
+task rand_coop_task(mut r: Random, g: NumGen, mut seen: List[str], name: str) -> TaskDecl:
+    """`coN() -> int`: 1-2 pool `range()` loops, each a `coop for` or a
+    parking `for` (a `time.sleep(0ms)` first in its body), capped by a `break`,
+    then the count and the last value printed."""
+    mut body: List[Stmt] = [Let("cnt", True, True, int_type(), True, Int("0")),
+                            Let("last", True, True, int_type(), True, Int("0"))]
+    n: int = r.randint(1, 2)
+    mut j: int = 0
+    while j < n:
+        v: str = "v" + str(j)
+        coop: bool = r.randint(0, 1) == 0
+        mut lb: List[Stmt] = []
+        if coop:
+            cov_add(seen, "Shape.loop_coop")
+        else:
+            cov_add(seen, "Shape.loop_parking")
+            lb.append(Sleep(Duration("0ms")))
+        lb.append(Assign(Ident("cnt"), AssignOp.ADD, Int("1")))
+        lb.append(Assign(Ident("last"), AssignOp.SET, Ident(v)))
+        lb.append(If(Binary(BinOp.GE, Ident("cnt"), Int(str(r.randint(2, 6)))), [Break(False, "")], []))
+        body.append(Assign(Ident("cnt"), AssignOp.SET, Int("0")))
+        body.append(For(v, False, Type("", []), gen_range(r, g, seen, False), lb, False, "", coop))
+        body.append(num_print(name + "." + str(j) + "c", Ident("cnt")))
+        body.append(num_print(name + "." + str(j) + "l", Ident("last")))
+        j = j + 1
+    body.append(Return(True, Ident("cnt")))
+    return TaskDecl(name, [], True, int_type(), body, "\"\"\"Generated coop/parking range loops (tools/fuzz/gen.velo).\"\"\"")
+
+
+task call_print_stmts(name: str, fallible: bool) -> List[Stmt]:
+    """`main`'s call of a consumer: through a `match` on the error union
+    when fallible, a plain print otherwise."""
+    call: Expr = Call(Ident(name), [])
+    if not fallible:
+        return [print_str(cat_str(name + ":", call))]
+    cv: str = name + "_c"
+    ok: str = name + "_v"
+    mut arms: List[MatchArm] = []
+    arms.append(MatchArm(Pattern(PatKind.STRUCT, "EdgeErr", [], [Pattern(PatKind.CAPTURE, cv, [], [])]), False, Int("0"), [print_str(cat_str(name + ":err:", Ident(cv)))]))
+    arms.append(MatchArm(Pattern(PatKind.CAPTURE, ok, [], []), False, Int("0"), [print_str(cat_str(name + ":", Ident(ok)))]))
+    return [Match(call, arms)]
+
+
+# ---------------------------------------------------------------------------
+# Concurrency family (gitea #372 slice 3), behind the `--conc N` knob (0 =
+# off). N is the core count the program will run at, and selects the shapes
+# per docs/lang/execution-order.md (§3.2): at N = 1 every shape (tools/
+# parity.sh compares EXACTLY, so a class-D disagreement is a finding); at
+# N > 1 only shapes whose MULTISET of lines is fixed (tools/parity.sh's
+# VELO_PARITY_ORDER=sorted: sorted lines + rc + first fault line, plus the
+# G-subsequence check below).
+#
+# One `concN() -> int` task, sync-called from `main`, holds 1-4 Domain
+# blocks:
+#
+# - CHANNEL block: 1-3 workers `cwK(id, ch)` send 1-3 values each on ONE
+#   channel (`Chan[int]` or `Chan[CMsg]`, unbounded or bounded 1/2), with a
+#   `time.sleep(1ms)` park (`time.sleep(0ms)` at N = 1: a wall-clock park cannot be
+#   compared exactly, gitea #685) or a helper call between sends, and
+#   0-2 `defer`s; the
+#   receiver is the owner or a spawned consumer `ccons`; futures are awaited
+#   in a random order (some workers unbound: joined by the scope);
+# - SELECT block: a `cgate` child that waits on a channel and a `cquick`
+#   child; only `cquick` can be ready, so the arm is fixed at any N; at N =
+#   1 also two `cquick`s made ready BEFORE the poll (a `sleep` first), which
+#   fires the textually first arm (G13);
+# - CANCEL block: `csleep` children signal readiness on a channel, then
+#   park on a long sleep; the owner receives every signal and `cancel`s the
+#   Domain, so the children's defers run and their after-sleep line never
+#   prints (G10); at N = 1 also a cancel before any child started (D1);
+# - DEADLINE block: `Domain(500ms)` over a `csleep` and a `cquick` (an
+#   accepted timing margin, as execution-order.md D4: `csleep`'s first line
+#   prints only if it is dispatched within the 500 ms);
+# - FAULT block (N = 1 only, last): a `cfault` child faults on an index; the
+#   scope's join faults the program (G9; the first fault is D5 at N > 1).
+#
+# THE TAGGED-LINE DISCIPLINE (execution-order.md §3.2): every line a
+# concurrent task prints is `@<key>.<step>[:<payload>]`, and within one key
+# the steps are strictly increasing in program order: a task's own lines
+# (G1), its `defer`s (numbered 100 + reverse arming order, so LIFO is
+# increasing: G2) and each SENDER's values as the receiver prints them
+# (`@rx<sender>.<seq>`: G6). tools/parity.sh checks that on each backend's
+# raw stream under VELO_PARITY_ORDER=sorted.
+# ---------------------------------------------------------------------------
+
+task conc_text_tasks(msg: bool, use_cons: bool, gate: bool, sleeper: bool, fault: bool, workers: List[str]) -> str:
+    """The fixed conc helper tasks a program uses (templates; their names
+    and keys are fixed, every id comes in as an argument)."""
+    mut ls: List[str] = []
+    if msg:
+        ls.append("struct CMsg:\n    \"\"\"A channel payload: sender id and sequence.\"\"\"\n    src: int\n    seq: int\n")
+    mut ct: str = "Chan[int]"
+    if msg:
+        ct = "Chan[CMsg]"
+    if use_cons:
+        mut c: List[str] = []
+        c.append("task ccons(ch: " + ct + ", n: int) -> int:\n")
+        c.append("    \"\"\"Receives n values and prints each by sender.\"\"\"\n")
+        c.append("    mut tot: int = 0\n    mut k: int = 0\n    while k < n:\n")
+        if msg:
+            c.append("        m: CMsg = recv(ch)\n")
+            c.append("        print(\"@rx\" + str(m.src) + \".\" + str(m.seq))\n")
+            c.append("        tot = tot + m.src * 1000 + m.seq\n")
+        else:
+            c.append("        v: int = recv(ch)\n")
+            c.append("        print(\"@rx\" + str(v // 1000) + \".\" + str(v % 1000))\n")
+            c.append("        tot = tot + v\n")
+        c.append("        k = k + 1\n    return tot\n")
+        ls.append("".join(c))
+    if gate:
+        ls.append("task cgate(id: int, ch: Chan[int]) -> int:\n    \"\"\"Waits for one value, then returns it.\"\"\"\n    v: int = recv(ch)\n    print(\"@cg\" + str(id) + \".1:\" + str(v))\n    return v + id\n")
+    ls.append("task cquick(id: int) -> int:\n    \"\"\"Returns at once.\"\"\"\n    print(\"@cq\" + str(id) + \".1\")\n    return id\n")
+    if sleeper:
+        ls.append("task csleep(id: int, ready: Chan[int]) -> int:\n    \"\"\"Signals readiness, then parks long enough to be cancelled.\"\"\"\n    defer:\n        print(\"@cs\" + str(id) + \".101\")\n    print(\"@cs\" + str(id) + \".1\")\n    send(ready, id)\n    time.sleep(5s)\n    print(\"@cs\" + str(id) + \".2\")\n    return id\n")
+    if fault:
+        ls.append("task cfault(id: int) -> int:\n    \"\"\"Faults on an index past the end.\"\"\"\n    xs: List[int] = [1, 2]\n    print(\"@cf\" + str(id) + \".1\")\n    return xs[nid(id)]\n")
+    for w in workers:
+        ls.append(w)
+    return "\n".join(ls)
+
+
+task rand_worker(mut r: Random, mut seen: List[str], helpers: List[str], id: int, msg: bool, nsend: int, park: str) -> str:
+    """`cw<id>(id: int, ch: Chan[..]) -> int`: 0-2 defers, `nsend` sends
+    tagged per step, a park (`time.sleep(<park>)`) or a helper call between
+    them. `park` is `"1ms"` at N > 1 (sorted compare) and `"0ms"` at N = 1:
+    the exact compare cannot take a TIMED park here, because two workers'
+    1 ms wakes land in the same timer tick or not by wall clock, and a
+    receiver's line then swaps with a worker's (gitea #685, seed 20134);
+    `time.sleep(0ms)` is a zero-delay timer park, always due at the next tick's
+    drain, so its wake point does not depend on the wall clock."""
+    name: str = "cw" + str(id)
+    key: str = "@" + name + "."
+    mut ls: List[str] = []
+    ndef: int = r.randint(0, 2)
+    mut d: int = 0
+    while d < ndef:
+        cov_add(seen, "Shape.conc_defer")
+        put(ls, seen, Defer([tag_stmt(key + str(100 + ndef - d))], False), 1)
+        d = d + 1
+    put(ls, seen, print_str(cat_str(key + "1:", Ident("id"))), 1)
+    mut j: int = 1
+    while j <= nsend:
+        k: int = r.randint(0, 2)
+        if k == 0:
+            cov_add(seen, "Shape.conc_park")
+            put(ls, seen, Sleep(Duration(park)), 1)
+        elif k == 1:
+            put(ls, seen, ExprStmt(Call(Ident(pick_one(r, helpers)), [Int(str(j))])), 1)
+        if msg:
+            raw(ls, 1, "send(ch, CMsg(id, " + str(j) + "))")
+        else:
+            raw(ls, 1, "send(ch, id * 1000 + " + str(j) + ")")
+        put(ls, seen, tag_stmt(key + str(j + 1)), 1)
+        j = j + 1
+    put(ls, seen, Return(True, Binary(BinOp.MUL, Ident("id"), Int(str(r.randint(1, 9))))), 1)
+    mut ct: str = "Chan[int]"
+    if msg:
+        ct = "Chan[CMsg]"
+    return task_text("task " + name + "(id: int, ch: " + ct + ") -> int", "Generated channel worker (tools/fuzz/gen.velo).", ls)
+
+
+struct ConcOut:
+    """The concurrency family's output: the helper/worker task text and
+    the `concN` task text."""
+    decls: str
+    driver: str
+
+
+task rand_conc(mut r: Random, mut seen: List[str], helpers: List[str], cores: int, name: str) -> ConcOut:
+    """The concurrency family (see the section header) for `cores`."""
+    mut ls: List[str] = []
+    put(ls, seen, Let("tot", True, True, int_type(), True, Int("0")), 1)
+    # CHANNEL block
+    msg: bool = r.randint(0, 1) == 0
+    use_cons: bool = r.randint(0, 1) == 0
+    nw: int = r.randint(1, 3)
+    mut workers: List[str] = []
+    mut total: int = 0
+    mut park: str = "1ms"
+    if cores == 1:
+        park = "0ms"
+    mut w: int = 1
+    while w <= nw:
+        ns: int = r.randint(1, 3)
+        workers.append(rand_worker(r, seen, helpers, w, msg, ns, park))
+        total = total + ns
+        w = w + 1
+    mut ct: str = "Chan[int]"
+    if msg:
+        cov_add(seen, "Shape.chan_struct")
+        ct = "Chan[CMsg]"
+    else:
+        cov_add(seen, "Shape.chan_int")
+    bound: int = r.randint(0, 2)
+    mut mk: str = "Chan()"
+    if bound > 0:
+        cov_add(seen, "Shape.chan_bounded")
+        mk = "Chan(" + str(bound) + ")"
+    else:
+        cov_add(seen, "Shape.chan_unbounded")
+    raw(ls, 1, "ch: " + ct + " = " + mk)
+    raw(ls, 1, "with Domain() as d1:")
+    mut futs: List[str] = []
+    w = 1
+    while w <= nw:
+        if r.randint(0, 3) == 0:
+            cov_add(seen, "Shape.conc_unbound")
+            raw(ls, 2, "spawn cw" + str(w) + "(" + str(w) + ", ch) inside d1")
+        else:
+            cov_add(seen, "Shape.conc_spawn")
+            raw(ls, 2, "f" + str(w) + " = spawn cw" + str(w) + "(" + str(w) + ", ch) inside d1")
+            futs.append("f" + str(w))
+        w = w + 1
+    if use_cons:
+        cov_add(seen, "Shape.chan_child_recv")
+        raw(ls, 2, "fc = spawn ccons(ch, " + str(total) + ") inside d1")
+        futs.append("fc")
+    else:
+        cov_add(seen, "Shape.chan_owner_recv")
+        put(ls, seen, Let("k", True, True, int_type(), True, Int("0")), 2)
+        raw(ls, 2, "while k < " + str(total) + ":")
+        if msg:
+            raw(ls, 3, "m: CMsg = recv(ch)")
+            raw(ls, 3, "print(\"@rx\" + str(m.src) + \".\" + str(m.seq))")
+        else:
+            raw(ls, 3, "v: int = recv(ch)")
+            raw(ls, 3, "print(\"@rx\" + str(v // 1000) + \".\" + str(v % 1000))")
+        put(ls, seen, Assign(Ident("k"), AssignOp.ADD, Int("1")), 3)
+    # await in a random order (G5)
+    mut order: List[str] = []
+    for f in futs:
+        order.append(f)
+    mut i: int = len(order) - 1
+    while i > 0:
+        jj: int = r.randint(0, i)
+        tmp: str = order[i]
+        order[i] = order[jj]
+        order[jj] = tmp
+        i = i - 1
+    for f in order:
+        cov_add(seen, "Shape.conc_await")
+        raw(ls, 2, "tot = tot + await " + f)
+    put(ls, seen, print_str(cat_str(name + ".chan:", Ident("tot"))), 1)
+    # SELECT block
+    gate: bool = r.randint(0, 1) == 0
+    if gate:
+        cov_add(seen, "Shape.conc_select")
+        put(ls, seen, Let("gc", False, True, Type("Chan", [int_type()]), True, Call(Ident("Chan"), [])), 1)
+        raw(ls, 1, "with Domain() as d2:")
+        raw(ls, 2, "gf = spawn cgate(1, gc) inside d2")
+        raw(ls, 2, "qf = spawn cquick(2) inside d2")
+        if cores == 1 and r.randint(0, 1) == 0:
+            cov_add(seen, "Shape.conc_select_ready")
+            raw(ls, 2, "qg = spawn cquick(3) inside d2")
+            put(ls, seen, Sleep(Duration("20ms")), 2)
+            mut arms2: List[str] = ["qf", "qg", "gf"]
+            if r.randint(0, 1) == 0:
+                arms2 = ["qg", "gf", "qf"]
+            raw(ls, 2, "select:")
+            mut a: int = 0
+            for an in arms2:
+                raw(ls, 3, "case x" + str(a) + " = await " + an + ":")
+                put(ls, seen, print_str(cat_str(name + ".sel:" + an + ":", Ident("x" + str(a)))), 4)
+                a = a + 1
+            raw(ls, 3, "timeout 5s:")
+            put(ls, seen, tag_stmt(name + ".sel:timeout"), 4)
+        else:
+            mut arms: List[str] = ["gf", "qf"]
+            if r.randint(0, 1) == 0:
+                arms = ["qf", "gf"]
+            raw(ls, 2, "select:")
+            mut a2: int = 0
+            for an in arms:
+                raw(ls, 3, "case y" + str(a2) + " = await " + an + ":")
+                put(ls, seen, print_str(cat_str(name + ".sel:" + an + ":", Ident("y" + str(a2)))), 4)
+                put(ls, seen, Assign(Ident("tot"), AssignOp.ADD, Ident("y" + str(a2))), 4)
+                a2 = a2 + 1
+            raw(ls, 3, "timeout 5s:")
+            put(ls, seen, tag_stmt(name + ".sel:timeout"), 4)
+        put(ls, seen, ExprStmt(Call(Ident("send"), [Ident("gc"), Int(str(r.randint(1, 9)))])), 2)
+        raw(ls, 2, "tot = tot + await gf")
+        put(ls, seen, print_str(cat_str(name + ".sel:", Ident("tot"))), 1)
+    # CANCEL block
+    sleeper: bool = r.randint(0, 1) == 0
+    if sleeper:
+        put(ls, seen, Let("rd", False, True, Type("Chan", [int_type()]), True, Call(Ident("Chan"), [])), 1)
+        raw(ls, 1, "with Domain() as d3:")
+        ncs: int = r.randint(1, 2)
+        mut s: int = 1
+        while s <= ncs:
+            raw(ls, 2, "spawn csleep(" + str(s) + ", rd) inside d3")
+            s = s + 1
+        if cores == 1 and r.randint(0, 2) == 0:
+            cov_add(seen, "Shape.conc_cancel_early")
+        else:
+            cov_add(seen, "Shape.conc_cancel")
+            s = 1
+            while s <= ncs:
+                put(ls, seen, Assign(Ident("tot"), AssignOp.ADD, Call(Ident("recv"), [Ident("rd")])), 2)
+                s = s + 1
+        put(ls, seen, tag_stmt(name + ".cancel"), 2)
+        raw(ls, 2, "d3.cancel()")
+        put(ls, seen, print_str(cat_str(name + ".cancel:", Ident("tot"))), 1)
+    # DEADLINE block
+    if r.randint(0, 2) == 0:
+        sleeper = True
+        cov_add(seen, "Shape.conc_deadline")
+        put(ls, seen, Let("rd4", False, True, Type("Chan", [int_type()]), True, Call(Ident("Chan"), [])), 1)
+        raw(ls, 1, "with Domain(500ms) as d4:")
+        raw(ls, 2, "spawn csleep(4, rd4) inside d4")
+        raw(ls, 2, "q4 = spawn cquick(4) inside d4")
+        raw(ls, 2, "tot = tot + await q4")
+        put(ls, seen, print_str(cat_str(name + ".deadline:", Ident("tot"))), 1)
+    # FAULT block (one core only: which sibling's lines precede the fault
+    # is D at 1 and U at N)
+    fault: bool = cores == 1 and r.randint(0, 4) == 0
+    if fault:
+        cov_add(seen, "Shape.conc_fault")
+        raw(ls, 1, "with Domain() as d5:")
+        raw(ls, 2, "spawn cfault(" + str(r.randint(2, 4)) + ") inside d5")
+        raw(ls, 2, "q5 = spawn cquick(5) inside d5")
+        raw(ls, 2, "tot = tot + await q5")
+    put(ls, seen, Return(True, Ident("tot")), 1)
+    decls: str = conc_text_tasks(msg, use_cons, gate, sleeper, fault, workers)
+    return ConcOut(decls, task_text("task " + name + "() -> int", "Generated concurrency driver (tools/fuzz/gen.velo).", ls))
+
+
+# ---------------------------------------------------------------------------
+# Knob parsing for the convergence families (gitea #372 rows of #568 S7,
+# #569 S6, #567 S6). Each family is behind its own knob, `--gens S`,
+# `--ext S`, `--fnval S`, where S is `all`, a comma list of shape numbers
+# (`1,3`) or `0`/absent (off). A family draws from its OWN Random stream
+# (`seeded(seed * 1000003 + <issue>)`), so turning a knob on appends to the
+# program the knob-less run of the same seed prints and changes none of it.
+# ---------------------------------------------------------------------------
+
+task parse_shapes(args: List[str], flag: str, nmax: int) -> List[int]:
+    """The shape numbers after `flag` in `args` (see the section header)."""
+    mut out: List[int] = []
+    mut i: int = 0
+    while i < len(args):
+        if args[i] == flag and i + 1 < len(args):
+            spec: str = args[i + 1]
+            if spec == "all":
+                mut k: int = 1
+                while k <= nmax:
+                    out.append(k)
+                    k = k + 1
+                return out
+            for part in spec.split(","):
+                match int(part):
+                    case ValueError(text, code):
+                        pass
+                    case v:
+                        if v >= 1 and v <= nmax:
+                            out.append(v)
+            return out
+        i = i + 1
+    return out
+
+
+task has_shape(shapes: List[int], n: int) -> bool:
+    """Whether shape `n` is on."""
+    for s in shapes:
+        if s == n:
+            return True
+    return False
+
+
+task q(s: str) -> str:
+    """`s` as a velo string literal (no escapes needed by the callers)."""
+    return "\"" + s + "\""
+
+
+task pr_line(pfx: str, e: str) -> str:
+    """`print("<pfx>:" + <e>)` -- the unconditional first line of a
+    consumer body, which the trace invariants credit to the site."""
+    return "print(" + q(pfx + ":") + " + " + e + ")"
+
+
+# ---------------------------------------------------------------------------
+# The generator-convergence family (gitea #568 S7, docs/generators-design.md
+# §7), behind `--gens S`; tools/fuzz.sh runs these programs with
+# VELO_PARITY_GEN_CHECK=1 (the trace on, plus the trace invariants of
+# tools/gen_trace_invariants.awk). Shapes:
+#
+#   1 an armed `defer` (and, in a fallible generator, an `errdefer`)
+#     ABANDONED by `break`, `return`, `!`, and a NAMED break / continue
+#     through two lazy levels (DEC-568-1 (b): the close runs them);
+#   2 the same decl bound EAGERLY then pulled LAZILY in one task; a generic
+#     generator pulled with two type arguments;
+#   3 a generator METHOD on a receiver that is sometimes None, at a lazy
+#     AND an eager site (#559: a fault at the call line);
+#   4 a delegation chain `gcd(k)`, k from {1, 150, 199, 201} (201 is the
+#     shared depth cap, the puller's fault);
+#   5 a yielded struct / str kept in a list past exhaustion;
+#   6 a shared list argument mutated between pulls;
+#   7 two instances of one decl nested; an eager collect as a generator
+#     ARGUMENT;
+#   8 consumers with `continue`-heavy bodies and body defers.
+#
+# NOT generated: a `with open(...)` around a `yield` (native declines a
+# yield inside a `with` block: codegen_gate_stmt.c, "a yield inside this
+# statement has no generator step arm"), and a lazy pull whose consumer
+# parks (F9, DEC-568-8: a decline today) -- each would turn the whole
+# program into a native decline. Both are named in docs/fuzzer.md.
+#
+# SITE MARKERS: every pull site prints `lazy-site <decl> <prefix>` or
+# `eager-site <decl> <prefix>` right before it, and a lazy consumer body
+# prints `<prefix>:...` FIRST; the trace invariants check the site's mode
+# and its laziness from that alone (no expectation file). A both-eager
+# revert agrees with itself under parity and fails here.
+#
+# Shapes 3 and 4 may FAULT, so they live in `gxt()`, a faulting TAIL called
+# after `conc0` (whose own fault block may end the program first); with the
+# other families' tails on too, `rand_program` calls one tail per seed.
+# ---------------------------------------------------------------------------
+
+struct GensCtx:
+    """What the family's consumers used, so only those decls are emitted."""
+    gd_fall: List[bool]
+    use_gq: bool
+    use_grec: bool
+    use_gsh: bool
+    use_gbox: bool
+    use_gcd: bool
+    fallible: bool
+
+
+task gens_pick_gd(mut r: Random, mut cx: GensCtx) -> int:
+    """Index of the `gdJ` generator a unit pulls."""
+    return r.randint(0, len(cx.gd_fall) - 1)
+
+
+task gd_call(mut cx: GensCtx, j: int, arg: str) -> str:
+    """`gdJ(<arg>)`, with `!` when gdJ is fallible."""
+    mut s: str = "gd" + str(j) + "(" + arg + ")"
+    if cx.gd_fall[j]:
+        s = s + "!"
+        cx.fallible = True
+    return s
+
+
+task nid_lit(mut r: Random, lo: int, hi: int) -> str:
+    """`nid(<k>)` for a k in [lo, hi] (a runtime value)."""
+    return "nid(" + str(r.randint(lo, hi)) + ")"
+
+
+task gens_unit_abandon(mut r: Random, mut seen: List[str], mut cx: GensCtx, mut ls: List[str], pfx: str, u: str):
+    """Shape 1: a lazy pull of a defer-arming generator, left early."""
+    j: int = gens_pick_gd(r, cx)
+    v: str = "v" + u
+    kind: int = r.randint(0, 4)
+    if kind <= 2:
+        raw(ls, 1, "print(" + q("lazy-site gd" + str(j) + " " + pfx) + ")")
+        raw(ls, 1, "for " + v + " in " + gd_call(cx, j, nid_lit(r, 1, 6)) + ":")
+        raw(ls, 2, pr_line(pfx, "str(" + v + ")"))
+        raw(ls, 2, "acc = acc + " + v)
+        cut: str = str(r.randint(0, 9))
+        if kind == 0:
+            cov_add(seen, "Shape.gen7_abandon_break")
+            raw(ls, 2, "if " + v + " >= " + cut + ":")
+            raw(ls, 3, "break")
+        elif kind == 1:
+            cov_add(seen, "Shape.gen7_abandon_return")
+            raw(ls, 2, "if " + v + " >= " + cut + ":")
+            raw(ls, 3, "return acc")
+        else:
+            cov_add(seen, "Shape.gen7_abandon_prop")
+            cx.fallible = True
+            raw(ls, 2, "acc = acc + mayfail(" + v + ")!")
+        return
+    # A named break / continue through two lazy levels.
+    i2: int = gens_pick_gd(r, cx)
+    a: str = "a" + u
+    b: str = "b" + u
+    lab: str = "o" + u
+    raw(ls, 1, "print(" + q("lazy-site gd" + str(j) + " " + pfx) + ")")
+    raw(ls, 1, "for " + a + " in " + gd_call(cx, j, nid_lit(r, 1, 4)) + " as " + lab + ":")
+    raw(ls, 2, pr_line(pfx, "str(" + a + ")"))
+    raw(ls, 2, "print(" + q("lazy-site gd" + str(i2) + " " + pfx + "i") + ")")
+    raw(ls, 2, "for " + b + " in " + gd_call(cx, i2, nid_lit(r, 1, 4)) + ":")
+    raw(ls, 3, pr_line(pfx + "i", "str(" + b + ")"))
+    raw(ls, 3, "acc = acc + " + a + " * 10 + " + b)
+    raw(ls, 3, "if " + b + " >= " + str(r.randint(0, 6)) + ":")
+    if kind == 3:
+        cov_add(seen, "Shape.gen7_abandon_named_break")
+        raw(ls, 4, "break " + lab)
+    else:
+        cov_add(seen, "Shape.gen7_abandon_named_continue")
+        raw(ls, 4, "continue " + lab)
+
+
+task gens_unit_eager_lazy(mut r: Random, mut seen: List[str], mut cx: GensCtx, mut ls: List[str], pfx: str, u: str):
+    """Shape 2: one decl eager then lazy in one task, or a generic
+    generator pulled at two type arguments."""
+    if r.randint(0, 1) == 0:
+        cov_add(seen, "Shape.gen7_eager_lazy")
+        j: int = gens_pick_gd(r, cx)
+        xs: str = "gxs" + u
+        v: str = "v" + u
+        raw(ls, 1, "print(" + q("eager-site gd" + str(j) + " " + pfx + "e") + ")")
+        raw(ls, 1, xs + ": List[int] = " + gd_call(cx, j, nid_lit(r, 0, 4)))
+        raw(ls, 1, pr_line(pfx + "e", "str(len(" + xs + "))"))
+        raw(ls, 1, "print(" + q("lazy-site gd" + str(j) + " " + pfx) + ")")
+        raw(ls, 1, "for " + v + " in " + gd_call(cx, j, nid_lit(r, 0, 5)) + ":")
+        raw(ls, 2, pr_line(pfx, "str(" + v + ")"))
+        raw(ls, 2, "if " + v + " >= " + str(r.randint(0, 8)) + ":")
+        raw(ls, 3, "break")
+        return
+    cov_add(seen, "Shape.gen7_generic")
+    cx.use_gq = True
+    s: str = "s" + u
+    t: str = "t" + u
+    raw(ls, 1, "print(" + q("lazy-site gq[str] " + pfx + "s") + ")")
+    raw(ls, 1, "for " + s + " in gq(" + q("q" + str(r.randint(0, 9))) + " + str(nid(1)), " + nid_lit(r, 0, 3) + "):")
+    raw(ls, 2, pr_line(pfx + "s", s))
+    raw(ls, 1, "print(" + q("lazy-site gq[int] " + pfx + "t") + ")")
+    raw(ls, 1, "for " + t + " in gq(" + nid_lit(r, -9, 9) + ", " + nid_lit(r, 0, 3) + "):")
+    raw(ls, 2, pr_line(pfx + "t", "str(" + t + ")"))
+    raw(ls, 2, "acc = acc + " + t)
+
+
+task gens_unit_keep(mut r: Random, mut seen: List[str], mut cx: GensCtx, mut ls: List[str], pfx: str, u: str):
+    """Shape 5: yielded structs / strs kept in a list past exhaustion."""
+    cov_add(seen, "Shape.gen7_keep")
+    cx.use_grec = True
+    k: str = "k" + u
+    ks: str = "ks" + u
+    rv: str = "r" + u
+    sv: str = "s" + u
+    raw(ls, 1, "mut " + k + ": List[GRec] = []")
+    raw(ls, 1, "mut " + ks + ": List[str] = []")
+    raw(ls, 1, "print(" + q("lazy-site grec " + pfx) + ")")
+    raw(ls, 1, "for " + rv + " in grec(" + nid_lit(r, 0, 4) + "):")
+    raw(ls, 2, pr_line(pfx, rv + ".s"))
+    raw(ls, 2, k + ".append(" + rv + ")")
+    raw(ls, 1, "print(" + q("lazy-site gstr " + pfx + "s") + ")")
+    raw(ls, 1, "for " + sv + " in gstr(" + nid_lit(r, 0, 4) + "):")
+    raw(ls, 2, pr_line(pfx + "s", sv))
+    raw(ls, 2, ks + ".append(" + sv + ")")
+    raw(ls, 1, "for " + rv + "2 in " + k + ":")
+    raw(ls, 2, "print(" + q(pfx + ".k:") + " + " + rv + "2.s + str(" + rv + "2.k))")
+    raw(ls, 2, "acc = acc + " + rv + "2.k")
+    raw(ls, 1, "for " + sv + "2 in " + ks + ":")
+    raw(ls, 2, "print(" + q(pfx + ".ks:") + " + " + sv + "2)")
+
+
+task gens_unit_shared(mut r: Random, mut seen: List[str], mut cx: GensCtx, mut ls: List[str], pfx: str, u: str):
+    """Shape 6: the consumer mutates the list the generator is reading."""
+    cov_add(seen, "Shape.gen7_shared")
+    cx.use_gsh = True
+    l: str = "l" + u
+    v: str = "v" + u
+    raw(ls, 1, "mut " + l + ": List[int] = [" + str(r.randint(-3, 3)) + ", " + str(r.randint(-3, 3)) + "]")
+    raw(ls, 1, "print(" + q("lazy-site gsh " + pfx) + ")")
+    raw(ls, 1, "for " + v + " in gsh(" + l + "):")
+    raw(ls, 2, pr_line(pfx, "str(" + v + ")"))
+    raw(ls, 2, "if len(" + l + ") < " + str(r.randint(2, 6)) + ":")
+    raw(ls, 3, l + ".append(" + v + " * " + str(r.randint(2, 5)) + " + " + str(r.randint(0, 3)) + ")")
+    if r.randint(0, 1) == 0:
+        cov_add(seen, "Shape.gen7_shared_set")
+        raw(ls, 2, l + "[0] = " + l + "[0] + " + v)
+    raw(ls, 2, "acc = acc + " + v)
+    raw(ls, 1, "print(" + q(pfx + ".n:") + " + str(len(" + l + ")) + " + q(" ") + " + str(" + l + "[0]))")
+
+
+task gens_unit_nested(mut r: Random, mut seen: List[str], mut cx: GensCtx, mut ls: List[str], pfx: str, u: str):
+    """Shape 7: two instances of one decl nested, or an eager collect as a
+    generator argument."""
+    if r.randint(0, 1) == 0:
+        cov_add(seen, "Shape.gen7_nested")
+        j: int = gens_pick_gd(r, cx)
+        a: str = "a" + u
+        b: str = "b" + u
+        raw(ls, 1, "print(" + q("lazy-site gd" + str(j) + " " + pfx) + ")")
+        raw(ls, 1, "for " + a + " in " + gd_call(cx, j, nid_lit(r, 0, 3)) + ":")
+        raw(ls, 2, pr_line(pfx, "str(" + a + ")"))
+        raw(ls, 2, "print(" + q("lazy-site gd" + str(j) + " " + pfx + "i") + ")")
+        raw(ls, 2, "for " + b + " in " + gd_call(cx, j, nid_lit(r, 0, 3)) + ":")
+        raw(ls, 3, pr_line(pfx + "i", "str(" + b + ")"))
+        raw(ls, 3, "acc = acc + " + a + " - " + b)
+        return
+    cov_add(seen, "Shape.gen7_eager_arg")
+    cx.use_gsh = True
+    cx.use_gq = True
+    v: str = "v" + u
+    raw(ls, 1, "print(" + q("lazy-site gsh " + pfx) + ")")
+    raw(ls, 1, "for " + v + " in gsh(gq(" + nid_lit(r, -5, 5) + ", " + nid_lit(r, 0, 3) + ")):")
+    raw(ls, 2, pr_line(pfx, "str(" + v + ")"))
+    raw(ls, 2, "acc = acc + " + v)
+
+
+task gens_unit_contdefer(mut r: Random, mut seen: List[str], mut cx: GensCtx, mut ls: List[str], pfx: str, u: str):
+    """Shape 8: a `continue`-heavy consumer body with a body defer."""
+    cov_add(seen, "Shape.gen7_cont_defer")
+    j: int = gens_pick_gd(r, cx)
+    v: str = "v" + u
+    raw(ls, 1, "print(" + q("lazy-site gd" + str(j) + " " + pfx) + ")")
+    raw(ls, 1, "for " + v + " in " + gd_call(cx, j, nid_lit(r, 0, 6)) + ":")
+    raw(ls, 2, pr_line(pfx, "str(" + v + ")"))
+    raw(ls, 2, "defer:")
+    raw(ls, 3, "print(" + q(pfx + ".d:") + " + str(" + v + "))")
+    raw(ls, 2, "if (" + v + " & 1) == " + str(r.randint(0, 1)) + ":")
+    raw(ls, 3, "continue")
+    raw(ls, 2, "acc = acc + " + v)
+    raw(ls, 2, "if " + v + " > " + str(r.randint(0, 6)) + ":")
+    raw(ls, 3, "continue")
+    raw(ls, 2, "print(" + q(pfx + ".e:") + " + str(" + v + "))")
+
+
+task gens_unit_none(mut r: Random, mut seen: List[str], mut cx: GensCtx, mut ls: List[str], pfx: str, u: str):
+    """Shape 3: a generator method on a receiver that may be None, at a
+    lazy and an eager site (in either order)."""
+    cx.use_gbox = True
+    b: str = "b" + u
+    v: str = "v" + u
+    ys: str = "ys" + u
+    k: int = r.randint(-1, 2)
+    if k <= 0:
+        cov_add(seen, "Shape.gen7_none_hit")
+    raw(ls, 1, b + ": GBox = mkgbox(nid(" + str(k) + "))")
+    lazy_first: bool = r.randint(0, 1) == 0
+    mut step: int = 0
+    while step < 2:
+        if (step == 0) == lazy_first:
+            cov_add(seen, "Shape.gen7_none_lazy")
+            raw(ls, 1, "print(" + q("lazy-site GBox.ticks " + pfx) + ")")
+            raw(ls, 1, "for " + v + " in " + b + ".ticks(" + nid_lit(r, 0, 4) + "):")
+            raw(ls, 2, pr_line(pfx, "str(" + v + ")"))
+            raw(ls, 2, "acc = acc + " + v)
+        else:
+            cov_add(seen, "Shape.gen7_none_eager")
+            raw(ls, 1, "print(" + q("eager-site GBox.ticks " + pfx + "e") + ")")
+            raw(ls, 1, ys + ": List[int] = " + b + ".ticks(" + nid_lit(r, 0, 4) + ")")
+            raw(ls, 1, pr_line(pfx + "e", "str(len(" + ys + "))"))
+        step = step + 1
+
+
+task gens_unit_depth(mut r: Random, mut seen: List[str], mut cx: GensCtx, mut ls: List[str], pfx: str, u: str):
+    """Shape 4: a delegation chain `gcd(k)` near the shared depth cap."""
+    cx.use_gcd = True
+    ks: List[int] = [1, 150, 199, 201]
+    k: int = ks[r.randint(0, 3)]
+    cov_add(seen, "Shape.gen7_depth")
+    if k > 200:
+        cov_add(seen, "Shape.gen7_depth_cap")
+    v: str = "v" + u
+    raw(ls, 1, "print(" + q("lazy-site gcd " + pfx) + ")")
+    raw(ls, 1, "for " + v + " in gcd(nid(" + str(k) + ")):")
+    raw(ls, 2, pr_line(pfx, "str(" + v + ")"))
+    raw(ls, 2, "acc = acc + " + v)
+
+
+task gens_decls_text(mut r: Random, cx: GensCtx) -> str:
+    """The family's generators and types, only those a unit used."""
+    mut ls: List[str] = []
+    mut j: int = 0
+    while j < len(cx.gd_fall):
+        g: str = "gd" + str(j)
+        mut head: str = "task " + g + "(a: int) -> yields int"
+        if cx.gd_fall[j]:
+            head = head + " ! EdgeErr"
+        ls.append(head + ":")
+        ls.append("    \"\"\"Generated defer-arming generator (tools/fuzz/gen.velo, --gens).\"\"\"")
+        ls.append("    print(" + q(g + ":s") + ")")
+        ls.append("    defer:")
+        ls.append("        print(" + q(g + ":d") + ")")
+        if cx.gd_fall[j]:
+            ls.append("    errdefer:")
+            ls.append("        print(" + q(g + ":ed") + ")")
+        ls.append("    for v in range(a):")
+        if cx.gd_fall[j]:
+            ls.append("        if v > " + str(r.randint(1, 5)) + ":")
+            ls.append("            fail EdgeErr(v)")
+        ls.append("        yield v * " + str(r.randint(1, 3)) + " + " + str(r.randint(0, 2)))
+        ls.append("    print(" + q(g + ":e") + ")")
+        ls.append("")
+        j = j + 1
+    if cx.use_gq:
+        ls.append("task gq[T](x: T, n: int) -> yields T:")
+        ls.append("    \"\"\"Generated generic generator: `x`, n times.\"\"\"")
+        ls.append("    for i in range(n):")
+        ls.append("        yield x")
+        ls.append("")
+    if cx.use_grec:
+        ls.append("struct GRec:")
+        ls.append("    \"\"\"A yielded struct kept past its generator.\"\"\"")
+        ls.append("    s: str")
+        ls.append("    k: int")
+        ls.append("")
+        ls.append("task grec(n: int) -> yields GRec:")
+        ls.append("    \"\"\"Generated struct generator.\"\"\"")
+        ls.append("    for i in range(n):")
+        ls.append("        yield GRec(\"r\" + str(i) + \"-\" + str(i * i), i * " + str(r.randint(2, 9)) + ")")
+        ls.append("")
+        ls.append("task gstr(n: int) -> yields str:")
+        ls.append("    \"\"\"Generated str generator.\"\"\"")
+        ls.append("    for i in range(n):")
+        ls.append("        yield \"w\" + str(i) + \"/\" + str(n)")
+        ls.append("")
+    if cx.use_gsh:
+        ls.append("task gsh(xs: List[int]) -> yields int:")
+        ls.append("    \"\"\"Generated generator over a list its consumer may grow.\"\"\"")
+        ls.append("    mut i: int = 0")
+        ls.append("    while i < len(xs):")
+        ls.append("        yield xs[i]")
+        ls.append("        i = i + 1")
+        ls.append("")
+    if cx.use_gbox:
+        ls.append("struct GBox:")
+        ls.append("    \"\"\"A receiver for a generator method.\"\"\"")
+        ls.append("    n: int")
+        ls.append("")
+        ls.append("    def ticks(self, k: int) -> yields int:")
+        ls.append("        \"\"\"Generated generator method with a defer.\"\"\"")
+        ls.append("        defer:")
+        ls.append("            print(\"GBox.ticks:d\")")
+        ls.append("        for i in range(k):")
+        ls.append("            yield i + self.n")
+        ls.append("")
+        ls.append("task mkgbox(a: int) -> GBox:")
+        ls.append("    \"\"\"A GBox, or None when a <= 0.\"\"\"")
+        ls.append("    if a > 0:")
+        ls.append("        return GBox(a)")
+        ls.append("    return None")
+        ls.append("")
+    if cx.use_gcd:
+        ls.append("task gcd(k: int) -> yields int:")
+        ls.append("    \"\"\"Generated delegation chain, k levels deep.\"\"\"")
+        ls.append("    if k <= 0:")
+        ls.append("        yield 7")
+        ls.append("        return")
+        ls.append("    yield from gcd(k - 1)")
+        ls.append("")
+    return "\n".join(ls)
+
+
+struct GensOut:
+    """The family's declarations, consumer tasks, and main's calls (before
+    the numeric tasks, and the faulting `gxt` call last)."""
+    text: str
+    calls: List[Stmt]
+    last: List[Stmt]
+
+
+task gens_consumer(mut r: Random, mut seen: List[str], mut cx: GensCtx, name: str, kinds: List[int]) -> str:
+    """One consumer task running a unit per entry of `kinds`."""
+    mut ls: List[str] = []
+    raw(ls, 1, "mut acc: int = 0")
+    cx.fallible = False
+    mut ui: int = 0
+    while ui < len(kinds):
+        pfx: str = name + "." + str(ui)
+        u: str = str(ui)
+        kd: int = kinds[ui]
+        if kd == 1:
+            gens_unit_abandon(r, seen, cx, ls, pfx, u)
+        elif kd == 2:
+            gens_unit_eager_lazy(r, seen, cx, ls, pfx, u)
+        elif kd == 3:
+            gens_unit_none(r, seen, cx, ls, pfx, u)
+        elif kd == 4:
+            gens_unit_depth(r, seen, cx, ls, pfx, u)
+        elif kd == 5:
+            gens_unit_keep(r, seen, cx, ls, pfx, u)
+        elif kd == 6:
+            gens_unit_shared(r, seen, cx, ls, pfx, u)
+        elif kd == 7:
+            gens_unit_nested(r, seen, cx, ls, pfx, u)
+        else:
+            gens_unit_contdefer(r, seen, cx, ls, pfx, u)
+        ui = ui + 1
+    raw(ls, 1, "return acc")
+    mut head: str = "task " + name + "() -> int"
+    if cx.fallible:
+        head = head + " ! EdgeErr"
+    return task_text(head, "Generated generator consumer (tools/fuzz/gen.velo, --gens).", ls)
+
+
+task rand_gens(mut r: Random, mut seen: List[str], shapes: List[int]) -> GensOut:
+    """The generator-convergence family (see the section header)."""
+    mut cx: GensCtx = GensCtx([], False, False, False, False, False, False)
+    ngd: int = 1 + r.randint(0, 1)
+    mut j: int = 0
+    while j < ngd:
+        fall: bool = j == 1 and r.randint(0, 1) == 0
+        if fall:
+            cov_add(seen, "Shape.gen7_errdefer")
+        cx.gd_fall.append(fall)
+        j = j + 1
+    mut body_kinds: List[int] = []
+    mut last_kinds: List[int] = []
+    for s in shapes:
+        if s == 3 or s == 4:
+            last_kinds.append(s)
+        else:
+            body_kinds.append(s)
+    mut texts: List[str] = []
+    mut calls: List[Stmt] = []
+    mut last: List[Stmt] = []
+    # 1-2 consumers, each running 1-3 units drawn from the on shapes.
+    if len(body_kinds) > 0:
+        ncons: int = 1 + r.randint(0, 1)
+        mut ci: int = 0
+        while ci < ncons:
+            mut kinds: List[int] = []
+            nu: int = 1 + r.randint(0, 2)
+            mut k: int = 0
+            while k < nu:
+                kinds.append(body_kinds[r.randint(0, len(body_kinds) - 1)])
+                k = k + 1
+            cname: str = "gx" + str(ci)
+            texts.append(gens_consumer(r, seen, cx, cname, kinds))
+            for st in call_print_stmts(cname, cx.fallible):
+                calls.append(st)
+            ci = ci + 1
+    if len(last_kinds) > 0:
+        mut kinds2: List[int] = []
+        for s2 in last_kinds:
+            if r.randint(0, 3) > 0:
+                kinds2.append(s2)
+        if len(kinds2) == 0:
+            kinds2.append(last_kinds[r.randint(0, len(last_kinds) - 1)])
+        if len(kinds2) == 2 and r.randint(0, 1) == 0:
+            kinds2 = [kinds2[1], kinds2[0]]
+        texts.append(gens_consumer(r, seen, cx, "gxt", kinds2))
+        for st in call_print_stmts("gxt", cx.fallible):
+            last.append(st)
+    decls: str = gens_decls_text(r, cx)
+    return GensOut(decls + "\n" + "\n".join(texts), calls, last)
+
+
+# ---------------------------------------------------------------------------
+# The @extern marshalling family (gitea #569 S6, docs/extern-marshalling-
+# design.md §6), behind `--ext S`. Each program carries its OWN C library:
+# gen.velo prints its header as `#H| ` comment lines and its source as
+# `#C| ` lines, and tools/fuzz.sh extracts them per seed, compiles
+# `libvelo_fuzzext.so` (+ `velo_fuzzext.h`) into the seed's directory and
+# runs parity with VELO_PARITY_LIB_PATH on it (and VELO_EXTERN_SCHEDULERS=1
+# for shape 7). Generating the C beside the velo is what lets shape 3 draw a
+# RANDOM struct layout on both sides; the S0 fixture library is not used.
+# The C side never prints (C stdio and velo's print stream have no defined
+# relative order) and never relies on undefined behaviour: unsigned
+# arithmetic, wrap-by-conversion only -- except that a double out of
+# `float`'s range converted to `float` (an f32 return, an f32 field) is
+# formally UB in ISO C 6.3.1.5 and defined only under Annex F (gcc/glibc:
+# inf), which the toolchains this runs on provide. Shapes:
+#
+#   1 scalar width sweep: a random row (extern_abi.h's VELO_EXTERN_SCALAR_
+#     ROWS) x position (arg, return, `Out[T]`) x a value from the edge pool
+#     and the width edges, a CONSTANT or laundered through `nid` (the D5
+#     pair);
+#   2 argument order: extern calls whose arguments mix the side-effecting
+#     `helperI*` tags with pure expressions and NESTED extern calls, two to
+#     four deep (D1);
+#   3 struct layout: a random transparent struct (2-6 fixed-width fields in
+#     C order) and its C twin, passed by pointer and mutated by the callee,
+#     returned by value;
+#   4 strings: `str` args with `chr(0)`, empty, long; `str` returns NULL,
+#     static and `free=`-owned (the leak class: tools/fuzz.sh --asan);
+#   5 counted buffers: `List[u8]` with out-of-byte elements and empty,
+#     `Array[U8]` filled in place, whole and sliced (a slice past the end is
+#     the fault edge, so this shape lives in the faulting `xt`). A STRIDED
+#     view is not generated: `a.slice[..]()` needs a statically shaped
+#     source and `Array[U8](n)` has a run-time length (a type error);
+#   6 handles: NULL in and out, `== None`, a handle stored in a List and a
+#     Dict and passed back;
+#   7 dispatch: shapes 1 and 3 behind `runtime="complex"` (a binding with a
+#     local argument: a call argument there declines), and a bounded
+#     `Domain` abandoning a slow call (a fault: `xt`, its own task -- a task
+#     holding a Domain admits no other parking call).
+# ---------------------------------------------------------------------------
+
+struct XRow:
+    """One scalar row: velo spelling, C type, class (0 int, 1 float, 2
+    bool), whether `Out[T]` and a struct field admit it."""
+    v: str
+    c: str
+    cls: int
+    out_ok: bool
+    field_ok: bool
+    key: str
+
+
+task ext_rows() -> List[XRow]:
+    """extern_abi.h's scalar rows (+ the `float` alias of F64)."""
+    return [XRow("int", "int64_t", 0, True, False, "Shape.ext_row_int"),
+            XRow("i8", "int8_t", 0, True, True, "Shape.ext_row_i8"),
+            XRow("i16", "int16_t", 0, True, True, "Shape.ext_row_i16"),
+            XRow("i32", "int32_t", 0, True, True, "Shape.ext_row_i32"),
+            XRow("i64", "int64_t", 0, True, True, "Shape.ext_row_i64"),
+            XRow("u8", "uint8_t", 0, True, True, "Shape.ext_row_u8"),
+            XRow("u16", "uint16_t", 0, True, True, "Shape.ext_row_u16"),
+            XRow("u32", "uint32_t", 0, True, True, "Shape.ext_row_u32"),
+            XRow("u64", "uint64_t", 0, True, True, "Shape.ext_row_u64"),
+            XRow("f32", "float", 1, True, True, "Shape.ext_row_f32"),
+            XRow("f64", "double", 1, True, True, "Shape.ext_row_f64"),
+            XRow("float", "double", 1, False, False, "Shape.ext_row_float"),
+            XRow("bool", "int32_t", 2, False, False, "Shape.ext_row_bool")]
+
+
+struct ExtCtx:
+    """The family's accumulated text: C header, C source, velo decls."""
+    h: List[str]
+    c: List[str]
+    decls: List[str]
+    n: int
+
+
+task xdecl(mut cx: ExtCtx, cname: str, extra: str, sig: str):
+    """One `@extern` binding of `fz_<cname>` as the velo task `sig`."""
+    cx.decls.append("@extern[header=\"velo_fuzzext.h\", name=\"fz_" + cname + "\", lib=\"libvelo_fuzzext.so\"" + extra + "]\n" + sig + "\n")
+
+
+task xfresh(mut cx: ExtCtx) -> str:
+    """A fresh binding number."""
+    cx.n = cx.n + 1
+    return str(cx.n)
+
+
+task width_edges() -> List[str]:
+    """Integer width boundaries (the edge pool lacks them)."""
+    return ["127", "128", "-128", "-129", "255", "256", "32767", "32768",
+            "-32769", "65535", "65536", "2147483647", "2147483648",
+            "-2147483649", "4294967295", "4294967296"]
+
+
+task ext_int_val(mut r: Random, g: NumGen, mut seen: List[str]) -> str:
+    """An int argument value: a pool edge or a width edge, laundered
+    through `nid` 3 times in 4 (else a constant: the D5 half)."""
+    if r.randint(0, 1) == 0:
+        return expr_to_source(pool_pick(r, g.ints, [], seen, "nid"))
+    w: str = pick_one(r, width_edges())
+    if r.randint(0, 3) == 0:
+        cov_add(seen, "Shape.ext_const")
+        return w
+    cov_add(seen, "Shape.ext_laundered")
+    return "nid(" + w + ")"
+
+
+task ext_val_for(mut r: Random, g: NumGen, mut seen: List[str], row: XRow) -> str:
+    """A value of the row's velo class."""
+    if row.cls == 1:
+        return expr_to_source(pool_pick(r, g.floats, [], seen, "fid"))
+    if row.cls == 2:
+        if r.randint(0, 1) == 0:
+            return "True"
+        return "bid(False)"
+    return ext_int_val(r, g, seen)
+
+
+task ext_scalar(mut r: Random, g: NumGen, mut seen: List[str], mut cx: ExtCtx, mut ls: List[str], pfx: str, complex: bool):
+    """Shape 1 (and 7's scalar half): 1-4 bindings, each called once."""
+    rows: List[XRow] = ext_rows()
+    nb: int = 1 + r.randint(0, 3)
+    mut j: int = 0
+    while j < nb:
+        row: XRow = rows[r.randint(0, len(rows) - 1)]
+        cov_add(seen, row.key)
+        k: str = xfresh(cx)
+        mut pos: int = r.randint(0, 2)
+        if pos == 2 and not row.out_ok:
+            pos = 1
+        if complex:
+            pos = 1
+        mut ext: str = ""
+        if complex:
+            ext = ", runtime=\"complex\""
+        tag: str = pfx + "." + str(j)
+        mut wide: str = "int64_t"
+        mut wv: str = "int"
+        if row.cls == 1:
+            wide = "double"
+            wv = "float"
+        if pos == 0:
+            cov_add(seen, "Shape.ext_scalar_arg")
+            cx.h.append(wide + " fz_a" + k + "(" + row.c + " v);")
+            cx.c.append(wide + " fz_a" + k + "(" + row.c + " v) { return (" + wide + ")v; }")
+            xdecl(cx, "a" + k, ext, "task xa" + k + "(v: " + row.v + ") -> " + wv)
+            raw(ls, 1, "print(" + q(tag + ":") + " + str(xa" + k + "(" + ext_val_for(r, g, seen, row) + ")))")
+        elif pos == 1:
+            mut in_row: XRow = XRow("int", "int64_t", 0, True, False, "")
+            if row.cls == 1:
+                in_row = XRow("f64", "double", 1, True, True, "")
+            cx.h.append(row.c + " fz_r" + k + "(" + wide + " v);")
+            cx.c.append(row.c + " fz_r" + k + "(" + wide + " v) { return (" + row.c + ")v; }")
+            xdecl(cx, "r" + k, ext, "task xr" + k + "(v: " + wv + ") -> " + row.v)
+            val: str = ext_val_for(r, g, seen, in_row)
+            if complex:
+                cov_add(seen, "Shape.ext_complex_scalar")
+                raw(ls, 1, "xk" + k + ": " + wv + " = " + val)
+                raw(ls, 1, "xv" + k + " = xr" + k + "(xk" + k + ")")
+                raw(ls, 1, "print(" + q(tag + ":") + " + str(xv" + k + "))")
+            else:
+                cov_add(seen, "Shape.ext_scalar_ret")
+                raw(ls, 1, "print(" + q(tag + ":") + " + str(xr" + k + "(" + val + ")))")
+        else:
+            cov_add(seen, "Shape.ext_scalar_out")
+            cx.h.append("void fz_o" + k + "(" + wide + " v, " + row.c + " *o);")
+            cx.c.append("void fz_o" + k + "(" + wide + " v, " + row.c + " *o) { *o = (" + row.c + ")v; }")
+            xdecl(cx, "o" + k, ext, "task xo" + k + "(v: " + wv + ", o: Out[" + row.v + "]) -> None")
+            mut in_row2: XRow = XRow("int", "int64_t", 0, True, False, "")
+            if row.cls == 1:
+                in_row2 = XRow("f64", "double", 1, True, True, "")
+            raw(ls, 1, "print(" + q(tag + ":") + " + str(xo" + k + "(" + ext_val_for(r, g, seen, in_row2) + ")))")
+        j = j + 1
+
+
+task ext_order_expr(mut r: Random, mut seen: List[str], mut cx: ExtCtx, helpers: List[str], depth: int) -> str:
+    """Shape 2: an extern call over 2-4 arguments, each a side-effecting
+    helper, a pure value or (depth permitting) a nested extern call."""
+    na: int = r.randint(2, 4)
+    mut args: List[str] = []
+    mut i: int = 0
+    while i < na:
+        kd: int = r.randint(0, 3)
+        if kd == 0 and depth > 0:
+            cov_add(seen, "Shape.ext_order_nested")
+            args.append(ext_order_expr(r, seen, cx, helpers, depth - 1))
+        elif kd <= 1:
+            args.append(pick_one(r, helpers) + "(" + str(r.randint(-9, 9)) + ")")
+        elif kd == 2:
+            args.append("nid(" + str(r.randint(-9, 9)) + ")")
+        else:
+            args.append(str(r.randint(-9, 9)) + " * " + str(r.randint(1, 5)))
+        i = i + 1
+    return "xp" + str(na) + "(" + ", ".join(args) + ")"
+
+
+task ext_order_decls(mut cx: ExtCtx):
+    """`fz_p2`..`fz_p4`: an order-sensitive (non-commutative) fold."""
+    mut n: int = 2
+    while n <= 4:
+        mut ps: List[str] = []
+        mut body: str = "0u"
+        mut vs: List[str] = []
+        mut i: int = 0
+        while i < n:
+            ps.append("int64_t a" + str(i))
+            vs.append("a" + str(i) + ": int")
+            body = "(" + body + ") * 31u + (uint64_t)a" + str(i)
+            i = i + 1
+        cx.h.append("int64_t fz_p" + str(n) + "(" + ", ".join(ps) + ");")
+        cx.c.append("int64_t fz_p" + str(n) + "(" + ", ".join(ps) + ") { return (int64_t)(" + body + "); }")
+        xdecl(cx, "p" + str(n), "", "task xp" + str(n) + "(" + ", ".join(vs) + ") -> int")
+        n = n + 1
+
+
+task ext_struct(mut r: Random, g: NumGen, mut seen: List[str], mut cx: ExtCtx, mut ls: List[str], pfx: str, complex: bool):
+    """Shape 3 (and 7's struct half): a random transparent struct and its C
+    twin; by pointer (mutated), by value (returned), a C-side digest."""
+    cov_add(seen, "Shape.ext_struct")
+    mut frows: List[XRow] = []
+    for row in ext_rows():
+        if row.field_ok:
+            frows.append(row)
+    k: str = xfresh(cx)
+    sname: str = "XS" + k
+    cname: str = "fz_s" + k
+    nf: int = r.randint(2, 6)
+    mut fs: List[XRow] = []
+    mut i: int = 0
+    while i < nf:
+        fs.append(frows[r.randint(0, len(frows) - 1)])
+        i = i + 1
+    mut cfields: List[str] = []
+    mut mut_lines: List[str] = []
+    mut make_lines: List[str] = []
+    mut dig: str = "0u"
+    mut vfields: List[str] = []
+    i = 0
+    while i < nf:
+        f: XRow = fs[i]
+        fn: str = "f" + str(i)
+        cfields.append(f.c + " " + fn + ";")
+        vfields.append("    " + fn + ": " + f.v)
+        if f.cls == 1:
+            mut_lines.append("p->" + fn + " = (" + f.c + ")(p->" + fn + " * 2.0 + 0.5);")
+            make_lines.append("s." + fn + " = (" + f.c + ")((double)k / 4.0 + " + str(i) + ".0);")
+        else:
+            mut_lines.append("p->" + fn + " = (" + f.c + ")((uint64_t)p->" + fn + " * " + str(r.randint(2, 7)) + "u + " + str(i + 1) + "u);")
+            make_lines.append("s." + fn + " = (" + f.c + ")((uint64_t)k * " + str(i + 1) + "u);")
+            dig = "(" + dig + ") * 1000003u + (uint64_t)p->" + fn
+        i = i + 1
+    cx.h.append("typedef struct { " + " ".join(cfields) + " } " + cname + ";")
+    cx.h.append("void " + cname + "_mut(" + cname + " *p);")
+    cx.h.append(cname + " " + cname + "_make(int64_t k);")
+    cx.h.append("int64_t " + cname + "_dig(const " + cname + " *p);")
+    cx.c.append("void " + cname + "_mut(" + cname + " *p) { " + " ".join(mut_lines) + " }")
+    cx.c.append(cname + " " + cname + "_make(int64_t k) { " + cname + " s; " + " ".join(make_lines) + " return s; }")
+    cx.c.append("int64_t " + cname + "_dig(const " + cname + " *p) { (void)p; return (int64_t)(" + dig + "); }")
+    cx.decls.append("@extern[header=\"velo_fuzzext.h\", name=\"" + cname + "\"]\nstruct " + sname + ":\n" + "\n".join(vfields) + "\n")
+    xdecl(cx, "s" + k + "_mut", "", "task " + sname + "_mut(p: " + sname + ") -> None")
+    xdecl(cx, "s" + k + "_dig", "", "task " + sname + "_dig(p: " + sname + ") -> int")
+    mut prfs: List[str] = []
+    i = 0
+    while i < nf:
+        prfs.append("str(SV." + "f" + str(i) + ")")
+        i = i + 1
+    prf: str = " + \" \" + ".join(prfs)
+    if complex:
+        cov_add(seen, "Shape.ext_complex_struct")
+        xdecl(cx, "s" + k + "_make", ", runtime=\"complex\"", "task " + sname + "_cmake(k: int) -> " + sname)
+        raw(ls, 1, "xck" + k + ": int = " + ext_int_val(r, g, seen))
+        raw(ls, 1, "xct" + k + " = " + sname + "_cmake(xck" + k + ")")
+        raw(ls, 1, "print(" + q(pfx + ".c:") + " + " + prf.replace("SV", "xct" + k) + ")")
+        return
+    xdecl(cx, "s" + k + "_make", "", "task " + sname + "_make(k: int) -> " + sname)
+    mut ctor: List[str] = []
+    i = 0
+    while i < nf:
+        if fs[i].cls == 1:
+            ctor.append(expr_to_source(pool_pick(r, g.floats, [], seen, "fid")))
+        else:
+            ctor.append(ext_int_val(r, g, seen))
+        i = i + 1
+    sv: str = "xs" + k
+    raw(ls, 1, "mut " + sv + " = " + sname + "(" + ", ".join(ctor) + ")")
+    raw(ls, 1, "print(" + q(pfx + ".d0:") + " + str(" + sname + "_dig(" + sv + ")))")
+    raw(ls, 1, sname + "_mut(" + sv + ")")
+    raw(ls, 1, "print(" + q(pfx + ".m:") + " + " + prf.replace("SV", sv) + ")")
+    raw(ls, 1, "print(" + q(pfx + ".d1:") + " + str(" + sname + "_dig(" + sv + ")))")
+    cov_add(seen, "Shape.ext_struct_ret")
+    raw(ls, 1, "xt" + k + " = " + sname + "_make(" + ext_int_val(r, g, seen) + ")")
+    raw(ls, 1, "print(" + q(pfx + ".r:") + " + " + prf.replace("SV", "xt" + k) + ")")
+
+
+task ext_strings(mut r: Random, mut seen: List[str], mut cx: ExtCtx, mut ls: List[str], pfx: str):
+    """Shape 4: str arguments and the three kinds of str return."""
+    k: str = xfresh(cx)
+    cx.h.append("int64_t fz_slen" + k + "(const char *s);")
+    cx.h.append("const char *fz_snull" + k + "(void);")
+    cx.h.append("const char *fz_sstat" + k + "(int64_t k);")
+    cx.h.append("char *fz_sdup" + k + "(const char *s);")
+    cx.c.append("int64_t fz_slen" + k + "(const char *s) { return s == NULL ? -1 : (int64_t)strlen(s); }")
+    cx.c.append("const char *fz_snull" + k + "(void) { return NULL; }")
+    cx.c.append("const char *fz_sstat" + k + "(int64_t k) { return (k & 1) ? \"odd" + k + "\" : \"\"; }")
+    cx.c.append("char *fz_sdup" + k + "(const char *s) { size_t n = strlen(s); char *d = malloc(n + 2); if (d == NULL) return NULL; memcpy(d, s, n); d[n] = '" + pick_one(r, ["!", "#", "z"]) + "'; d[n + 1] = 0; return d; }")
+    xdecl(cx, "slen" + k, "", "task xslen" + k + "(s: str) -> int")
+    xdecl(cx, "snull" + k, "", "task xsnull" + k + "() -> str")
+    xdecl(cx, "sstat" + k, "", "task xsstat" + k + "(k: int) -> str")
+    xdecl(cx, "sdup" + k, ", free=\"free\"", "task xsdup" + k + "(s: str) -> str")
+    mut args: List[str] = []
+    na: int = r.randint(1, 3)
+    mut i: int = 0
+    while i < na:
+        kd: int = r.randint(0, 3)
+        if kd == 0:
+            cov_add(seen, "Shape.ext_str_nul")
+            args.append("\"a" + str(i) + "\" + chr(0) + \"b\"")
+        elif kd == 1:
+            cov_add(seen, "Shape.ext_str_empty")
+            args.append("\"\"")
+        elif kd == 2:
+            cov_add(seen, "Shape.ext_str_long")
+            mut lit: str = ""
+            mut m: int = 0
+            reps: int = r.randint(20, 90)
+            while m < reps:
+                lit = lit + "xyz" + str(m % 10)
+                m = m + 1
+            args.append("\"" + lit + "\"")
+        else:
+            args.append("helperS0(\"s" + str(i) + "\")")
+        i = i + 1
+    i = 0
+    while i < len(args):
+        a: str = args[i]
+        raw(ls, 1, "print(" + q(pfx + "." + str(i) + ":") + " + str(xslen" + k + "(" + a + ")) + \" \" + str(len(" + a + ")))")
+        cov_add(seen, "Shape.ext_str_free")
+        raw(ls, 1, "print(" + q(pfx + "." + str(i) + "d:") + " + xsdup" + k + "(" + a + "))")
+        i = i + 1
+    cov_add(seen, "Shape.ext_str_null")
+    raw(ls, 1, "print(" + q(pfx + ".n:[") + " + xsnull" + k + "() + \"]\" + str(len(xsnull" + k + "())))")
+    raw(ls, 1, "print(" + q(pfx + ".s:[") + " + xsstat" + k + "(nid(" + str(r.randint(0, 3)) + ")) + \"]\")")
+
+
+task ext_buffers(mut r: Random, mut seen: List[str], mut cx: ExtCtx, mut ls: List[str], pfx: str):
+    """Shape 5: counted buffers (lives in the faulting `xt`)."""
+    k: str = xfresh(cx)
+    m: str = str(r.randint(2, 7))
+    cx.h.append("int64_t fz_bsum" + k + "(const uint8_t *p, uint64_t n);")
+    cx.h.append("void fz_bfill" + k + "(uint8_t *p, uint64_t n);")
+    cx.c.append("int64_t fz_bsum" + k + "(const uint8_t *p, uint64_t n) { uint64_t t = n; for (uint64_t i = 0; i < n; i++) t = t * " + m + "u + p[i]; return (int64_t)t; }")
+    cx.c.append("void fz_bfill" + k + "(uint8_t *p, uint64_t n) { for (uint64_t i = 0; i < n; i++) p[i] = (uint8_t)(p[i] + i * " + str(r.randint(3, 99)) + "u + 1u); }")
+    xdecl(cx, "bsum" + k, ", array_len=\"n\"", "task xbsum" + k + "(p: List[u8]) -> int")
+    xdecl(cx, "bsum" + k, ", array_len=\"n\"", "task xbasum" + k + "(p: Array[U8]) -> int")
+    xdecl(cx, "bfill" + k, ", array_len=\"n\"", "task xbfill" + k + "(p: Array[U8]) -> None")
+    mut els: List[str] = []
+    ne: int = r.randint(0, 5)
+    if ne == 0:
+        cov_add(seen, "Shape.ext_buf_empty")
+    else:
+        cov_add(seen, "Shape.ext_buf_list")
+    mut i: int = 0
+    while i < ne:
+        els.append(pick_one(r, ["0", "1", "255", "256", "-1", "300", "-256", "nid(511)", "nid(7)"]))
+        i = i + 1
+    raw(ls, 1, "print(" + q(pfx + ".l:") + " + str(xbsum" + k + "([" + ", ".join(els) + "])))")
+    cov_add(seen, "Shape.ext_buf_array")
+    n: int = r.randint(0, 6)
+    a: str = "xa" + k
+    raw(ls, 1, "mut " + a + " = Array[U8](nid(" + str(n) + "))")
+    raw(ls, 1, "xbfill" + k + "(" + a + ")")
+    raw(ls, 1, "print(" + q(pfx + ".a:") + " + str(xbasum" + k + "(" + a + ")))")
+    lo: int = r.randint(0, 3)
+    mut hi: int = lo + r.randint(0, 3)
+    if r.randint(0, 3) == 0:
+        cov_add(seen, "Shape.ext_buf_fault")
+        hi = n + r.randint(1, 3)
+    if hi <= n:
+        cov_add(seen, "Shape.ext_buf_slice")
+    raw(ls, 1, "print(" + q(pfx + ".s:") + " + str(xbasum" + k + "(" + a + "[nid(" + str(lo) + "):nid(" + str(hi) + ")])))")
+
+
+task ext_handles(mut r: Random, mut seen: List[str], mut cx: ExtCtx, mut ls: List[str], pfx: str):
+    """Shape 6: NULL in and out, `== None`, handles in containers."""
+    k: str = xfresh(cx)
+    cx.h.append("typedef struct fz_obj" + k + " fz_obj" + k + ";")
+    cx.h.append("fz_obj" + k + " *fz_onew" + k + "(int64_t v);")
+    cx.h.append("fz_obj" + k + " *fz_onull" + k + "(void);")
+    cx.h.append("int64_t fz_oget" + k + "(fz_obj" + k + " *o);")
+    cx.c.append("struct fz_obj" + k + " { int64_t v; };")
+    cx.c.append("static struct fz_obj" + k + " fz_pool" + k + "[16];")
+    cx.c.append("static unsigned fz_npool" + k + ";")
+    cx.c.append("fz_obj" + k + " *fz_onew" + k + "(int64_t v) { fz_obj" + k + " *o = &fz_pool" + k + "[fz_npool" + k + "++ & 15u]; o->v = v; return o; }")
+    cx.c.append("fz_obj" + k + " *fz_onull" + k + "(void) { return NULL; }")
+    cx.c.append("int64_t fz_oget" + k + "(fz_obj" + k + " *o) { return o == NULL ? -1 : o->v; }")
+    t: str = "XO" + k
+    cx.decls.append("@extern[header=\"velo_fuzzext.h\", name=\"fz_obj" + k + " *\"]\nstruct " + t + "\n")
+    xdecl(cx, "onew" + k, "", "task xonew" + k + "(v: int) -> " + t)
+    xdecl(cx, "onull" + k, "", "task xonull" + k + "() -> " + t)
+    xdecl(cx, "oget" + k, "", "task xoget" + k + "(o: " + t + ") -> int")
+    hs: str = "xh" + k
+    raw(ls, 1, "mut " + hs + ": List[" + t + "] = []")
+    nh: int = r.randint(1, 4)
+    mut i: int = 0
+    while i < nh:
+        if r.randint(0, 2) == 0:
+            cov_add(seen, "Shape.ext_handle_null")
+            raw(ls, 1, hs + ".append(xonull" + k + "())")
+        else:
+            raw(ls, 1, hs + ".append(xonew" + k + "(nid(" + str(r.randint(-5, 50)) + ")))")
+        i = i + 1
+    cov_add(seen, "Shape.ext_handle_container")
+    raw(ls, 1, "for xe" + k + " in " + hs + ":")
+    raw(ls, 2, "print(" + q(pfx + ".h:") + " + str(xoget" + k + "(xe" + k + ")) + \" \" + str(xe" + k + " == None))")
+    raw(ls, 1, "mut xd" + k + ": Dict[str, " + t + "] = {}")
+    raw(ls, 1, "xd" + k + "[\"a\"] = " + hs + "[nid(" + str(nh - 1) + ")]")
+    raw(ls, 1, "print(" + q(pfx + ".d:") + " + str(xoget" + k + "(xd" + k + "[\"a\"])))")
+    raw(ls, 1, "print(" + q(pfx + ".n:") + " + str(xoget" + k + "(xonull" + k + "())))")
+
+
+task ext_deadline(mut r: Random, mut seen: List[str], mut cx: ExtCtx, name: str) -> str:
+    """Shape 7's abandon: a bounded Domain over a slow complex call, in its
+    own task (a fault: the deadline abandons the wait)."""
+    cov_add(seen, "Shape.ext_complex_deadline")
+    k: str = xfresh(cx)
+    cx.h.append("int64_t fz_slow" + k + "(int64_t ms);")
+    cx.c.append("int64_t fz_slow" + k + "(int64_t ms) { struct timespec ts; ts.tv_sec = (time_t)(ms / 1000); ts.tv_nsec = (long)((ms % 1000) * 1000000L); nanosleep(&ts, NULL); return ms; }")
+    xdecl(cx, "slow" + k, ", runtime=\"complex\"", "task xslow" + k + "(ms: int) -> int")
+    mut ls: List[str] = []
+    raw(ls, 1, "print(" + q(name + ":s") + ")")
+    raw(ls, 1, "with Domain(" + str(r.randint(5, 30)) + "ms) as d:")
+    raw(ls, 2, "xk: int = nid(" + str(r.randint(400, 800)) + ")")
+    raw(ls, 2, "xw = xslow" + k + "(xk)")
+    raw(ls, 2, "print(" + q(name + ":w") + " + str(xw))")
+    raw(ls, 1, "return 0")
+    return task_text("task " + name + "() -> int", "Generated deadline over a complex extern (tools/fuzz/gen.velo, --ext).", ls)
+
+
+struct ExtOut:
+    """The family's text (C as `#H| `/`#C| ` comments, then velo) and
+    main's calls."""
+    text: str
+    calls: List[Stmt]
+    last: List[Stmt]
+
+
+task ext_task(name: str, ls: List[str]) -> str:
+    """A family task from its body lines."""
+    mut body: List[str] = []
+    for l in ls:
+        body.append(l)
+    raw(body, 1, "return 0")
+    return task_text("task " + name + "() -> int", "Generated @extern calls (tools/fuzz/gen.velo, --ext).", body)
+
+
+task rand_ext(mut r: Random, g: NumGen, mut seen: List[str], helpers: List[str], shapes: List[int]) -> ExtOut:
+    """The @extern family (see the section header)."""
+    mut cx: ExtCtx = ExtCtx([], [], [], 0)
+    mut tasks: List[str] = []
+    mut calls: List[Stmt] = []
+    mut last: List[Stmt] = []
+    mut body: List[str] = []
+    if has_shape(shapes, 1):
+        ext_scalar(r, g, seen, cx, body, "x1", False)
+    if has_shape(shapes, 2):
+        cov_add(seen, "Shape.ext_order")
+        ext_order_decls(cx)
+        no: int = 1 + r.randint(0, 2)
+        mut i: int = 0
+        while i < no:
+            raw(body, 1, "print(" + q("x2." + str(i) + ":") + " + str(" + ext_order_expr(r, seen, cx, helpers, r.randint(0, 2)) + "))")
+            i = i + 1
+    if has_shape(shapes, 3):
+        ext_struct(r, g, seen, cx, body, "x3", False)
+    if has_shape(shapes, 4):
+        ext_strings(r, seen, cx, body, "x4")
+    if has_shape(shapes, 6):
+        ext_handles(r, seen, cx, body, "x6")
+    if len(body) > 0:
+        tasks.append(ext_task("xs0", body))
+        calls.append(print_str(cat_str("xs0:", Call(Ident("xs0"), []))))
+    if has_shape(shapes, 7):
+        mut cb: List[str] = []
+        ext_scalar(r, g, seen, cx, cb, "x7", True)
+        ext_struct(r, g, seen, cx, cb, "x7s", True)
+        tasks.append(ext_task("xc0", cb))
+        calls.append(Let("xc0_r", False, True, int_type(), True, Call(Ident("xc0"), [])))
+        calls.append(print_str(cat_str("xc0:", Ident("xc0_r"))))
+    # The faulting tail: the buffers' slice past the end, the deadline.
+    mut tail: List[str] = []
+    if has_shape(shapes, 5):
+        mut xb: List[str] = []
+        ext_buffers(r, seen, cx, xb, "x5")
+        tasks.append(ext_task("xt", xb))
+        tail.append("xt")
+    if has_shape(shapes, 7) and r.randint(0, 1) == 0:
+        tasks.append(ext_deadline(r, seen, cx, "xtd"))
+        tail.append("xtd")
+    for tn in tail:
+        last.append(Let(tn + "_r", False, True, int_type(), True, Call(Ident(tn), [])))
+        last.append(print_str(cat_str(tn + ":", Ident(tn + "_r"))))
+    mut out: List[str] = []
+    out.append("#H| #include <stdint.h>")
+    out.append("#H| #include <stdlib.h>")
+    for hl in cx.h:
+        out.append("#H| " + hl)
+    out.append("#C| #include \"velo_fuzzext.h\"")
+    out.append("#C| #include <string.h>")
+    out.append("#C| #include <time.h>")
+    for cl in cx.c:
+        out.append("#C| " + cl)
+    return ExtOut("\n".join(out) + "\n\n" + "\n".join(cx.decls) + "\n" + "\n".join(tasks), calls, last)
+
+
+# ---------------------------------------------------------------------------
+# The function-value family (gitea #567 S6, docs/function-values-design.md
+# §6), behind `--fnval S`. `ast` curates no `Lambda` expression (a lambda
+# reflects as `Opaque`), so lambdas are spliced as text and counted as
+# `Shape.fn_*` keys; every function-typed annotation is a real `ast.Type`
+# (`is_func` + `func_ret`) printed by `type_to_source` and counted by
+# `cov_type` (TypeForm.is_func / func_ret). Shapes (§6's numbers):
+#
+#   1 a lambda bound by a function-typed `Let`, over each capture CLASS: a
+#     free outer local (and a write after the capture: the snapshot), its
+#     own parameter, a nested lambda's parameter that SHADOWS an outer
+#     local (#341), a task name (a call, and a task read as a value);
+#   2 lambdas nested in argument position (#558): a lambda inside another
+#     lambda's call argument, two and three deep, beside task values;
+#   3 the typed ABI: int / float / bool / str / struct parameters and
+#     returns, a capture of each, and a call through the value with the
+#     side-effecting helpers as siblings and inside the body (#572);
+#   4 function values in a List (minted in a loop over the loop variable,
+#     N from the size knob: p33), a Dict, a tuple and a struct field --
+#     stored, read back, called;
+#   6 a fault inside a lambda body at a random depth (#550: the blamed line
+#     is the CALLING statement's): a zero divisor, an index out of range, a
+#     None field read, lambda -> lambda -> task. A fault ends the program,
+#     so this shape lives in `ft`, main's last call.
+#
+#   5 CROSSING (#567 S4, the FUNC crossing row): a closure with a HEAP
+#     capture (a List) as a spawn argument, with a parent write to the
+#     captured list AFTER the spawn (COPY vs SHARE is observable there: the
+#     child must see the snapshot); a closure as an await result (minted in
+#     the child, capturing a child local); a closure inside a struct
+#     (`FnBox`) and inside a List that cross; the awaits in a random order.
+#     Printed after every await, so the output is deterministic at any core
+#     count. Teeth: re-plant the E1 cell as SHARE (crossing.c's FUNC row).
+# ---------------------------------------------------------------------------
+
+task fn_type(params: List[Type], ret: Type) -> Type:
+    """The `ast.Type` of `(params) -> ret`."""
+    return Type("", params, [], [], [], True, [ret])
+
+
+task tname(n: str) -> Type:
+    """A bare named type."""
+    return Type(n, [])
+
+
+task fn_let(mut seen: List[str], mut ls: List[str], level: int, name: str, t: Type, init: str):
+    """`<name>: <fn type> = <init>`, the annotation printed (and counted)
+    from its `ast.Type`."""
+    cov_type(t, seen)
+    raw(ls, level, name + ": " + type_to_source(t) + " = " + init)
+
+
+task fn_unit_captures(mut r: Random, mut seen: List[str], mut ls: List[str], helpers: List[str], pfx: str, u: str):
+    """Shape 1: the capture classes."""
+    ii: Type = fn_type([tname("int")], tname("int"))
+    k: str = "k" + u
+    qv: str = "q" + u
+    raw(ls, 1, "mut " + k + ": int = nid(" + str(r.randint(-9, 9)) + ")")
+    raw(ls, 1, "mut " + qv + ": int = " + str(r.randint(-9, 9)))
+    cov_add(seen, "Shape.fn_lambda")
+    cov_add(seen, "Shape.fn_cap_free")
+    fn_let(seen, ls, 1, "f" + u, ii, "lambda x: x * " + str(r.randint(2, 9)) + " + " + k)
+    if r.randint(0, 1) == 0:
+        cov_add(seen, "Shape.fn_cap_snapshot")
+        raw(ls, 1, k + " = " + k + " + " + str(r.randint(1, 50)))
+    raw(ls, 1, "print(" + q(pfx + ".f:") + " + str(f" + u + "(" + str(r.randint(-5, 5)) + ")) + \" \" + str(" + k + "))")
+    cov_add(seen, "Shape.fn_cap_param")
+    fn_let(seen, ls, 1, "g" + u, ii, "lambda x: x - " + str(r.randint(0, 9)))
+    raw(ls, 1, "print(" + q(pfx + ".g:") + " + str(g" + u + "(nid(" + str(r.randint(-5, 5)) + "))))")
+    cov_add(seen, "Shape.fn_cap_shadow")
+    iii: Type = fn_type([tname("int")], ii)
+    if r.randint(0, 1) == 0:
+        fn_let(seen, ls, 1, "h" + u, iii, "lambda " + qv + ": lambda y: " + qv + " * 10 + y + " + k)
+    else:
+        cov_add(seen, "Shape.fn_cap_shadow_nested")
+        fn_let(seen, ls, 1, "h" + u, iii, "lambda y: lambda " + qv + ": " + qv + " * 10 + y + " + k)
+    raw(ls, 1, "print(" + q(pfx + ".h:") + " + str(h" + u + "(nid(" + str(r.randint(-5, 5)) + "))(" + str(r.randint(-5, 5)) + ")) + \" \" + str(" + qv + "))")
+    cov_add(seen, "Shape.fn_cap_task")
+    hp: str = pick_one(r, helpers)
+    fn_let(seen, ls, 1, "t" + u, ii, "lambda x: " + hp + "(x) + " + str(r.randint(0, 9)))
+    fn_let(seen, ls, 1, "tv" + u, ii, pick_one(r, helpers))
+    raw(ls, 1, "print(" + q(pfx + ".t:") + " + str(t" + u + "(2)) + \" \" + str(tv" + u + "(3)))")
+
+
+task fn_nest_expr(mut r: Random, mut seen: List[str], helpers: List[str], depth: int, v: str) -> str:
+    """Shape 2: an int expression applying `fapp`/`fapp2` to lambdas,
+    nested `depth` deep in argument position."""
+    if depth <= 0:
+        if r.randint(0, 2) == 0:
+            return pick_one(r, helpers) + "(" + v + ")"
+        return v + " + " + str(r.randint(0, 9))
+    cov_add(seen, "Shape.fn_nest")
+    if depth >= 2:
+        cov_add(seen, "Shape.fn_nest_deep")
+    w: str = "w" + str(depth)
+    inner: str = fn_nest_expr(r, seen, helpers, depth - 1, w)
+    if r.randint(0, 1) == 0:
+        return "fapp(lambda " + w + ": " + inner + ", " + v + " * " + str(r.randint(1, 3)) + ")"
+    cov_add(seen, "Shape.fn_nest_taskval")
+    return "fapp2(" + pick_one(r, helpers) + ", lambda " + w + ": " + inner + ", " + v + ")"
+
+
+task fn_unit_typed(mut r: Random, g: NumGen, mut seen: List[str], mut ls: List[str], helpers: List[str], pfx: str, u: str):
+    """Shape 3: the typed ABI over the ctype pairs, captures of each."""
+    cov_add(seen, "Shape.fn_lambda")
+    kd: int = r.randint(0, 4)
+    if kd == 0:
+        cov_add(seen, "Shape.fn_abi_float")
+        c: str = "cf" + u
+        raw(ls, 1, c + ": float = " + expr_to_source(pool_pick(r, g.floats, [], seen, "fid")))
+        fn_let(seen, ls, 1, "a" + u, fn_type([tname("float"), tname("int")], tname("float")), "lambda x, n: x * " + c + " + float(n)")
+        raw(ls, 1, "print(" + q(pfx + ".a:") + " + str(a" + u + "(" + expr_to_source(pool_pick(r, g.floats, [], seen, "fid")) + ", " + pick_one(r, helpers) + "(1))))")
+    elif kd == 1:
+        cov_add(seen, "Shape.fn_abi_bool")
+        c2: str = "cb" + u
+        raw(ls, 1, c2 + ": bool = bid(" + pick_one(r, ["True", "False"]) + ")")
+        fn_let(seen, ls, 1, "a" + u, fn_type([tname("bool")], tname("bool")), "lambda b: (b and " + c2 + ") or not b")
+        raw(ls, 1, "print(" + q(pfx + ".a:") + " + str(a" + u + "(helperB0(" + pick_one(r, ["True", "False"]) + "))))")
+    elif kd == 2:
+        cov_add(seen, "Shape.fn_abi_str")
+        c3: str = "cs" + u
+        raw(ls, 1, c3 + ": str = helperS0(\"c" + u + "\")")
+        fn_let(seen, ls, 1, "a" + u, fn_type([tname("str"), tname("int")], tname("str")), "lambda s, n: s + " + c3 + " + str(n)")
+        raw(ls, 1, "print(" + q(pfx + ".a:") + " + a" + u + "(helperS0(\"x\"), " + pick_one(r, helpers) + "(2)))")
+    elif kd == 3:
+        cov_add(seen, "Shape.fn_abi_struct")
+        c4: str = "cp" + u
+        raw(ls, 1, c4 + ": Pair = Pair(nid(" + str(r.randint(-9, 9)) + "), " + str(r.randint(-9, 9)) + ")")
+        fn_let(seen, ls, 1, "a" + u, fn_type([tname("Pair")], tname("Pair")), "lambda p: Pair(p.f1 + " + c4 + ".f2, p.f2 - " + c4 + ".f1)")
+        raw(ls, 1, "a2" + u + ": Pair = a" + u + "(Pair(" + pick_one(r, helpers) + "(3), 4))")
+        raw(ls, 1, "print(" + q(pfx + ".a:") + " + str(a2" + u + ".f1) + \" \" + str(a2" + u + ".f2))")
+    else:
+        cov_add(seen, "Shape.fn_abi_order")
+        h1: str = pick_one(r, helpers)
+        h2: str = pick_one(r, helpers)
+        c5: str = str(r.randint(-3, 3))
+        mut bodies: List[str] = [h1 + "(x) - " + h2 + "(y) * " + str(r.randint(2, 5)),
+                                 c5 + " - " + h1 + "(x) + (" + c5 + " | " + h2 + "(y))",
+                                 h1 + "(x) * (" + c5 + " - " + h2 + "(y))",
+                                 "1 if " + h1 + "(x) <= (" + c5 + " | " + h2 + "(y)) else 0",
+                                 "(" + c5 + " ^ " + h1 + "(x)) + (" + c5 + " & " + h2 + "(y))"]
+        fn_let(seen, ls, 1, "a" + u, fn_type([tname("int"), tname("int")], tname("int")), "lambda x, y: " + pick_one(r, bodies))
+        raw(ls, 1, "print(" + q(pfx + ".a:") + " + str(a" + u + "(" + h2 + "(" + str(r.randint(0, 9)) + "), " + h1 + "(" + str(r.randint(0, 9)) + ")) - " + pick_one(r, helpers) + "(" + str(r.randint(0, 9)) + ")))")
+
+
+task fn_unit_containers(mut r: Random, mut seen: List[str], mut ls: List[str], helpers: List[str], pfx: str, u: str, size: int):
+    """Shape 4: function values in a List (minted in a loop), a Dict, a
+    tuple and a struct field."""
+    cov_add(seen, "Shape.fn_lambda")
+    ii: Type = fn_type([tname("int")], tname("int"))
+    lt: Type = Type("List", [ii])
+    cov_type(lt, seen)
+    fs: str = "fs" + u
+    raw(ls, 1, "mut " + fs + ": " + type_to_source(lt) + " = []")
+    n: int = 1 + r.randint(0, size + 2)
+    cov_add(seen, "Shape.fn_list_loop")
+    raw(ls, 1, "for i" + u + " in range(nid(" + str(n) + ")):")
+    fn_let(seen, ls, 2, "m" + u, ii, "lambda x: x * " + str(r.randint(2, 9)) + " + i" + u)
+    raw(ls, 2, fs + ".append(m" + u + ")")
+    raw(ls, 1, fs + ".append(" + pick_one(r, helpers) + ")")
+    raw(ls, 1, "mut acc" + u + ": int = 0")
+    raw(ls, 1, "for e" + u + " in " + fs + ":")
+    raw(ls, 2, "acc" + u + " = acc" + u + " * 3 + e" + u + "(" + str(r.randint(-3, 3)) + ")")
+    raw(ls, 1, "print(" + q(pfx + ".l:") + " + str(acc" + u + ") + \" \" + str(len(" + fs + ")) + \" \" + str(" + fs + "[nid(0)](1)))")
+    cov_add(seen, "Shape.fn_dict")
+    dt: Type = Type("Dict", [tname("str"), ii])
+    cov_type(dt, seen)
+    raw(ls, 1, "mut d" + u + ": " + type_to_source(dt) + " = {}")
+    raw(ls, 1, "d" + u + "[\"a\"] = " + fs + "[nid(" + str(n - 1) + ")]")
+    raw(ls, 1, "d" + u + "[\"b\"] = " + pick_one(r, helpers))
+    raw(ls, 1, "print(" + q(pfx + ".d:") + " + str(d" + u + "[\"a\"](5) + d" + u + "[\"b\"](6)))")
+    cov_add(seen, "Shape.fn_tuple")
+    tt: Type = Type("Tuple", [ii, tname("int")])
+    cov_type(tt, seen)
+    raw(ls, 1, "tp" + u + ": " + type_to_source(tt) + " = (" + fs + "[nid(0)], " + str(r.randint(0, 9)) + ")")
+    raw(ls, 1, "print(" + q(pfx + ".t:") + " + str(tp" + u + "[0](tp" + u + "[1])))")
+    cov_add(seen, "Shape.fn_field")
+    raw(ls, 1, "fb" + u + ": FnBox = FnBox(lambda x: x + " + str(r.randint(1, 9)) + ", nid(" + str(r.randint(0, 9)) + "))")
+    raw(ls, 1, "print(" + q(pfx + ".b:") + " + str(fb" + u + ".f(fb" + u + ".k)))")
+
+
+task fn_unit_fault(mut r: Random, mut seen: List[str], mut ls: List[str], helpers: List[str], pfx: str, u: str):
+    """Shape 6: a fault inside a lambda body (in `ft`)."""
+    cov_add(seen, "Shape.fn_lambda")
+    ii: Type = fn_type([tname("int")], tname("int"))
+    kd: int = r.randint(0, 3)
+    hit: bool = r.randint(0, 2) > 0
+    mut z: str = "1"
+    if hit:
+        z = "0"
+    if kd == 0:
+        cov_add(seen, "Shape.fn_fault_div")
+        fn_let(seen, ls, 1, "fz" + u, ii, "lambda x: " + str(r.randint(1, 99)) + " // (x * nid(" + z + "))")
+    elif kd == 1:
+        cov_add(seen, "Shape.fn_fault_index")
+        raw(ls, 1, "xs" + u + ": List[int] = [1, 2, 3]")
+        mut ix: int = r.randint(0, 2)
+        if hit:
+            ix = r.randint(3, 6)
+        fn_let(seen, ls, 1, "fz" + u, ii, "lambda x: xs" + u + "[nid(" + str(ix) + ")] + x")
+    elif kd == 2:
+        cov_add(seen, "Shape.fn_fault_none")
+        mut init: str = "Pair(1, 2)"
+        if hit:
+            init = "None"
+        raw(ls, 1, "pn" + u + ": Pair = " + init)
+        fn_let(seen, ls, 1, "fz" + u, ii, "lambda x: pn" + u + ".f1 + x")
+    else:
+        cov_add(seen, "Shape.fn_fault_deep")
+        fn_let(seen, ls, 1, "fy" + u, ii, "lambda x: fzt(x, nid(" + z + "))")
+        fn_let(seen, ls, 1, "fz" + u, ii, "lambda x: fy" + u + "(x + 1) * 2")
+    if hit:
+        cov_add(seen, "Shape.fn_fault_hit")
+    raw(ls, 1, "print(" + q(pfx + ".s") + ")")
+    raw(ls, 1, "print(" + q(pfx + ".v:") + " + str(fz" + u + "(" + pick_one(r, helpers) + "(" + str(r.randint(1, 5)) + "))))")
+
+
+struct FnOut:
+    """The family's text and main's calls."""
+    text: str
+    calls: List[Stmt]
+    last: List[Stmt]
+
+
+task fn_unit_crossing(mut r: Random, mut seen: List[str], mut ls: List[str], pfx: str, u: str):
+    """Shape 5: a closure crossing a spawn argument, an await result, a
+    struct field and a List (the FUNC crossing row, #567 S4)."""
+    ii: Type = fn_type([tname("int")], tname("int"))
+    cov_add(seen, "Shape.fn_lambda")
+    cov_add(seen, "Shape.fn_cross_spawn")
+    xs: str = "xs" + u
+    k: str = "k" + u
+    raw(ls, 1, "mut " + xs + ": List[int] = [" + str(r.randint(-5, 5)) + ", " + str(r.randint(-5, 5)) + "]")
+    raw(ls, 1, k + ": int = nid(" + str(r.randint(1, 4)) + ")")
+    fn_let(seen, ls, 1, "g" + u, ii, "lambda x: x * " + k + " + len(" + xs + ")")
+    raw(ls, 1, "with Domain() as dx" + u + ":")
+    raw(ls, 2, "ha" + u + " = spawn fxapply(g" + u + ", " + str(r.randint(-9, 9)) + ") inside dx" + u)
+    if r.randint(0, 1) == 0:
+        # the parent's write AFTER the spawn: the child's copy must not see it
+        cov_add(seen, "Shape.fn_cross_parent_write")
+        raw(ls, 2, xs + ".append(" + str(r.randint(-9, 9)) + ")")
+    cov_add(seen, "Shape.fn_cross_await")
+    raw(ls, 2, "hm" + u + " = spawn fxmake(" + str(r.randint(-9, 9)) + ") inside dx" + u)
+    cov_add(seen, "Shape.fn_cross_box")
+    raw(ls, 2, "hb" + u + " = spawn fxbox(FnBox(g" + u + ", " + str(r.randint(-9, 9)) + ")) inside dx" + u)
+    cov_add(seen, "Shape.fn_cross_list")
+    raw(ls, 2, "hl" + u + " = spawn fxlist([g" + u + ", lambda y: y - " + k + "], " + str(r.randint(-9, 9)) + ") inside dx" + u)
+    # await in a random order (the #570 order class)
+    mut order: List[str] = ["a", "m", "b", "l"]
+    mut i: int = len(order) - 1
+    while i > 0:
+        jj: int = r.randint(0, i)
+        tmp: str = order[i]
+        order[i] = order[jj]
+        order[jj] = tmp
+        i = i - 1
+    for w in order:
+        if w == "m":
+            fn_let(seen, ls, 2, "m" + u, ii, "await hm" + u)
+        else:
+            raw(ls, 2, "r" + w + u + ": int = await h" + w + u)
+    raw(ls, 1, "print(" + q(pfx + ".x:") + " + str(ra" + u + ") + \" \" + str(m" + u + "(" + str(r.randint(-9, 9)) + ")) + \" \" + str(rb" + u + ") + \" \" + str(rl" + u + ") + \" \" + str(len(" + xs + ")))")
+
+
+task rand_fnval(mut r: Random, g: NumGen, mut seen: List[str], helpers: List[str], shapes: List[int], size: int) -> FnOut:
+    """The function-value family (see the section header)."""
+    mut out: List[str] = []
+    out.append("struct FnBox:\n    \"\"\"A function-typed field beside an int.\"\"\"\n    f: (int) -> int\n    k: int\n")
+    if has_shape(shapes, 5):
+        # The crossing helpers (shape 5): each parks before it reads, so the
+        # parent's write after the spawn is ordered before the read at one
+        # core, which is where a SHARE would be observable.
+        out.append("task fxapply(f: (int) -> int, v: int) -> int:\n    \"\"\"Apply a crossed closure after a park.\"\"\"\n    time.sleep(1)\n    return f(v)\n")
+        out.append("task fxmake(k: int) -> (int) -> int:\n    \"\"\"Mint a closure over a child local and a child list.\"\"\"\n    time.sleep(1)\n    ys: List[int] = [k, k + 1]\n    return lambda x: x + ys[1] - ys[0] + k\n")
+        out.append("task fxbox(b: FnBox) -> int:\n    \"\"\"Call a crossed struct's closure field.\"\"\"\n    time.sleep(1)\n    return b.f(b.k)\n")
+        out.append("task fxlist(fs: List[(int) -> int], v: int) -> int:\n    \"\"\"Call every closure of a crossed list.\"\"\"\n    time.sleep(1)\n    mut s: int = 0\n    for f in fs:\n        s = s + f(v)\n    return s\n")
+    out.append("task fapp(f: (int) -> int, v: int) -> int:\n    \"\"\"Apply a function value.\"\"\"\n    return f(v)\n")
+    out.append("task fapp2(f: (int) -> int, g: (int) -> int, v: int) -> int:\n    \"\"\"Apply two function values, in order.\"\"\"\n    return g(f(v)) - f(v)\n")
+    out.append("task fzt(x: int, z: int) -> int:\n    \"\"\"Faults on a zero divisor when z is 0.\"\"\"\n    return x // z\n")
+    mut calls: List[Stmt] = []
+    mut last: List[Stmt] = []
+    mut ls: List[str] = []
+    mut ui: int = 0
+    for s in shapes:
+        u: str = str(ui)
+        pfx: str = "fv." + u
+        if s == 1:
+            fn_unit_captures(r, seen, ls, helpers, pfx, u)
+        elif s == 2:
+            cov_add(seen, "Shape.fn_lambda")
+            nn: int = r.randint(1, 3)
+            mut j: int = 0
+            while j < nn:
+                raw(ls, 1, "print(" + q(pfx + "." + str(j) + ":") + " + str(" + fn_nest_expr(r, seen, helpers, r.randint(1, 3), "nid(" + str(r.randint(-5, 5)) + ")") + "))")
+                j = j + 1
+        elif s == 3:
+            nt: int = r.randint(1, 3)
+            mut j3: int = 0
+            while j3 < nt:
+                fn_unit_typed(r, g, seen, ls, helpers, pfx + "." + str(j3), u + "_" + str(j3))
+                j3 = j3 + 1
+        elif s == 4:
+            fn_unit_containers(r, seen, ls, helpers, pfx, u, size)
+        elif s == 5:
+            # Its OWN task: the crossing parks (a Domain), so `fvx()` is a
+            # sync call to an async task and must be a plain `Let` binding
+            # in main (the `conc0` shape), never an operand inside `fv0`'s
+            # print (a parking callee has no plain symbol natively).
+            mut xl: List[str] = []
+            fn_unit_crossing(r, seen, xl, pfx, u)
+            raw(xl, 1, "return 0")
+            out.append(task_text("task fvx() -> int", "Generated function-value crossings (tools/fuzz/gen.velo, --fnval 5).", xl))
+            calls.append(Let("fvx_r", False, True, int_type(), True, Call(Ident("fvx"), [])))
+            calls.append(print_str(cat_str("fvx:", Ident("fvx_r"))))
+        ui = ui + 1
+    if len(ls) > 0:
+        raw(ls, 1, "return 0")
+        out.append(task_text("task fv0() -> int", "Generated function values (tools/fuzz/gen.velo, --fnval).", ls))
+        calls.append(print_str(cat_str("fv0:", Call(Ident("fv0"), []))))
+    if has_shape(shapes, 6):
+        mut fl: List[str] = []
+        nf: int = r.randint(1, 2)
+        mut j6: int = 0
+        while j6 < nf:
+            fn_unit_fault(r, seen, fl, helpers, "ft." + str(j6), "f" + str(j6))
+            j6 = j6 + 1
+        raw(fl, 1, "return 0")
+        out.append(task_text("task ft() -> int", "Generated faults inside lambda bodies (tools/fuzz/gen.velo, --fnval).", fl))
+        last.append(print_str(cat_str("ft:", Call(Ident("ft"), []))))
+    return FnOut("\n".join(out), calls, last)
+
+
+# ---------------------------------------------------------------------------
+# The checker-soundness family (gitea #745), behind `--flow S`. The other
+# families ask whether the BACKENDS agree; this one asks whether the CHECKER
+# is sound at the places its symbol table is merged -- loop edges, branch
+# joins, defer bodies, lambda scopes -- the places gitea #725 / #733 / #690 /
+# #696 each found a wrong acceptance (a program the checker should have
+# refused, accepted, and the VM and native then saw different types or a
+# dead handle). Shapes (the issue's numbers):
+#
+#   1 handles: a Socket moved by a `spawn` on an if/else arm, on a loop's
+#     `break` / `continue` / `break outer`, with a `defer` body naming it;
+#   2 refined locals: a `type FlwPos = int where self > 0` local rebound on
+#     a loop's continue edge, its fall-through back edge, a `for` back edge
+#     and the two arms of an `if` join;
+#   3 `defer` / `errdefer` bodies that read AND write an outer local, armed
+#     at the top of a task, in an `if` block and in a loop body, with a
+#     retype of the local (`x = x / 2`, a `for x` variable, a `match`
+#     capture, a re-declaration) after (or before) the defer;
+#   4 labelled `break outer` / `continue outer` / `continue inner` out of
+#     nested loops, with an inferred local retyped on the jump path;
+#   5 a lambda whose parameter SHADOWS an outer name (a task local, a task
+#     parameter, a loop variable) at a different type, with the outer name
+#     used afterwards.
+#
+# THE ORACLE IS TWO-SIDED. Every shape builds a LEGAL unit by default: it
+# must be accepted and agree under parity (a checker that is stricter than
+# the language shows as a CHECKER REJECTED line, which fuzz_smoke fails on).
+# One program in four also carries ONE deliberately ILLEGAL unit -- the same
+# shape with a single wrong edge (the moved handle used again, the plain int
+# passed where a FlwPos is due, the retyped local read) -- but only when no
+# other knob family is on (a refused program never reaches parity) -- and a
+# `# fuzz-expect: <diagnostic substring>` line: tools/fuzz.sh requires the
+# checker to refuse it, with that diagnostic. An ACCEPTED expect-reject
+# program is a WRONG ACCEPTANCE finding (class 7), a different diagnostic a
+# WRONG DIAGNOSTIC one; the refusals are tallied per diagnostic so a sweep
+# shows the refusal mix. Teeth: re-plant #725 / #733 / #690 / #696
+# (docs/fuzzer.md).
+# ---------------------------------------------------------------------------
+
+struct FlowOut:
+    """The family's text, main's calls and the expectation of the one
+    illegal unit ("" when the program is legal)."""
+    text: str
+    calls: List[Stmt]
+    expect: str
+
+
+task flow_decls_text() -> str:
+    """The shared declarations: the refinement and its builders, the error
+    struct and the handle consumer."""
+    mut ls: List[str] = []
+    ls.append("type FlwPos = int where self > 0")
+    ls.append("")
+    ls.append("error struct FlwErr:")
+    ls.append("    code: int")
+    ls.append("")
+    ls.append("task flwserve(c: Socket) -> int:")
+    ls.append("    \"\"\"Consume a moved handle.\"\"\"")
+    ls.append("    close(c)")
+    ls.append("    return 7")
+    ls.append("")
+    ls.append("task flw_mk(n: int) -> FlwPos:")
+    ls.append("    \"\"\"Refine n, or fall back to 1.\"\"\"")
+    ls.append("    match n:")
+    ls.append("        case FlwPos as q:")
+    ls.append("            return q")
+    ls.append("        case _:")
+    ls.append("            return flw_mk(1)")
+    ls.append("")
+    ls.append("task flw_want(p: FlwPos) -> int:")
+    ls.append("    \"\"\"Take a refined value.\"\"\"")
+    ls.append("    return p * 2")
+    return "\n".join(ls) + "\n"
+
+
+task flow_expr(mut r: Random, v: str) -> str:
+    """A small int expression over the variable `v`."""
+    k: int = r.randint(1, 9)
+    n: int = r.randint(0, 2)
+    if n == 0:
+        return v + " + " + str(k)
+    if n == 1:
+        return v + " * " + str(k) + " - " + str(k)
+    return str(k) + " - " + v
+
+
+task flow_handles(mut r: Random, mut seen: List[str], mut out: List[str], name: str, bad: bool) -> str:
+    """Shape 1: a Socket moved by a spawn across loop edges and joins."""
+    v: int = r.randint(0, 3)
+    n: int = r.randint(2, 5)
+    k: int = r.randint(1, n)
+    m: int = r.randint(2, 3)
+    form: int = r.randint(0, 1)
+    mut ls: List[str] = []
+    raw(ls, 1, "mut acc: int = 0")
+    raw(ls, 1, "mut i: int = 0")
+    if v == 0 or v == 3:
+        # the handle is bound outside the loop and used at its head; the move
+        # sits on the loop's exit edge (legal) or on its continue edge (bad).
+        raw(ls, 1, "match listen(0):")
+        raw(ls, 2, "case IoError(ep, code):")
+        raw(ls, 3, "return -1")
+        raw(ls, 2, "case c:")
+        raw(ls, 3, "with Domain() as d:")
+        if v == 0:
+            cov_add(seen, "Shape.flow_handle_break")
+            raw(ls, 4, "while i < " + str(n) + ":")
+            raw(ls, 5, "i += 1")
+            raw(ls, 5, "acc += sock_port(c) * 0 + 1")
+            raw(ls, 5, "if i == " + str(k) + ":")
+            raw(ls, 6, "f = spawn flwserve(c) inside d")
+            raw(ls, 6, "acc += await f")
+            if bad and form == 0:
+                raw(ls, 6, "continue")
+            else:
+                raw(ls, 6, "break")
+        else:
+            cov_add(seen, "Shape.flow_handle_named")
+            raw(ls, 4, "while i < " + str(n) + " as outer:")
+            raw(ls, 5, "i += 1")
+            raw(ls, 5, "acc += sock_port(c) * 0 + 1")
+            raw(ls, 5, "for j in range(3):")
+            raw(ls, 6, "if j == 1 and i == " + str(k) + ":")
+            raw(ls, 7, "f = spawn flwserve(c) inside d")
+            raw(ls, 7, "acc += await f")
+            if bad and form == 0:
+                raw(ls, 7, "continue outer")
+            else:
+                raw(ls, 7, "break outer")
+            raw(ls, 6, "acc += j")
+        if bad and form == 1:
+            cov_add(seen, "Shape.flow_handle_after_loop")
+            raw(ls, 4, "acc += sock_port(c)")
+    elif v == 1:
+        # a fresh handle per iteration, moved on one arm and closed on the other
+        cov_add(seen, "Shape.flow_handle_join")
+        raw(ls, 1, "with Domain() as d:")
+        raw(ls, 2, "while i < " + str(n) + ":")
+        raw(ls, 3, "i += 1")
+        raw(ls, 3, "match listen(0):")
+        raw(ls, 4, "case IoError(ep, code):")
+        raw(ls, 5, "return -1")
+        raw(ls, 4, "case c:")
+        raw(ls, 5, "if i % " + str(m) + " == 0:")
+        raw(ls, 6, "f = spawn flwserve(c) inside d")
+        raw(ls, 6, "acc += await f")
+        raw(ls, 5, "else:")
+        raw(ls, 6, "close(c)")
+        if bad:
+            raw(ls, 5, "acc += sock_port(c)")
+    else:
+        raw(ls, 1, "match listen(0):")
+        raw(ls, 2, "case IoError(ep, code):")
+        raw(ls, 3, "return -1")
+        raw(ls, 2, "case c:")
+        if bad or form == 0:
+            # a defer body that names the handle, and a spawn that moves it
+            cov_add(seen, "Shape.flow_handle_defer_move")
+            raw(ls, 3, "with Domain() as d:")
+            raw(ls, 4, "defer:")
+            if bad:
+                raw(ls, 5, "acc += sock_port(c) * 0 + " + str(k))
+            else:
+                raw(ls, 5, "acc += " + str(k))
+            raw(ls, 4, "f = spawn flwserve(c) inside d")
+            raw(ls, 4, "acc += await f")
+        else:
+            cov_add(seen, "Shape.flow_handle_defer_close")
+            raw(ls, 3, "defer:")
+            raw(ls, 4, "close(c)")
+            raw(ls, 4, "acc += " + str(k))
+            raw(ls, 3, "acc += sock_port(c) * 0 + 1")
+    raw(ls, 1, "return acc")
+    out.append(task_text("task " + name + "() -> int", "Generated handle moves (tools/fuzz/gen.velo, --flow 1).", ls))
+    return "was moved into a spawned task"
+
+
+task flow_rebind(mut r: Random, mut ls: List[str], level: int, name: str, arg: str, bad: bool):
+    """Rebind the refined local `name`: to a refined value (legal, sometimes
+    through a plain int first) or, when `bad`, to a plain int."""
+    if bad:
+        if r.randint(0, 1) == 0:
+            raw(ls, level, name + " = -5")
+        else:
+            raw(ls, level, name + " = acc")
+        return
+    if r.randint(0, 2) == 0:
+        raw(ls, level, name + " = -5")
+    raw(ls, level, name + " = flw_mk(" + flow_expr(r, arg) + ")")
+
+
+task flow_refine(mut r: Random, mut seen: List[str], mut out: List[str], name: str, bad: bool) -> str:
+    """Shape 2: a refined local rebound on loop edges and at an `if` join."""
+    site: int = -1
+    if bad:
+        site = r.randint(0, 4)
+    n: int = r.randint(2, 5)
+    mut ls: List[str] = []
+    raw(ls, 1, "mut acc: int = 0")
+    raw(ls, 1, "p = flw_mk(" + str(r.randint(1, 9)) + ")")
+    raw(ls, 1, "mut i: int = 0")
+    raw(ls, 1, "while i < " + str(n) + ":")
+    raw(ls, 2, "i += 1")
+    raw(ls, 2, "acc += flw_want(p)")
+    raw(ls, 2, "if i == " + str(r.randint(1, n)) + ":")
+    cov_add(seen, "Shape.flow_refine_continue")
+    flow_rebind(r, ls, 3, "p", "i", site == 0)
+    raw(ls, 3, "continue")
+    cov_add(seen, "Shape.flow_refine_backedge")
+    flow_rebind(r, ls, 2, "p", "acc", site == 1)
+    raw(ls, 1, "for j in range(" + str(r.randint(2, 4)) + "):")
+    raw(ls, 2, "acc += flw_want(p)")
+    raw(ls, 2, "if j == 1:")
+    cov_add(seen, "Shape.flow_refine_for")
+    flow_rebind(r, ls, 3, "p", "j", site == 2)
+    raw(ls, 3, "continue")
+    raw(ls, 1, "q = flw_mk(" + str(r.randint(1, 9)) + ")")
+    raw(ls, 1, "if acc > " + str(r.randint(5, 40)) + ":")
+    cov_add(seen, "Shape.flow_refine_join")
+    flow_rebind(r, ls, 2, "q", "acc", site == 3)
+    raw(ls, 1, "else:")
+    flow_rebind(r, ls, 2, "q", "i", site == 4)
+    raw(ls, 1, "acc += flw_want(q)")
+    raw(ls, 1, "return acc")
+    out.append(task_text("task " + name + "() -> int", "Generated refined rebinds (tools/fuzz/gen.velo, --flow 2).", ls))
+    return "expects FlwPos, got int"
+
+
+task flow_retype_site(mut r: Random, mut ls: List[str], level: int, form: int):
+    """A statement retyping the int local `x`."""
+    if form == 0:
+        raw(ls, level, "x = x / 2")
+    elif form == 1:
+        raw(ls, level, "for x in [1.5, 2.5]:")
+        raw(ls, level + 1, "print(x)")
+    elif form == 2:
+        raw(ls, level, "match \"s\":")
+        raw(ls, level + 1, "case x:")
+        raw(ls, level + 2, "print(x)")
+    else:
+        raw(ls, level, "x: float = " + str(r.randint(1, 9)) + ".5")
+
+
+task flow_defers(mut r: Random, mut seen: List[str], mut out: List[str], name: str, bad: bool) -> str:
+    """Shape 3: defer / errdefer bodies reading and writing an outer local,
+    and a retype of that local."""
+    mode: int = r.randint(0, 2)
+    form: int = r.randint(0, 3)
+    legal: int = r.randint(0, 2)
+    k1: int = r.randint(1, 9)
+    # a LEGAL retype keeps x single-typed afterwards, so it is a plain
+    # assignment or a re-declaration (a `for x` / `match` capture binds x
+    # only inside, leaving later reads ambiguous: that is a refusal)
+    mut lform: int = 0
+    if form >= 2:
+        lform = 3
+    mut ls: List[str] = []
+    raw(ls, 1, "mut x = " + str(r.randint(1, 9)))
+    raw(ls, 1, "mut y = " + str(r.randint(1, 9)))
+    raw(ls, 1, "mut acc: int = 0")
+    # legal option 2 retypes x BEFORE any defer is armed
+    if (not bad) and legal == 2:
+        cov_add(seen, "Shape.flow_defer_retype_before")
+        flow_retype_site(r, ls, 1, lform)
+    mut ind: int = 1
+    if mode == 0:
+        cov_add(seen, "Shape.flow_defer_top")
+    elif mode == 1:
+        cov_add(seen, "Shape.flow_defer_block")
+        raw(ls, 1, "if acc == 0:")
+        ind = 2
+    else:
+        cov_add(seen, "Shape.flow_defer_loop")
+        raw(ls, 1, "for k in range(" + str(r.randint(2, 3)) + "):")
+        ind = 2
+    raw(ls, ind, "defer:")
+    raw(ls, ind + 1, "print(" + q(name + ".d") + " + str(x))")
+    raw(ls, ind + 1, "x = x + " + str(k1))
+    if mode == 0:
+        cov_add(seen, "Shape.flow_errdefer")
+        raw(ls, ind, "errdefer:")
+        raw(ls, ind + 1, "print(" + q(name + ".e") + " + str(x))")
+    raw(ls, ind, "acc += len(str(x))")
+    if mode == 0:
+        if bad:
+            flow_retype_site(r, ls, ind, form)
+        elif legal == 0:
+            raw(ls, ind, "x = x * " + str(r.randint(2, 4)) + " + 1")
+        elif legal == 1:
+            raw(ls, ind, "y = y / 2")
+            raw(ls, ind, "print(y)")
+    else:
+        if bad:
+            flow_retype_site(r, ls, ind, form)
+        elif legal == 0:
+            raw(ls, ind, "x = x * " + str(r.randint(2, 4)) + " + 1")
+        elif legal == 1 and mode == 1:
+            raw(ls, ind, "y = y / 2")
+            raw(ls, ind, "print(y)")
+        elif legal == 1:
+            raw(ls, ind, "y = y + 1")
+        if (not bad) and legal == 0:
+            # the pin ends with the declaring block: a retype after it is fine
+            cov_add(seen, "Shape.flow_defer_retype_after")
+            flow_retype_site(r, ls, 1, lform)
+    raw(ls, 1, "print(" + q(name + ".x") + " + str(x))")
+    raw(ls, 1, "if n > 0:")
+    raw(ls, 2, "fail FlwErr(n)")
+    raw(ls, 1, "return acc")
+    out.append(task_text("task " + name + "_f(n: int) -> int ! FlwErr", "Generated defer bodies (tools/fuzz/gen.velo, --flow 3).", ls))
+    mut w: List[str] = []
+    raw(w, 1, "mut tot: int = 0")
+    raw(w, 1, "match " + name + "_f(0):")
+    raw(w, 2, "case FlwErr(c):")
+    raw(w, 3, "tot += c")
+    raw(w, 2, "case v:")
+    raw(w, 3, "tot += v")
+    raw(w, 1, "match " + name + "_f(" + str(r.randint(1, 3)) + "):")
+    raw(w, 2, "case FlwErr(c2):")
+    raw(w, 3, "tot += c2 * 100")
+    raw(w, 2, "case v2:")
+    raw(w, 3, "tot += v2")
+    raw(w, 1, "return tot")
+    out.append(task_text("task " + name + "() -> int", "Run the generated defer task, clean and failing (tools/fuzz/gen.velo, --flow 3).", w))
+    return "cannot retype"
+
+
+task flow_loop_arm(mut r: Random, mut ls: List[str], level: int, bad: bool):
+    """The state change on a jump path: a retype of the inferred int `v`
+    (bad), a same-type update, a RESTORED retype (`v = "s"; v = 3` before the
+    jump -- legal; it aborted the VM's kinds lane until gitea #769, finding F1
+    of #745, docs/fuzzer.md), or none."""
+    if bad:
+        raw(ls, level, "v = \"s\"")
+        return
+    c: int = r.randint(0, 3)
+    if c == 0:
+        raw(ls, level, "v = v + " + str(r.randint(1, 5)))
+    elif c == 1:
+        raw(ls, level, "v = v * " + str(r.randint(2, 3)))
+    elif c == 2:
+        raw(ls, level, "w += 1")
+    else:
+        raw(ls, level, "v = \"s\"")
+        raw(ls, level, "v = " + str(r.randint(1, 9)))
+
+
+task flow_loops(mut r: Random, mut seen: List[str], mut out: List[str], name: str, bad: bool) -> str:
+    """Shape 4: labelled jumps out of nested loops carrying state."""
+    arm: int = -1
+    if bad:
+        arm = r.randint(0, 2)
+    n: int = r.randint(3, 5)
+    m: int = r.randint(2, 4)
+    mut ls: List[str] = []
+    raw(ls, 1, "mut acc: int = 0")
+    raw(ls, 1, "mut i: int = 0")
+    raw(ls, 1, "mut v = " + str(r.randint(1, 9)))
+    raw(ls, 1, "mut w: int = 0")
+    raw(ls, 1, "while i < " + str(n) + " as outer:")
+    raw(ls, 2, "i += 1")
+    raw(ls, 2, "for j in range(" + str(m) + ") as inner:")
+    raw(ls, 3, "v += j")
+    cov_add(seen, "Shape.flow_loop_continue_outer")
+    raw(ls, 3, "if j == 1 and i == 2:")
+    flow_loop_arm(r, ls, 4, arm == 0)
+    raw(ls, 4, "continue outer")
+    cov_add(seen, "Shape.flow_loop_break_outer")
+    raw(ls, 3, "if i == " + str(n - 1) + " and j == 0:")
+    flow_loop_arm(r, ls, 4, arm == 1)
+    raw(ls, 4, "break outer")
+    cov_add(seen, "Shape.flow_loop_continue_inner")
+    raw(ls, 3, "if j == " + str(m - 1) + ":")
+    flow_loop_arm(r, ls, 4, arm == 2)
+    raw(ls, 4, "continue inner")
+    raw(ls, 3, "acc += v")
+    raw(ls, 2, "w += 1")
+    raw(ls, 1, "print(" + q(name + ".s") + " + str(i) + \" \" + str(w))")
+    raw(ls, 1, "return acc + v + w")
+    out.append(task_text("task " + name + "() -> int", "Generated labelled jumps (tools/fuzz/gen.velo, --flow 4).", ls))
+    return "no single type here"
+
+
+task flow_lambdas(mut r: Random, mut seen: List[str], mut out: List[str], name: str, bad: bool) -> str:
+    """Shape 5: a lambda parameter shadowing an outer name at another type."""
+    ctx: int = r.randint(0, 2)
+    c0: int = r.randint(1, 9)
+    c1: int = r.randint(1, 9)
+    mut ls: List[str] = []
+    mut head: str = "task " + name + "() -> int"
+    cov_add(seen, "Shape.flow_lambda_shadow")
+    if ctx == 0:
+        cov_add(seen, "Shape.flow_lambda_shadow_local")
+        raw(ls, 1, "x = " + str(c0))
+        raw(ls, 1, "mut y: int = " + str(c1))
+    elif ctx == 1:
+        cov_add(seen, "Shape.flow_lambda_shadow_param")
+        head = "task " + name + "_p(x: int) -> int"
+        raw(ls, 1, "mut y: int = " + str(c1))
+    else:
+        cov_add(seen, "Shape.flow_lambda_shadow_loopvar")
+        raw(ls, 1, "mut y: int = " + str(c1))
+        raw(ls, 1, "mut tot: int = 0")
+        raw(ls, 1, "for x in range(" + str(r.randint(2, 3)) + "):")
+    lv: int = 1
+    if ctx == 2:
+        lv = 2
+    raw(ls, lv, "f: (str) -> str = lambda x: x + \"!\"")
+    raw(ls, lv, "print(" + q(name + ".f") + " + f(\"a\"))")
+    raw(ls, lv, "g: (int) -> (int) -> int = lambda x: lambda y: x * 10 + y")
+    raw(ls, lv, "print(" + q(name + ".g") + " + str(g(2)(3)) + \" \" + str(x) + \" \" + str(y))")
+    if r.randint(0, 1) == 0:
+        cov_add(seen, "Shape.flow_lambda_shadow_float")
+        raw(ls, lv, "h: (float) -> float = lambda y: y * 0.5")
+        raw(ls, lv, "print(" + q(name + ".h") + " + str(h(3.0)) + \" \" + str(y))")
+    if bad:
+        raw(ls, lv, "print(" + q(name + ".bad") + " + str(x + \"a\"))")
+    else:
+        raw(ls, lv, "print(" + q(name + ".use") + " + str(x + 1) + \" \" + str(y + 1))")
+    if ctx == 2:
+        raw(ls, lv, "tot += x + y")
+        raw(ls, 1, "return tot")
+    else:
+        raw(ls, 1, "return x + y")
+    out.append(task_text(head, "Generated shadowing lambdas (tools/fuzz/gen.velo, --flow 5).", ls))
+    if ctx == 1:
+        mut w: List[str] = []
+        raw(w, 1, "return " + name + "_p(" + str(c0) + ")")
+        out.append(task_text("task " + name + "() -> int", "Call the parameter-shadowing unit (tools/fuzz/gen.velo, --flow 5).", w))
+    return "cannot mix int and str"
+
+
+task rand_flow(mut r: Random, mut seen: List[str], shapes: List[int], allow_bad: bool) -> FlowOut:
+    """The checker-soundness family (see the section header). `allow_bad`
+    is false when another knob family is on: a refused program never
+    reaches parity, so its other families would go unrun."""
+    mut out: List[str] = []
+    out.append(flow_decls_text())
+    mut units: List[int] = []
+    for s in shapes:
+        units.append(s)
+        if r.randint(0, 2) == 0:
+            units.append(s)
+    # one program in four carries one illegal unit
+    mut badidx: int = -1
+    if r.randint(0, 3) == 0:
+        badidx = r.randint(0, len(units) - 1)
+    if not allow_bad:
+        badidx = -1
+    mut calls: List[Stmt] = []
+    mut expect: str = ""
+    mut idx: int = 0
+    for s in units:
+        name: str = "flw" + str(s) + "_" + str(idx)
+        bad: bool = idx == badidx
+        mut e: str = ""
+        if s == 1:
+            e = flow_handles(r, seen, out, name, bad)
+        elif s == 2:
+            e = flow_refine(r, seen, out, name, bad)
+        elif s == 3:
+            e = flow_defers(r, seen, out, name, bad)
+        elif s == 4:
+            e = flow_loops(r, seen, out, name, bad)
+        else:
+            e = flow_lambdas(r, seen, out, name, bad)
+        if bad:
+            expect = e
+        calls.append(Let(name + "_r", False, True, int_type(), True, Call(Ident(name), [])))
+        calls.append(print_str(cat_str(name + ":", Ident(name + "_r"))))
+        idx = idx + 1
+    return FlowOut("\n".join(out), calls, expect)
+
+
+# ---------------------------------------------------------------------------
+# AST-kind coverage (gitea #372): which curated `ast` variants a program
+# was built from. `rand_program` appends the result as one trailing comment
+# line, `# fuzz-coverage: <key> <key> ...`; `tools/fuzz.sh --coverage`
+# aggregates it over a seed range and compares against EVERY variant the
+# `ast` module defines (read from ast.velo itself, never a hand list).
+# fuzz.sh greps this file for each variant's quoted `"Expr.X"`/`"Stmt.X"`
+# key and reports a variant with no arm here as a WALKER GAP. The walk
+# undercounts on purpose (the safe direction): it does not descend into
+# `Call` kwargs, `Slice` bounds, a `With`'s deadline/isolate expressions or
+# a `For` annotation, none of which this generator fills today.
+# ---------------------------------------------------------------------------
+
+task cov_add(mut seen: List[str], key: str):
+    """Record `key` once."""
+    for k in seen:
+        if k == key:
+            return
+    seen.append(key)
+
+
+task cov_type(t: Type, mut seen: List[str]):
+    """A `Type`'s forms: `TypeForm.<field>` for each non-empty optional
+    field of `ast.Type` (generic args, shape extents, error union, module
+    qualifier, function type), `TypeForm.name` for a bare name."""
+    if len(t.args) == 0 and len(t.extents) == 0 and len(t.errors) == 0 and len(t.qualifier) == 0 and not t.is_func and len(t.name) > 0:
+        cov_add(seen, "TypeForm.name")
+    if len(t.args) > 0:
+        cov_add(seen, "TypeForm.args")
+    if len(t.extents) > 0:
+        cov_add(seen, "TypeForm.extents")
+    if len(t.errors) > 0:
+        cov_add(seen, "TypeForm.errors")
+    if len(t.qualifier) > 0:
+        cov_add(seen, "TypeForm.qualifier")
+    if t.is_func:
+        cov_add(seen, "TypeForm.is_func")
+    if len(t.func_ret) > 0:
+        cov_add(seen, "TypeForm.func_ret")
+    for a in t.args:
+        cov_type(a, seen)
+    for e in t.errors:
+        cov_type(e, seen)
+    for f in t.func_ret:
+        cov_type(f, seen)
+
+
+task cov_exprs(es: List[Expr], mut seen: List[str]):
+    """Every expression in `es`."""
+    for e in es:
+        cov_expr(e, seen)
+
+
+task cov_expr(e: Expr, mut seen: List[str]):
+    """One expression: `Expr.<Variant>`, plus `BinOp.<n>`/`UnOp.<n>`
+    operator ordinals, recursively."""
+    match e:
+        case Ident(a, pos, builtin):
+            cov_add(seen, "Expr.Ident")
+        case Int(a, pos):
+            cov_add(seen, "Expr.Int")
+        case Float(a, pos):
+            cov_add(seen, "Expr.Float")
+        case Str(a, pos):
+            cov_add(seen, "Expr.Str")
+        case Bool(a, pos):
+            cov_add(seen, "Expr.Bool")
+        case NoneLit(pos):
+            cov_add(seen, "Expr.NoneLit")
+        case Char(a, pos):
+            cov_add(seen, "Expr.Char")
+        case Bytes(a, pos):
+            cov_add(seen, "Expr.Bytes")
+        case Duration(a, pos):
+            cov_add(seen, "Expr.Duration")
+        case Binary(op, lhs, rhs, pos):
+            cov_add(seen, "Expr.Binary")
+            cov_add(seen, "BinOp." + str(int(op)))
+            cov_expr(lhs, seen)
+            cov_expr(rhs, seen)
+        case Unary(op, operand, pos):
+            cov_add(seen, "Expr.Unary")
+            cov_add(seen, "UnOp." + str(int(op)))
+            cov_expr(operand, seen)
+        case Call(callee, cargs, ckw, pos):
+            cov_add(seen, "Expr.Call")
+            cov_expr(callee, seen)
+            cov_exprs(cargs, seen)
+        case Attr(base, a, pos):
+            cov_add(seen, "Expr.Attr")
+            cov_expr(base, seen)
+        case Index(base, idx, pos):
+            cov_add(seen, "Expr.Index")
+            cov_expr(base, seen)
+            cov_expr(idx, seen)
+        case MultiIndex(base, idxs, pos):
+            cov_add(seen, "Expr.MultiIndex")
+            cov_expr(base, seen)
+            cov_exprs(idxs, seen)
+        case Propagate(v, pos):
+            cov_add(seen, "Expr.Propagate")
+            cov_expr(v, seen)
+        case ListLit(els, pos):
+            cov_add(seen, "Expr.ListLit")
+            cov_exprs(els, seen)
+        case TupleLit(els, pos):
+            cov_add(seen, "Expr.TupleLit")
+            cov_exprs(els, seen)
+        case SetLit(els, pos):
+            cov_add(seen, "Expr.SetLit")
+            cov_exprs(els, seen)
+        case DictLit(ks, vs, pos):
+            cov_add(seen, "Expr.DictLit")
+            cov_exprs(ks, seen)
+            cov_exprs(vs, seen)
+        case Cond(cc, te, ee, pos):
+            cov_add(seen, "Expr.Cond")
+            cov_expr(cc, seen)
+            cov_expr(te, seen)
+            cov_expr(ee, seen)
+        case Slice(base, hs, st, hp, sp, hz, sz, pos):
+            cov_add(seen, "Expr.Slice")
+            cov_expr(base, seen)
+        case Opaque(h, pos):
+            cov_add(seen, "Expr.Opaque")
+
+
+task cov_stmts(ss: List[Stmt], mut seen: List[str]):
+    """Every statement in `ss`."""
+    for s in ss:
+        cov_stmt(s, seen)
+
+
+task cov_pattern(p: Pattern, mut seen: List[str]):
+    """A match pattern: `PatKind.<n>`, recursively."""
+    cov_add(seen, "PatKind." + str(int(p.kind)))
+    cov_exprs(p.literal, seen)
+    for sp in p.subpatterns:
+        cov_pattern(sp, seen)
+
+
+task cov_stmt(s: Stmt, mut seen: List[str]):
+    """One statement: `Stmt.<Variant>` (plus `AssignOp.<n>`), recursively
+    through every nested body, expression, type and pattern."""
+    match s:
+        case Let(n, m, ht, ta, hi, init, pos):
+            cov_add(seen, "Stmt.Let")
+            if ht:
+                cov_type(ta, seen)
+            if hi:
+                cov_expr(init, seen)
+        case Assign(target, op, value, pos):
+            cov_add(seen, "Stmt.Assign")
+            cov_add(seen, "AssignOp." + str(int(op)))
+            cov_expr(target, seen)
+            cov_expr(value, seen)
+        case ExprStmt(value, pos):
+            cov_add(seen, "Stmt.ExprStmt")
+            cov_expr(value, seen)
+        case Return(hv, value, pos):
+            cov_add(seen, "Stmt.Return")
+            if hv:
+                cov_expr(value, seen)
+        case Fail(value, pos):
+            cov_add(seen, "Stmt.Fail")
+            cov_expr(value, seen)
+        case If(cond, tb, eb, pos):
+            cov_add(seen, "Stmt.If")
+            cov_expr(cond, seen)
+            cov_stmts(tb, seen)
+            cov_stmts(eb, seen)
+        case While(cond, body, hl, lab, coop, pos):
+            cov_add(seen, "Stmt.While")
+            cov_expr(cond, seen)
+            cov_stmts(body, seen)
+        case For(vn, ht, vt, it, body, hl, lab, coop, pos):
+            cov_add(seen, "Stmt.For")
+            cov_expr(it, seen)
+            cov_stmts(body, seen)
+        case Block(body, pos):
+            cov_add(seen, "Stmt.Block")
+            cov_stmts(body, seen)
+        case Pass(pos):
+            cov_add(seen, "Stmt.Pass")
+        case Break(hl, lab, pos):
+            cov_add(seen, "Stmt.Break")
+        case Continue(hl, lab, pos):
+            cov_add(seen, "Stmt.Continue")
+        case Sleep(d, pos):
+            cov_add(seen, "Stmt.Sleep")
+            cov_expr(d, seen)
+        case Defer(body, oe, pos):
+            cov_add(seen, "Stmt.Defer")
+            cov_stmts(body, seen)
+        case With(n, hd, dl, hi, iso, body, pos):
+            cov_add(seen, "Stmt.With")
+            cov_stmts(body, seen)
+        case Match(subject, arms, pos):
+            cov_add(seen, "Stmt.Match")
+            cov_expr(subject, seen)
+            for arm in arms:
+                cov_pattern(arm.pattern, seen)
+                if arm.has_guard:
+                    cov_expr(arm.guard, seen)
+                cov_stmts(arm.body, seen)
+        case Opaque(h, pos):
+            cov_add(seen, "Stmt.Opaque")
+
+
+task cov_task(t: TaskDecl, mut seen: List[str]):
+    """A whole task: parameter and return annotations, then the body."""
+    for p in t.params:
+        cov_type(p.type_ann, seen)
+    if t.has_ret:
+        cov_type(t.ret_type, seen)
+    cov_stmts(t.body, seen)
+
+
+# ---------------------------------------------------------------------------
+# Fixed-shape pieces, templated as text with seed-chosen constants (see the
+# module docstring's "what is genuinely random vs templated" note).
+# ---------------------------------------------------------------------------
+
+task helper_task_text(name: str, delta: int) -> str:
+    """A side-effecting int->int helper: prints a tag then returns a
+    shifted value. Composing two calls to two different helpers in one
+    expression is what makes evaluation ORDER observable on stdout."""
+    mut ls: List[str] = []
+    ls.append("task " + name + "(a: int) -> int:")
+    ls.append("    \"\"\"Side-effecting helper; prints its tag for order observation.\"\"\"")
+    ls.append("    print(\"" + name + ":\" + str(a))")
+    ls.append("    return a + " + str(delta))
+    return "\n".join(ls) + "\n"
+
+
+task helper_bool_text(name: str) -> str:
+    """A side-effecting bool->bool helper (prints its tag, negates)."""
+    mut ls: List[str] = []
+    ls.append("task " + name + "(a: bool) -> bool:")
+    ls.append("    \"\"\"Side-effecting bool helper.\"\"\"")
+    ls.append("    print(\"" + name + ":\" + str(a))")
+    ls.append("    return not a")
+    return "\n".join(ls) + "\n"
+
+
+task helper_str_text(name: str) -> str:
+    """A side-effecting str->str helper (prints its tag, appends `!`)."""
+    mut ls: List[str] = []
+    ls.append("task " + name + "(a: str) -> str:")
+    ls.append("    \"\"\"Side-effecting str helper.\"\"\"")
+    ls.append("    print(\"" + name + ":\" + a)")
+    ls.append("    return a + \"!\"")
+    return "\n".join(ls) + "\n"
+
+
+task pair_struct_text(step: int) -> str:
+    """A two-field struct with a mutating method -- the receiver-mutation
+    evaluation-order class (CLAUDE.md's worst-bug-class list)."""
+    mut ls: List[str] = []
+    ls.append("struct Pair:")
+    ls.append("    \"\"\"Two ints; bump() mutates f1, exercising receiver-mutation order.\"\"\"")
+    ls.append("    f1: int")
+    ls.append("    f2: int")
+    ls.append("")
+    ls.append("    def bump(mut self) -> int:")
+    ls.append("        \"\"\"Mutate the receiver, then read both fields back.\"\"\"")
+    ls.append("        self.f1 = self.f1 + " + str(step))
+    ls.append("        return self.f1 + self.f2")
+    return "\n".join(ls) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Assembly: one `main` body, mixing the random ast.Stmt section with a
+# handful of FIXED shapes that target the divergence classes #322 names
+# (call-argument order, receiver mutation, tuple reads, List/Dict locals).
+# ---------------------------------------------------------------------------
+
+task rand_program(seed: int, size0: int, conc: int, gens_on: List[int], ext_on: List[int], fn_on: List[int], flow_on: List[int]) -> str:
+    """Build one random, well-typed velo program and return its source
+    text. Separable from `main`/the CLI on purpose -- see the module
+    docstring's "#34 alignment" note."""
+    mut size: int = size0
+    if size < 1:
+        size = 1
+    if size > 8:
+        size = 8
+    mut r: Random = seeded(seed)
+    nhelpers: int = 2 + r.randint(0, 1)
+    mut helpers: List[str] = []
+    mut units: List[str] = []
+    units.append("\"\"\"fuzz/gen: a generated program (seed=" + str(seed) + " size=" + str(size) + ").\"\"\"\nimport time")
+
+    mut hi: int = 0
+    while hi < nhelpers:
+        hname: str = "helperI" + str(hi)
+        helpers.append(hname)
+        hc: int = r.randint(1, 9)
+        units.append(helper_task_text(hname, hc))
+        hi = hi + 1
+    bname: str = "helperB0"
+    units.append(helper_bool_text(bname))
+    sname: str = "helperS0"
+    units.append(helper_str_text(sname))
+    step: int = r.randint(1, 5)
+    units.append(pair_struct_text(step))
+    units.append(edge_decls_text())
+
+    # Exit-edge family (gitea #372): the fallible helper, the Shape
+    # builder, then 1-3 random edge tasks, at least one fallible.
+    mut cov: List[str] = []
+    mut ctr: Counter = Counter(0)
+    mut decls: List[TaskDecl] = []
+    decls.append(mayfail_task(r.randint(-1, 3)))
+    decls.append(mk_shape_task(r.randint(-1, 2)))
+    nedges: int = 1 + r.randint(0, 2)
+    mut edge_names: List[str] = []
+    mut edge_fallible: List[bool] = []
+    mut ei: int = 0
+    while ei < nedges:
+        ename: str = "edge" + str(ei)
+        efall: bool = ei == 0 or r.randint(0, 1) == 0
+        edepth: int = 1 + r.randint(0, 1) + size // 4
+        decls.append(rand_edge_task(r, ctr, helpers, ename, efall, edepth))
+        edge_names.append(ename)
+        edge_fallible.append(efall)
+        ei = ei + 1
+    # Numeric family (gitea #372 slice 2): the identity helpers, then 1-3
+    # pool-driven `numN` tasks, called last in `main` (a fault edge in one
+    # ends the program, so nothing else is skipped).
+    for hd in num_helper_tasks():
+        decls.append(hd)
+    ng: NumGen = NumGen(int_pool(), float_pool(), 16)
+    nnum: int = 1 + r.randint(0, 1) + size // 6
+    mut num_names: List[str] = []
+    mut ni: int = 0
+    while ni < nnum:
+        nname: str = "num" + str(ni)
+        decls.append(num_task(r, ng, cov, nname, 5 + r.randint(0, size)))
+        num_names.append(nname)
+        ni = ni + 1
+    # Generator family (gitea #372 slice 3): 1-3 generators (1 in 3
+    # small enough to collect eagerly), 1-2 consumers and a
+    # coop/parking task, called from `main` before the numeric tasks.
+    mut gens: List[GenInfo] = []
+    ngen: int = 1 + r.randint(0, 1) + size // 6
+    mut gi2: int = 0
+    while gi2 < ngen:
+        gname: str = "g" + str(gi2)
+        gfall: bool = r.randint(0, 2) == 0
+        gsmall: bool = r.randint(0, 2) == 0
+        units.append(rand_generator(r, ng, cov, gname, gfall, gsmall, gens))
+        gens.append(GenInfo(gname, gfall, gsmall))
+        gi2 = gi2 + 1
+    mut gen_calls: List[Stmt] = []
+    nuse: int = 1 + r.randint(0, 1)
+    mut ui: int = 0
+    while ui < nuse:
+        uname: str = "gu" + str(ui)
+        gu: GenUse = rand_gen_consumer(r, cov, uname, gens)
+        units.append(gu.text)
+        for st in call_print_stmts(uname, gu.fallible):
+            gen_calls.append(st)
+        ui = ui + 1
+    decls.append(rand_coop_task(r, ng, cov, "co0"))
+    gen_calls.append(Let("co0_r", False, True, int_type(), True, Call(Ident("co0"), [])))
+    gen_calls.append(print_str(cat_str("co0:", Ident("co0_r"))))
+    # Concurrency family (gitea #372 slice 3), only with `--conc N`.
+    mut conc_calls: List[Stmt] = []
+    if conc > 0:
+        co: ConcOut = rand_conc(r, cov, helpers, conc, "conc0")
+        units.append(co.decls)
+        units.append(co.driver)
+        conc_calls.append(Let("conc0_r", False, True, int_type(), True, Call(Ident("conc0"), [])))
+        conc_calls.append(print_str(cat_str("conc0:", Ident("conc0_r"))))
+    # The generator-convergence family (gitea #568 S7), only with
+    # `--gens S`, from its own stream (see parse_shapes).
+    mut gens_last: List[Stmt] = []
+    if len(gens_on) > 0:
+        mut gr: Random = seeded(seed * 1000003 + 568)
+        go: GensOut = rand_gens(gr, cov, gens_on)
+        units.append(go.text)
+        for st in go.calls:
+            gen_calls.append(st)
+        for st in go.last:
+            gens_last.append(st)
+    # The @extern family (gitea #569 S6), only with `--ext S`.
+    mut ext_last: List[Stmt] = []
+    if len(ext_on) > 0:
+        mut xr: Random = seeded(seed * 1000003 + 569)
+        xo: ExtOut = rand_ext(xr, ng, cov, helpers, ext_on)
+        units.append(xo.text)
+        for st in xo.calls:
+            gen_calls.append(st)
+        for st in xo.last:
+            ext_last.append(st)
+    # The function-value family (gitea #567 S6), only with `--fnval S`.
+    mut fn_last: List[Stmt] = []
+    if len(fn_on) > 0:
+        mut fr: Random = seeded(seed * 1000003 + 567)
+        fo: FnOut = rand_fnval(fr, ng, cov, helpers, fn_on, size)
+        units.append(fo.text)
+        for st in fo.calls:
+            gen_calls.append(st)
+        for st in fo.last:
+            fn_last.append(st)
+    # The checker-soundness family (gitea #745), only with `--flow S`. Its
+    # calls join the others' (every flow task is bound by a plain `Let`:
+    # the handle units park); an illegal unit leaves its expectation as a
+    # `# fuzz-expect:` line for tools/fuzz.sh.
+    mut flow_expect: str = ""
+    if len(flow_on) > 0:
+        mut wr: Random = seeded(seed * 1000003 + 745)
+        wo: FlowOut = rand_flow(wr, cov, flow_on, conc == 0 and len(gens_on) == 0 and len(ext_on) == 0 and len(fn_on) == 0)
+        units.append(wo.text)
+        for st in wo.calls:
+            gen_calls.append(st)
+        flow_expect = wo.expect
+    for d in decls:
+        cov_task(d, cov)
+        units.append(task_to_source(d, 0, "task"))
+
+    mut scope: List[str] = []
+    mut body: List[Stmt] = []
+    seed_var: str = "gv_seed"
+    body.append(Let(seed_var, True, True, Type("int", []), True, Int(str(r.randint(0, 9)))))
+    scope.append(seed_var)
+
+    trip: int = 2 + size % 4
+    mut k: int = 0
+    while k < size:
+        more: List[Stmt] = rand_top_stmt(r, helpers, scope, 2, trip, k)
+        for st in more:
+            body.append(st)
+        k = k + 1
+
+    other_helper: str = helpers[(nhelpers - 1) % nhelpers]
+
+    # Call-argument evaluation order: two side-effecting calls as sibling
+    # arguments of one Binary.
+    a1: int = r.randint(-5, 5)
+    a2: int = r.randint(-5, 5)
+    order_init: Expr = Binary(BinOp.ADD,
+                               Call(Ident(helpers[0]), [Int(str(a1))]),
+                               Call(Ident(other_helper), [Int(str(a2))]))
+    body.append(Let("order_sum", True, True, Type("int", []), True, order_init))
+    body.append(ExprStmt(Call(Ident("print"), [Ident("order_sum")])))
+
+    # Receiver mutation vs. a plain call: is `pr.bump()` evaluated before or
+    # after the sibling call, and does the mutation stick?
+    body.append(Let("pr", True, True, Type("Pair", []), True,
+                     Call(Ident("Pair"), [Int("1"), Int("2")])))
+    mut_init: Expr = Binary(BinOp.ADD,
+                             Call(Attr(Ident("pr"), "bump"), []),
+                             Call(Ident(helpers[0]), [Int("9")]))
+    body.append(Let("mut_sum", True, True, Type("int", []), True, mut_init))
+    body.append(ExprStmt(Call(Ident("print"), [Ident("mut_sum")])))
+    body.append(ExprStmt(Call(Ident("print"), [Attr(Ident("pr"), "f1")])))
+
+    # Tuple construction from two side-effecting calls, then both reads.
+    tup_init: Expr = TupleLit([Call(Ident(helpers[0]), [Int("1")]),
+                                Call(Ident(other_helper), [Int("2")])])
+    body.append(Let("tp", True, True, Type("Tuple", [Type("int", []), Type("int", [])]),
+                     True, tup_init))
+    body.append(ExprStmt(Call(Ident("print"),
+                               [Binary(BinOp.ADD, Index(Ident("tp"), Int("0")),
+                                       Index(Ident("tp"), Int("1")))])))
+
+    # List[int]: literal, append, bounded for-loop sum.
+    body.append(Let("xs", True, True, Type("List", [Type("int", [])]), True,
+                     ListLit([Int("1"), Int("2"), Int("3")])))
+    body.append(ExprStmt(Call(Attr(Ident("xs"), "append"),
+                               [Call(Ident(helpers[0]), [Int("4")])])))
+    body.append(Let("xsum", True, True, Type("int", []), True, Int("0")))
+    body.append(For("xv", False, Type("", []), Ident("xs"),
+                     [Assign(Ident("xsum"), AssignOp.ADD, Ident("xv"))], False, ""))
+    body.append(ExprStmt(Call(Ident("print"), [Ident("xsum")])))
+
+    # Dict[str, int]: an empty dict literal (gitea #372 -- the v1 text
+    # helper `new_counts()` is gone now that `DictLit` is curated), insert,
+    # membership-guarded read.
+    body.append(Let("dd", True, True, Type("Dict", [Type("str", []), Type("int", [])]),
+                     True, DictLit([], [])))
+    body.append(Assign(Index(Ident("dd"), Str("\"k\"")), AssignOp.SET,
+                        Call(Ident(other_helper), [Int("3")])))
+    dd_check: Stmt = If(Binary(BinOp.IN, Str("\"k\""), Ident("dd")),
+                         [ExprStmt(Call(Ident("print"), [Index(Ident("dd"), Str("\"k\""))]))],
+                         [ExprStmt(Call(Ident("print"), [Int("-1")]))])
+    body.append(dd_check)
+
+    # bool/str helper calls, for shape variety.
+    body.append(Let("bv", True, True, Type("bool", []), True,
+                     Call(Ident(bname), [Bool(r.randint(0, 1) == 1)])))
+    body.append(ExprStmt(Call(Ident("print"), [Ident("bv")])))
+    body.append(Let("sv", True, True, Type("str", []), True,
+                     Call(Ident(sname), [Str("\"x\"")])))
+    body.append(ExprStmt(Call(Ident("print"), [Ident("sv")])))
+
+    # Set[int] literal + membership, a slice length, a sleep (gitea #372).
+    body.append(Let("st", True, True, Type("Set", [Type("int", [])]), True,
+                     SetLit([Int(str(r.randint(0, 3))), Ident("gv_seed")])))
+    body.append(ExprStmt(Call(Ident("print"), [Binary(BinOp.IN, Int("2"), Ident("st"))])))
+    body.append(ExprStmt(Call(Ident("print"), [Call(Ident("len"), [Slice(Ident("xs"), True, Int("1"), False, Int("0"), False, Int("0"))])])))
+    body.append(Sleep(Duration("1ms")))
+
+    # The exit-edge drivers and one Domain scope (gitea #372).
+    mut di: int = 0
+    while di < len(edge_names):
+        for st in edge_call_stmts(ctr, edge_names[di], edge_fallible[di]):
+            body.append(st)
+        di = di + 1
+    # The Domain scope lives in its own task (gitea #372 slice 3): a task
+    # that holds a `with Domain()` admits no other parking call, so `main`
+    # would decline the coop/generator/concurrency calls below.
+    dom_body: List[Stmt] = main_domain_stmts(r, ctr, helpers)
+    dom_task: TaskDecl = TaskDecl("dom0", [], True, int_type(), dom_body, "\"\"\"Generated Domain scope in a labelled loop (tools/fuzz/gen.velo).\"\"\"")
+    cov_task(dom_task, cov)
+    units.append(task_to_source(dom_task, 0, "task"))
+    body.append(Let("dom0_r", False, True, int_type(), True, Call(Ident("dom0"), [])))
+    body.append(print_str(cat_str("dom0:", Ident("dom0_r"))))
+    for st in gen_calls:
+        body.append(st)
+    for nn in num_names:
+        body.append(ExprStmt(Call(Ident(nn), [])))
+    # Last: the concurrency family's FAULT block ends the program.
+    for st in conc_calls:
+        body.append(st)
+    # Then ONE convergence family's faulting tail (`gxt`, `xt`/`xtd`, `ft`):
+    # each can end the program, so two in a row would starve the second.
+    # With several, `seed % <how many>` picks one -- seed arithmetic, never
+    # a draw, so no family's own stream moves.
+    mut tails: List[List[Stmt]] = []
+    if len(gens_last) > 0:
+        tails.append(gens_last)
+    if len(ext_last) > 0:
+        tails.append(ext_last)
+    if len(fn_last) > 0:
+        tails.append(fn_last)
+    if len(tails) > 0:
+        for st in tails[seed % len(tails)]:
+            body.append(st)
+
+    body.append(Return(True, Binary(BinOp.ADD, Ident("order_sum"), Ident("mut_sum"))))
+
+    main_task: TaskDecl = TaskDecl("main", [], True, Type("int", []), body, "\"\"\"Generated driver (tools/fuzz/gen.velo).\"\"\"")
+    cov_task(main_task, cov)
+    units.append(task_to_source(main_task, 0, "task"))
+    if flow_expect != "":
+        units.append("# fuzz-expect: " + flow_expect)
+    units.append("# fuzz-coverage: " + " ".join(cov))
+
+    return "\n".join(units)
+
+
+task parse_int_opt(args: List[str], flag: str, default: int) -> int:
+    """The int after `flag` in `args`, or `default`."""
+    mut i: int = 0
+    while i < len(args):
+        if args[i] == flag and i + 1 < len(args):
+            match int(args[i + 1]):
+                case ValueError(text, code):
+                    return default
+                case v:
+                    return v
+        i = i + 1
+    return default
+
+
+task main(args: List[str]) -> int:
+    """`--seed N` (default 1), `--size N` (default 3, clamped to [1, 8]),
+    `--conc N` (default 0 = off; else the core count the program will run
+    at, which selects the concurrency family's shapes), `--gens S` /
+    `--ext S` / `--fnval S` / `--flow S` (the convergence and checker-soundness
+    families, `parse_shapes`):
+    prints one generated, well-typed velo program to stdout."""
+    seed: int = parse_int_opt(args, "--seed", 1)
+    size: int = parse_int_opt(args, "--size", 3)
+    conc: int = parse_int_opt(args, "--conc", 0)
+    gens: List[int] = parse_shapes(args, "--gens", 8)
+    ext: List[int] = parse_shapes(args, "--ext", 7)
+    fnval: List[int] = parse_shapes(args, "--fnval", 6)
+    flow: List[int] = parse_shapes(args, "--flow", 5)
+    print(rand_program(seed, size, conc, gens, ext, fnval, flow))
+    return 0

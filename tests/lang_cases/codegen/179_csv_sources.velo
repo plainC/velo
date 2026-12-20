@@ -1,0 +1,771 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; a case name is unique across it).
+# Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_csv.c. This file: csv's sources and sinks
+# (docs/csv-design.md C3a): a socket and a subprocess's stdout read through a
+# fed reader, an HTTP response, a big file in bounded memory. Every row is
+# ABSOLUTE.
+
+# @case csv_socket_feed
+"""m"""
+import csv
+import subprocess
+import sys
+
+
+task serve(ln: Socket, long: int) -> None ! IoError:
+    """Write a CSV to the one client in pieces that cut its records."""
+    c: Socket = accept(ln) !
+    sock_write(c, "id,te") !
+    sock_write(c, "xt\r\n1,\"a\r\nb\"\r\n2,") !
+    sock_write(c, "\"" + "y" * long + "\"\r\n3,end") !
+    close(c)
+    close(ln)
+
+
+task count(s: Socket, file: str) -> List[str] ! csv.CsvError | IoError:
+    """Each row of `s` as its line and field lengths: a fed reader whose
+    loop reads the socket itself."""
+    mut r: csv.CsvReader = csv.feed_reader(file=file)
+    mut out: List[str] = []
+    while True:
+        row: List[str] | None = r.next() !
+        if row is None:
+            if r.is_done():
+                break
+            piece: str = sock_read(s, 65536) !
+            if piece == "":
+                r.finish()
+            else:
+                r.feed(piece)
+            continue
+        mut lens: List[int] = []
+        for x in row:
+            lens.append(len(x))
+        out.append(f"{r.line()} {lens}")
+    out.append(f"done {r.is_done()} records {r.record()}")
+    return out
+
+
+task main() -> None ! csv.CsvError | IoError:
+    """Rows over TCP (a 200000-byte field among them), then from a
+    subprocess's stdout."""
+    ln: Socket = listen("127.0.0.1", 0) !
+    port: int = sock_port(ln)
+    with Domain() as d:
+        sv = spawn serve(ln, 200000) inside d
+        c: Socket = connect("127.0.0.1", port) !
+        for line in count(c, "net.csv") !:
+            print(line)
+        close(c)
+        (await sv) !
+    p = subprocess.start([sys.getenv("VELO_TEST_CHILD"), "out", "a,b", "out",
+                          "1,\"x,y\"", "out", "2,z"]) !
+    for line in count(p.stdout, "child.csv") !:
+        print(line)
+    match subprocess.wait(p) !:
+        case subprocess.Exited(code):
+            print(f"exited {code}")
+        case _:
+            print("other")
+
+
+# @case csv_socket_feed_rss_bounded
+"""A fed reader whose loop reads the socket itself is a rewind scope: 10 MB of
+rows read from a connection grow the peak resident size by far less than the
+rows would hold if the loop kept them."""
+import csv
+
+
+task status(key: str) -> int ! IoError:
+    """A /proc/self/status line's kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith(key):
+            match int(line[len(key):len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+
+task serve(ln: Socket) -> None ! IoError:
+    """Write 256 blocks of 1000 rows to the one client."""
+    c: Socket = accept(ln) !
+    mut parts: List[str] = []
+    for i in range(1000):
+        parts.append(f"{i},\"name {i}, with a comma\",{i * 3},x,\"q\"\"q\"\r\n")
+    block: str = "".join(parts)
+    for k in range(256):
+        sock_write(c, block) !
+    close(c)
+    close(ln)
+
+
+task main() -> None ! csv.CsvError | IoError:
+    """Read the rows through a fed reader, the socket read in the loop."""
+    ln: Socket = listen("127.0.0.1", 0) !
+    port: int = sock_port(ln)
+    with Domain() as d:
+        sv = spawn serve(ln) inside d
+        c: Socket = connect("127.0.0.1", port) !
+        with open("/proc/self/clear_refs", "w") ! as cr:
+            write(cr, "5")
+        before: int = status("VmRSS:") !
+        mut r: csv.CsvReader = csv.feed_reader()
+        mut rows: int = 0
+        mut cells: int = 0
+        while True:
+            row: List[str] | None = r.next() !
+            if row is None:
+                if r.is_done():
+                    break
+                piece: str = sock_read(c, 65536) !
+                if piece == "":
+                    r.finish()
+                else:
+                    r.feed(piece)
+                continue
+            rows += 1
+            for x in row:
+                cells += len(x)
+        after: int = status("VmHWM:") !
+        close(c)
+        (await sv) !
+        print(f"{rows} {cells} {after - before < 16000}")
+
+
+# @case csv_socket_pull_rss_bounded
+"""A fed reader whose socket read and feed sit in a task of their own,
+`pull(mut r, s)` (gitea #2074): the reader's buffer is carried through the
+call, so the loop is a rewind scope and 10 MB of rows read from a
+connection grow the peak by far less than the rows would hold."""
+import csv
+
+
+task status(key: str) -> int ! IoError:
+    """A /proc/self/status line's kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith(key):
+            match int(line[len(key):len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+
+task serve(ln: Socket) -> None ! IoError:
+    """Write 256 blocks of 1000 rows to the one client."""
+    c: Socket = accept(ln) !
+    mut parts: List[str] = []
+    for i in range(1000):
+        parts.append(f"{i},\"name {i}, with a comma\",{i * 3},x,\"q\"\"q\"\r\n")
+    block: str = "".join(parts)
+    for k in range(256):
+        sock_write(c, block) !
+    close(c)
+    close(ln)
+
+
+task pull(mut r: csv.CsvReader, s: Socket) -> None ! IoError:
+    """Feed the reader the next piece, or finish it."""
+    piece: str = sock_read(s, 65536) !
+    if piece == "":
+        r.finish()
+    else:
+        r.feed(piece)
+
+
+task main() -> None ! csv.CsvError | IoError:
+    """Read the rows through a fed reader that a task feeds."""
+    ln: Socket = listen("127.0.0.1", 0) !
+    port: int = sock_port(ln)
+    with Domain() as d:
+        sv = spawn serve(ln) inside d
+        c: Socket = connect("127.0.0.1", port) !
+        with open("/proc/self/clear_refs", "w") ! as cr:
+            write(cr, "5")
+        before: int = status("VmRSS:") !
+        mut r: csv.CsvReader = csv.feed_reader()
+        mut rows: int = 0
+        mut cells: int = 0
+        while True:
+            row: List[str] | None = r.next() !
+            if row is None:
+                if r.is_done():
+                    break
+                pull(r, c) !
+                continue
+            rows += 1
+            for x in row:
+                cells += len(x)
+        after: int = status("VmHWM:") !
+        close(c)
+        (await sv) !
+        print(f"{rows} {cells} {after - before < 16000}")
+
+
+# @case csv_http_response
+"""m"""
+import csv
+import http
+import httpclient
+
+
+struct Rows:
+    """A streamed CSV body: the header, then `n` rows, 100 rows a chunk."""
+    i: int
+    n: int
+
+    def next_chunk(mut self) -> str:
+        """The next chunk, `""` after the last row."""
+        if self.i > self.n:
+            return ""
+        mut parts: List[str] = []
+        if self.i == 0:
+            parts.append(csv.format_row(["id", "name"]))
+            self.i = 1
+        mut k: int = 0
+        while k < 100 and self.i <= self.n:
+            parts.append(csv.format_row([str(self.i), f"n, {self.i}"]))
+            self.i += 1
+            k += 1
+        return "".join(parts)
+
+
+struct RowsHandler:
+    """`/whole` answers one Text body, anything else streams."""
+    n: int
+
+    def handle(self, req: http.Request) -> http.Response:
+        """A CSV response."""
+        if req.path == "/whole":
+            return http.response_csv(200, csv.format_row(["a", "b,c"]))
+        return http.response_source(200, Rows(0, self.n))
+
+
+task main() -> None ! csv.CsvError | IoError:
+    """The Text response's parts, then both bodies over a server."""
+    r: http.Response = http.response_csv(201, "x\r\n")
+    print(r.status, r.reason)
+    for h in r.headers:
+        print(h.name + ": " + h.value)
+    ready: Chan[int] = Chan()
+    with Domain(20000ms) as d:
+        srv = spawn http.serve_ready(0, RowsHandler(1000), ready, 2) inside d
+        port: int = recv(ready)
+        base: str = f"http://127.0.0.1:{port}"
+        match httpclient.get(base + "/whole"):
+            case httpclient.ClientError(m, code):
+                print(f"get failed {code} {m}")
+            case resp:
+                print(resp.status, csv.parse(resp.body) !)
+        match httpclient.get(base + "/rows"):
+            case httpclient.ClientError(m, code):
+                print(f"get failed {code} {m}")
+            case resp:
+                rows: List[List[str]] = csv.parse(resp.body) !
+                print(resp.status, len(rows), rows[0], rows[1], rows[1000])
+        match await srv:
+            case IoError(p, e):
+                print(f"server failed {e}")
+            case n:
+                print(f"served {n}")
+
+
+# @case csv_big_file
+"""A big file read row by row grows the peak resident size by under 64 MiB:
+1 GiB natively (no argument), the VM's size in megabytes as the argument,
+through a fed reader whose loop reads the file itself."""
+import csv
+import fs
+
+
+task status(key: str) -> int ! IoError:
+    """A /proc/self/status line's kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith(key):
+            match int(line[len(key):len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+
+task main(args: List[str]) -> int ! csv.CsvError | IoError | ValueError:
+    """Write the file from a 1 MiB block, then read it through a fed
+    reader."""
+    mut mb: int = 1024
+    if len(args) > 0:
+        mb = int(args[0]) !
+    mut parts: List[str] = []
+    mut n: int = 0
+    mut size: int = 0
+    while size < 1048576:
+        line: str = f"{n},\"name {n}, with a comma\",{n * 3}.25,x,\"q\"\"q\"\r\n"
+        parts.append(line)
+        size += len(line)
+        n += 1
+    block: str = "".join(parts)
+    with open("velo_csv_big.tmp", "w") ! as w:
+        for i in range(mb):
+            write(w, block)
+    parts.clear()
+    with open("/proc/self/clear_refs", "w") ! as cr:
+        write(cr, "5")
+    base: int = status("VmRSS:") !
+    mut rows: int = 0
+    mut cells: int = 0
+    with open("velo_csv_big.tmp") ! as f:
+        mut r: csv.CsvReader = csv.feed_reader()
+        while True:
+            row: List[str] | None = r.next() !
+            if row is None:
+                if r.is_done():
+                    break
+                piece: str = read(f, 65536)
+                if piece == "":
+                    r.finish()
+                else:
+                    r.feed(piece)
+                continue
+            rows += 1
+            cells += len(row)
+    grew: int = status("VmHWM:") ! - base
+    fs.remove_file("velo_csv_big.tmp") !
+    print(f"{rows == n * mb} {cells == 5 * n * mb} {grew < 65536}")
+    return 0
+
+
+# @case csv_socket_reader
+"""m"""
+import csv
+import subprocess
+import sys
+
+
+@derive[csv]
+struct Pair:
+    """A typed row."""
+    a: str
+    b: str
+
+
+task serve(ln: Socket, long: int) -> None ! IoError:
+    """Write a CSV to the one client in pieces that cut its records."""
+    c: Socket = accept(ln) !
+    sock_write(c, "id,te") !
+    sock_write(c, "xt\r\n1,\"a\r\nb\"\r\n2,") !
+    sock_write(c, "\"" + "y" * long + "\"\r\n3,end") !
+    close(c)
+    close(ln)
+
+
+task count(s: Socket, file: str) -> List[str] ! csv.CsvError | IoError:
+    """Each row of `s` as its line and field lengths, `next` parking for
+    each piece."""
+    mut r: csv.SocketReader = csv.socket_reader(s, file=file)
+    mut out: List[str] = []
+    while True:
+        row: List[str] | None = r.next() !
+        if row is None:
+            break
+        mut lens: List[int] = []
+        for x in row:
+            lens.append(len(x))
+        out.append(f"{r.line()} {lens}")
+    out.append(f"done {r.is_done()} records {r.record()}")
+    return out
+
+
+task typed(s: Socket) -> List[str] ! csv.CsvError | IoError:
+    """The rows of `s` decoded as Pair, the header bound once."""
+    mut r: csv.SocketReader = csv.socket_reader(s, file="typed.csv")
+    cols: csv.Columns = csv.bind[Pair](r) !
+    mut out: List[str] = []
+    while True:
+        row: List[str] | None = r.next() !
+        if row is None:
+            break
+        p: Pair = Pair.from_csv(row, cols, r) !
+        out.append(f"{r.line()} {p.a}={p.b}")
+    return out
+
+
+task main() -> None ! csv.CsvError | IoError:
+    """Rows over TCP (a 200000-byte field among them), then from a
+    subprocess's stdout, untyped and typed."""
+    ln: Socket = listen("127.0.0.1", 0) !
+    port: int = sock_port(ln)
+    with Domain() as d:
+        sv = spawn serve(ln, 200000) inside d
+        c: Socket = connect("127.0.0.1", port) !
+        for line in count(c, "net.csv") !:
+            print(line)
+        close(c)
+        (await sv) !
+    p = subprocess.start([sys.getenv("VELO_TEST_CHILD"), "out", "a,b", "out",
+                          "1,\"x,y\"", "out", "2,z"]) !
+    for line in count(p.stdout, "child.csv") !:
+        print(line)
+    match subprocess.wait(p) !:
+        case subprocess.Exited(code):
+            print(f"exited {code}")
+        case _:
+            print("other")
+    q = subprocess.start([sys.getenv("VELO_TEST_CHILD"), "out", "b,a", "out",
+                          "1,\"x,y\"", "out", "2,z"]) !
+    for line in typed(q.stdout) !:
+        print(line)
+    match subprocess.wait(q) !:
+        case subprocess.Exited(code):
+            print(f"exited {code}")
+        case _:
+            print("other")
+
+
+# @case csv_socket_reader_rss_bounded
+"""A socket_reader's `next` parks for each piece and the loop over it is a
+rewind scope (the reader's buffer carried through the parking method,
+docs/outer-mutation-rewind-design.md 7.7): 10 MB of rows read from a
+connection grow the peak by far less than the rows would hold."""
+import csv
+
+
+task status(key: str) -> int ! IoError:
+    """A /proc/self/status line's kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith(key):
+            match int(line[len(key):len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+
+task serve(ln: Socket) -> None ! IoError:
+    """Write 256 blocks of 1000 rows to the one client."""
+    c: Socket = accept(ln) !
+    mut parts: List[str] = []
+    for i in range(1000):
+        parts.append(f"{i},\"name {i}, with a comma\",{i * 3},x,\"q\"\"q\"\r\n")
+    block: str = "".join(parts)
+    for k in range(256):
+        sock_write(c, block) !
+    close(c)
+    close(ln)
+
+
+task main() -> None ! csv.CsvError | IoError:
+    """Read the rows through a socket_reader."""
+    ln: Socket = listen("127.0.0.1", 0) !
+    port: int = sock_port(ln)
+    with Domain() as d:
+        sv = spawn serve(ln) inside d
+        c: Socket = connect("127.0.0.1", port) !
+        with open("/proc/self/clear_refs", "w") ! as cr:
+            write(cr, "5")
+        before: int = status("VmRSS:") !
+        mut r: csv.SocketReader = csv.socket_reader(c)
+        mut rows: int = 0
+        mut cells: int = 0
+        while True:
+            row: List[str] | None = r.next() !
+            if row is None:
+                break
+            rows += 1
+            for x in row:
+                cells += len(x)
+        after: int = status("VmHWM:") !
+        close(c)
+        (await sv) !
+        print(f"{rows} {cells} {after - before < 16000}")
+
+
+# @case csv_socket_reader_interactive
+"""A request/reply peer: it writes one row with a 300000-byte field, then
+waits for an answer before the next. The reader answers the long row as
+soon as its record ends, never waiting for more bytes than came."""
+import csv
+
+
+task serve(ln: Socket, long: int) -> None ! IoError:
+    """Write a long row, wait for the ack (10 s at most: a client that
+    never answers then reads the end), write a short one."""
+    c: Socket = accept(ln) !
+    sock_write(c, "a,\"" + "y" * long + "\"\r\n") !
+    match sock_read(c, 16, timeout=10000):
+        case IoError(_, _):
+            pass
+        case ack:
+            sock_write(c, f"{ack},2\r\n") !
+    close(c)
+    close(ln)
+
+
+task main() -> None ! csv.CsvError | IoError:
+    """Read the long row, answer it, read the reply's row."""
+    ln: Socket = listen("127.0.0.1", 0) !
+    port: int = sock_port(ln)
+    with Domain() as d:
+        sv = spawn serve(ln, 300000) inside d
+        c: Socket = connect("127.0.0.1", port) !
+        mut r: csv.SocketReader = csv.socket_reader(c)
+        mut n: int = 0
+        while True:
+            row: List[str] | None = r.next() !
+            if row is None:
+                break
+            n += 1
+            mut lens: List[int] = []
+            for x in row:
+                lens.append(len(x))
+            print(f"{n} {row[0]} {lens}")
+            if n == 1:
+                sock_write(c, "ok") !
+        close(c)
+        (await sv) !
+
+
+# @case csv_socket_reader_bound
+"""A socket peer sends an endless quoted field: the reader stops it at
+`max_record_bytes` with a positioned CsvError, and the error is final."""
+import csv
+
+
+task serve(ln: Socket) -> None ! IoError:
+    """Write a header, then a quoted field that never closes."""
+    c: Socket = accept(ln) !
+    sock_write(c, "h\r\n1,\"") !
+    chunk: str = "z" * 65536
+    for k in range(8):
+        sock_write(c, chunk) !
+    close(c)
+    close(ln)
+
+
+task main() -> None ! IoError:
+    """Read until the bound, then drain the peer."""
+    ln: Socket = listen("127.0.0.1", 0) !
+    port: int = sock_port(ln)
+    with Domain() as d:
+        sv = spawn serve(ln) inside d
+        c: Socket = connect("127.0.0.1", port) !
+        mut r: csv.SocketReader = csv.socket_reader(c, file="net.csv",
+                                                 max_record_bytes=100000)
+        for k in range(3):
+            match r.next():
+                case csv.CsvError(msg, f, line, col, rec, _):
+                    print(f"{f}:{line}:{col}: record {rec}: {msg}")
+                case IoError(_, code):
+                    print(f"io {code}")
+                case None:
+                    print("none")
+                case row:
+                    print(row)
+        while sock_read(c, 65536) ! != "":
+            pass
+        close(c)
+        (await sv) !
+
+
+# @case csv_socket_reader_breaks_rss
+"""A quoted field of 1 MiB in 64-byte lines, from a peer writing 1 KiB at
+a time: a line break inside quotes cannot end the record, so the reader
+keeps reading on and its buffer grows geometrically (the peak grows by
+about the field, not by every piece's copy)."""
+import csv
+import time
+
+
+task status(key: str) -> int ! IoError:
+    """A /proc/self/status line's kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith(key):
+            match int(line[len(key):len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+
+task serve(ln: Socket, lines: int) -> None ! IoError:
+    """One record: a quoted field of `lines` 64-byte lines, in 1 KiB
+    writes, then a short row."""
+    c: Socket = accept(ln) !
+    sock_write(c, "a,\"") !
+    block: str = ("y" * 63 + "\n") * 16
+    for k in range(lines // 16):
+        sock_write(c, block) !
+        # A yield, not a timing wait: the client then reads small pieces.
+        time.sleep(0)
+    sock_write(c, "\"\r\nb,2\r\n") !
+    close(c)
+    close(ln)
+
+
+task main() -> None ! csv.CsvError | IoError:
+    """Read both rows; the peak grows by about the field, not its square."""
+    ln: Socket = listen("127.0.0.1", 0) !
+    port: int = sock_port(ln)
+    with Domain() as d:
+        sv = spawn serve(ln, 16384) inside d
+        c: Socket = connect("127.0.0.1", port) !
+        with open("/proc/self/clear_refs", "w") ! as cr:
+            write(cr, "5")
+        before: int = status("VmRSS:") !
+        mut r: csv.SocketReader = csv.socket_reader(c)
+        mut n: int = 0
+        mut size: int = 0
+        while True:
+            row: List[str] | None = r.next() !
+            if row is None:
+                break
+            n += 1
+            size += len(row[len(row) - 1])
+        after: int = status("VmHWM:") !
+        close(c)
+        (await sv) !
+        print(f"{n} {size} {after - before < 64000}")
+
+
+# @case csv_socket_reader_keywords
+"""`csv.bind[T](r=)` and `T.from_csv(..., reader=)` over a SocketReader take
+its own doors; a bad cell names its place in the socket's input."""
+import csv
+
+
+@derive[csv]
+struct P:
+    """A typed row."""
+    a: str
+    b: int
+
+
+task serve(ln: Socket) -> None ! IoError:
+    """Write a header and two rows."""
+    c: Socket = accept(ln) !
+    sock_write(c, "a,b\r\nx,1\r\ny,zz\r\n") !
+    close(c)
+    close(ln)
+
+
+task main() -> None ! csv.CsvError | IoError:
+    """Bind by keyword, decode each row with its reader by keyword."""
+    ln: Socket = listen("127.0.0.1", 0) !
+    port: int = sock_port(ln)
+    with Domain() as d:
+        sv = spawn serve(ln) inside d
+        c: Socket = connect("127.0.0.1", port) !
+        mut r: csv.SocketReader = csv.socket_reader(c, file="k.csv")
+        cols: csv.Columns = csv.bind[P](r=r) !
+        while True:
+            row: List[str] | None = r.next() !
+            if row is None:
+                break
+            match P.from_csv(row, cols, reader=r):
+                case csv.CsvError(m, f, l, col, rec, cn):
+                    print(f"{f}:{l}:{col}: {rec} {cn}: {m}")
+                case p:
+                    print(f"{p.a} {p.b}")
+        close(c)
+        (await sv) !
+
+
+# @case csv_socket_reader_interactive_dialects
+"""A request/reply peer per dialect: a record past 64 KiB arrives in 1 KiB
+writes, then its end, and the peer waits for an answer. Each row's end may
+end the record as `_find_end` reads it (an escaped delimiter before a quote,
+a comment line holding `,"`, a UTF-16 character whose bytes are `,"`), so
+the reader answers it without waiting for more."""
+import csv
+import time
+
+
+task serve(ln: Socket, head: str, tail: str) -> None ! IoError:
+    """Write `head` 1 KiB at a time, then `tail`; wait 10 s at most for the
+    ack, then write one more row."""
+    c: Socket = accept(ln) !
+    mut i: int = 0
+    while i < len(head):
+        sock_write(c, head[i:i + 1024]) !
+        # A yield, not a timing wait: the client reads small pieces.
+        time.sleep(0)
+        i += 1024
+    sock_write(c, tail) !
+    match sock_read(c, 16, timeout=10000):
+        case IoError(_, _):
+            pass
+        case ack:
+            sock_write(c, ack) !
+    close(c)
+    close(ln)
+
+
+task utf16(text: str) -> str:
+    """ASCII `text` as UTF-16LE bytes."""
+    mut out: List[str] = []
+    for ch in text:
+        out.append(ch + "\x00")
+    return "".join(out)
+
+
+task one(name: str, mut d: csv.Dialect, enc: csv.Encoding, head: str,
+         tail: str, ack: str) -> None ! csv.CsvError | IoError:
+    """Read rows until the peer's reply row; print each row's widths."""
+    ln: Socket = listen("127.0.0.1", 0) !
+    port: int = sock_port(ln)
+    with Domain() as dm:
+        sv = spawn serve(ln, head, tail) inside dm
+        c: Socket = connect("127.0.0.1", port) !
+        mut r: csv.SocketReader = csv.socket_reader(c, dialect=d,
+                                                    encoding=enc)
+        mut n: int = 0
+        while True:
+            row: List[str] | None = r.next() !
+            if row is None:
+                break
+            n += 1
+            mut lens: List[int] = []
+            for x in row:
+                lens.append(len(x))
+            print(f"{name} {n} {lens}")
+            if n == 1:
+                sock_write(c, ack) !
+        close(c)
+        (await sv) !
+
+
+task main() -> None ! csv.CsvError | IoError:
+    """An escape, a comment, UTF-16 (U+222C is the bytes 2C 22), and a bare
+    CR at the buffer's end, which the next byte (`x`) ends."""
+    big: str = "y" * 70000
+    one("esc", csv.Dialect(escape_char="\\"), csv.Encoding.UTF8, "a," + big,
+        "b\\,\"c\n", "ok\n") !
+    one("comment", csv.Dialect(comment_char="#"), csv.Encoding.UTF8,
+        "#" + big, ",\"c\nq,1\n", "ok\n") !
+    one("utf16", csv.Dialect(), csv.Encoding.UTF16, utf16("a," + big),
+        "\x2c\x22\n\x00", utf16("ok\n")) !
+    one("cr", csv.Dialect(), csv.Encoding.UTF8, "a," + big + "\r", "x",
+        ",1\n") !

@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `os` standard-library module: the process and its environment
+# (docs/os-api-design.md): sessions, the working directory and the environment
+# table (sections 4.4 and 7.1).
+#
+# A session is a working directory of its own. Every task runs under one: the
+# session bound to it (velo/session.h; a spawned task inherits its spawner's),
+# else the DEFAULT session, which starts in the process's working directory.
+# The process's own working directory never moves: `chdir` moves only the
+# current session's, so two parts of a program can work in two directories at
+# once, each in a `with Domain(session=s)` block. Relative paths (`open`,
+# `fs`, `path`) resolve against the current session's directory.
+#
+# A session holds an environment table too. `getenv`, `environ`, `setenv` and
+# `unsetenv` act on the current session's, and a subprocess starts with it;
+# libc's environment is never written after startup, so a C library reached by
+# `@extern` (and the runtime's own VELO_* knobs) see the environment the
+# process started with.
+#
+# `@native` rows over velo/lang/oslang.h, the one C core both backends call.
+"""Sessions, the working directory, the environment and the descriptor limit.
+
+@author Velo"""
+
+@native[module="os", name="session_new"]
+task _session_new(cwd: str) -> int
+
+@native[module="os", name="session_current"]
+task _session_current() -> int
+
+@native[module="os", name="session_close"]
+task _session_close(id: int) -> None
+
+@native[module="os", name="chdir"]
+task _chdir(p: str) -> int
+
+@native[module="os", name="getcwd"]
+task _getcwd() -> str
+
+# The environment rows: id -1 is the current session's table.
+@native[module="os", name="env_get"]
+task _env_get(id: int, name: str) -> str
+
+@native[module="os", name="env_list"]
+task _env_list(id: int) -> str
+
+@native[module="os", name="env_set"]
+task _env_set(id: int, name: str, value: str) -> int
+
+@native[module="os", name="env_unset"]
+task _env_unset(id: int, name: str) -> int
+
+@native[module="os", name="env_clear"]
+task _env_clear(id: int) -> int
+
+@native[module="os", name="fd_limit"]
+task _fd_limit() -> int
+
+const _current: int = -1
+# velo_error_code_t: VELO_ERROR_INVALID_ARGUMENT, VELO_ERROR_OUT_OF_MEMORY.
+const _invalid: int = 3
+const _oom: int = 2
+
+struct Session:
+    """A working directory of its own (docs/os-api-design.md 7.1). A Session
+    is a reference: binding one in two places shares it, and a `chdir` under
+    one is seen by the other. `with Domain(session=s) as d:` runs the block,
+    and every task spawned into it, under `s`. A Session is not compared by
+    value: two values (two `current_session()` calls, say) can name one
+    session. `close_session` drops this value's hold; a binding still in
+    force keeps the session alive until it ends, and a Domain given a closed
+    Session faults at its open."""
+    _id: int
+
+task current_session() -> Session:
+    """The session the running task is under: the one bound to it, else the
+    default session. Close it as a `new_session`'s: each call answers a value
+    of its own, holding the session (closing the default does nothing), so
+    `Domain(session=os.current_session())` holds one until it is closed."""
+    id: int = _session_current()
+    if id < 0:
+        fault("os.current_session(): out of memory")
+    return Session(_id=id)
+
+task new_session(cwd: str = "", env: Dict[str, str] = {},
+                 clear_env: bool = False,
+                 unset_env: List[str] = []) -> Session ! IoError:
+    """A new session in the current session's directory, or in `cwd`,
+    resolved against it (failing as `chdir` does), with a copy of the current
+    session's environment less `unset_env`, plus `env`; `clear_env=True`
+    starts it from empty. A name `setenv` would refuse fails IoError with
+    that name and code 3 (INVALID_ARGUMENT)."""
+    id: int = _session_new(cwd)
+    if id < 0:
+        fail IoError(cwd, -id)
+    if clear_env and _env_clear(id) != 0:
+        _session_close(id)
+        fault("os.new_session(): out of memory")
+    for u in unset_env:
+        rc: int = _env_unset(id, u)
+        if rc == _oom:
+            fault("os.new_session(): out of memory")
+        if rc != 0:
+            _session_close(id)
+            fail IoError(u, rc)
+    for k in env.keys():
+        rc2: int = _env_set(id, k, env[k])
+        if rc2 == _oom:
+            fault("os.new_session(): out of memory")
+        if rc2 != 0:
+            _session_close(id)
+            fail IoError(k, rc2)
+    return Session(_id=id)
+
+task close_session(s: Session) -> None:
+    """Drops this value's hold on `s`. Closing twice, or closing the default
+    session, does nothing."""
+    _session_close(s._id)
+
+task chdir(p: str) -> None ! IoError:
+    """Moves the current session's working directory to `p`, resolved against
+    it. Under `--file-root` the directory stays beneath the root: an absolute
+    `p`, or a `..` that would climb above the root, is SANDBOX (1402)."""
+    rc: int = _chdir(p)
+    if rc != 0:
+        fail IoError(p, rc)
+    return None
+
+task getcwd() -> str ! IoError:
+    """The current session's working directory: an absolute path, or under
+    `--file-root` `/` and the path beneath the root. Fails (1400) only when
+    its text cannot be made."""
+    text: str = _getcwd()
+    if len(text) == 0:
+        fail IoError("", 1400)
+    return text
+
+task getenv(name: str) -> str | None:
+    """The value of `name` in the current session's environment, `None` when
+    it is unset ("" when it is set and empty). On Windows names compare
+    case-insensitively."""
+    raw: str = _env_get(_current, name)
+    if len(raw) == 0:
+        return None
+    return raw[1:]
+
+task environ() -> Dict[str, str]:
+    """A snapshot of the current session's environment, filled in the
+    platform's name order (byte order on POSIX, case-insensitive on
+    Windows), so iteration is the same on both backends."""
+    mut out: Dict[str, str] = {}
+    for entry in _env_list(_current).split("\x00"):
+        if len(entry) > 0:
+            eq: int = entry.find("=")
+            out[entry[0:eq]] = entry[eq + 1:]
+    return out
+
+task setenv(name: str, value: str) -> None ! ValueError:
+    """Sets `name` to `value` in the current session's environment, which
+    every task under the session and every child started from it then sees.
+    A name that is empty or holds `=` or a NUL, or a value holding a NUL,
+    fails ValueError (code 3)."""
+    rc: int = _env_set(_current, name, value)
+    if rc == _oom:
+        fault("os.setenv(): out of memory")
+    if rc != 0:
+        fail ValueError(name, rc)
+    return None
+
+task unsetenv(name: str) -> None:
+    """Removes `name` from the current session's environment; unsetting what
+    is unset, or a name no table can hold, does nothing."""
+    rc: int = _env_unset(_current, name)
+    if rc == _oom:
+        fault("os.unsetenv(): out of memory")
+    return None
+
+task fd_limit() -> int:
+    """How many descriptors (files and sockets) this process may hold open:
+    the soft `RLIMIT_NOFILE` on POSIX; the largest `int` when unlimited and
+    on Windows, which has no per-process cap to read; -1 when it cannot be
+    read. `http.serve`'s default `max_open` is half of
+    it."""
+    return _fd_limit()

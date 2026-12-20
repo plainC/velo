@@ -1,0 +1,469 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# a CALLED task or method that answers or takes a request-channel call
+# (gitea #1638). The VM runs the callee as a frame of the caller's task, so
+# the owed reply is the task's; natively the hidden child works on its
+# caller's owed-reply table (task_borrows_caller_owed).
+
+# @case reply_in_callee_contexts
+"""A reply from a called method and a called task, in every block context of
+the callee (if / elif / else, a `for`, a `while` in a `match` arm, a Domain
+body), called at the top, in a `for`, an `if`, a `while` and a `match` arm,
+through a park-free task in between, a callee that takes a call the caller
+answers, and one that takes and answers it itself. Prints 11,
+`102 203 304 405`, 106, 2007, `served 8`, 1008 and 142."""
+import time
+struct Server:
+    """Counts the calls it answers."""
+    n: int
+
+    def answer(mut self, inbox: Chan[int, int], req: int) -> None:
+        """Replies from a method."""
+        self.n += 1
+        reply(inbox, req * 10 + self.n)
+
+    def take(self, inbox: Chan[int, int]) -> int:
+        """Takes a call from a method; the caller answers it."""
+        return recv(inbox)
+
+task answer(inbox: Chan[int, int], req: int, k: int) -> None:
+    """Replies from a helper task, in every block context."""
+    if k == 0:
+        reply(inbox, req + 100)
+    elif k == 1:
+        for i in range(1):
+            reply(inbox, req + 200)
+    else:
+        match k:
+            case 2:
+                mut j: int = 0
+                while j < 1:
+                    j += 1
+                    reply(inbox, req + 300)
+            case other:
+                with Domain() as d:
+                    reply(inbox, req + 400)
+
+task middle(inbox: Chan[int, int], req: int) -> None:
+    """Replies through a deeper callee."""
+    answer(inbox, req, 0)
+
+task serve_one(inbox: Chan[int, int]) -> int:
+    """Takes a call and answers it, all in the callee."""
+    req = recv(inbox)
+    reply(inbox, req + 1000)
+    return req
+
+task nap() -> int:
+    """Naps, then answers 5."""
+    time.sleep(1ms)
+    return 5
+
+task resource(inbox: Chan[int, int]) -> None:
+    """Answers through callees."""
+    mut s: Server = Server(0)
+    req = recv(inbox)
+    s.answer(inbox, req)
+    for k in range(4):
+        r = recv(inbox)
+        answer(inbox, r, k)
+    r2 = recv(inbox)
+    if r2 > 0:
+        middle(inbox, r2)
+    mut w: int = 0
+    while w < 1:
+        w += 1
+        r3 = s.take(inbox)
+        reply(inbox, r3 + 2000)
+    match w:
+        case 1:
+            got = serve_one(inbox)
+            print("served", got)
+        case other:
+            pass
+    r4 = recv(inbox)
+    x = nap()
+    s.answer(inbox, r4 + x)
+
+task main() -> int:
+    """Asks each shape once."""
+    inbox: Chan[int, int] = Chan()
+    with Domain() as d:
+        spawn resource(inbox) inside d
+        print(ask(inbox, 1))
+        print(ask(inbox, 2), ask(inbox, 3), ask(inbox, 4), ask(inbox, 5))
+        print(ask(inbox, 6))
+        print(ask(inbox, 7))
+        print(ask(inbox, 8))
+        print(ask(inbox, 9))
+    return 0
+
+# @case reply_in_callee_protocol
+"""A reply from a protocol method dispatched to two structs, directly and
+through a park-free task in between. Prints `tags 5` and `15 33 36`."""
+
+protocol Answerer:
+    """Answers one call."""
+    def answer(self, inbox: Chan[int, int], req: int) -> int
+
+struct Plus:
+    """Adds."""
+    k: int
+
+    def answer(self, inbox: Chan[int, int], req: int) -> int:
+        """Replies req + k."""
+        reply(inbox, req + self.k)
+        return 1
+
+struct Times:
+    """Multiplies."""
+    k: int
+
+    def answer(self, inbox: Chan[int, int], req: int) -> int:
+        """Replies req * k."""
+        reply(inbox, req * self.k)
+        return 2
+
+task relay(inbox: Chan[int, int], a: Answerer, req: int) -> int:
+    """A park-free task between the resource and the replier."""
+    return a.answer(inbox, req)
+
+task resource(inbox: Chan[int, int]) -> None:
+    """Answers through a protocol, directly and through relay."""
+    p: Answerer = Plus(5)
+    t: Answerer = Times(3)
+    mut tags: int = 0
+    req = recv(inbox)
+    tags += p.answer(inbox, req)
+    r2 = recv(inbox)
+    tags += t.answer(inbox, r2)
+    r3 = recv(inbox)
+    tags += relay(inbox, t, r3)
+    print("tags", tags)
+
+task main() -> int:
+    """Three asks."""
+    inbox: Chan[int, int] = Chan()
+    with Domain() as d:
+        spawn resource(inbox) inside d
+        print(ask(inbox, 10), ask(inbox, 11), ask(inbox, 12))
+    return 0
+
+# @case reply_in_callee_cancelled
+"""A called callee that took a call and still owes the reply when its caller
+is cancelled, then when its caller's Domain deadline expires: the asker's
+call fails (contained by an isolating Domain) on both backends, with no hang
+and nothing freed twice. Prints `after cancel` and `after deadline`."""
+import time
+task slow_answer(inbox: Chan[int, int]) -> None:
+    """Takes a call, then outlives the clocks before answering."""
+    req = recv(inbox)
+    time.sleep(400ms)
+    reply(inbox, req)
+
+task resource(inbox: Chan[int, int]) -> None:
+    """Answers through slow_answer."""
+    slow_answer(inbox)
+
+task bounded(inbox: Chan[int, int]) -> None:
+    """The same under a 30ms deadline."""
+    with Domain(30ms) as dd:
+        slow_answer(inbox)
+
+task asker(inbox: Chan[int, int]) -> int:
+    """Asks once."""
+    return ask(inbox, 7)
+
+task main() -> int:
+    """The asker's call fails both times; main goes on."""
+    i1: Chan[int, int] = Chan()
+    with Domain(isolate=True) as d2:
+        a = spawn asker(i1) inside d2
+        with Domain() as d1:
+            spawn resource(i1) inside d1
+            time.sleep(30ms)
+            d1.cancel()
+    print("after cancel")
+    i2: Chan[int, int] = Chan()
+    with Domain(isolate=True) as d3:
+        b = spawn asker(i2) inside d3
+        with Domain(isolate=True) as d4:
+            spawn bounded(i2) inside d4
+    print("after deadline")
+    return 0
+
+# @case reply_in_str_fstring
+"""A struct `__str__` that answers a request-channel call, rendered through an
+f-string in a `for` (gitea #1645): every implicit `__str__` call is a plain C
+call, so the render symbol of such a `__str__` is a plain function whose reply
+is the no-call-owed fault (gitea #1800). The reply is not reached here.
+Returns 6."""
+
+struct Box:
+    """Answers the call its renderer owes, when it owes one."""
+    inbox: Chan[int, int]
+    req: int
+
+    def __str__(self) -> str:
+        """Replies when asked, then renders."""
+        if self.req > 0:
+            reply(self.inbox, self.req + 1)
+        return "box"
+
+task main() -> int:
+    """Renders twice."""
+    inbox: Chan[int, int] = Chan()
+    b = Box(inbox, 0)
+    mut n: int = 0
+    for i in range(2):
+        s = f"{b}"
+        n += len(s)
+    return n
+
+# @case reply_in_str_str
+"""The same `__str__` through str(), in a `match` arm (gitea #1645). Returns
+3."""
+
+struct Box:
+    """Answers the call its renderer owes, when it owes one."""
+    inbox: Chan[int, int]
+    req: int
+
+    def __str__(self) -> str:
+        """Replies when asked, then renders."""
+        if self.req > 0:
+            reply(self.inbox, self.req + 1)
+        return "box"
+
+task main() -> int:
+    """Renders once."""
+    inbox: Chan[int, int] = Chan()
+    b = Box(inbox, 0)
+    match b.req:
+        case 0:
+            return len(str(b))
+        case other:
+            return 0
+
+# @case reply_in_str_print
+"""The same `__str__` through print(), in a struct method (gitea #1645).
+Returns 1."""
+
+struct Box:
+    """Answers the call its renderer owes, when it owes one."""
+    inbox: Chan[int, int]
+    req: int
+
+    def __str__(self) -> str:
+        """Replies when asked, then renders."""
+        if self.req > 0:
+            reply(self.inbox, self.req + 1)
+        return "box"
+
+struct Shelf:
+    """Shows its box."""
+    b: Box
+
+    def show(self) -> int:
+        """Prints the box."""
+        print(self.b)
+        return 1
+
+task main() -> int:
+    """Shows the shelf."""
+    inbox: Chan[int, int] = Chan()
+    return Shelf(Box(inbox, 0)).show()
+
+# @case reply_in_str_list
+"""The same `__str__` as an element of a printed List, in a `while` (gitea
+#1645). Returns 1."""
+
+struct Box:
+    """Answers the call its renderer owes, when it owes one."""
+    inbox: Chan[int, int]
+    req: int
+
+    def __str__(self) -> str:
+        """Replies when asked, then renders."""
+        if self.req > 0:
+            reply(self.inbox, self.req + 1)
+        return "box"
+
+task main() -> int:
+    """Prints the list once."""
+    inbox: Chan[int, int] = Chan()
+    xs: List[Box] = [Box(inbox, 0)]
+    mut k: int = 0
+    while k < 1:
+        print(xs)
+        k += 1
+    return k
+
+# @case reply_in_str_sum
+"""The same `__str__` as a variant of a printed sum, in an `if` (gitea #1645).
+Returns 2."""
+
+struct Box:
+    """Answers the call its renderer owes, when it owes one."""
+    inbox: Chan[int, int]
+    req: int
+
+    def __str__(self) -> str:
+        """Replies when asked, then renders."""
+        if self.req > 0:
+            reply(self.inbox, self.req + 1)
+        return "box"
+
+struct Plain:
+    """Renders opaquely."""
+    v: int
+
+type Either = Box | Plain
+
+task main() -> int:
+    """Prints the sum once."""
+    inbox: Chan[int, int] = Chan()
+    e: Either = Box(inbox, 0)
+    if len(inbox) == 0:
+        print(e)
+        return 2
+    return 0
+
+# @case reply_in_str_derived
+"""The same `__str__` as a field of a struct whose `__str__` is derived, in a
+Domain body (gitea #1645). Returns 4."""
+
+struct Box:
+    """Answers the call its renderer owes, when it owes one."""
+    inbox: Chan[int, int]
+    req: int
+
+    def __str__(self) -> str:
+        """Replies when asked, then renders."""
+        if self.req > 0:
+            reply(self.inbox, self.req + 1)
+        return "box"
+
+@derive[str]
+struct Outer:
+    """Derives its string form."""
+    b: Box
+
+task main() -> int:
+    """Prints the outer once."""
+    inbox: Chan[int, int] = Chan()
+    with Domain() as d:
+        print(Outer(Box(inbox, 0)))
+    return 4
+
+# @case reply_in_str_render_faults
+"""A `__str__` whose reply IS reached by an implicit render faults on both
+backends: a render owes no call (the VM runs a dunder in a sub-VM with no
+request state), so the value is built first and the reply then faults with
+`reply() with no call owed on this channel` at its own line (gitea #1800)."""
+
+struct Box:
+    """Replies to the call it was made for."""
+    inbox: Chan[int, int]
+    req: int
+
+    def __str__(self) -> str:
+        """Replies, then renders."""
+        reply(self.inbox, self.req + 1)
+        return "box"
+
+task main() -> int:
+    """Renders with nothing owed."""
+    inbox: Chan[int, int] = Chan()
+    return len(str(Box(inbox, 5)))
+
+# @case reply_in_str_render_owed
+"""The same fault while the rendering task owes a call of its own: the render
+neither answers it nor loses it, so the asker's call fails and the isolated
+Domain contains it (gitea #1800). Prints `took 41` and `after`."""
+
+struct Box:
+    """Replies to the call it was made for."""
+    inbox: Chan[int, int]
+    req: int
+
+    def __str__(self) -> str:
+        """Replies, then renders."""
+        reply(self.inbox, self.req + 1)
+        return "box"
+
+task server(inbox: Chan[int, int]) -> int:
+    """Takes a call and renders a box that would answer it."""
+    req = recv(inbox)
+    print("took", req)
+    s = str(Box(inbox, req))
+    return len(s)
+
+task asker(inbox: Chan[int, int]) -> int:
+    """Asks once."""
+    return ask(inbox, 41)
+
+task main() -> int:
+    """The asker's call fails; main goes on."""
+    inbox: Chan[int, int] = Chan()
+    with Domain(isolate=True) as d:
+        spawn server(inbox) inside d
+        spawn asker(inbox) inside d
+    print("after")
+    return 0
+
+# @case reply_in_str_explicit_call
+"""The same `__str__` called EXPLICITLY answers the call its caller owes, as
+any method does: only an implicit render owes nothing (gitea #1800). Prints
+42; returns 3."""
+
+struct Box:
+    """Replies to the call it was made for."""
+    inbox: Chan[int, int]
+    req: int
+
+    def __str__(self) -> str:
+        """Replies, then renders."""
+        reply(self.inbox, self.req + 1)
+        return "box"
+
+task server(inbox: Chan[int, int]) -> int:
+    """Takes a call and answers it through an explicit __str__ call."""
+    req = recv(inbox)
+    s = Box(inbox, req).__str__()
+    return len(s)
+
+task main() -> int:
+    """Asks once."""
+    inbox: Chan[int, int] = Chan()
+    with Domain() as d:
+        spawn server(inbox) inside d
+        print(ask(inbox, 41))
+    return 3
+
+# @case reply_in_str_comprehension_rebind_declines
+"""A `__str__` that is a state machine only for its reply but rebinds a local
+name at another type through a comprehension has a plain render symbol the
+sync allocator cannot name, so the program declines natively (gitea #1800).
+Returns 2."""
+
+struct Box:
+    """Answers the call its renderer owes, when it owes one."""
+    inbox: Chan[int, int]
+    req: int
+
+    def __str__(self) -> str:
+        """Rebinds w, replies when asked, then renders."""
+        mut n: int = 0
+        for w in ["a", "b"]:
+            n += len(w)
+        w = [i for i in range(n)]
+        if self.req > 10:
+            reply(self.inbox, n)
+        return f"box {len(w)}"
+
+task main() -> int:
+    """Renders once."""
+    inbox: Chan[int, int] = Chan()
+    return len(str(Box(inbox, 0))) - 3

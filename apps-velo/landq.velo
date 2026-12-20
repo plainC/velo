@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# landq: the orchestrated loop's merge queue (gitea #1569,
+# docs/landq-design.md). Lanes submit numbered tickets; one daemon lands
+# them in its own worktree. Every piece of state is a file under the state
+# directory (default $VELO_SCRATCH/landq), so a crash resumes.
+#
+#   landq submit [--state DIR] [--tier land|full] <tag> <clone> <sha,...> [issue]
+#   landq status [--state DIR] <number|tag>
+#   landq list   [--state DIR] [--all]
+#   landq cancel [--state DIR] <number|tag>
+#   landq capacity [--state DIR] [--executor ID]
+#   landq measure [--state DIR] [--stats TSV] [--repo R] [--executor ID]
+#   landq report  [--state DIR] [--reports DIR] [--week YYYY-Www] [--repo R] [--executor ID]
+#   landq daemon [--state DIR] --worktree WT [--remote R] [--mirror M]
+#                [--ladder CMD] [--ctest-j N] [--poll S] [--executor ID] [--once]
+#                [--build CMD] [--regen CMD] [--stats TSV] [--reports DIR]
+#   landq lease request|wait|beat|release|cancel|status|list|run ...
+#
+# `lease` asks for a box (docs/landq-design.md section 7): a request with
+# needs, preferences, an estimate, a priority and an earliest start is
+# granted a lease on a box of `<state>/boxes.tsv`, which ends when it is
+# released or misses three heartbeats; `lease run ... -- CMD` holds one
+# for exactly as long as CMD runs and exits with CMD's status.
+#
+# `capacity` prints the capacity model of the last day of measure.tsv per
+# box and in total (docs/landq-design.md section 9.4: capacity, demand,
+# utilisation, p50/p90 wait, the sustainable lane count), the queue and the
+# open flags, and writes `<state>/capacity` for the orchestrator. Its
+# --executor names only the implicit box of a state without `boxes.tsv`,
+# which it then writes (as every command reading the registry does).
+# `measure` folds what the ladder's stats gained into `<state>/trend/` and
+# flags a check that grew (its median over 30 runs past +10% and +2 s
+# against the 30 before, with the commit where it changed; --repo names
+# the repository its subject is read from), a tier's ladders past their
+# budget (`<state>/budgets.tsv`: a landing 5 min, a lane ladder 40) or
+# grown 10% in a week, and over capacity, each flag a file of
+# `<state>/flags/` (docs/landq-design.md 9.3). `report` writes the week's
+# capacity report (default last week) to `<reports>/<week>.md` (default
+# $VELO_SCRATCH/notes/landq-reports, which the loop board links). With
+# --stats the daemon measures after each batch and at least every 10
+# minutes, and with --reports writes last week's report once the week is
+# over.
+#
+# The daemon lands the oldest queued ticket in the worktree WT (never the
+# main repo's work tree: WT must carry the mark
+# `$(git -C WT rev-parse --git-path landq-worktree)`, and R must be one of
+# its configured remotes), again and again; --once stops when the queue is
+# empty. --ladder is the ladder's command, run in WT and split on spaces
+# (default `sh tools/verify.sh`; the tier flag is added); --ctest-j sets
+# VELO_VERIFY_CTEST_J (default: the ladder's own). A pick that conflicts
+# only on NEWS.md, docs/lang/naming.md, a docs/lang/naming-rulings*.md or a
+# generated file of master's
+# tools/landq_regen.tsv is resolved (docs/landq-design.md section 5); a
+# generated file takes master's side and is regenerated after --build
+# (default `sh tools/capped_build.sh build`) by its row's command, run
+# through --regen (default `sh tools/landq_regen.sh`, given the row's
+# seconds and command: the memory cage and the clock); both run in WT and
+# split on spaces.
+#
+# Exit: 0; 1 a failure (no such ticket, the store unreadable, its lock
+# held, the daemon had to stop); 2 usage; 3 refused (a ticket of the tag is landing, the same commits
+# queued on the other tier, a cancel of a ticket not queued). Anything but
+# 0 prints to stderr, so `$(landq submit ...)` captures only an answer.
+# Run with no arguments it prints its usage and exits 2.
+"""landq: numbered landing tickets for the loop's merge queue."""
+
+import sys
+from landq_store import Answer, Ticket, cancel_ticket, int_of, list_text, now_s
+from landq_store import status, submit
+from landq_daemon import serve
+from landq_land import Config
+from landq_lease import lease_main
+from landq_capacity import capacity_answer
+from landq_growth import last_week, measure_trend, write_report
+
+const usage_text: str = """usage: landq submit [--state DIR] [--tier land|full] <tag> <clone> <sha,...> [issue]
+       landq status [--state DIR] <number|tag>
+       landq list   [--state DIR] [--all]
+       landq cancel [--state DIR] <number|tag>
+       landq capacity [--state DIR] [--executor ID]
+       landq measure [--state DIR] [--stats TSV] [--repo R] [--executor ID]
+       landq report  [--state DIR] [--reports DIR] [--week YYYY-Www] [--repo R] [--executor ID]
+       landq daemon [--state DIR] --worktree WT [--remote R] [--mirror M]
+                    [--ladder CMD] [--ctest-j N] [--poll S] [--executor ID] [--once]
+                    [--build CMD] [--regen CMD] [--stats TSV] [--reports DIR]
+       landq lease request|wait|beat|release|cancel|status|list|run ... (landq lease for its usage)"""
+
+
+struct Options:
+    """The parsed command line: the command, the state directory, the tier,
+    `--all`, the positional words, a problem ("" when it parsed), the
+    daemon's settings, and `measure`'s and `report`'s repository (for the
+    commits' subjects) and week."""
+    command: str
+    state: str
+    tier: str
+    all: bool
+    words: List[str]
+    problem: str
+    daemon: Config
+    repo: str
+    week: str
+
+
+# The options that take a value.
+const valued: List[str] = ["--state", "--tier", "--worktree", "--remote", "--mirror",
+                           "--ladder", "--ctest-j", "--poll", "--executor", "--build", "--regen",
+                           "--stats", "--reports", "--repo", "--week"]
+
+
+task default_state() -> str:
+    """$VELO_SCRATCH/landq, else /var/tmp/velo-scratch/landq."""
+    return scratch() + "/landq"
+
+
+task scratch() -> str:
+    """$VELO_SCRATCH, else /var/tmp/velo-scratch."""
+    root: str = sys.getenv("VELO_SCRATCH")
+    return root if root != "" else "/var/tmp/velo-scratch"
+
+
+task default_stats() -> str:
+    """The ladder's stats: $VELO_LADDER_STATS, else
+    $VELO_SCRATCH/ladder-stats.tsv (as tools/ladder_stats.sh reads it)."""
+    f: str = sys.getenv("VELO_LADDER_STATS")
+    return f if f != "" else scratch() + "/ladder-stats.tsv"
+
+
+task default_reports() -> str:
+    """Where `report` writes: $VELO_SCRATCH/notes/landq-reports, which the
+    loop board serves."""
+    return scratch() + "/notes/landq-reports"
+
+
+task daemon_defaults(state: str) -> Config:
+    """The daemon's settings before the command line."""
+    return Config(state, "", "origin", "", ["sh", "tools/verify.sh"], 0, 30, False, "super",
+                  ["sh", "tools/capped_build.sh", "build"],
+                  ["sh", "tools/landq_regen.sh"], "", "")
+
+
+task with_option(d: Config, a: str, v: str) -> Config:
+    """`d` with the daemon option `a` set to `v` (a bad number reads -1,
+    which `dispatch` refuses)."""
+    if a == "--worktree":
+        return Config(d.state, v, d.remote, d.mirror, d.ladder, d.ctest_j, d.poll_s, d.once, d.executor, d.build, d.regen, d.stats, d.reports)
+    if a == "--remote":
+        return Config(d.state, d.worktree, v, d.mirror, d.ladder, d.ctest_j, d.poll_s, d.once, d.executor, d.build, d.regen, d.stats, d.reports)
+    if a == "--mirror":
+        return Config(d.state, d.worktree, d.remote, v, d.ladder, d.ctest_j, d.poll_s, d.once, d.executor, d.build, d.regen, d.stats, d.reports)
+    if a == "--ladder":
+        return Config(d.state, d.worktree, d.remote, d.mirror, v.split(" "), d.ctest_j, d.poll_s, d.once, d.executor, d.build, d.regen, d.stats, d.reports)
+    if a == "--ctest-j":
+        return Config(d.state, d.worktree, d.remote, d.mirror, d.ladder, int_of(v), d.poll_s, d.once, d.executor, d.build, d.regen, d.stats, d.reports)
+    if a == "--build":
+        return Config(d.state, d.worktree, d.remote, d.mirror, d.ladder, d.ctest_j, d.poll_s, d.once, d.executor,
+                      v.split(" "), d.regen, d.stats, d.reports)
+    if a == "--regen":
+        return Config(d.state, d.worktree, d.remote, d.mirror, d.ladder, d.ctest_j, d.poll_s, d.once, d.executor,
+                      d.build, v.split(" "), d.stats, d.reports)
+    if a == "--stats":
+        return Config(d.state, d.worktree, d.remote, d.mirror, d.ladder, d.ctest_j, d.poll_s, d.once, d.executor,
+                      d.build, d.regen, v, d.reports)
+    if a == "--reports":
+        return Config(d.state, d.worktree, d.remote, d.mirror, d.ladder, d.ctest_j, d.poll_s, d.once, d.executor,
+                      d.build, d.regen, d.stats, v)
+    if a == "--poll":
+        return Config(d.state, d.worktree, d.remote, d.mirror, d.ladder, d.ctest_j, int_of(v), d.once, d.executor, d.build, d.regen, d.stats, d.reports)
+    return Config(d.state, d.worktree, d.remote, d.mirror, d.ladder, d.ctest_j, d.poll_s, d.once, v, d.build, d.regen, d.stats, d.reports)
+
+
+task parse(argv: List[str]) -> Options:
+    """The options of `argv` (the program's own arguments)."""
+    if len(argv) < 1:
+        return Options("", "", "", False, [], "no command", daemon_defaults(""), "", "")
+    mut state: str = default_state()
+    mut tier: str = "land"
+    mut all: bool = False
+    mut repo: str = ""
+    mut week: str = ""
+    mut words: List[str] = []
+    mut d: Config = daemon_defaults("")
+    mut i: int = 1
+    while i < len(argv):
+        a: str = argv[i]
+        if a in valued and i + 1 < len(argv):
+            v: str = argv[i + 1]
+            if a == "--state":
+                state = v
+            elif a == "--tier":
+                tier = v
+            elif a == "--repo":
+                repo = v
+            elif a == "--week":
+                week = v
+            else:
+                d = with_option(d, a, v)
+            i += 2
+        elif a == "--all":
+            all = True
+            i += 1
+        elif a == "--once":
+            d = Config(d.state, d.worktree, d.remote, d.mirror, d.ladder, d.ctest_j, d.poll_s, True, d.executor, d.build, d.regen, d.stats, d.reports)
+            i += 1
+        elif a in valued:
+            return Options(argv[0], state, tier, all, words, f"{a} needs a value", d, repo, week)
+        elif a.startswith("--"):
+            return Options(argv[0], state, tier, all, words, f"unknown option {a}", d, repo, week)
+        else:
+            words.append(a)
+            i += 1
+    d = Config(state, d.worktree, d.remote, d.mirror, d.ladder, d.ctest_j, d.poll_s, d.once, d.executor, d.build, d.regen, d.stats, d.reports)
+    return Options(argv[0], state, tier, all, words, "", d, repo, week)
+
+
+task dispatch(o: Options) -> Answer:
+    """Runs the parsed command."""
+    if o.problem != "":
+        return Answer(2, f"landq: {o.problem}\n{usage_text}")
+    n: int = len(o.words)
+    if o.command == "submit" and (n == 3 or n == 4):
+        issue: int = int_of(o.words[3]) if n == 4 else 0
+        if issue < 0:
+            return Answer(2, f"landq: the issue is a number (got '{o.words[3]}')")
+        return submit(o.state, Ticket(0, o.words[0], o.words[1], o.words[2], issue, o.tier, now_s()))
+    if o.command == "status" and n == 1:
+        return status(o.state, o.words[0])
+    if o.command == "list" and n == 0:
+        return Answer(0, list_text(o.state, o.all))
+    if o.command == "cancel" and n == 1:
+        return cancel_ticket(o.state, o.words[0])
+    if o.command == "capacity" and n == 0:
+        return capacity_answer(o.state, o.daemon.executor)
+    if o.command == "measure" and n == 0:
+        stats: str = o.daemon.stats if o.daemon.stats != "" else default_stats()
+        return measure_trend(o.state, stats, o.repo, o.daemon.executor)
+    if o.command == "report" and n == 0:
+        out: str = o.daemon.reports if o.daemon.reports != "" else default_reports()
+        return write_report(o.state, out, o.week if o.week != "" else last_week(now_s()), o.repo, o.daemon.executor)
+    if o.command == "daemon" and n == 0:
+        c: Config = o.daemon
+        if not c.worktree.startswith("/") or c.ctest_j < 0 or c.poll_s < 1:
+            return Answer(2, f"landq: the daemon needs an absolute --worktree, a --ctest-j of 0 or more (0: the ladder's own) and a --poll of 1 or more\n{usage_text}")
+        return Answer(serve(c), "")
+    return Answer(2, usage_text)
+
+
+task main(argv: List[str]) -> int:
+    """Runs one command line; its exit status."""
+    a: Answer = lease_main(argv, default_state()) if len(argv) > 0 and argv[0] == "lease" else dispatch(parse(argv))
+    if a.code != 0:
+        if a.text != "":
+            print(a.text, file=stderr())
+    elif a.text != "":
+        print(a.text)
+    return a.code

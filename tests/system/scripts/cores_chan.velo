@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# --cores N (gitea #447 S3): CHANNELS ACROSS CORES. The core ring is a
+# spinlocked MPSC/MPMC ring since S3 (velo/chan.h): a child that only SENDS
+# on a channel is a parking child the checker places (`--why-pinned` says
+# remote-safe), every RECEIVER stays on the spawner's core (DEC-447-5), so
+# the owner on core 0 drains what children on every other core sent. Each
+# line below is a checksum computed independently of the VM (Python, 64-bit
+# exact) or a clock verdict; the same lines at every core count, VM and
+# native — a torn ring, a lost wake, a double pop or a cancel that did not
+# reach a parked sender shows as a wrong number or a hang, never as a flaky
+# pass:
+#
+#   fanout 251390       500 CPU-bound children each send one int (the Domain
+#                       fan-out of tools/cores_sweep.sh at full scale)
+#   byref 31577 182     64 children send a STRUCT WITH A STR (the envelope
+#                       path: the sender's region is adopted on core 0)
+#   bounded 1409800     8 feeders x 50 ints into a Chan(cap=4): every feeder
+#                       parks on its OWN core's send waiter when full and is
+#                       woken by the owner's recv (the per-home waiters)
+#   closed 4950 0       a placed child sends 100 values then CLOSES the
+#                       channel from its core; the owner drains the 100
+#                       (a `for v in ch` would end on closed-and-drained;
+#                       it was VM-only, DEC-ITER-5, until gitea #732) and reads
+#                       `len` 0 after the join
+#   contained 28        8 children send, then FAULT (an index out of range)
+#                       on their cores inside an isolated Domain: every
+#                       value arrives, the join closes, the program goes on
+#   deadline cut        16 senders parked on a FULL Chan(cap=1) nobody
+#                       drains, under `with Domain(300ms)`: the deadline
+#                       cancels the parks on every core and the join closes
+#                       in well under the test's 3 s
+#   cancel cut          the same sixteen under an explicit `d.cancel()`
+#   closewake cut       a pinned receiver parked on an EMPTY channel and a
+#                       placed sender parked on a FULL Chan(cap=1) are each
+#                       woken by a `close` from another core (the fault each
+#                       then takes is contained in an isolated Domain); both
+#                       joins close in well under 3 s
+"""Channels across cores: fan-out, by-ref, backpressure, close, a fault, a deadline, a cancel, a close-wake."""
+
+from datetime import monotonic_ns
+import time
+
+struct Rec:
+    seed: int
+    tag: str
+
+
+task lcg(seed: int, steps: int) -> int:
+    """The checksum both sides compute."""
+    mut a: int = seed
+    mut k: int = 0
+    while k < steps:
+        a = (a * 1103515245 + 12345) % 2147483647
+        k += 1
+    return a
+
+
+task work(seed: int, out: Chan[int]) -> int:
+    """CPU-bound child that SENDS its result: placed (it never receives)."""
+    r: int = lcg(seed, 3000) % 1000
+    send(out, r)
+    return r
+
+
+task work_rec(seed: int, out: Chan[Rec]) -> int:
+    """Sends a by-reference element — a struct holding a str — across cores."""
+    r: int = lcg(seed, 500) % 1000
+    send(out, Rec(r, f"t{seed}"))
+    return r
+
+
+task feeder(out: Chan[int], base: int, n: int) -> int:
+    """Pushes n values into a BOUNDED channel, parking on its own core's send
+    waiter whenever the channel is full."""
+    mut i: int = 0
+    while i < n:
+        send(out, base + i)
+        i += 1
+    return n
+
+
+task closer(out: Chan[int], n: int) -> int:
+    """Sends n values, then closes the channel from its own core."""
+    mut i: int = 0
+    while i < n:
+        send(out, i)
+        i += 1
+    close(out)
+    return n
+
+
+task boom(out: Chan[int], n: int) -> int:
+    """Sends its value, then faults on its core (an index out of range)."""
+    send(out, n)
+    xs: List[int] = [1]
+    return xs[n + 5]
+
+
+task parked_sender(out: Chan[int]) -> int:
+    """Parks on a full channel nobody drains: ends only by a cancel."""
+    send(out, 1)
+    return 1
+
+
+task waiter(ch: Chan[int]) -> int:
+    """Parks on an empty channel (pinned: it receives); only a close wakes it,
+    into the closed-and-drained fault its isolated Domain contains."""
+    v: int = recv(ch)
+    return v
+
+
+task late_closer(ch: Chan[int]) -> int:
+    """Sleeps, then closes the channel from its own core."""
+    time.sleep(50ms)
+    close(ch)
+    return 0
+
+
+task stuck_sender(ch: Chan[int]) -> int:
+    """Fills a Chan(cap=1), then parks on the second send; only a close wakes
+    it, into the send-on-closed fault its isolated Domain contains."""
+    send(ch, 1)
+    send(ch, 2)
+    return 0
+
+
+task main() -> int:
+    """The seven lines."""
+    mut total: int = 0
+    with Domain() as d:
+        results: Chan[int] = Chan()
+        mut i: int = 0
+        while i < 500:
+            spawn work(i, results) inside d
+            i += 1
+        i = 0
+        while i < 500:
+            total += recv(results)
+            i += 1
+    print(f"fanout {total}")
+
+    mut rsum: int = 0
+    mut tlen: int = 0
+    with Domain() as d2:
+        recs: Chan[Rec] = Chan()
+        mut j: int = 0
+        while j < 64:
+            spawn work_rec(j, recs) inside d2
+            j += 1
+        j = 0
+        while j < 64:
+            r: Rec = recv(recs)
+            rsum += r.seed
+            tlen += len(r.tag)
+            j += 1
+    print(f"byref {rsum} {tlen}")
+
+    mut bsum: int = 0
+    with Domain() as d3:
+        narrow: Chan[int] = Chan(cap=4)
+        mut k: int = 0
+        while k < 8:
+            spawn feeder(narrow, k * 1000, 50) inside d3
+            k += 1
+        k = 0
+        while k < 400:
+            bsum += recv(narrow)
+            k += 1
+    print(f"bounded {bsum}")
+
+    mut csum: int = 0
+    mut left: int = 0
+    with Domain() as d4:
+        stream: Chan[int] = Chan()
+        spawn closer(stream, 100) inside d4
+        mut c: int = 0
+        while c < 100:
+            csum += recv(stream)
+            c += 1
+        left = len(stream)
+    print(f"closed {csum} {left}")
+
+    mut fsum: int = 0
+    with Domain(isolate=True) as d5:
+        fo: Chan[int] = Chan()
+        mut m: int = 0
+        while m < 8:
+            spawn boom(fo, m) inside d5
+            m += 1
+        m = 0
+        while m < 8:
+            fsum += recv(fo)
+            m += 1
+    print(f"contained {fsum}")
+
+    t0: int = monotonic_ns()
+    with Domain(300ms) as d6:
+        full: Chan[int] = Chan(cap=1)
+        mut p: int = 0
+        while p < 16:
+            spawn parked_sender(full) inside d6
+            p += 1
+    t1: int = monotonic_ns()
+    if (t1 - t0) // 1000000 < 3000:
+        print("deadline cut")
+    else:
+        print("deadline late")
+    with Domain() as d7:
+        full2: Chan[int] = Chan(cap=1)
+        mut q: int = 0
+        while q < 16:
+            spawn parked_sender(full2) inside d7
+            q += 1
+        time.sleep(50ms)
+        d7.cancel()
+    t2: int = monotonic_ns()
+    if (t2 - t1) // 1000000 < 3000:
+        print("cancel cut")
+    else:
+        print("cancel late")
+    with Domain(isolate=True) as d8:
+        empty: Chan[int] = Chan()
+        spawn waiter(empty) inside d8
+        spawn late_closer(empty) inside d8
+    with Domain(isolate=True) as d9:
+        one: Chan[int] = Chan(cap=1)
+        spawn stuck_sender(one) inside d9
+        spawn late_closer(one) inside d9
+    t3: int = monotonic_ns()
+    if (t3 - t2) // 1000000 < 3000:
+        print("closewake cut")
+    else:
+        print("closewake late")
+    return 0

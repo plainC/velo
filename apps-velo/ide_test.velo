@@ -1,0 +1,618 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# ide_test: the tests of apps-velo/ide.velo (gitea #1362). `velo --test
+# apps-velo/ide.velo` runs them (the ctest case ide_tests, on both
+# backends): scripted events in, the screen's lines out, on a
+# tui.test_terminal.
+"""ide_test: the IDE's layout and its editor pane on a test terminal."""
+
+import fs
+import path
+import subprocess
+import sys
+import term
+import tui
+from ide import Ends, Focus, Ide, IdeEvent, Line, Output, Quit, ShellEnded, ShellMsg, StreamEnd, TermEvent, areas, await_streams, drain, draw_frame, end_note, finish, handle, handle_output, ide, launch_second, render, run_command, run_shell, second_shell, settle_streams, shell_areas, shell_command, shell_word
+from ide_shell import ShellPane, enter, feed, render_pane, shell_pane
+from velo.editor import EditorMode, Loaded, load
+from velo.syntax import same_style
+
+
+task _screen(s: Ide) -> str:
+    """The IDE's frame on a test terminal its size, a line per row, the
+    trailing blanks of each dropped."""
+    mut t: tui.Terminal = tui.test_terminal(s.width, s.height)
+    mut f: tui.Buffer = t.frame()
+    render(s, f)
+    tui.draw(t, f)
+    mut out: List[str] = []
+    for l in t.screen.lines():
+        out.append(l.rstrip())
+    return "\n".join(out)
+
+
+task _key(mut s: Ide, code: term.KeyCode) -> None:
+    """A key with no modifier."""
+    handle(s, term.Key(code, term.KeyModifier.NONE))
+
+
+task _type(mut s: Ide, text: str) -> None:
+    """Types each ASCII character of `text`, `\\n` as Enter."""
+    for i in range(len(text)):
+        c: int = ord(text[i])
+        if c == 10:
+            _key(s, term.Special(term.SpecialKey.ENTER))
+        else:
+            _key(s, term.Char(char(c)))
+
+
+task _ctrl(mut s: Ide, c: char) -> None:
+    """Ctrl and `c`."""
+    handle(s, term.Key(term.Char(c), term.KeyModifier.CTRL))
+
+
+task _rects(rs: List[tui.Rect]) -> str:
+    """Each rect as `x,y,w,h`."""
+    mut out: List[str] = []
+    for r in rs:
+        out.append(f"{r.x},{r.y},{r.width},{r.height}")
+    return " ".join(out)
+
+
+@test
+task the_shell_strip_takes_its_share() -> None:
+    """The strip is the percent of the height, at least 5 rows, and the
+    editor keeps at least 4; the status row sits between them."""
+    assert _rects(areas(80, 24, 20)) == "0,0,80,18 0,18,80,1 0,19,80,5"
+    assert _rects(areas(80, 50, 20)) == "0,0,80,39 0,39,80,1 0,40,80,10"
+    assert _rects(areas(80, 50, 50)) == "0,0,80,24 0,24,80,1 0,25,80,25"
+    assert _rects(areas(80, 8, 20)) == "0,0,80,4 0,4,80,1 0,5,80,3"
+    assert _rects(areas(80, 4, 20)) == "0,0,80,3 0,3,80,1 0,4,80,0"
+
+
+const _typed: str = """ edit  a.velo  Modified    Ln 2/3 Col 1
+y = 2
+x = 1
+print(x)
+
+
+
+^S Save  ^K Cut  ^U Paste  ^O Write  ^X
+ a.velo *  [editor]   ^T focus  ^Q quit
+┌ shell ───────────────────────────────┐
+│                                      │
+│                                      │
+│                                      │
+└──────────────────────────────────────┘"""
+
+
+@test
+task keys_reach_the_editor_pane() -> None:
+    """Typed keys edit the buffer in the top rect; the status row marks it
+    modified."""
+    mut s: Ide = ide("a.velo", ["x = 1", "print(x)"], 40, 14, 20)
+    _type(s, "y = 2\n")
+    assert _screen(s) == _typed
+    assert not s.quit
+
+
+const _resized: str = """ edit  a.velo    Ln 1/2 Col 1
+x = 1
+
+^S Save  ^K Cut  ^U Paste  ^O
+ a.velo  [editor]     ^Q quit
+┌ shell ─────────────────────┐
+│                            │
+│                            │
+│                            │
+└────────────────────────────┘"""
+
+
+@test
+task a_resize_lays_the_panes_out_again() -> None:
+    """A resize event re-lays the rects and the editor follows its rect; a
+    status row too narrow for both hints keeps ^Q quit."""
+    mut s: Ide = ide("a.velo", ["x = 1", "print(x)"], 40, 14, 20)
+    handle(s, term.Resize(30, 10))
+    assert s.width == 30 and s.height == 10
+    assert _screen(s) == _resized
+
+
+@test
+task ctrl_q_asks_first_for_a_modified_buffer() -> None:
+    """Ctrl-Q quits a clean buffer at once; a modified one asks whether to
+    save, and No quits."""
+    mut clean: Ide = ide("a.velo", ["x"], 40, 14, 20)
+    _ctrl(clean, 'q')
+    assert clean.quit
+    mut dirty: Ide = ide("a.velo", ["x"], 40, 14, 20)
+    handle(dirty, term.Paste("y"))
+    _ctrl(dirty, 'Q')
+    assert not dirty.quit
+    assert dirty.ed.mode == EditorMode.CONFIRM
+    _key(dirty, term.Char('n'))
+    assert dirty.quit
+
+
+@test
+task closed_input_quits() -> None:
+    """The end of the input stops the IDE; on a modified buffer it says the
+    edits are lost."""
+    mut s: Ide = ide("", [], 40, 14, 20)
+    handle(s, term.Closed(term.CloseReason.END))
+    assert s.quit and not s.lost
+    mut dirty: Ide = ide("", [], 40, 14, 20)
+    handle(dirty, term.Paste("y"))
+    handle(dirty, term.Closed(term.CloseReason.END))
+    assert dirty.quit and dirty.lost
+
+
+@test
+task ctrl_s_writes_the_file() -> None:
+    """^S writes the buffer to its file (velo.editor's save) and the buffer
+    is clean again; load reads it back, and finds no file once it is gone."""
+    p: str = "ide_test_save.txt"
+    mut s: Ide = ide(p, ["x"], 40, 14, 20)
+    handle(s, term.Paste("y"))
+    handle(s, term.Key(term.Char('s'), term.KeyModifier.CTRL))
+    assert not s.ed.modified
+    mut got: List[str] = []
+    assert load(p, got) == Loaded.READ
+    _ = fs.remove_file(p)
+    assert got == ["yx"]
+    mut none: List[str] = []
+    assert load(p, none) == Loaded.MISSING and len(none) == 0
+
+
+task _texts(p: ShellPane) -> str:
+    """The pane's finished lines, `|` between them."""
+    mut out: List[str] = []
+    for line in p.lines:
+        mut s: str = ""
+        for sp in line:
+            s = s + sp.text
+        out.append(s)
+    return "|".join(out)
+
+
+@test
+task the_pane_keeps_the_shells_lines_in_colour() -> None:
+    """Output cut anywhere becomes whole lines; a colour runs on into the
+    next line until a reset; a carriage return keeps what follows it; the
+    oldest lines go, in a batch, at twice the limit; the prompt waits as
+    the partial line."""
+    mut p: ShellPane = shell_pane(3)
+    feed(p, "z0\nz1\nzero\na\x1b[31mb")
+    feed(p, "\nc\x1b[0md\nx\ry\nvelo> ")
+    assert _texts(p) == "ab|cd|y"
+    assert p.partial == "velo> "
+    red: term.Style = tui.ansi_style("\x1b[31m")
+    assert same_style(p.lines[0][1].style, red)
+    assert same_style(p.lines[1][0].style, red)
+    assert same_style(p.lines[1][1].style, term.style())
+    mut q: ShellPane = shell_pane()
+    feed(q, "\x1b[31mprogress 50%\rdone\r\n")
+    feed(q, "a\x1b[3")
+    feed(q, "2mb\n10%\r20%\r")
+    feed(q, "30%")
+    assert _texts(q) == "done|ab"
+    assert same_style(q.lines[0][0].style, red)
+    assert p.partial == "velo> " and q.partial == "30%"
+    assert same_style(q.style, tui.ansi_style("\x1b[32m"))
+    mut many: ShellPane = shell_pane(3)
+    for i in range(20):
+        feed(many, f"l{i}\n")
+        assert len(many.lines) >= min(i + 1, 3) and len(many.lines) < 6
+    assert _texts(many).endswith("|l19")
+
+
+const _pane: str = """┌ shell ─────────────────────┐
+│ok                          │
+│velo> ls                    │
+└────────────────────────────┘"""
+
+
+@test
+task enter_sends_the_typed_line() -> None:
+    """The input line shows after the prompt; Enter returns it for the
+    shell's stdin and keeps it as a line of the output (a pipe has no echo)."""
+    mut p: ShellPane = shell_pane()
+    feed(p, "ok\nvelo> ")
+    p.input.insert("ls")
+    mut t: tui.Terminal = tui.test_terminal(30, 4)
+    mut f: tui.Buffer = t.frame()
+    render_pane(p, " shell ", True, f.area(), f)
+    tui.draw(t, f)
+    mut rows: List[str] = []
+    for l in t.screen.lines():
+        rows.append(l.rstrip())
+    assert "\n".join(rows) == _pane
+    assert enter(p) == "ls\n"
+    assert _texts(p) == "ok|velo> ls"
+    assert p.partial == "" and p.input.text == ""
+
+
+@test
+task ctrl_t_moves_the_keys_to_the_shell() -> None:
+    """Ctrl-T gives the shell the keys and the status row says so; typed
+    text and Enter go to the outbox, not the editor; Ctrl-T gives them
+    back; Ctrl-Q from the shell quits a clean buffer."""
+    mut s: Ide = ide("a.velo", ["x"], 40, 14, 20)
+    handle_output(s, "velo> ")
+    _ctrl(s, 't')
+    assert s.focus == Focus.SHELL
+    _type(s, "echo hi\n")
+    assert s.outbox[0] == ["echo hi\n"] and len(s.outbox[1]) == 0
+    assert not s.ed.modified
+    assert _screen(s).split("\n")[8] == " a.velo  [shell]      ^T focus  ^Q quit"
+    _ctrl(s, 't')
+    _type(s, "y")
+    assert s.ed.modified
+    mut clean: Ide = ide("a.velo", ["x"], 40, 14, 20)
+    _ctrl(clean, 't')
+    _ctrl(clean, 'q')
+    assert clean.quit
+
+
+@test
+task quitting_waits_a_grace_then_gives_up() -> None:
+    """After a quit the shell's task takes its messages until its streams
+    have ended; one held open (a grandchild, a job ignoring EOF) makes it
+    give up once the grace has passed, a line typed meanwhile is dropped;
+    the IDE's drain takes events until the terminal and every shell have
+    ended."""
+    inbox: Chan[ShellMsg] = Chan(8)
+    send(inbox, Line("ls\n"))
+    send(inbox, StreamEnd("stdout"))
+    assert await_streams(inbox, 2, 30) == 1
+    send(inbox, StreamEnd("stderr"))
+    assert await_streams(inbox, 1, -1) == 0
+    assert await_streams(inbox, 0, 0) == 0
+    events: Chan[IdeEvent] = Chan(8)
+    send(events, Output("late\n"))
+    send(events, ShellEnded("[the shell ended: exit 0]"))
+    send(events, TermEvent(term.Closed(term.CloseReason.END)))
+    mut e: Ends = Ends(False, 1)
+    drain(events, e)
+    assert e.closed and e.shells == 0
+
+
+@test
+task the_pane_says_how_the_shell_ended() -> None:
+    """The last line names the exit code or the signal."""
+    assert end_note(subprocess.Exited(0)) == "[the shell ended: exit 0]"
+    assert end_note(subprocess.Signaled(9)) == "[the shell ended: signal 9]"
+
+
+task _shell_run(cmd: List[str], quit: bool) -> str:
+    """A shell task on `cmd`, told to quit at once when `quit` (a 100 ms
+    grace); its output (not checked for a chatty one) and its end note,
+    after a `|`."""
+    events: Chan[IdeEvent] = Chan()
+    inbox: Chan[ShellMsg] = Chan(8)
+    mut out: str = ""
+    mut note: str = ""
+    with Domain() as d:
+        spawn run_shell(cmd, 40, events, inbox, 100) inside d
+        if quit:
+            send(inbox, Quit())
+        mut ended: bool = False
+        while not ended:
+            match recv(events):
+                case Output(text, at):
+                    if not quit:
+                        out = out + text
+                case ShellEnded(n, at):
+                    note = n
+                    ended = True
+                case _:
+                    pass
+    return out + "|" + note.strip()
+
+
+task _late_pump(stop: Chan[bool], inbox: Chan[ShellMsg]) -> None:
+    """A pump whose stream outlives the grace: it ends once told to stop."""
+    _ = recv(stop)
+    send(inbox, StreamEnd("stdout"))
+
+
+@test[deadline=10s]
+task a_stream_that_outlives_the_grace_is_stopped_alone() -> None:
+    """One stream ends inside the grace, the other is stopped after it:
+    the settle then waits for that one only."""
+    inbox: Chan[ShellMsg] = Chan(8)
+    stop: Chan[bool] = Chan(2)
+    send(inbox, StreamEnd("stderr"))
+    with Domain() as d:
+        spawn _late_pump(stop, inbox) inside d
+        settle_streams(inbox, stop, 2, 50)
+    match recv(stop, timeout=0):
+        case TimeoutError(w):
+            pass
+        case v:
+            assert False
+
+
+@test[deadline=60s]
+task a_shell_ends_on_quit_or_by_itself() -> None:
+    """A shell that writes without pause and ignores its input's end is
+    stopped on a quit once the grace is over; one that ends by itself
+    reports its exit after its output; one that cannot start says so.
+    Needs the velo binary and the fixtures (ctest's ide_tests sets them)."""
+    velo: str = sys.getenv("VELO_IDE_TEST_VELO")
+    dir: str = sys.getenv("VELO_IDE_TEST_FIXTURES")
+    if velo == "" or dir == "":
+        print("skipped: VELO_IDE_TEST_VELO and VELO_IDE_TEST_FIXTURES unset")
+        return
+    # -l error: a loaded host's scheduler warnings would join the output.
+    stopped: str = _shell_run([velo, "--quiet", "-l", "error", dir + "/chatty.velo"], True)
+    assert stopped.startswith("|[the shell ended: ")
+    assert _shell_run([velo, "--quiet", "-l", "error", dir + "/brief.velo"], False) == "hi\n|[the shell ended: exit 0]"
+    missing: str = _shell_run([dir + "/no-such-shell"], False)
+    assert missing.find("velo-ide: cannot run ") >= 0
+
+
+const _two_shells: str = """ a.velo  [shell 2]    ^T focus  ^Q quit
+┌ shell 1 ─────────┐┌ shell 2 ─────────┐
+│one               ││two               │
+│velo>             ││red               │
+│                  ││velo>             │
+└──────────────────┘└──────────────────┘"""
+
+
+@test
+task f2_shows_two_shells_side_by_side() -> None:
+    """F2 splits the strip into two shells, left and right halves, each
+    with its own lines; F2 again shows the first alone, and the focus on
+    the second moves to it, while the second keeps its lines."""
+    mut s: Ide = ide("a.velo", ["x"], 40, 14, 20)
+    assert not s.two_shells
+    handle(s, term.Key(term.FKey(2), term.KeyModifier.NONE))
+    assert s.two_shells
+    handle_output(s, "one\nvelo> ")
+    handle_output(s, "two\n\x1b[31mred\x1b[0m\nvelo> ", 1)
+    _ctrl(s, 't')
+    _ctrl(s, 't')
+    rows: List[str] = _screen(s).split("\n")
+    assert "\n".join(rows[8:14]) == _two_shells
+    assert _rects(shell_areas(tui.Rect(0, 9, 41, 5), True)) == "0,9,20,5 20,9,21,5"
+    assert _rects(shell_areas(tui.Rect(0, 9, 41, 5), False)) == "0,9,41,5"
+    handle(s, term.Key(term.FKey(2), term.KeyModifier.NONE))
+    assert not s.two_shells and s.focus == Focus.SHELL and s.active == 0
+    assert _screen(s).split("\n")[9] == "┌ shell ───────────────────────────────┐"
+    assert len(s.shells[1].lines) == 2
+    handle(s, term.Key(term.FKey(2), term.KeyModifier.SHIFT))
+    assert not s.two_shells
+    wide: str = _screen(ide("a.velo", ["x"], 60, 14, 20)).split("\n")[8]
+    assert wide == " a.velo  [editor]   F5/F6 run  ^T focus  F2 shells  ^Q quit"
+    mid: str = _screen(ide("a.velo", ["x"], 50, 14, 20)).split("\n")[8]
+    assert mid == " a.velo  [editor]    ^T focus  F2 shells  ^Q quit"
+    widest: str = _screen(ide("a.velo", ["x"], 70, 14, 20)).split("\n")[8]
+    assert widest == " a.velo  [editor]  F5/F6 run  ^T focus  F2 shells  ^L redraw  ^Q quit"
+
+
+@test
+task ctrl_t_cycles_through_the_shown_panes() -> None:
+    """With two shells Ctrl-T goes editor, shell 1, shell 2, editor; a line
+    typed in shell 2 goes to its own outbox. With one it skips the second."""
+    mut s: Ide = ide("a.velo", ["x"], 40, 14, 20, True)
+    assert s.two_shells
+    _ctrl(s, 't')
+    assert s.focus == Focus.SHELL and s.active == 0
+    _ctrl(s, 't')
+    assert s.focus == Focus.SHELL and s.active == 1
+    _type(s, "ls\n")
+    assert len(s.outbox[0]) == 0 and s.outbox[1] == ["ls\n"]
+    assert s.shells[1].lines[0][0].text == "ls"
+    _ctrl(s, 't')
+    assert s.focus == Focus.EDITOR
+    mut one: Ide = ide("a.velo", ["x"], 40, 14, 20)
+    _ctrl(one, 't')
+    _ctrl(one, 't')
+    assert one.focus == Focus.EDITOR
+
+
+@test
+task the_second_shell_starts_once_when_shown() -> None:
+    """The second shell's task is told its width the first time two shells
+    are shown, and only then; its end is counted like the first's."""
+    start: Chan[int] = Chan(1)
+    mut s: Ide = ide("a.velo", ["x"], 40, 14, 20)
+    mut e: Ends = Ends(False, 1)
+    launch_second(s, e, start)
+    assert not e.launched and e.shells == 1
+    handle(s, term.Key(term.FKey(2), term.KeyModifier.NONE))
+    launch_second(s, e, start)
+    assert recv(start) == 18
+    assert e.launched and e.shells == 2 and e.up[1]
+    assert Ends(False, 1).up == [True, False]
+    handle(s, term.Key(term.FKey(2), term.KeyModifier.NONE))
+    handle(s, term.Key(term.FKey(2), term.KeyModifier.NONE))
+    launch_second(s, e, start)
+    match recv(start, timeout=0):
+        case TimeoutError(w):
+            pass
+        case v:
+            assert False
+    events: Chan[IdeEvent] = Chan(8)
+    send(events, ShellEnded("[the shell ended: exit 0]", 1))
+    send(events, ShellEnded("[the shell ended: exit 0]"))
+    send(events, TermEvent(term.Closed(term.CloseReason.END)))
+    drain(events, e)
+    assert e.shells == 0 and not e.up[0] and not e.up[1]
+
+
+task _quit_with(two_shells: bool) -> Ends:
+    """The IDE's shell tasks over a shell that cannot start, then its quit
+    (finish), with the second shown first when `two_shells`; the Ends after
+    it. It returns only if every task has ended, so the domain joined."""
+    cmd: List[str] = ["velo-ide-test-no-such-shell"]
+    events: Chan[IdeEvent] = Chan()
+    inboxes: List[Chan[ShellMsg]] = [Chan(64), Chan(64)]
+    start: Chan[int] = Chan(1)
+    s: Ide = ide("a.velo", ["x"], 40, 14, 20, two_shells)
+    mut e: Ends = Ends(True, 1)
+    with Domain() as d:
+        spawn run_shell(cmd, 18, events, inboxes[0]) inside d
+        spawn second_shell(start, cmd, events, inboxes[1]) inside d
+        launch_second(s, e, start)
+        finish(events, e, inboxes, start)
+    return e
+
+
+@test[deadline=30s]
+task the_quit_ends_every_shell_task() -> None:
+    """A quit with the second shell never shown tells its task not to start;
+    one shown, whose start failed, is drained like the first."""
+    never: Ends = _quit_with(False)
+    assert never.launched and never.shells == 0 and not never.up[1]
+    shown: Ends = _quit_with(True)
+    assert shown.launched and shown.shells == 0 and not shown.up[0] and not shown.up[1]
+
+
+@test
+task a_word_is_quoted_for_the_shell_only_when_it_must_be() -> None:
+    """Plain path words stay as they are; a blank, a quote, a backslash, a
+    leading `~` or `#`, a glob, a `=`, a non-ASCII name or an empty word go
+    in '...', a ' as '\\''."""
+    assert shell_word("dir/a-1.velo") == "dir/a-1.velo"
+    assert shell_word("a b") == "'a b'"
+    assert shell_word("it's") == "'it'\\''s'"
+    assert shell_word("C:\\x\\y.velo") == "'C:\\x\\y.velo'"
+    assert shell_word("") == "''"
+    assert shell_word("~x") == "'~x'"
+    assert shell_word("#x") == "'#x'"
+    assert shell_word("a*b") == "'a*b'"
+    assert shell_word("x=y/velo") == "'x=y/velo'"
+    assert shell_word("äö.velo") == "'äö.velo'"
+
+
+@test
+task f5_and_f6_type_the_run_into_the_shell() -> None:
+    """F5 saves a modified buffer and types `velo <file>`, the file's
+    absolute path, into the shell after its prompt, keeping a line being
+    typed there; F6 types the native build into the IDE's own directory and
+    the run, into the shell last in focus. A buffer with no name, an open
+    question in the editor or a failed save runs nothing."""
+    p: str = "ide_test_run.velo"
+    velo: str = shell_word(shell_command()[0])
+    abs: str = shell_word(str(path.absolute(path.make(p))))
+    mut s: Ide = ide(p, ["x"], 40, 14, 20)
+    handle_output(s, "velo> ")
+    s.shells[0].input.insert("half")
+    handle(s, term.Paste("y"))
+    handle(s, term.Key(term.FKey(5), term.KeyModifier.NONE))
+    assert not s.ed.modified
+    mut got: List[str] = []
+    assert load(p, got) == Loaded.READ and got == ["yx"]
+    _ = fs.remove_file(p)
+    assert s.outbox[0] == [f"{velo} {abs}\n"]
+    assert _texts(s.shells[0]) == f"velo> {velo} {abs}"
+    assert s.shells[0].input.text == "half"
+    assert s.run_dir == ""
+    handle(s, term.Key(term.FKey(2), term.KeyModifier.NONE))
+    _ctrl(s, 't')
+    _ctrl(s, 't')
+    _ctrl(s, 't')
+    assert s.focus == Focus.EDITOR and s.active == 1
+    handle(s, term.Key(term.FKey(6), term.KeyModifier.NONE))
+    assert s.run_dir != "" and path.is_dir(path.make(s.run_dir))
+    native: str = run_command(shell_command()[0], str(path.absolute(path.make(p))), True, s.run_dir)
+    assert s.outbox[1] == [native + "\n"]
+    assert native.find(f"{velo} --emit-exe -o ") >= 0 and native.find(f" {abs} && ") > 0
+    first: str = s.run_dir
+    handle(s, term.Key(term.FKey(6), term.KeyModifier.NONE))
+    assert s.run_dir == first and len(s.outbox[1]) == 2
+    _ = fs.remove_tree(s.run_dir)
+    mut unnamed: Ide = ide("", ["x"], 40, 14, 20)
+    handle(unnamed, term.Key(term.FKey(5), term.KeyModifier.NONE))
+    assert len(unnamed.outbox[0]) == 0
+    assert unnamed.ed.note == "No file to run: ^O writes the buffer first"
+    mut asking: Ide = ide(p, ["x"], 40, 14, 20)
+    handle(asking, term.Paste("y"))
+    _ctrl(asking, 'x')
+    assert asking.ed.mode == EditorMode.CONFIRM
+    handle(asking, term.Key(term.FKey(5), term.KeyModifier.NONE))
+    assert len(asking.outbox[0]) == 0 and asking.ed.modified
+    mut nowhere: Ide = ide("ide_test_no_such_dir/run.velo", ["x"], 40, 14, 20)
+    handle(nowhere, term.Paste("y"))
+    handle(nowhere, term.Key(term.FKey(5), term.KeyModifier.NONE))
+    assert len(nowhere.outbox[0]) == 0 and nowhere.ed.modified
+
+
+@test
+task f6_line_fits_under_a_long_run_directory() -> None:
+    """A long build directory (macOS's $TMPDIR is) is named once in F6's
+    line, so a 130-byte one still fits the shell's limit; a line that is
+    still over it runs nothing and the note says so."""
+    long: str = "/" + ("d" * 30 + "/") * 4 + "run"
+    assert len(long) >= 120
+    line: str = run_command("velo", "/w/a.velo", True, long)
+    if not path.is_windows():
+        assert len(line) <= 255 and line.count(long) == 1
+    p: str = "ide_test_long_run.velo"
+    mut deep: Ide = ide(p, ["x"], 40, 14, 20)
+    deep.run_dir = "/" + "d" * 300
+    handle(deep, term.Paste("y"))
+    handle(deep, term.Key(term.FKey(6), term.KeyModifier.NONE))
+    assert len(deep.outbox[0]) == 0
+    assert deep.ed.note.find("over the shell's") >= 0
+    _ = fs.remove_file(p)
+
+
+@test[deadline=120s]
+task the_run_lines_run_in_the_shell() -> None ! IoError:
+    """F5's and F6's lines, run by the real shell (`velo --shell-cmd`), run
+    the program on the VM and natively. Needs the velo binary and the
+    fixtures (ctest's ide_tests sets them)."""
+    velo: str = sys.getenv("VELO_IDE_TEST_VELO")
+    dir: str = sys.getenv("VELO_IDE_TEST_FIXTURES")
+    if velo == "" or dir == "":
+        print("skipped: VELO_IDE_TEST_VELO and VELO_IDE_TEST_FIXTURES unset")
+        return
+    prog: str = dir + "/brief.velo"
+    vm: str = _shell_run([velo, "--quiet", "-l", "error", "--shell-cmd", run_command(velo, prog, False)], False)
+    assert vm == "hi\n|[the shell ended: exit 0]"
+    build: str = fs.make_temp_dir("velo-ide-test")!
+    line: str = run_command(velo, prog, True, build)
+    native: str = _shell_run([velo, "--quiet", "-l", "error", "--shell-cmd", line], False)
+    built: bool = path.is_file(path.make(build + "/brief"))
+    fs.remove_tree(build)!
+    assert native.endswith("hi\n|[the shell ended: exit 0]")
+    if not path.is_windows():
+        assert built and not path.is_file(path.make("brief"))
+
+
+@test
+task ctrl_l_redraws_every_cell() -> None:
+    """A frame after nothing changed writes nothing; after Ctrl-L, from any
+    pane, the next one clears the screen and writes every cell, as the
+    first frame did, and the one after that is a diff again."""
+    mut s: Ide = ide("a.velo", ["x = 1"], 40, 14, 20)
+    mut t: tui.Terminal = tui.test_terminal(40, 14)
+    draw_frame(s, t)
+    first: str = t.screen.take()
+    assert first.startswith("\x1b[0m\x1b[2J")
+    draw_frame(s, t)
+    assert t.screen.take() == ""
+    _ctrl(s, 'l')
+    assert s.repaint
+    draw_frame(s, t)
+    assert not s.repaint
+    assert t.screen.take() == first
+    draw_frame(s, t)
+    assert t.screen.take() == ""
+    _ctrl(s, 't')
+    handle(s, term.Key(term.Char('L'), term.KeyModifier.CTRL))
+    assert s.repaint and s.focus == Focus.SHELL
+    assert s.shells[0].input.text == ""
+    draw_frame(s, t)
+    assert t.screen.take().startswith("\x1b[0m\x1b[2J")
+    _ctrl(s, 't')
+    _type(s, "y")
+    _ctrl(s, 'q')
+    assert s.ed.mode == EditorMode.CONFIRM
+    _ctrl(s, 'l')
+    assert s.repaint and s.ed.mode == EditorMode.CONFIRM
+    draw_frame(s, t)
+    assert t.screen.take().startswith("\x1b[0m\x1b[2J")

@@ -1,0 +1,1774 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: a struct a PARKING callee
+# writes crosses its sync call by BORROW in the caller's FRAME (gitea #967,
+# docs/struct-borrow-crossing-design.md): any write shape is admitted, the
+# child allocates, adopts and mints in the caller's arena and pools, and only
+# a result or a copied argument that may share a value with the borrow
+# declines. Every `borrow_` case also runs under ASan (codegen_parity_asan).
+
+# @case borrow_frame_method
+"""A parking callee calls a `mut self` method that writes scalar and str
+fields of the borrowed struct: 7 * 100 + 7 * 10 + len("txx") = 773."""
+import time
+struct Acc:
+    """Two fields a method writes."""
+    n: int
+    tag: str
+
+    def bump(mut self, k: int) -> int:
+        """Writes a scalar and a str field."""
+        self.n = self.n + k
+        self.tag = self.tag + "x"
+        return self.n
+
+task work(mut a: Acc) -> int:
+    """Parks, then mutates through the method."""
+    time.sleep(1ms)
+    r: int = a.bump(5)
+    return r + a.bump(1) - r
+
+task main() -> int:
+    """The caller sees every write."""
+    mut a: Acc = Acc(1, "t")
+    v: int = work(a)
+    return v * 100 + a.n * 10 + len(a.tag)
+
+# @case borrow_frame_list_growth
+"""A parking callee appends 250 strs to a List field across parks (the list
+grows into the caller's arena): 251 * 10 + len("line49") = 2516."""
+import time
+struct Log:
+    """A list the callee grows."""
+    lines: List[str]
+    count: int
+
+task fill(mut g: Log, k: int) -> None:
+    """Appends, parking every 16 lines."""
+    for i in range(k):
+        g.lines.append("line" + str(i))
+        if i % 16 == 0:
+            time.sleep(1ms)
+    g.count = len(g.lines)
+
+task main() -> int:
+    """The grown list is read after the child is gone."""
+    mut g: Log = Log(["a"], 0)
+    fill(g, 200)
+    fill(g, 50)
+    return g.count * 10 + len(g.lines[250])
+
+# @case borrow_frame_byref_field_replace
+"""A parking callee replaces a struct field and a List field with values it
+builds: len("n7") + 9 + 70 = 81."""
+import time
+struct Inner:
+    """A by-ref field of Outer."""
+    xs: List[int]
+    name: str
+
+struct Outer:
+    """Two by-ref fields."""
+    inner: Inner
+    hist: List[int]
+
+task swap(mut o: Outer, k: int) -> None:
+    """Parks, then stores fresh values into by-ref fields."""
+    time.sleep(1ms)
+    o.inner = Inner([k, k + 1, k + 2], "n" + str(k))
+    o.hist = [k * 10]
+    time.sleep(1ms)
+
+task main() -> int:
+    """The stored values outlive the child."""
+    mut o: Outer = Outer(Inner([], "z"), [])
+    swap(o, 3)
+    swap(o, 7)
+    return len(o.inner.name) + o.inner.xs[2] + o.hist[0]
+
+# @case borrow_frame_nested
+"""A parking callee writes a nested field and appends to a nested list:
+42 + 100 + 99 = 241."""
+import time
+struct Inner:
+    """The nested holder."""
+    n: int
+    xs: List[int]
+
+struct Outer:
+    """Holds Inner."""
+    inner: Inner
+
+task poke(mut o: Outer) -> None:
+    """Parks, then writes through two levels."""
+    time.sleep(1ms)
+    o.inner.n = o.inner.n + 40
+    for i in range(100):
+        o.inner.xs.append(i)
+
+task main() -> int:
+    """Both writes land in the caller's object."""
+    mut o: Outer = Outer(Inner(2, []))
+    poke(o)
+    return o.inner.n + len(o.inner.xs) + o.inner.xs[99]
+
+# @case borrow_frame_field_forward
+"""tui.draw's shape: a parking callee forwards a struct FIELD of its borrow
+to a parking callee that calls a `mut self` method and appends: 3 frames,
+the last `c3`: 3 * 100 + len("c3") * 10 + 3 = 323."""
+import time
+struct Screen:
+    """The frames drawn so far."""
+    out: List[str]
+    frames: int
+
+    def keep(mut self, f: str) -> str:
+        """Counts the frame."""
+        self.frames = self.frames + 1
+        return f + str(self.frames)
+
+struct Term:
+    """Holds a Screen."""
+    screen: Screen
+    mode: int
+
+task draw_screen(mut s: Screen, f: str) -> None:
+    """Parks between the method and the append."""
+    o: str = s.keep(f)
+    time.sleep(1ms)
+    s.out.append(o)
+
+task draw(mut t: Term, f: str) -> None:
+    """Forwards the field."""
+    draw_screen(t.screen, f)
+
+task main() -> int:
+    """Three frames through two parking hops."""
+    mut t: Term = Term(Screen([], 0), 0)
+    draw(t, "a")
+    draw(t, "b")
+    draw(t, "c")
+    return len(t.screen.out) * 100 + len(t.screen.out[2]) * 10 + t.screen.frames
+
+# @case borrow_frame_forward_sync_writer
+"""A parking callee forwards its borrow to a SYNC callee that appends and
+sets a Dict key, then index-writes and pops: 39 + 40 + 99 + 7 = 185."""
+import time
+struct Bag:
+    """A list and a dict."""
+    xs: List[int]
+    d: Dict[str, int]
+
+task add(mut b: Bag, k: int) -> None:
+    """Sync: mutates both containers."""
+    b.xs.append(k)
+    b.d["k" + str(k)] = k
+
+task work(mut b: Bag) -> None:
+    """Parks and forwards."""
+    for i in range(40):
+        add(b, i)
+        time.sleep(1ms)
+    b.xs[0] = 99
+    x: int = b.xs.pop()
+
+task main() -> int:
+    """Every container write lands."""
+    mut b: Bag = Bag([], {})
+    work(b)
+    return len(b.xs) + len(b.d) + b.xs[0] + b.d["k7"]
+
+# @case borrow_frame_store_into_borrow
+"""A parking callee stores one borrowed struct in another's list, then
+writes it: the stored item IS the caller's (6, 6, then 50, 50): 6650."""
+import time
+struct Item:
+    """i"""
+    n: int
+
+struct Reg:
+    """A list of items."""
+    items: List[Item]
+
+task reg(mut r: Reg, mut it: Item) -> None:
+    """Parks, stores `it`, then writes through it."""
+    time.sleep(1ms)
+    r.items.append(it)
+    it.n = it.n + 1
+
+task main() -> int:
+    """One object behind both names."""
+    mut r: Reg = Reg([])
+    mut it: Item = Item(5)
+    reg(r, it)
+    a: int = it.n * 1000 + r.items[0].n * 100
+    r.items[0].n = 50
+    return a + it.n
+
+# @case borrow_frame_alias_two_params
+"""The same struct passed twice: one parameter appends across a park, the
+other reads; the VM's one object is one natively too: 2 * 10 + 2 = 22."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+
+task two(mut p: Box, q: Box) -> int:
+    """Appends through p, reads through q."""
+    p.xs.append(1)
+    time.sleep(1ms)
+    p.xs.append(2)
+    return len(q.xs)
+
+task main() -> int:
+    """Both names see both appends."""
+    mut b: Box = Box([])
+    r: int = two(b, b)
+    return r * 10 + len(b.xs)
+
+# @case borrow_frame_local_lambda
+"""A local lambda captures the borrow and is called in the callee:
+(10 + 1) * 10 + 1 = 111."""
+import time
+struct Acc:
+    """a"""
+    xs: List[int]
+
+task work(mut a: Acc) -> int:
+    """Parks, appends, reads through the closure."""
+    time.sleep(1ms)
+    a.xs.append(3)
+    f: (int) -> int = lambda k: k + len(a.xs)
+    return f(10)
+
+task main() -> int:
+    """The closure read the caller's list."""
+    mut a: Acc = Acc([])
+    r: int = work(a)
+    return r * 10 + len(a.xs)
+
+# @case borrow_frame_chan_field
+"""A parking callee mints a Chan into a field of its borrow: the Chan lives
+in the caller's pool, so the caller sends and receives on it after the
+child is gone: 7."""
+import time
+struct Hub:
+    """h"""
+    ch: Chan[int]
+
+task rewire(mut h: Hub) -> None:
+    """Parks, then a fresh channel in the field."""
+    time.sleep(1ms)
+    h.ch = Chan(4)
+
+task main() -> int:
+    """Uses the child's channel."""
+    mut h: Hub = Hub(Chan(1))
+    rewire(h)
+    send(h.ch, 7)
+    return recv(h.ch)
+
+# @case borrow_frame_chan_field_domain
+"""As borrow_frame_chan_field, inside the caller's Domain, with the Chan
+used after the block: the Domain's drain-join must not free the pool the
+callee minted into (here `h`'s own binding already marks it a carrier;
+borrow_frame_chan_field_spawned_owner is the case only the frame rule
+catches): 7."""
+import time
+struct Hub:
+    """h"""
+    ch: Chan[int]
+
+task noop() -> int:
+    """A child for the Domain to join."""
+    return 1
+
+task rewire(mut h: Hub) -> None:
+    """Parks, then a fresh channel in the field."""
+    time.sleep(1ms)
+    h.ch = Chan(4)
+
+task main() -> int:
+    """The Chan outlives the join."""
+    mut h: Hub = Hub(Chan(1))
+    with Domain() as d:
+        spawn noop() inside d
+        rewire(h)
+    send(h.ch, 7)
+    return recv(h.ch)
+
+# @case borrow_frame_chan_field_spawned_owner
+"""The Domain join's twin with the Chan's carrier a PARAMETER: `step` is
+spawned (so it owns its pools), lends its `Hub` to a frame borrower inside
+its own Domain, then uses the Chan after the block. The join's free cannot
+see the borrower's mint through `h`, so a task that calls a frame borrower
+keeps its Chan pool until terminate (chan_pool_frees_at_join): 7."""
+import time
+struct Hub:
+    """h"""
+    ch: Chan[int]
+
+task noop() -> int:
+    """A child for the Domain to join."""
+    return 1
+
+task rewire(mut h: Hub) -> None:
+    """Parks, then a fresh channel in the field."""
+    time.sleep(1ms)
+    h.ch = Chan(4)
+
+task step(mut h: Hub) -> int:
+    """Owns the pool rewire mints into; uses the Chan after its join."""
+    with Domain() as d:
+        spawn noop() inside d
+        rewire(h)
+    send(h.ch, 7)
+    return recv(h.ch)
+
+task main() -> int:
+    """7."""
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn step(Hub(Chan(1))) inside d
+        r = await f
+    return r
+
+# @case borrow_frame_await_store
+"""A parking callee stores an awaited child's List in its borrow: the
+result's region is adopted into the caller's pool: 50 * 100 + 49 = 5049."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+    names: List[str]
+
+task make(k: int) -> List[int]:
+    """A fresh list."""
+    time.sleep(1ms)
+    mut out: List[int] = []
+    for i in range(k):
+        out.append(i)
+    return out
+
+task fill(mut b: Box) -> None:
+    """Awaits a spawned child and stores its result."""
+    mut r: List[int] = []
+    with Domain() as d:
+        h = spawn make(50) inside d
+        r = await h
+    b.xs = r
+    b.names.append("n" + str(len(b.xs)))
+
+task main() -> int:
+    """The stored list outlives the callee."""
+    mut b: Box = Box([], [])
+    fill(b)
+    return len(b.xs) * 100 + b.xs[49] + len(b.names) - 1
+
+# @case borrow_frame_recv_store
+"""A parking callee stores received by-ref elements in its borrow: each
+element's region is adopted into the caller's pool: 3 * 10 + 3 = 33."""
+
+struct Box:
+    """b"""
+    rows: List[List[int]]
+
+task producer(ch: Chan[List[int]]) -> None:
+    """Sends three lists."""
+    for i in range(3):
+        send(ch, [i, i + 1])
+
+task fill(mut b: Box, ch: Chan[List[int]]) -> None:
+    """Receives and stores."""
+    for i in range(3):
+        mut row: List[int] = recv(ch)
+        b.rows.append(row)
+
+task main() -> int:
+    """The rows outlive the callee."""
+    mut b: Box = Box([])
+    ch: Chan[List[int]] = Chan(4)
+    with Domain() as d:
+        spawn producer(ch) inside d
+        fill(b, ch)
+    return len(b.rows) * 10 + b.rows[2][1]
+
+# @case borrow_frame_receiver_append
+"""A parking `mut self` method appends to a List field: 3 + 3 = 6."""
+import time
+struct C:
+    """c"""
+    xs: List[int]
+
+    def grow(mut self) -> int:
+        """Parks, appends."""
+        time.sleep(1ms)
+        self.xs.append(7)
+        return len(self.xs)
+
+task main() -> int:
+    """e"""
+    mut c: C = C([1, 2])
+    v: int = c.grow()
+    return v + len(c.xs)
+
+# @case borrow_frame_receiver_index_write
+"""A parking `mut self` method writes a List element: 99 + 99 = 198."""
+import time
+struct C:
+    """c"""
+    xs: List[int]
+
+    def put(mut self) -> int:
+        """Parks, index-writes."""
+        time.sleep(1ms)
+        self.xs[0] = 99
+        return self.xs[0]
+
+task main() -> int:
+    """e"""
+    mut c: C = C([1])
+    v: int = c.put()
+    return v + c.xs[0]
+
+# @case borrow_frame_receiver_dict_write
+"""A parking `mut self` method sets a Dict key: 2 + 2 = 4."""
+import time
+struct C:
+    """c"""
+    d: Dict[str, int]
+
+    def put(mut self) -> int:
+        """Parks, sets a key."""
+        time.sleep(1ms)
+        self.d["a"] = 9
+        return len(self.d)
+
+task main() -> int:
+    """e"""
+    mut c: C = C({"x": 1})
+    v: int = c.put()
+    return v + len(c.d)
+
+# @case borrow_frame_receiver_field_method
+"""A parking `mut self` method calls a `mut self` method ON a struct field
+(writing through the alias): 9 + 9 = 18."""
+import time
+struct Inner:
+    """i"""
+    v: int
+
+    def setv(mut self) -> int:
+        """Writes."""
+        self.v = 9
+        return self.v
+
+struct C:
+    """c"""
+    inner: Inner
+
+    def go(mut self) -> int:
+        """Parks, then the field's method."""
+        time.sleep(1ms)
+        return self.inner.setv()
+
+task main() -> int:
+    """e"""
+    mut c: C = C(Inner(1))
+    r: int = c.go()
+    return r + c.inner.v
+
+# @case borrow_container_beside_written_struct
+"""`two(b, b.xs)`: a read-only `List[int]` argument beside a struct the
+callee appends to through a borrow. Since S2 the list borrows too, so `q`
+IS `b.xs` natively as on the VM: 2 * 10 + 2 = 22."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+
+task two(mut p: Box, q: List[int]) -> int:
+    """Appends through p, then reads q."""
+    time.sleep(1ms)
+    p.xs.append(1)
+    p.xs.append(2)
+    return len(q)
+
+task main() -> int:
+    """22 on the VM."""
+    mut b: Box = Box([])
+    r: int = two(b, b.xs)
+    return r * 10 + len(b.xs)
+
+# @case borrow_container_stored_into_borrow
+"""A `mut List[int]` argument stored into a List field of a written struct
+borrow. Since S2 the list borrows (the caller's own list is stored, as on
+the VM), so no per-argument region is involved: 11."""
+import time
+struct Box:
+    """b"""
+    rows: List[List[int]]
+
+task keep(mut b: Box, mut q: List[int]) -> None:
+    """Parks, then stores the argument through the borrow."""
+    time.sleep(1ms)
+    b.rows.append(q)
+
+task main() -> int:
+    """11 on the VM."""
+    mut b: Box = Box([])
+    mut q: List[int] = [1]
+    keep(b, q)
+    return len(b.rows) * 10 + b.rows[0][0]
+
+# @case borrow_giveup_frame_str
+"""The give-up edge of a frame borrow: `giveup_holder` borrows the root's
+Box, mints a str in the root's arena, hands it to a child, then faults. Under
+a shutdown deadline (codegen_parity_asan's give-up run) the holder stops
+waiting with the child live; the child's late defer reads the str, so the
+ROOT must leak its frame (`velo__frame_leak`), not free it. Without a
+deadline it is an ordinary join: 1."""
+from velo.core import set_deferred_enabled
+import time
+struct Box:
+    """b"""
+    tag: str
+    xs: List[int]
+
+@priority[DEFERRED]
+task giveup_kid(s: str) -> int:
+    """Parks; cancelled, it waits for the gate, then reads the str."""
+    defer:
+        print("kid", s)
+    time.sleep(10000)
+    return 1
+
+task giveup_holder(mut b: Box, go: Chan[int]) -> int:
+    """Mints a str in the frame, hands it to a child, then faults."""
+    b.tag = b.tag + "-minted-in-the-frame"
+    mut r: int = 0
+    with Domain() as g:
+        spawn giveup_kid(b.tag) inside g
+        time.sleep(10)
+        set_deferred_enabled(False)
+        send(go, 1)
+        r = b.xs[99]
+    return r
+
+task giveup_root(go: Chan[int]) -> int:
+    """Owns the frame the holder borrows."""
+    mut b: Box = Box("t", [1])
+    return giveup_holder(b, go)
+
+task giveup_opener(go: Chan[int]) -> int:
+    """Reopens the gate long after a 50 ms budget is spent."""
+    k: int = recv(go)
+    time.sleep(300)
+    print("reopening")
+    set_deferred_enabled(True)
+    return 1
+
+task main() -> int:
+    """1."""
+    go: Chan[int] = Chan(1)
+    with Domain(isolate=True) as d:
+        spawn giveup_root(go) inside d
+        spawn giveup_opener(go) inside d
+    return 1
+
+# @case native_sync_call_generic_twice_result_declines
+"""H1 through a generic struct met at two instances: `P` reaches `Box[int]`
+first and `Box[Acc]` second, and the result `Acc` is the second instance's
+field. The overlap walk visits each (decl, instance) pair, so it finds Acc
+and declines; on the VM `x` IS `p.b.v`: 99 + 5 = 104."""
+import time
+struct Acc:
+    """a"""
+    n: int
+
+struct Box[T]:
+    """A generic holder."""
+    v: T
+
+struct P:
+    """Two instances of one generic."""
+    a: Box[int]
+    b: Box[Acc]
+
+task get(mut p: P) -> Acc:
+    """Parks, writes, returns a value the borrow reaches."""
+    time.sleep(1ms)
+    p.a.v = 5
+    return p.b.v
+
+task main() -> int:
+    """104 on the VM."""
+    mut p: P = P(Box(1), Box(Acc(7)))
+    mut x: Acc = get(p)
+    x.n = 99
+    return p.b.v.n + p.a.v
+
+# @case native_sync_call_generic_twice_result_swapped_declines
+"""native_sync_call_generic_twice_result_declines with the fields swapped
+(`Box[Acc]` first): 104 on the VM."""
+import time
+struct Acc:
+    """a"""
+    n: int
+
+struct Box[T]:
+    """A generic holder."""
+    v: T
+
+struct P:
+    """Two instances of one generic."""
+    b: Box[Acc]
+    a: Box[int]
+
+task get(mut p: P) -> Acc:
+    """Parks, writes, returns a value the borrow reaches."""
+    time.sleep(1ms)
+    p.a.v = 5
+    return p.b.v
+
+task main() -> int:
+    """104 on the VM."""
+    mut p: P = P(Box(Acc(7)), Box(1))
+    mut x: Acc = get(p)
+    x.n = 99
+    return p.b.v.n + p.a.v
+
+# @case borrow_frame_copied_str_stored
+"""A str read out of a COPIED `List[str]` argument is stored through the
+borrow: the copy lives in the argument's region, which a frame borrower hands
+to the caller's pool instead of destroying, so the caller reads it after the
+child is gone: len("abc") * 10 + 1 = 31."""
+import time
+struct A:
+    """a"""
+    n: int
+    name: str
+
+task f(mut a: A, xs: List[str]) -> None:
+    """Parks, stores an element of the copied list."""
+    time.sleep(1ms)
+    a.name = xs[0]
+    a.n = a.n + 1
+
+task main() -> int:
+    """The stored str outlives the callee."""
+    mut a: A = A(0, "")
+    f(a, ["abc", "d"])
+    return len(a.name) * 10 + a.n
+
+# @case borrow_frame_copied_list_region_dies
+"""A frame borrower's copied `List[int]` argument holds nothing a store
+through the borrow could keep (no str, bytes or tuple), so its region dies
+with the child instead of joining the caller's pool: called 200 times, the
+caller's pool does not grow. 200 * 4 = 800."""
+import time
+struct St:
+    """s"""
+    n: int
+
+task step(mut s: St, xs: List[int]) -> None:
+    """Parks, then a direct scalar write."""
+    time.sleep(0ms)
+    s.n = s.n + len(xs)
+
+task main() -> int:
+    """800."""
+    mut s: St = St(0)
+    xs: List[int] = [1, 2, 3, 4]
+    for i in range(200):
+        step(s, xs)
+    return s.n
+
+# @case borrow_direct_beside_list
+"""The narrow direct-write proof skips the overlap tests: a callee that only
+writes `b.n` beside a copied `List[int]` of the same type as `b.xs` shares
+nothing either side could observe, so it lowers (as before the frame
+borrow): 3 * 10 + 1 = 31."""
+import time
+struct Box:
+    """b"""
+    n: int
+    xs: List[int]
+
+task work(mut b: Box, q: List[int]) -> int:
+    """Parks, writes only a scalar field."""
+    time.sleep(1ms)
+    b.n = b.n + len(q)
+    return b.n
+
+task main() -> int:
+    """31."""
+    mut b: Box = Box(0, [9])
+    r: int = work(b, [1, 2, 3])
+    return r * 10 + len(b.xs)
+
+# @case borrow_direct_returns_fresh_list
+"""The direct-write proof also skips H1: a callee that only writes `b.n` and
+returns a list it builds lowers although its result type is `b.xs`'s:
+len([5, 5]) * 10 + 5 = 25."""
+import time
+struct Box:
+    """b"""
+    n: int
+    xs: List[int]
+
+task work(mut b: Box, k: int) -> List[int]:
+    """Parks, writes a scalar, returns a fresh list."""
+    time.sleep(1ms)
+    b.n = k
+    return [k, k]
+
+task main() -> int:
+    """25."""
+    mut b: Box = Box(0, [9])
+    ys: List[int] = work(b, 5)
+    return len(ys) * 10 + b.n
+
+# @case borrow_giveup_owner_first
+"""The frame's OWNER gives up first: `giveup_root` is cancelled while parked
+on its sync call to `giveup_holder`, which borrows its Box and gates its own
+cleanup (DEFERRED, disabled). Under a shutdown deadline the root stops
+waiting and returns; the holder's late defer then allocates and writes
+through the root's frame, so the hidden spawn's keepalive on the root keeps the
+root's struct (arena and pools) alive until the holder's terminate ends.
+Without a deadline it is an ordinary join: 1."""
+from velo.core import TaskPriority, set_deferred_enabled
+import time
+struct Box:
+    """b"""
+    tag: str
+    xs: List[int]
+
+task giveup_holder(mut b: Box, names: List[str]) -> int:
+    """Gates itself, then parks; its cleanup runs late."""
+    set_priority(TaskPriority.DEFERRED)
+    defer:
+        b.tag = b.tag + "-late-" + names[0]
+        b.xs.append(len(b.tag))
+        print("holder defer", len(b.tag))
+    b.tag = b.tag + "-minted"
+    time.sleep(5)
+    set_deferred_enabled(False)
+    time.sleep(10000)
+    return 1
+
+task giveup_root() -> int:
+    """Owns the frame."""
+    mut b: Box = Box("t", [1])
+    return giveup_holder(b, ["n1", "n2"])
+
+task giveup_opener() -> int:
+    """Reopens the gate long after a 50 ms budget is spent."""
+    time.sleep(600)
+    set_deferred_enabled(True)
+    return 1
+
+task churn() -> int:
+    """Slices so a freed root header would leave the QSBR limbo."""
+    mut n: int = 0
+    for i in range(400):
+        time.sleep(1ms)
+        n = n + 1
+    return n
+
+task main() -> int:
+    """1."""
+    with Domain(isolate=True) as d:
+        spawn giveup_opener() inside d
+        spawn churn() inside d
+        with Domain(isolate=True) as e:
+            spawn giveup_root() inside e
+            time.sleep(60)
+            e.cancel()
+    print("done")
+    return 1
+
+# @case frame_giveup_never_reopened
+"""borrow_giveup_owner_first with the gate never reopened: the holder re-bands
+its own task to DEFERRED and is still gated when every other task waits, so
+on both backends the program ends at the deadlock settle without running
+its cleanup (no output). The holder's keepalive on the root is dropped by its
+last release on the teardown path (velo_task_keepalive), and the root's
+struct, allocated in `main`, is freed: no suppression names `main`, so a
+leaked keepalive is an LSan failure. Once the settle has proved nothing runs
+again, the root's frame is freed too (docs/async-terminate.md 9.1): its
+`frame_giveup_` prefix runs it in codegen_parity_asan with no suppression,
+with and without the shutdown deadline."""
+from velo.core import TaskPriority, set_deferred_enabled
+import time
+struct Box:
+    """b"""
+    tag: str
+    xs: List[int]
+
+task giveup_holder(mut b: Box, names: List[str]) -> int:
+    """Gates itself, then parks; its cleanup runs late."""
+    set_priority(TaskPriority.DEFERRED)
+    defer:
+        b.tag = b.tag + "-late-" + names[0]
+        b.xs.append(len(b.tag))
+        print("holder defer", len(b.tag))
+    b.tag = b.tag + "-minted"
+    time.sleep(5)
+    set_deferred_enabled(False)
+    time.sleep(10000)
+    return 1
+
+task giveup_root() -> int:
+    """Owns the frame."""
+    mut b: Box = Box("t", [1])
+    return giveup_holder(b, ["n1", "n2"])
+
+task giveup_opener() -> int:
+    """Reopens the gate long after a 50 ms budget is spent."""
+    time.sleep(600)
+    set_deferred_enabled(True)
+    return 1
+
+task churn() -> int:
+    """Slices so a freed root header would leave the QSBR limbo."""
+    mut n: int = 0
+    for i in range(400):
+        time.sleep(1ms)
+        n = n + 1
+    return n
+
+task main() -> int:
+    """Ends at the deadlock settle, printing nothing."""
+    with Domain(isolate=True) as d:
+        pass
+        spawn churn() inside d
+        with Domain(isolate=True) as e:
+            spawn giveup_root() inside e
+            time.sleep(60)
+            e.cancel()
+    print("done")
+    return 1
+
+# @case borrow_container_list_append
+"""S2: a `mut List[int]` ARGUMENT a parking callee appends to across parks
+crosses by borrow in the caller's frame (the list grows in the caller's
+arena): 301 * 10 + 299 % 10 = 3019."""
+import time
+task fill(mut xs: List[int], k: int) -> None:
+    """Appends, parking every 32 items."""
+    for i in range(k):
+        xs.append(i)
+        if i % 32 == 0:
+            time.sleep(1ms)
+
+task main() -> int:
+    """The grown list outlives the callee."""
+    mut xs: List[int] = [7]
+    fill(xs, 300)
+    return len(xs) * 10 + xs[300] % 10
+
+# @case borrow_container_dict_set_pop
+"""S2: a `mut Dict[str, int]` and a `mut List[str]` argument written through
+(set, delete by pop, index write): 3 * 100 + 9 * 10 + len("zz") = 392."""
+import time
+task edit(mut d: Dict[str, int], mut names: List[str]) -> None:
+    """Parks, then writes both containers."""
+    time.sleep(1ms)
+    d["b"] = 9
+    d["c"] = 3
+    names[0] = "zz"
+    x: str = names.pop()
+
+task main() -> int:
+    """Every write lands in the caller's containers."""
+    mut d: Dict[str, int] = {"a": 1}
+    mut names: List[str] = ["a", "b"]
+    edit(d, names)
+    return len(d) * 100 + d["b"] * 10 + len(names[0])
+
+# @case borrow_container_alias_two_params
+"""S2: the same list passed twice, one parameter appending across a park, the
+other only read: the read-only one borrows beside the written one, so both
+names see both appends, as on the VM: 2 * 10 + 2 = 22."""
+import time
+task two(mut p: List[int], q: List[int]) -> int:
+    """Appends through p, reads through q."""
+    p.append(1)
+    time.sleep(1ms)
+    p.append(2)
+    return len(q)
+
+task main() -> int:
+    """22."""
+    mut xs: List[int] = []
+    r: int = two(xs, xs)
+    return r * 10 + len(xs)
+
+# @case borrow_container_recv_store
+"""S2: a parking callee appends received by-ref elements to a `mut
+List[List[int]]` argument: the regions join the caller's pool: 3 * 10 + 3 =
+33."""
+
+task producer(ch: Chan[List[int]]) -> None:
+    """Sends three lists."""
+    for i in range(3):
+        send(ch, [i, i + 1])
+
+task fill(mut rows: List[List[int]], ch: Chan[List[int]]) -> None:
+    """Receives and stores."""
+    for i in range(3):
+        mut row: List[int] = recv(ch)
+        rows.append(row)
+
+task main() -> int:
+    """33."""
+    mut rows: List[List[int]] = []
+    ch: Chan[List[int]] = Chan(4)
+    with Domain() as d:
+        spawn producer(ch) inside d
+        fill(rows, ch)
+    return len(rows) * 10 + rows[2][1]
+
+# @case native_sync_call_container_result_alias_declines
+"""S2's H1: a written `mut List[int]` argument whose callee returns a list:
+the result crosses back by copy, so a returned alias would be two objects
+natively; on the VM `r` IS `xs`: 99 + 99 = 198. Native must refuse to
+emit."""
+import time
+task grow(mut xs: List[int]) -> List[int]:
+    """Parks, appends, returns the argument."""
+    time.sleep(1ms)
+    xs.append(1)
+    return xs
+
+task main() -> int:
+    """198 on the VM."""
+    mut xs: List[int] = [0]
+    mut r: List[int] = grow(xs)
+    r[0] = 99
+    return xs[0] + r[0]
+
+# @case native_sync_call_copied_tuple_alias_declines
+"""H2 after S2: a TUPLE argument still crosses by COPY, and its List
+position is `b.xs`, which the callee appends to through the borrowed `b`; on
+the VM `q[0]` IS `b.xs`: 2 * 10 + 2 = 22. Native must refuse to emit."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+
+task two(mut p: Box, q: Tuple[List[int], int]) -> int:
+    """Appends through p, then reads the tuple's list."""
+    time.sleep(1ms)
+    p.xs.append(1)
+    p.xs.append(2)
+    return len(q[0])
+
+task main() -> int:
+    """22 on the VM."""
+    mut b: Box = Box([])
+    r: int = two(b, (b.xs, 1))
+    return r * 10 + len(b.xs)
+
+# @case borrow_frame_writer_keeps_region_slot
+"""A task that writes through a List argument (so it borrows a caller's frame
+when sync-called) but here is only spawned, receiving by-ref elements into
+one binding it consumes: the escape gate still gives the binding its region
+SLOT, so each receive reclaims the previous region instead of pooling one
+per message: 200 rows of 2: 400."""
+
+task worker(mut acc: List[int], ch: Chan[List[int]], n: int) -> int:
+    """Consumes each row, appends its length."""
+    for i in range(n):
+        row: List[int] = recv(ch)
+        acc.append(len(row))
+    return len(acc) * 2
+
+task producer(ch: Chan[List[int]], n: int) -> None:
+    """Sends n rows."""
+    for i in range(n):
+        send(ch, [i, i])
+
+task main() -> int:
+    """400."""
+    ch: Chan[List[int]] = Chan(4)
+    mut r: int = 0
+    with Domain() as d:
+        spawn producer(ch, 200) inside d
+        h = spawn worker([], ch, 200) inside d
+        r = await h
+    return r
+
+# @case borrow_tui_draw_pipe
+"""S3: `tui.draw` in a program with a pipe. There `term.put` parks, so
+`tui.draw` and `tui.draw_screen` are parking callees writing through their
+`mut` Terminal / Screen (a `mut self` method, a List field append): they
+cross by the frame borrow and the program lowers natively. Three frames on
+a test terminal, a resize between the second and the third: the bytes taken
+are not empty (1), the last frame's first row is "frame 2" (7 * 10), and
+the resized screen keeps 4 lines: 1 + 70 + 4 = 75."""
+import term
+import tui
+
+task main() -> int:
+    """75."""
+    r = pipe()
+    close(r)
+    mut t = tui.test_terminal(12, 2)
+    for i in range(3):
+        if i == 2:
+            t.screen.resize(10, 4)
+        mut f = t.frame()
+        n: int = f.put_str(0, 0, "frame " + str(i), term.style())
+        f.put_str(0, 1, "row" + str(i * 7), term.style())
+        tui.draw(t, f)
+    b: str = t.screen.take()
+    mut got: int = 0
+    if len(b) > 0:
+        got = 1
+    lines: List[str] = t.screen.lines()
+    return got + len(lines[0].strip()) * 10 + len(lines)
+
+# @case borrow_frame_sync_called_keeps_region_slot
+"""The SYNC-CALLED twin of borrow_frame_writer_keeps_region_slot: `two` is a
+frame borrower under a hidden spawn (it appends through `p`, and `q` reads
+the same list beside it), and a binding it rebinds from `recv(ch)` and only
+consumes keeps its region SLOT, reclaimed at each receive, while the
+appends land in the caller's list: 100 appends + 1 = 101, read back
+through `q` as 101, then 101 * 10 + 101 % 10 = 1011."""
+
+task two(mut p: List[int], q: List[int], ch: Chan[List[int]], n: int) -> int:
+    """Consumes each row, appends its length through p, reads q."""
+    for i in range(n):
+        mut row: List[int] = recv(ch)
+        p.append(len(row) - 1)
+    return len(q)
+
+task producer(ch: Chan[List[int]], n: int) -> None:
+    """Sends n rows of two."""
+    for i in range(n):
+        send(ch, [i, i])
+
+task main() -> int:
+    """1011."""
+    ch: Chan[List[int]] = Chan(4)
+    mut xs: List[int] = [0]
+    mut r: int = 0
+    with Domain() as d:
+        spawn producer(ch, 100) inside d
+        r = two(xs, xs, ch, 100)
+    return r * 10 + len(xs) % 10
+
+# @case borrow_flow_returns_fresh_list
+"""The flow-precise H1 (gitea #991): a callee that appends through its
+borrowed `b` (so the direct-write fast path does not apply) and returns a
+list it builds from a length lowers, although `List[int]` is also `b.xs`'s
+type: nothing returned derives from `b`. 2 * 100 + 1 * 10 + 2 = 212."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+
+task grow(mut b: Box) -> List[int]:
+    """Parks, appends, returns a fresh list."""
+    time.sleep(1ms)
+    b.xs.append(7)
+    return [len(b.xs), 0]
+
+task main() -> int:
+    """212."""
+    mut b: Box = Box([1])
+    mut r: List[int] = grow(b)
+    r[1] = 1
+    return len(b.xs) * 100 + r[1] * 10 + r[0]
+
+# @case native_sync_call_flow_stored_then_returned_declines
+"""The flow-precise H1 keeps a value stored INTO the borrow and then
+returned: `b.xs = ys; return ys` hands back the list `b` now holds, so on the
+VM writing the result writes `b.xs` (99 + 99 = 198) while a copied result
+would not. Native must refuse to emit."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+
+task swap(mut b: Box) -> List[int]:
+    """Parks, stores a fresh list in the borrow, returns it."""
+    time.sleep(1ms)
+    mut ys: List[int] = [5]
+    b.xs = ys
+    return ys
+
+task main() -> int:
+    """198 on the VM."""
+    mut b: Box = Box([1])
+    mut r: List[int] = swap(b)
+    r[0] = 99
+    return b.xs[0] + r[0]
+
+# @case native_sync_call_flow_alias_back_declines
+"""The fail-closed flow H1 (gitea #991). The stored value reached through an
+alias: `zs = ys; b.xs = zs; return ys` returns the list `b` now holds (VM
+99 + 99 = 198). Native must refuse to emit."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+
+task swap(mut b: Box) -> List[int]:
+    """s"""
+    time.sleep(1ms)
+    mut ys: List[int] = [5]
+    mut zs: List[int] = ys
+    b.xs = zs
+    return ys
+
+task main() -> int:
+    """198 on the VM."""
+    mut b: Box = Box([1])
+    mut r: List[int] = swap(b)
+    r[0] = 99
+    return b.xs[0] + r[0]
+
+# @case native_sync_call_flow_wrapped_store_declines
+"""The fail-closed flow H1 (gitea #991). The returned list stored into the
+borrow inside a constructed struct: `b.ws.append(W(ys))` via a local (VM
+198). Native must refuse to emit."""
+import time
+struct W:
+    """w"""
+    xs: List[int]
+
+struct Box:
+    """b"""
+    ws: List[W]
+
+task stash(mut b: Box) -> List[int]:
+    """s"""
+    time.sleep(1ms)
+    mut ys: List[int] = [5]
+    mut w: W = W(ys)
+    b.ws.append(w)
+    return ys
+
+task main() -> int:
+    """m"""
+    mut b: Box = Box([])
+    mut r: List[int] = stash(b)
+    r[0] = 99
+    return b.ws[0].xs[0] + r[0]
+
+# @case native_sync_call_flow_lambda_result_declines
+"""The fail-closed flow H1 (gitea #991). The result produced by a local
+lambda capturing the borrow: `f: () -> List[int] = lambda: b.xs; return
+f()` (VM 198). Native must refuse to emit."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+
+task get(mut b: Box) -> List[int]:
+    """s"""
+    time.sleep(1ms)
+    b.xs.append(2)
+    f: () -> List[int] = lambda: b.xs
+    return f()
+
+task main() -> int:
+    """m"""
+    mut b: Box = Box([1])
+    mut r: List[int] = get(b)
+    r[0] = 99
+    return b.xs[0] + r[0]
+
+# @case native_sync_call_flow_call_alias_declines
+"""The fail-closed flow H1 (gitea #991). The stored value derived through a
+call: `zs = ident(ys); b.xs = zs; return ys` (VM 198). Native must refuse
+to emit."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+
+task ident(ys: List[int]) -> List[int]:
+    """i"""
+    return ys
+
+task swap(mut b: Box) -> List[int]:
+    """s"""
+    time.sleep(1ms)
+    mut ys: List[int] = [5]
+    mut zs: List[int] = ident(ys)
+    b.xs = zs
+    return ys
+
+task main() -> int:
+    """m"""
+    mut b: Box = Box([1])
+    mut r: List[int] = swap(b)
+    r[0] = 99
+    return b.xs[0] + r[0]
+
+# @case native_sync_call_flow_pattern_shadow_declines
+"""The fail-closed flow H1 (gitea #991). A match capture rebinding the name
+of a fresh local to part of the borrow: `case [ys]: return ys` (VM 99 +
+99 = 198). Native must refuse to emit."""
+import time
+struct Box:
+    """b"""
+    xss: List[List[int]]
+
+task swap(mut b: Box) -> List[int]:
+    """s"""
+    time.sleep(1ms)
+    b.xss.append([1])
+    if len(b.xss) > 100:
+        mut ys: List[int] = [5]
+        return ys
+    match b.xss:
+        case [ys]:
+            return ys
+    return [0]
+
+task main() -> int:
+    """m"""
+    mut b: Box = Box([])
+    mut r: List[int] = swap(b)
+    r[0] = 99
+    return b.xss[0][0] + r[0]
+
+# @case native_sync_call_flow_store_in_result_declines
+"""The fail-closed flow H1 (gitea #991). A store hidden in the result
+expression itself: `return ys if stash(b, ys) else [0]`, where `stash`
+appends `ys` to the borrow (VM 198). Native must refuse to emit."""
+import time
+struct Box:
+    """b"""
+    xss: List[List[int]]
+
+task stash(mut b: Box, mut ys: List[int]) -> bool:
+    """k"""
+    b.xss.append(ys)
+    return True
+
+task swap(mut b: Box) -> List[int]:
+    """s"""
+    time.sleep(1ms)
+    mut ys: List[int] = [5]
+    return ys if stash(b, ys) else [0]
+
+task main() -> int:
+    """m"""
+    mut b: Box = Box([])
+    mut r: List[int] = swap(b)
+    r[0] = 99
+    return b.xss[0][0] + r[0]
+
+# @case borrow_giveup_owner_region_rw
+"""The frame's owner received its Box as a SPAWN argument, so the Box lives in
+the owner's argument region. The owner gives up on its frame borrower under
+a shutdown deadline; the borrower's late defer reads the Box. An owner that
+gave up leaks its argument regions like its arena, so the read is safe (the
+leaked region is the spawner's allocation, suppressed as
+`giveup_spawner`). Without a deadline it is an ordinary join: 1."""
+from velo.core import TaskPriority, set_deferred_enabled
+import time
+struct Box:
+    """b"""
+    tag: str
+    xs: List[int]
+
+task giveup_holder(mut b: Box) -> int:
+    """Gates itself, parks; its cleanup reads the borrow late."""
+    set_priority(TaskPriority.DEFERRED)
+    defer:
+        print("holder defer", len(b.tag), len(b.xs))
+    b.xs.append(1)
+    time.sleep(5)
+    set_deferred_enabled(False)
+    time.sleep(10000)
+    return 1
+
+task giveup_root(mut b: Box) -> int:
+    """Owns the frame through its argument region."""
+    print("root " + b.tag)
+    return giveup_holder(b)
+
+task giveup_spawner() -> int:
+    """Spawns the owner with the Box as its argument, then cancels it."""
+    with Domain(isolate=True) as e:
+        spawn giveup_root(Box("t", [1, 2])) inside e
+        time.sleep(60)
+        e.cancel()
+    return 1
+
+task giveup_opener() -> int:
+    """Reopens the gate long after a 50 ms budget is spent."""
+    time.sleep(600)
+    set_deferred_enabled(True)
+    return 1
+
+task churn() -> int:
+    """Slices so a freed region would be reused."""
+    mut n: int = 0
+    for i in range(400):
+        time.sleep(1ms)
+        n = n + 1
+    return n
+
+task main() -> int:
+    """1."""
+    with Domain(isolate=True) as d:
+        spawn giveup_opener() inside d
+        spawn churn() inside d
+        spawn giveup_spawner() inside d
+    print("done")
+    return 1
+
+# @case borrow_giveup_owner_region_ro
+"""borrow_giveup_owner_region_rw with a READ-ONLY borrower: since S4 a
+read-only struct parameter borrows instead of being copied, so the late
+defer reads the owner's argument region directly; the owner that gave up
+leaks it. 1."""
+from velo.core import TaskPriority, set_deferred_enabled
+import time
+struct Box:
+    """b"""
+    tag: str
+    xs: List[int]
+
+task giveup_holder(b: Box) -> int:
+    """Gates itself, parks; its cleanup reads the borrow late."""
+    set_priority(TaskPriority.DEFERRED)
+    defer:
+        print("holder defer", len(b.tag), len(b.xs))
+    time.sleep(5)
+    set_deferred_enabled(False)
+    time.sleep(10000)
+    return 1
+
+task giveup_root(b: Box) -> int:
+    """Owns the Box through its argument region."""
+    print("root " + b.tag)
+    return giveup_holder(b)
+
+task giveup_spawner() -> int:
+    """Spawns the owner with the Box as its argument, then cancels it."""
+    with Domain(isolate=True) as e:
+        spawn giveup_root(Box("t", [1, 2])) inside e
+        time.sleep(60)
+        e.cancel()
+    return 1
+
+task giveup_opener() -> int:
+    """Reopens the gate long after a 50 ms budget is spent."""
+    time.sleep(600)
+    set_deferred_enabled(True)
+    return 1
+
+task churn() -> int:
+    """Slices so a freed region would be reused."""
+    mut n: int = 0
+    for i in range(400):
+        time.sleep(1ms)
+        n = n + 1
+    return n
+
+task main() -> int:
+    """1."""
+    with Domain(isolate=True) as d:
+        spawn giveup_opener() inside d
+        spawn churn() inside d
+        spawn giveup_spawner() inside d
+    print("done")
+    return 1
+
+# @case borrow_giveup_ro_owner_joins
+"""A READ-ONLY borrow under the give-up edge (the S4 review's repro):
+`giveup_root` owns a Box in its arena and, inside a Domain with a
+deadline, sync-calls read-only `giveup_middle`, which sync-calls read-
+only, gated `giveup_holder`. The deadline cancels `giveup_middle`, which
+gives up on the holder under the shutdown deadline; `giveup_root` itself
+joins. Every borrower takes the keepalive and reports a give-up to the
+memory's owner (task_borrows_caller_memory), so `giveup_root` leaks its
+arena instead of freeing it under the holder's late defer. Without a
+deadline: 1."""
+from velo.core import TaskPriority, set_deferred_enabled
+import time
+struct Box:
+    """b"""
+    tag: str
+    xs: List[int]
+
+task giveup_holder(b: Box) -> int:
+    """Gates itself, then parks; its cleanup reads late."""
+    set_priority(TaskPriority.DEFERRED)
+    defer:
+        mut s: int = 0
+        for x in b.xs:
+            s = s + x
+        print("giveup_holder defer", len(b.tag), s)
+    time.sleep(5)
+    set_deferred_enabled(False)
+    time.sleep(10000)
+    return 1
+
+task giveup_middle(b: Box) -> int:
+    """Borrows and forwards."""
+    return giveup_holder(b)
+
+task giveup_root() -> int:
+    """Owns the box; its Domain deadline cancels giveup_middle."""
+    mut xs: List[int] = []
+    for i in range(1000):
+        xs.append(i)
+    b: Box = Box("t" + str(len(xs)), xs)
+    mut r: int = 0
+    with Domain(20) as d:
+        r = giveup_middle(b)
+    print("root past domain")
+    return r
+
+task opener() -> int:
+    """Reopens the gate late."""
+    time.sleep(600)
+    set_deferred_enabled(True)
+    return 1
+
+task churn() -> int:
+    """Reuses freed memory."""
+    mut n: int = 0
+    for i in range(400):
+        time.sleep(1ms)
+        mut ys: List[int] = []
+        for j in range(300):
+            ys.append(j * 7)
+        n = n + len(ys)
+    return n
+
+task main() -> int:
+    """1."""
+    with Domain(isolate=True) as dd:
+        spawn opener() inside dd
+        spawn churn() inside dd
+        spawn giveup_root() inside dd
+    print("done")
+    return 1
+
+# @case borrow_giveup_rw_under_ro_middle
+"""A WRITTEN borrow of a READ-ONLY borrower's own local under the give-up
+edge: read-only `giveup_middle` owns `c` in its own arena and its Domain
+deadline abandons `giveup_writer`, which works in the middle's frame. The
+report must land in the middle (which then leaks its arena), not skip it
+to the root: else the middle frees `c` under the holder's late defer."""
+from velo.core import TaskPriority, set_deferred_enabled
+import time
+struct Box:
+    """b"""
+    tag: str
+    xs: List[int]
+
+task giveup_holder(mut c: Box) -> int:
+    """Gates itself, parks; its cleanup reads the borrow late."""
+    set_priority(TaskPriority.DEFERRED)
+    defer:
+        mut s: int = 0
+        for x in c.xs:
+            s = s + x
+        print("holder defer", len(c.tag), s)
+    c.xs.append(1)
+    time.sleep(5)
+    set_deferred_enabled(False)
+    time.sleep(10000)
+    return 1
+
+task giveup_writer(mut c: Box) -> int:
+    """Writes its borrow (works in giveup_middle's frame), forwards it."""
+    c.xs.append(2)
+    return giveup_holder(c)
+
+task giveup_middle(b: Box) -> int:
+    """Read-only borrower; owns c in its own arena; its Domain deadline
+    cancels giveup_writer."""
+    mut ys: List[int] = []
+    for i in range(1000):
+        ys.append(i + len(b.xs))
+    mut c: Box = Box("u" + str(len(ys)), ys)
+    mut r: int = 0
+    with Domain(20) as d:
+        r = giveup_writer(c)
+    print("middle past domain")
+    return r
+
+task giveup_root() -> int:
+    """Owns b; sync-calls the read-only middle."""
+    b: Box = Box("t", [1, 2, 3])
+    return giveup_middle(b)
+
+task opener() -> int:
+    """Reopens the gate late."""
+    time.sleep(600)
+    set_deferred_enabled(True)
+    return 1
+
+task churn() -> int:
+    """Reuses freed memory."""
+    mut n: int = 0
+    for i in range(400):
+        time.sleep(1ms)
+        mut ys: List[int] = []
+        for j in range(300):
+            ys.append(j * 7)
+        n = n + len(ys)
+    return n
+
+task main() -> int:
+    """1."""
+    with Domain(isolate=True) as dd:
+        spawn opener() inside dd
+        spawn churn() inside dd
+        spawn giveup_root() inside dd
+    print("done")
+    return 1
+
+# @case borrow_s4_read_only_no_copy
+"""S4: a read-only struct parameter of a parking callee borrows instead of
+being deep-copied per call (test_codegen_borrow_s4_copy_shape checks the
+emitted C names no copy helper for it): 3 * 10 + 7 = 37."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+    n: int
+
+task total(b: Box) -> int:
+    """Parks, then reads."""
+    time.sleep(1ms)
+    return len(b.xs) * 10 + b.n
+
+task main() -> int:
+    """37."""
+    b: Box = Box([1, 2, 3], 7)
+    return total(b)
+
+# @case borrow_s4_read_only_h1_keeps_copy
+"""S4's H1 on a read-only callee: `get` only reads `b`, but returns what a
+helper built from it, which the fail-closed flow test cannot prove fresh
+and whose type (`List[int]`) `b` also holds, so `b` stays a COPY: 7 + 1 =
+8."""
+import time
+struct Box:
+    """b"""
+    xs: List[int]
+    n: int
+
+task mk(b: Box) -> List[int]:
+    """Builds a list from a field."""
+    return [b.n]
+
+task get(b: Box) -> List[int]:
+    """Parks, then returns what mk built."""
+    time.sleep(1ms)
+    return mk(b)
+
+task main() -> int:
+    """8."""
+    b: Box = Box([1], 7)
+    r: List[int] = get(b)
+    return r[0] + len(b.xs)
+
+# @case borrow_protocol_result_receiver
+"""Gitea #1387: a parking method that writes its receiver and passes it on
+to other methods borrows it although its result holds a protocol value
+(`Source`, as `http.Response` holds a `ChunkSource`): no satisfier of
+`Source` reaches a type `Board` holds. The call sits at the top level, in a
+`for`, in an `if`, in a `match` arm, in a method body and in a spawned
+task's body: 18 + 4 + 4 + 3 + 3 + 7 = 39, then hits 5 * 100 = 539."""
+import time
+protocol Source:
+    """A pulled body."""
+    def next_chunk(mut self) -> str
+
+struct Empty:
+    """No body."""
+
+    def next_chunk(mut self) -> str:
+        """The end."""
+        return ""
+
+struct Words:
+    """A body of words."""
+    words: List[str]
+    at: int
+
+    def next_chunk(mut self) -> str:
+        """The next word, "" at the end."""
+        if self.at >= len(self.words):
+            return ""
+        self.at = self.at + 1
+        return self.words[self.at - 1]
+
+struct Resp:
+    """A response."""
+    status: int
+    body: str
+    source: Source = Empty()
+
+struct Files:
+    """Where things are."""
+    notes: str
+
+struct Board:
+    """The handler."""
+    name: str
+    files: Files
+    hits: int
+
+    def page(self, n: int) -> Resp:
+        """A sync helper that reads the receiver."""
+        return Resp(200, self.files.notes + str(n), Words(["a", self.name], 0))
+
+    def tick(self) -> int:
+        """Parks."""
+        time.sleep(1ms)
+        return len(self.name)
+
+    def handle(mut self, n: int) -> Resp:
+        """Parks, writes the receiver, then passes it on."""
+        k: int = self.tick()
+        self.hits = self.hits + 1
+        if n > 1:
+            return self.page(n + k)
+        return Resp(404, "no")
+
+    def twice(mut self) -> int:
+        """Calls handle from a method body."""
+        r: Resp = self.handle(2)
+        return len(r.body)
+
+task drain(mut s: Source) -> str:
+    """Every chunk."""
+    mut out = ""
+    mut c = s.next_chunk()
+    while c != "":
+        out = out + c
+        c = s.next_chunk()
+    return out
+
+task step(mut b: Board) -> int:
+    """Calls handle in a spawned task's body."""
+    mut r: Resp = b.handle(9)
+    return len(r.body) + len(drain(r.source)) + b.hits
+
+task main() -> int:
+    """539."""
+    mut b: Board = Board("bb", Files("nn"), 0)
+    mut r: Resp = b.handle(3)
+    mut total = len(r.body) + len(drain(r.source)) * 5
+    for i in range(1):
+        q: Resp = b.handle(i)
+        total = total + q.status // 100
+    if total > 0:
+        q2: Resp = b.handle(0)
+        total = total + q2.status // 101
+    match total:
+        case 0:
+            total = 0
+        case _:
+            mut q3: Resp = b.handle(4)
+            total = total + len(drain(q3.source))
+    total = total + b.twice()
+    with Domain() as g:
+        f = spawn step(Board("cc", Files("m"), 0)) inside g
+        total = total + await f
+    print(r.body)
+    return total + b.hits * 100
+
+# @case native_sync_call_protocol_result_shared_declines
+"""Gitea #1387's fence that stays: the result's protocol value is a `Words`
+holding the receiver's own list, so the VM hands back the receiver's list
+while a copy would not (H1 still holds): 2 + 1 = 3."""
+import time
+protocol Source:
+    """A pulled body."""
+    def next_chunk(mut self) -> str
+
+struct Words:
+    """A body of words."""
+    words: List[str]
+    at: int
+
+    def next_chunk(mut self) -> str:
+        """The next word, "" at the end."""
+        if self.at >= len(self.words):
+            return ""
+        self.at = self.at + 1
+        return self.words[self.at - 1]
+
+struct Resp:
+    """A response."""
+    status: int
+    source: Source
+
+struct Board:
+    """The handler."""
+    items: List[str]
+    hits: int
+
+    def page(self) -> Resp:
+        """Shares the receiver's list."""
+        return Resp(200, Words(self.items, 0))
+
+    def handle(mut self) -> Resp:
+        """Parks, then passes the receiver on."""
+        time.sleep(1ms)
+        self.hits = self.hits + 1
+        return self.page()
+
+task main() -> int:
+    """3."""
+    mut b: Board = Board(["x", "y"], 0)
+    r: Resp = b.handle()
+    return len(b.items) + b.hits
+
+# @case native_sync_call_protocol_field_result_declines
+"""Gitea #1387: a receiver that holds a protocol value overlaps a result
+that holds one through their shared satisfier `Empty`: 1 + 200 = 201."""
+import time
+protocol Source:
+    """A pulled body."""
+    def next_chunk(mut self) -> str
+
+struct Empty:
+    """No body."""
+
+    def next_chunk(mut self) -> str:
+        """The end."""
+        return ""
+
+struct Resp:
+    """A response."""
+    status: int
+    source: Source
+
+struct Board:
+    """The handler."""
+    src: Source
+    hits: int
+
+    def handle(mut self) -> Resp:
+        """Parks, then hands out its own source."""
+        time.sleep(1ms)
+        self.hits = self.hits + 1
+        return Resp(200, self.src)
+
+task main() -> int:
+    """201."""
+    mut b: Board = Board(Empty(), 0)
+    r: Resp = b.handle()
+    return b.hits + r.status

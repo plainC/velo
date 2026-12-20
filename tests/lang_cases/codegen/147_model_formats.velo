@@ -1,0 +1,205 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# the file formats of the `model` stdlib module: the `.safetensors` file
+# `model.save` writes, the `.vtm` text file `model.load` still reads, and the
+# files `model.load` refuses.
+
+# @case model_vtm_compat_read
+"""An old `.vtm` text model still loads: `save_vtm` writes one, `load` takes
+the text path off its `velo-model-1` magic, and every weight, bias, the hidden
+width and the vocabulary come back exactly. Encoding (on FAILURE): 1 = vocab
+mismatch, 2 = w1 mismatch, 4 = b1 mismatch, 8 = hidden mismatch, 16 = w2/b2
+mismatch, 64 = a ModelError, 128 = an IoError. 0 means every check passed."""
+from datasets import vocab_from_terms
+from model import Classifier, save_vtm, load, ModelError
+
+
+task _vc_build() -> Classifier:
+    """A hidden-layer model."""
+    mut w1 = Tensor[F32](2, 3)
+    w1[0, 0] = 0.1 + 0.2
+    w1[0, 1] = -3.5
+    w1[0, 2] = 42.0
+    w1[1, 0] = 1.0e30
+    w1[1, 1] = -1.0e-30
+    w1[1, 2] = 3.0
+    mut b1 = Tensor[F32](1, 3)
+    b1[0, 0] = 9.25
+    b1[0, 1] = -0.5
+    b1[0, 2] = 2.0
+    mut w2 = Tensor[F32](3, 1)
+    w2[0, 0] = 1.5
+    w2[1, 0] = -2.5
+    w2[2, 0] = 0.125
+    mut b2 = Tensor[F32](1, 1)
+    b2[0, 0] = -7.0
+    return Classifier(vocab_from_terms(["a", "b"]), 3, w1, b1, w2, b2)
+
+
+task _vc_run() -> int ! ModelError | IoError:
+    """Save as `.vtm`, load, compare."""
+    m: Classifier = _vc_build()
+    wrote: int = save_vtm("velo_model_vc.tmp", m)!
+    m2: Classifier = load("velo_model_vc.tmp")!
+    mut bits: int = 0
+    if len(m2.vocab.terms) != 2 or m2.vocab.terms[1] != "b":
+        bits = bits + 1
+    for i in range(2):
+        for j in range(3):
+            if m2.w1[i, j] != m.w1[i, j]:
+                bits = bits | 2
+    for j in range(3):
+        if m2.b1[0, j] != m.b1[0, j] or m2.w2[j, 0] != m.w2[j, 0]:
+            bits = bits | 4
+    if m2.hidden != 3:
+        bits = bits | 8
+    if m2.b2[0, 0] != -7.0:
+        bits = bits | 16
+    return bits
+
+
+task main() -> int:
+    """0 when the old format loads exactly."""
+    match _vc_run():
+        case ModelError(msg, line):
+            print(msg, line)
+            return 64
+        case IoError(path, code):
+            return 128
+        case bits:
+            return bits
+
+
+# @case model_safetensors_layout
+"""`model.save` writes a standard safetensors file: the F32 tensors `w1`,
+`b1`, `w2`, `b2` with their shapes, and the metadata `format`, `hidden` and
+`vocab` (a JSON array), readable by `safetensors.load` itself. Encoding (on
+FAILURE): 1 = a tensor is missing or has the wrong shape, 2 = format tag
+wrong, 4 = hidden wrong, 8 = vocab text wrong, 64 = an error. 0 means pass."""
+import safetensors
+from datasets import vocab_from_terms
+from model import Classifier, save, ModelError
+
+
+task _sl_shape(st: safetensors.Safetensors, name: str, rows: int, cols: int) -> bool:
+    """Whether `name` is an F32 tensor of shape [rows, cols]."""
+    if name not in st.tensors:
+        return False
+    match st.tensors[name]:
+        case safetensors.FlatF32(data, shape):
+            return len(shape) == 2 and shape[0] == rows and shape[1] == cols
+        case other:
+            return False
+
+
+task _sl_run() -> int ! safetensors.SafetensorsError | IoError | ModelError:
+    """Save, then read the file back with `safetensors.load`."""
+    w1 = Tensor[F32](2, 3)
+    b1 = Tensor[F32](1, 3)
+    w2 = Tensor[F32](3, 1)
+    b2 = Tensor[F32](1, 1)
+    m = Classifier(vocab_from_terms(["a", "b"]), 3, w1, b1, w2, b2)
+    wrote: int = save("velo_model_sl.safetensors", m)!
+    st = safetensors.load("velo_model_sl.safetensors")!
+    mut bits: int = 0
+    if not (_sl_shape(st, "w1", 2, 3) and _sl_shape(st, "b1", 1, 3) and
+            _sl_shape(st, "w2", 3, 1) and _sl_shape(st, "b2", 1, 1)):
+        bits = bits | 1
+    if st.metadata["format"] != "velo-classifier-2":
+        bits = bits | 2
+    if st.metadata["hidden"] != "3":
+        bits = bits | 4
+    if st.metadata["vocab"] != "[\"a\",\"b\"]":
+        bits = bits | 8
+    return bits
+
+
+task main() -> int:
+    """0 when the layout is as documented."""
+    match _sl_run():
+        case safetensors.SafetensorsError(msg, pos):
+            return 64
+        case IoError(path, code):
+            return 64
+        case ModelError(msg, line):
+            return 64
+        case bits:
+            return bits
+
+# @case model_safetensors_refusals
+"""`model.load` turns every unusable safetensors file into a `ModelError`,
+never a fault: a wrong `format` tag, a hidden layer with no `w2`, a vocabulary
+that holds a non-string, a `w1` whose rows are not the vocabulary's, and a
+file that is not safetensors at all. Encoding (on FAILURE, the bit of every
+file `load` accepted or answered with something else): 1 = wrong format tag,
+2 = no w2, 4 = non-string vocab, 8 = w1 rows, 16 = not safetensors, 32 =
+the good file did not load. 0 means every refusal fired and the good file
+loaded."""
+import safetensors
+from model import load, ModelError
+
+
+task _flat(rows: int, cols: int) -> safetensors.FlatF32:
+    """A zero-filled F32 tensor."""
+    return safetensors.FlatF32(Array[F32](rows * cols), [rows, cols])
+
+
+task _file(fmt: str, vocab: str, w1_rows: int, with_w2: bool) -> str:
+    """Write a one-hidden-layer model file (hidden 2) named by the options and
+    answer its name."""
+    mut st = safetensors.Safetensors({}, {"format": fmt, "hidden": "2", "vocab": vocab})
+    st.tensors["w1"] = _flat(w1_rows, 2)
+    st.tensors["b1"] = _flat(1, 2)
+    if with_w2:
+        st.tensors["w2"] = _flat(2, 1)
+        st.tensors["b2"] = _flat(1, 1)
+    name: str = "velo_model_refuse.safetensors"
+    match safetensors.save(name, st):
+        case safetensors.SafetensorsError(msg, pos):
+            return ""
+        case IoError(path, code):
+            return ""
+        case rc:
+            return name
+
+
+task _refused(name: str) -> bool:
+    """Whether loading `name` answers a ModelError."""
+    match load(name):
+        case ModelError(msg, line):
+            return True
+        case IoError(path, code):
+            return False
+        case m:
+            return False
+
+
+task _junk() -> int ! IoError:
+    """Write a file that is not safetensors."""
+    with open("velo_model_refuse_junk.tmp", "w") ! as f:
+        write(f, "this is not a safetensors file at all")
+    return 0
+
+
+task main() -> int:
+    """0 when every bad file is refused and the good one loads."""
+    mut bits: int = 0
+    if not _refused(_file("other", "[\"a\",\"b\"]", 2, True)):
+        bits = bits | 1
+    if not _refused(_file("velo-classifier-2", "[\"a\",\"b\"]", 2, False)):
+        bits = bits | 2
+    if not _refused(_file("velo-classifier-2", "[\"a\",1]", 2, True)):
+        bits = bits | 4
+    if not _refused(_file("velo-classifier-2", "[\"a\",\"b\"]", 3, True)):
+        bits = bits | 8
+    match _junk():
+        case IoError(path, code):
+            return 64
+        case n:
+            pass
+    if not _refused("velo_model_refuse_junk.tmp"):
+        bits = bits | 16
+    if _refused(_file("velo-classifier-2", "[\"a\",\"b\"]", 2, True)):
+        bits = bits | 32
+    return bits

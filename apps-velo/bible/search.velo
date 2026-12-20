@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+"""Scoring, filters and the top k: the prototype's `search_verses` over an
+index.Index, given the query's vector (the encoder is a later slice)."""
+
+import index
+import math
+from index import Index, EMOTIONS, NEGATIONS
+
+const EMOTION_ALIASES: Dict[str, str] = {
+    "joy": "joy", "happy": "joy", "happiness": "joy", "ilo": "joy",
+    "fear": "fear", "afraid": "fear", "dread": "fear", "terror": "fear", "pelko": "fear",
+    "peace": "peace", "peaceful": "peace", "rest": "peace", "comfort": "peace", "rauha": "peace",
+    "grief": "grief", "sad": "grief", "sadness": "grief", "sorrow": "grief", "mourn": "grief", "suru": "grief",
+    "anger": "anger", "angry": "anger", "wrath": "anger", "fury": "anger", "viha": "anger",
+    "love": "love", "loving": "love", "mercy": "love", "compassion": "love", "rakkaus": "love",
+    "hope": "hope", "hopeful": "hope", "trust": "hope", "toivo": "hope",
+}
+
+const EMOTION_WORDS: Dict[str, List[str]] = {
+    "joy": ["joy", "gladness", "rejoice", "happy", "blessed", "praise", "singing", "cheerful"],
+    "fear": ["fear", "afraid", "dread", "terror", "trembling", "horror", "fearful"],
+    "peace": ["peace", "rest", "quiet", "sleep", "comfort", "still", "safe"],
+    "grief": ["sorrow", "weeping", "mourning", "tears", "grief", "bitter", "crying", "wept"],
+    "anger": ["wrath", "anger", "angry", "fury", "indignation", "fierce", "vengeance"],
+    "love": ["love", "loved", "loveth", "mercy", "merciful", "compassion", "charity", "kindness"],
+    "hope": ["hope", "trust", "wait", "promise", "expectation", "patient"],
+}
+
+
+struct Query:
+    """A search, as the prototype's `search_verses` takes it."""
+    q: str
+    k: int = 10
+    alpha: float = 0.6
+    emotion: str = ""
+    emotion_weight: float = 0.5
+    drama: float = 0.0
+    no_boring: bool = False
+    min_emotion: float = 0.0
+    negation_boost: float = 1.5
+    length_penalty: float = 0.0
+    testament: str = ""
+    book: str = ""
+    min_score: float = 0.0
+
+
+struct Hit:
+    """One result and the parts of its score."""
+    verse: int
+    citation: str
+    text: str
+    score: float
+    semantic: float
+    lexical: float
+
+
+task lexical_words(text: str) -> List[str]:
+    """The prototype's `[a-z0-9]+` words of the lowercased text."""
+    mut words: List[str] = []
+    mut cur: str = ""
+    for ch in text.lower() + " ":
+        if (ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9"):
+            cur = cur + ch
+        elif len(cur) > 0:
+            words.append(cur)
+            cur = ""
+    return words
+
+
+task lexical_terms(words: List[str]) -> Dict[str, int]:
+    """train_match.tokenize_lexical, counted: a word 3 times, a pair of
+    neighbours 4 times, each 4-gram of a word once (prefixed `#`)."""
+    mut terms: Dict[str, int] = {}
+    for w in words:
+        terms[w] = terms.get(w, 0) + 3
+    for i in range(len(words) - 1):
+        pair = words[i] + "_" + words[i + 1]
+        terms[pair] = terms.get(pair, 0) + 4
+    for w in words:
+        for i in range(len(w) - 3):
+            gram = "#" + w[i:i + 4]
+            terms[gram] = terms.get(gram, 0) + 1
+    return terms
+
+
+task canonical_emotion(name: str) -> str:
+    """The EMOTIONS entry `name` stands for (an alias, any case), or ""."""
+    return EMOTION_ALIASES.get(name.strip().lower(), "")
+
+
+task dot_row(m: Array[F32], row: int, dim: int, v: Array[F32]) -> float:
+    """Row `row` of the row-major matrix m, dotted with v."""
+    mut s: float = 0.0
+    base = row * dim
+    for k in range(dim):
+        s += m[base + k] * v[k]
+    return s
+
+
+task steer(qv: Array[F32], ev: Array[F32], weight: float) -> Array[F32]:
+    """normalize(qv + weight * ev): the query vector turned toward an
+    emotion's anchor."""
+    mut out = Array[F32](len(qv))
+    mut norm: float = 0.0
+    for k in range(len(qv)):
+        x = qv[k] + weight * ev[k]
+        out[k] = x
+        norm += x * x
+    norm = max(math.sqrt(norm), 1.0e-12)
+    for k in range(len(qv)):
+        out[k] = out[k] / norm
+    return out
+
+
+task lexical_scores(ix: Index, words: List[str], negated: bool, emotion: str, q: Query) -> Array[F32]:
+    """The IDF-weighted posting-list match of the query's terms (and the
+    emotion's own words), scaled so the best verse scores 1; zeros when no
+    query term is in the vocabulary."""
+    mut lex = Array[F32](ix.n)
+    counts = lexical_terms(words)
+    mut hits = 0
+    for term, count in counts.items():
+        if term in ix.vocab:
+            hits += 1
+    if hits == 0:
+        return lex
+    mut sum = Array[F64](ix.n)
+    for term, count in counts.items():
+        if term not in ix.vocab:
+            continue
+        t = ix.vocab[term]
+        mut w: float = ix.idf[t] * float(count)
+        if negated and _names_negation(term):
+            w = w * q.negation_boost
+        _add_posting(ix, t, w, sum)
+    # Prototype behaviour (match.search_verses): the emotion's own words join
+    # the query only when some query term is in the vocabulary (the early
+    # return above), pinned by the golden emotion_novocab.
+    if emotion != "":
+        for ew in EMOTION_WORDS[emotion]:
+            if ew in ix.vocab and ew not in counts:
+                t = ix.vocab[ew]
+                _add_posting(ix, t, ix.idf[t] * q.emotion_weight * 1.5, sum)
+    mut top: float = 0.0
+    for i in range(ix.n):
+        top = max(top, sum[i])
+    # Prototype behaviour: a best score of zero or less (a negative boost
+    # weight) is left unscaled; pinned by the golden negative_lexical.
+    for i in range(ix.n):
+        lex[i] = sum[i] / top if top > 0.0 else sum[i]
+    return lex
+
+
+task _names_negation(term: str) -> bool:
+    """The prototype's `t in NEGATION_WORDS or any(nw in t ...)`."""
+    for nw in NEGATIONS:
+        if nw in term:
+            return True
+    return False
+
+
+task _add_posting(ix: Index, t: int, w: float, mut sum: Array[F64]) -> None:
+    """Add w times term t's posting values to each verse it lists."""
+    for p in range(ix.post_start[t], ix.post_start[t + 1]):
+        sum[ix.post_verse[p]] += w * ix.post_value[p]
+
+
+task allowed(ix: Index, q: Query) -> Array[U8]:
+    """1 for each verse the testament and book filters keep."""
+    # Prototype behaviour (resolve_book_filter): a book name that matches no
+    # book filters nothing, rather than everything; pinned by the golden
+    # book_unknown.
+    mut keep = Array[U8](ix.n)
+    names: List[str] = [b.lower() for b in ix.books]
+    mut targets: List[str] = []
+    for t in q.book.split(","):
+        if t.strip() != "":
+            targets.append(t.strip().lower())
+    mut books = Array[U8](len(ix.books))
+    mut any_book = False
+    for b in range(len(ix.books)):
+        for t in targets:
+            if t in names[b]:
+                books[b] = 1
+                any_book = True
+    for i in range(ix.n):
+        mut ok = True
+        if q.testament == "ot" and ix.book[i] >= ix.ot_books:
+            ok = False
+        if q.testament == "nt" and ix.book[i] < ix.ot_books:
+            ok = False
+        if any_book and books[ix.book[i]] == 0:
+            ok = False
+        if ok:
+            keep[i] = 1
+    return keep
+
+
+task search(ix: Index, qv: Array[F32], q: Query) -> List[Hit]:
+    """The prototype's search_verses, step for step: the query vector `qv`
+    (unit length, ix.dim wide) and the text q.q give the semantic and the
+    lexical score; the emotion, negation, length, drama and filter steps
+    follow in its order. Hits are the k best, best first. A vector of the
+    wrong width finds nothing (the caller owns the encoder's width)."""
+    if len(qv) != ix.dim:
+        return []
+    words = lexical_words(q.q)
+    mut negated = False
+    for w in words:
+        if w in NEGATIONS:
+            negated = True
+    emotion = canonical_emotion(q.emotion)
+    mut qs = qv
+    mut bonus = Array[F32](ix.n)
+    if emotion != "":
+        mut ev = Array[F32](ix.dim)
+        row = EMOTIONS.index(emotion)
+        for k in range(ix.dim):
+            ev[k] = ix.emotion_embs[row * ix.dim + k]
+        qs = steer(qv, ev, q.emotion_weight)
+        for i in range(ix.n):
+            bonus[i] = q.emotion_weight * 0.20 * dot_row(ix.embs, i, ix.dim, ev)
+    mut sem = Array[F32](ix.n)
+    for i in range(ix.n):
+        sem[i] = dot_row(ix.embs, i, ix.dim, qs)
+    mut lex = Array[F32](ix.n)
+    if q.alpha < 1.0:
+        lex = lexical_scores(ix, words, negated, emotion, q)
+    mut total = Array[F32](ix.n)
+    for i in range(ix.n):
+        total[i] = q.alpha * sem[i] + (1.0 - q.alpha) * lex[i] + bonus[i]
+    if q.negation_boost > 1.0:
+        b = 0.08 * (q.negation_boost - 1.0)
+        for i in range(ix.n):
+            if ix.negation[i] > 0.5:
+                total[i] = total[i] * (1.0 + b if negated else 1.0 - b)
+            elif negated:
+                total[i] = total[i] * (1.0 - b)
+    if q.length_penalty > 0.0:
+        for i in range(ix.n):
+            total[i] = total[i] / math.pow(ix.word_lengths[i] / ix.mean_words, q.length_penalty)
+    mut keep = allowed(ix, q)
+    for i in range(ix.n):
+        if q.no_boring and ix.drama[i] < 0.05:
+            keep[i] = 0
+        if q.min_emotion > 0.0 and ix.intensity[i] < q.min_emotion:
+            keep[i] = 0
+    if q.drama > 0.0:
+        for i in range(ix.n):
+            total[i] = total[i] + (q.drama * 0.30) * ix.drama[i]
+    mut hits: List[Hit] = []
+    for i in top_k(total, keep, q.k):
+        # Prototype behaviour: min_score defaults to 0.0, so a negative score
+        # is dropped even when k is not reached; pinned by the golden negative_dropped.
+        if total[i] >= q.min_score:
+            hits.append(Hit(i, ix.citation(i), ix.texts[i], total[i], sem[i], lex[i]))
+    return hits
+
+
+task top_k(score: Array[F32], keep: Array[U8], k: int) -> List[int]:
+    """The indices of the k best kept scores, best first; equal scores keep
+    the lower index first."""
+    mut best: List[int] = []
+    if k <= 0:
+        return best
+    for i in range(len(score)):
+        if keep[i] == 0:
+            continue
+        if len(best) == k and score[i] <= score[best[k - 1]]:
+            continue
+        mut j = len(best)
+        while j > 0 and score[i] > score[best[j - 1]]:
+            j -= 1
+        best.insert(j, i)
+        if len(best) > k:
+            best.pop()
+    return best

@@ -1,0 +1,309 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `gpu.metal` standard-library module: Apple GPUs through Metal, bound
+# through @extern (docs/metal-design.md).
+#
+# Metal has no C API, so velo's runtime carries a small C shim over it
+# (velo/metal.h: src/velo/lib/metal.m on macOS, linked with the Metal and
+# Foundation frameworks, which `velo --link-libs` prints; a no-device stub
+# everywhere else). Every binding below is a HOST-symbol @extern (no `lib=`),
+# as `tls` binds velo/tls.h, so the module binds on every platform and
+# `is_available()` answers False off macOS.
+#
+# A kernel is Metal Shading Language SOURCE held in the velo program, compiled
+# at run time by the Metal framework (`newLibraryWithSource:`, the NVRTC
+# analogue): no offline `metal` compiler, no Xcode. Buffers are SHARED storage
+# (Apple silicon's unified memory): `upload` / `download` are host copies into
+# and out of memory the GPU reads directly, never a device transfer. The
+# shim's objects are opaque handles; a host buffer crosses as an `Array[F32]`
+# BY ADDRESS (the cuda module's DEC-CUDA-4 shape).
+"""metal: run Metal compute kernels on an Apple GPU, explicitly.
+
+The LOW-LEVEL, explicit binding, the `gpu.cuda` twin: it adds no language
+surface and no device-tagged Tensor, and nothing moves to the GPU implicitly --
+only these calls run there. The surface takes cuda's names (`open_device`,
+`compile`, `alloc` / `upload` / `download`, `args`, `launch`, the releases);
+`alloc` and `upload` take the `Device`, since a Metal buffer is made on one.
+
+Call `is_available()` first: off macOS (Linux, wine, MSVC builds) or on a Mac
+with no Metal device it answers False, and a program should skip --
+`examples/metal_hello.velo` exits 77. Every fallible call reports a
+`MetalError` carrying Metal's own message; for a kernel that does not compile
+that is the compiler's log.
+
+Metal buffers are NOT covered by any velo memory bound: free what you allocate
+(`free_buffer`, `unload`, `close_device`), on the error paths too -- `defer`
+does it. A kernel and a buffer keep their device, which must be closed last.
+
+A `Device` and everything made on it belong to the TASK that opened it; keep
+them inside one task. Every call is an ordinary BLOCKING C call, as `cuda`'s
+are: `launch` commits the dispatch and waits until the GPU has finished, on
+the calling scheduler's thread.
+
+@author Velo"""
+
+enum MetalSource:
+    """Who reported a MetalError."""
+    # The Metal framework: an NSError, `code` in its domain.
+    METAL
+    # velo's own check (velo/metal.h's VELO_METAL_ERR_* codes).
+    VELO
+
+error struct MetalError:
+    """A Metal failure. `code` is the NSError code when `source` is METAL,
+    else velo's own: 1 an argument out of range, 2 out of memory, 3 not found
+    (no such device or kernel function). `message` names the call that failed
+    and carries Metal's text; for a kernel that does not compile, the
+    compiler's log."""
+    code: int
+    source: MetalSource
+    message: str
+
+# --- the shim's opaque types --------------------------------------------------
+
+# An open device and its command queue.
+@extern[header="velo/metal.h", name="velo_metal_device_t *"]
+struct DeviceHandle
+
+# A compiled kernel: a compute pipeline state.
+@extern[header="velo/metal.h", name="velo_metal_kernel_t *"]
+struct KernelHandle
+
+# A shared-storage buffer.
+@extern[header="velo/metal.h", name="velo_metal_buffer_t *"]
+struct BufferHandle
+
+# One dispatch being encoded: a command buffer and its compute encoder.
+@extern[header="velo/metal.h", name="velo_metal_dispatch_t *"]
+struct Encoder
+
+# --- the shim (velo's own runtime, no lib=) -----------------------------------
+
+@extern[header="velo/metal.h", name="velo_metal_device_count"]
+task _device_count() -> int
+
+@extern[header="velo/metal.h", name="velo_metal_device_create"]
+task _device_create(ordinal: int) -> DeviceHandle
+
+@extern[header="velo/metal.h", name="velo_metal_device_destroy"]
+task _device_destroy(d: DeviceHandle) -> None
+
+@extern[header="velo/metal.h", name="velo_metal_device_name"]
+task _device_name(d: DeviceHandle) -> str
+
+@extern[header="velo/metal.h", name="velo_metal_device_error_source"]
+task _device_error_source(d: DeviceHandle) -> int
+
+@extern[header="velo/metal.h", name="velo_metal_device_error_code"]
+task _device_error_code(d: DeviceHandle) -> int
+
+@extern[header="velo/metal.h", name="velo_metal_device_error"]
+task _device_error(d: DeviceHandle) -> str
+
+@extern[header="velo/metal.h", name="velo_metal_kernel_create"]
+task _kernel_create(d: DeviceHandle, source: str, name: str) -> KernelHandle
+
+@extern[header="velo/metal.h", name="velo_metal_kernel_destroy"]
+task _kernel_destroy(k: KernelHandle) -> None
+
+@extern[header="velo/metal.h", name="velo_metal_kernel_max_threads"]
+task _kernel_max_threads(k: KernelHandle) -> int
+
+@extern[header="velo/metal.h", name="velo_metal_buffer_create"]
+task _buffer_create(d: DeviceHandle, bytes: int) -> BufferHandle
+
+@extern[header="velo/metal.h", name="velo_metal_buffer_destroy"]
+task _buffer_destroy(b: BufferHandle) -> None
+
+@extern[header="velo/metal.h", name="velo_metal_buffer_write"]
+task _buffer_write(b: BufferHandle, src: Array[F32], bytes: int) -> bool
+
+@extern[header="velo/metal.h", name="velo_metal_buffer_read"]
+task _buffer_read(b: BufferHandle, dst: Array[F32], bytes: int) -> bool
+
+@extern[header="velo/metal.h", name="velo_metal_dispatch_create"]
+task _dispatch_create(k: KernelHandle) -> Encoder
+
+@extern[header="velo/metal.h", name="velo_metal_dispatch_set_buffer"]
+task _dispatch_set_buffer(e: Encoder, index: int, b: BufferHandle) -> bool
+
+@extern[header="velo/metal.h", name="velo_metal_dispatch_set_i32"]
+task _dispatch_set_i32(e: Encoder, index: int, v: i32) -> bool
+
+@extern[header="velo/metal.h", name="velo_metal_dispatch_set_f32"]
+task _dispatch_set_f32(e: Encoder, index: int, v: f32) -> bool
+
+@extern[header="velo/metal.h", name="velo_metal_dispatch_run"]
+task _dispatch_run(e: Encoder, groups: int, threads: int) -> bool
+
+@extern[header="velo/metal.h", name="velo_metal_dispatch_destroy"]
+task _dispatch_destroy(e: Encoder) -> None
+
+# --- the velo-facing surface --------------------------------------------------
+
+# velo/metal.h's VELO_METAL_SOURCE_METAL and VELO_METAL_ERR_* values.
+const _source_metal: int = 0
+const _err_invalid_value: int = 1
+const _err_not_found: int = 3
+
+struct Device:
+    """An open Metal device: its ordinal in Metal's device list, the
+    device's name ("Apple M6") and the shim's handle."""
+    ordinal: int
+    name: str
+    handle: DeviceHandle
+
+struct Kernel:
+    """A compiled kernel: its compute pipeline, the device it runs on, and
+    the most threads one block (threadgroup) of it may hold."""
+    handle: KernelHandle
+    device: DeviceHandle
+    max_threads: int
+
+struct Buffer:
+    """A shared-storage buffer of `count` float32 elements on `device`."""
+    handle: BufferHandle
+    count: int
+    device: DeviceHandle
+
+struct Args:
+    """A kernel's arguments, in order: argument `i` is the kernel's
+    `[[buffer(i)]]`. `buffer(b)` (a `device float *`), `i32(v)` (a
+    `constant int &`), `f32(v)` (a `constant float &`)."""
+    kinds: List[int]
+    ints: List[int]
+    floats: List[float]
+    buffers: List[BufferHandle]
+
+    def buffer(mut self, b: Buffer) -> None:
+        """Append a buffer argument."""
+        self.kinds.append(0)
+        self.ints.append(len(self.buffers))
+        self.floats.append(0.0)
+        self.buffers.append(b.handle)
+
+    def i32(mut self, v: int) -> None:
+        """Append an `int` argument."""
+        self.kinds.append(1)
+        self.ints.append(v)
+        self.floats.append(0.0)
+
+    def f32(mut self, v: float) -> None:
+        """Append a `float` argument."""
+        self.kinds.append(2)
+        self.ints.append(0)
+        self.floats.append(v)
+
+task args() -> Args:
+    """An empty argument list for `launch`."""
+    return Args([], [], [], [])
+
+task _error(d: DeviceHandle) -> MetalError:
+    """The MetalError the shim recorded on device `d` for its last failure."""
+    mut src: MetalSource = MetalSource.VELO
+    if _device_error_source(d) == _source_metal:
+        src = MetalSource.METAL
+    return MetalError(_device_error_code(d), src, _device_error(d))
+
+task is_available() -> bool:
+    """True when this process sees a Metal device: False off macOS (Linux,
+    wine, MSVC) and on a Mac without one."""
+    return _device_count() > 0
+
+task open_device(ordinal: int) -> Device ! MetalError:
+    """Open Metal device `ordinal` (an index into Metal's device list; a
+    Mac with one GPU has only 0) and a command
+    queue on it. Release it with `close_device`, after everything made on it."""
+    h: DeviceHandle = _device_create(ordinal)
+    if h == None:
+        fail MetalError(_err_not_found, MetalSource.VELO,
+                        f"open_device: no Metal device {ordinal}")
+    return Device(ordinal, _device_name(h), h)
+
+task close_device(d: Device) -> None:
+    """Release a device and its queue (the `defer` path)."""
+    _device_destroy(d.handle)
+
+task compile(d: Device, source: str, name: str) -> Kernel ! MetalError:
+    """Compile Metal Shading Language `source` at run time and build a
+    compute pipeline for its `kernel` function `name`. A source that does not
+    compile is a MetalError whose message carries the compiler's log. Release
+    with `unload`."""
+    h: KernelHandle = _kernel_create(d.handle, source, name)
+    if h == None:
+        fail _error(d.handle)
+    return Kernel(h, d.handle, _kernel_max_threads(h))
+
+task unload(k: Kernel) -> None:
+    """Release a kernel's pipeline (the `defer` path)."""
+    _kernel_destroy(k.handle)
+
+task alloc(d: Device, count: int) -> Buffer ! MetalError:
+    """A shared buffer of `count` float32 elements on `d` (zero-filled).
+    Release with `free_buffer`."""
+    if count < 1:
+        fail MetalError(_err_invalid_value, MetalSource.VELO,
+                        "alloc: a buffer holds at least one element, " +
+                        f"not {count}")
+    h: BufferHandle = _buffer_create(d.handle, count * 4)
+    if h == None:
+        fail _error(d.handle)
+    return Buffer(h, count, d.handle)
+
+task free_buffer(b: Buffer) -> None:
+    """Release a buffer (the `defer` path)."""
+    _buffer_destroy(b.handle)
+
+task upload(d: Device, a: Array[F32]) -> Buffer ! MetalError:
+    """A new shared buffer on `d` holding a copy of host array `a`. Release
+    with `free_buffer`."""
+    b = alloc(d, len(a)) !
+    if not _buffer_write(b.handle, a, len(a) * 4):
+        err = _error(d.handle)
+        free_buffer(b)
+        fail err
+    return b
+
+task download(b: Buffer, out: Array[F32]) -> None ! MetalError:
+    """Copy `b` into host array `out` (which must hold `b.count` elements).
+    `launch` has already waited for the GPU."""
+    if len(out) < b.count:
+        fail MetalError(_err_invalid_value, MetalSource.VELO,
+                        f"download: the host array holds {len(out)} " +
+                        f"elements, the buffer {b.count}")
+    if not _buffer_read(b.handle, out, b.count * 4):
+        fail _error(b.device)
+    return None
+
+task launch(k: Kernel, grid: int, block: int, a: Args) -> None ! MetalError:
+    """Run `k` over a 1-D grid of `grid` blocks (threadgroups) of `block`
+    threads with arguments `a`, and wait until the GPU has finished. `block`
+    is at most `k.max_threads`."""
+    n = len(a.kinds)
+    if n == 0:
+        fail MetalError(_err_invalid_value, MetalSource.VELO,
+                        "launch: a kernel takes at least one argument here")
+    if n > 31:
+        fail MetalError(_err_invalid_value, MetalSource.VELO,
+                        "launch: at most 31 kernel arguments")
+    e: Encoder = _dispatch_create(k.handle)
+    if e == None:
+        fail _error(k.device)
+    defer:
+        _dispatch_destroy(e)
+    mut i: int = 0
+    while i < n:
+        kind = a.kinds[i]
+        mut ok: bool = False
+        if kind == 0:
+            ok = _dispatch_set_buffer(e, i, a.buffers[a.ints[i]])
+        elif kind == 1:
+            ok = _dispatch_set_i32(e, i, a.ints[i])
+        else:
+            ok = _dispatch_set_f32(e, i, a.floats[i])
+        if not ok:
+            fail _error(k.device)
+        i += 1
+    if not _dispatch_run(e, grid, block):
+        fail _error(k.device)
+    return None

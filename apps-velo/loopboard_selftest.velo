@@ -1,0 +1,1250 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The loop board's SELF-TEST (apps-velo/loopboard.velo is the board), its
+# own program so the server's emitted C does not carry it: an in-memory
+# database, the board's own server on an ephemeral 127.0.0.1 port over the
+# fixture texts below in place of the stats and nightly files and the fixture
+# directory tests/fixtures/loopboard ($LOOPBOARD_FIXTURES, else that path
+# under the current directory) for the files, and a client that walks the
+# routes and checks every answer against the `selftest_expected` texts. It
+# prints `selftest: ok` and exits 0 only when all match; loopboard_smoke and
+# apps_velo_codegen_parity run it.
+"""loopboard_selftest: the loop board against its own client."""
+
+import html
+import path
+import sqlite3
+import sys
+from datetime import now
+from http import Request, Response, serve_ready
+from loopboard_box import BoxFiles, BoxRow, Cell, iso_epoch, read_small
+from loopboard_records import Lane
+from loopboard_lanes import issue_link
+from loopboard_nightly import WinVerdict, tail_lines, win_cell, win_verdict
+from loopboard_page import lane_class, local_script, page
+from loopboard_plan import adopt_plans
+from loopboard_scan import scan_fixture
+from loopboard_store import Writer, answer, refusal, rows, run, text_of, token_hash
+from loopboard import Board, Files, Fixture, add_writer, bench_runs
+from loopboard import cached_probe, create_schema, create_session, first_line
+from loopboard import meta_get, meta_set
+from loopboard import holds_token, overview, probe_stale_s, release_reports
+from loopboard import session_cookie, session_writer, store_probe
+from loopboard import landq_report_file, wait_when_busy, with_win_nightly
+from loopboard import load_samples, record_load
+
+# --- the self-test ------------------------------------------------------------
+
+task exchange(port: int, raw: str) -> str:
+    """One request over its own connection; the whole reply, "" on failure."""
+    match connect("127.0.0.1", port, timeout=5s):
+        case IoError(p, code):
+            return ""
+        case c:
+            _ = sock_write(c, raw)
+            mut got: str = ""
+            mut more: bool = True
+            while more:
+                match sock_read(c, 65536, timeout=5s):
+                    case IoError(p2, code2):
+                        more = False
+                    case piece:
+                        if piece == "":
+                            more = False
+                        else:
+                            got += piece
+            close(c)
+            return got
+
+
+task request(port: int, method: str, path: str, token: str, ctype: str, body: str) -> str:
+    """The status line and body of one request."""
+    return status_body(raw_request(port, method, path, "Authorization: Bearer " + token + "\r\n" if token != "" else "", ctype, body))
+
+
+task raw_request(port: int, method: str, path: str, extra: str, ctype: str, body: str) -> str:
+    """The whole reply to one request to Host `board` carrying the header
+    lines `extra` (each ending in CRLF)."""
+    mut head: str = f"{method} {path} HTTP/1.1\r\nHost: board\r\nConnection: close\r\n" + extra
+    if body != "":
+        head += f"Content-Type: {ctype}\r\nContent-Length: {len(body.encode())}\r\n"
+    return exchange(port, head + "\r\n" + body)
+
+
+task status_body(reply: str) -> str:
+    """A reply's status line and body."""
+    at: int = reply.find("\r\n\r\n")
+    if at < 0:
+        return "no reply"
+    status: str = reply[0:reply.find("\r\n")]
+    body: str = reply[at + 4:]
+    return status if body == "" else status + " " + body
+
+
+task client(ready: Chan[int], stop: Chan[int], expected: List[str], fixtures: str, pre: List[str]) -> int:
+    """Walks every route, prints each answer, then stops the server; 1 when
+    every answer is `expected`'s line, else 0 (naming the first that is
+    not)."""
+    port: int = recv(ready)
+    if port < 0:
+        return 0
+    mut got: List[str] = []
+    for line in pre:
+        got.append(line)
+    js: str = "application/json"
+    form: str = "application/x-www-form-urlencoded"
+    dec: str = "{\"id\": \"DEC-1350-1\", \"issue\": 1350, \"question\": \"Ship the board?\", \"options\": [\"yes\", \"no\"], \"recommendation\": \"yes\"}"
+    got.append(request(port, "POST", "/dec", "", js, dec))
+    got.append(request(port, "POST", "/dec", "user-token", js, dec))
+    got.append(request(port, "POST", "/dec", "acct1-token", js, dec))
+    got.append(request(port, "POST", "/dec", "acct1-token", js, dec))
+    got.append(request(port, "POST", "/dec", "acct1-token", js, "{\"id\": 1}"))
+    got.append(request(port, "POST", "/dec", "acct1-token", js, dec.replace("DEC-1350-1", "DEC 2")))
+    got.append(request(port, "POST", "/dec", "acct1-token", js, dec.replace("DEC-1350-1", "DEC-NOISSUE").replace("1350", "0")))
+    page_text: str = request(port, "GET", "/", "", "", "")
+    has_form: bool = page_text.find("name=\"answer\"") > 0
+    got.append(str(page_text.startswith("HTTP/1.1 200")) + " " + str(page_text.find("Ship the board?") > 0) + " " + str(has_form))
+    got.append(str(page_text.find("setInterval(") > 0) + " " + str(page_text.find("},30000)") > 0) + " " + str(page_text.find("document.activeElement") > 0) + " " + str(page_text.find("if(e.value)return") > 0) + " " + str(page_text.find("sent=true") > 0) + " " + str(page_text.find("location.reload()") > 0) + " " + str(page_text.find("http-equiv") < 0))
+    got.append(str(html.render(issue_link("", 7))))
+    got.append(str(page_text.find("<a href=\"http://gitea.test/o/r/issues/1350\">#1350</a>") > 0) + " " + str(page_text.find("issues/0") < 0) + " " + str(page_text.find("#0") < 0))
+    got.append(request(port, "GET", "/dec/DEC-1350-1", "", "", ""))
+    got.append(request(port, "POST", "/dec/DEC-1350-1/rule", "", form, "answer=yes&token=acct1-token"))
+    got.append(request(port, "POST", "/dec/DEC-1350-1/rule", "", form, "answer=yes%2C+it%27s%3B+DROP+TABLE+dec%3B+--+%C3%A9&token=user-token"))
+    got.append(request(port, "GET", "/dec/DEC-1350-1", "", "", ""))
+    got.append(request(port, "POST", "/dec/DEC-1350-1/rule", "user-token", js, "{\"ruling\": \"no\"}"))
+    got.append(request(port, "GET", "/dec/DEC-0", "", "", ""))
+    got.append(request(port, "POST", "/dec/DEC-NOISSUE/rule", "", form, "answer=no&token=not-a-token"))
+    got.append(request(port, "POST", "/lane", "not-a-token", js, "{}"))
+    got.append(request(port, "POST", "/dec/DEC-NOISSUE/rule", "", form, "answer=no&token=user-token%0A++"))
+    got.append(request(port, "POST", "/dec/DEC-NOISSUE/rule", "user-token", js, "{\"ruling\": \"again\"}"))
+    lane: str = "{\"name\": \"BOARD\", \"model\": \"opus\", \"clone\": \"/var/tmp/x\", \"branch\": \"board\", \"issue\": 1350, \"state\": \"working\", \"report\": \"S1 <b>done</b>\", \"brief\": \"good\", \"box\": \"mac,super\"}"
+    got.append(request(port, "POST", "/lane", "user-token", js, lane))
+    got.append(request(port, "POST", "/lane", "acct1-token", js, lane))
+    got.append(request(port, "POST", "/lane", "acct2-token", js, lane.replace("working", "held").replace(", \"brief\": \"good\"", "")))
+    got.append(request(port, "POST", "/lane", "acct1-token", js, lane.replace("working", "asleep")))
+    got.append(request(port, "POST", "/lane", "acct1-token", js, lane.replace("\"good\"", "\"../x\"")))
+    got.append(request(port, "GET", "/lanes.json", "", "", ""))
+    entry: str = "{\"id\": 0, \"lane\": \"BOARD\", \"issue\": 1350, \"commits\": \"abc123\", \"state\": \"queued\", \"note\": \"\"}"
+    got.append(request(port, "POST", "/queue", "acct1-token", js, entry))
+    got.append(request(port, "POST", "/queue", "acct2-token", js, entry.replace("\"id\": 0", "\"id\": 1").replace("queued", "landing")))
+    got.append(request(port, "POST", "/queue", "acct1-token", js, entry.replace("\"id\": 0", "\"id\": 1").replace("queued", "landing")))
+    got.append(request(port, "GET", "/queue.json", "", "", ""))
+    got.append(request(port, "POST", "/landing", "acct2-token", js, "{\"queue_id\": 1, \"hash\": \"abc123\", \"issue\": 1350, \"ladder\": \"\", \"review\": \"\", \"ok\": false}"))
+    got.append(request(port, "POST", "/landing", "acct1-token", js, "{\"queue_id\": 1, \"hash\": \"abc123\", \"issue\": 1350, \"ladder\": \"LAND GREEN\", \"review\": \"committable\", \"ok\": true, \"subject\": \"lang: <b>x</b> & y\"}"))
+    got.append(request(port, "GET", "/queue.json", "", "", ""))
+    got.append(request(port, "GET", "/landings.json", "", "", ""))
+    got.append(request(port, "POST", "/lane/BOARD/remove", "acct2-token", "", ""))
+    board_page: str = request(port, "GET", "/", "", "", "")
+    got.append(str(board_page.find("acct1/BOARD") > 0) + " " + str(board_page.find("S1 &lt;b&gt;done") > 0) + " " + str(board_page.find("2ab2e4fff0: green; ALL GREEN (5 rungs)") < 0 and board_page.find(">Nightly</h2>") < 0) + " " + str(board_page.find("<td><a href=\"http://gitea.test/o/r/issues/1350\">#1350</a></td>") > 0))
+    times: str = request(port, "GET", "/ladder?context=lane&days=0", "", "", "")
+    for check in ["test_lang_codegen", "rung:build", "test_arena"]:
+        at: int = times.find(f"<td>{check}</td>")
+        got.append(check + " " + times[at:times.find("</tr>", at)])
+    landing_times: str = request(port, "GET", "/ladder?context=landing&days=0", "", "", "")
+    got.append(str(landing_times.find("rung:build") > 0) + " " + str(landing_times.find("test_arena") > 0) + " " + str(landing_times.find("},30000)") > 0))
+    plan_client(port, got)
+    file_client(port, got, fixtures)
+    signin_client(port, got)
+    box_client(port, got)
+    view_client(port, got)
+    send(stop, 1)
+    mut same: int = 1
+    for k in range(len(got)):
+        print(got[k])
+        want: str = expected[k] if k < len(expected) else "(nothing)"
+        if same == 1 and got[k] != want:
+            print(f"selftest: answer {k + 1} differs; expected: {want}")
+            same = 0
+    if same == 1 and len(got) != len(expected):
+        print(f"selftest: {len(got)} answers, expected {len(expected)}")
+        same = 0
+    if same == 1:
+        print("selftest: ok")
+    return same
+
+
+task plan_client(port: int, mut got: List[str]) -> None:
+    """The `plan` alias's writes, their refusals, the order a move makes and
+    the page."""
+    js: str = "application/json"
+    item: str = "{\"id\": 0, \"lane\": \"BOARD\", \"pos\": 1, \"issue\": 1350, \"title\": \"bench runs\", \"model\": \"opus\", \"state\": \"active\", \"brief\": \"good\"}"
+    got.append(request(port, "POST", "/plan", "", js, item))
+    got.append(request(port, "POST", "/plan", "user-token", js, item))
+    got.append(request(port, "POST", "/plan", "acct1-token", js, item))
+    got.append(request(port, "POST", "/plan", "acct1-token", js, item.replace("\"pos\": 1", "\"pos\": 2").replace("bench runs", "plan view")))
+    got.append(request(port, "POST", "/plan", "acct1-token", js, item.replace("\"pos\": 1", "\"pos\": 3").replace("bench runs", "brief links").replace("active", "planned").replace("\"good\"", "\"\"")))
+    got.append(request(port, "POST", "/plan", "acct1-token", js, item.replace("\"good\"", "\"Bad.Name\"")))
+    got.append(request(port, "POST", "/plan", "acct1-token", js, item.replace("active", "someday")))
+    got.append(request(port, "POST", "/plan", "acct2-token", js, item.replace("\"id\": 0", "\"id\": 3").replace("active", "landed")))
+    got.append(request(port, "POST", "/plan/5/move", "", js, "{\"pos\": 1}"))
+    got.append(request(port, "POST", "/plan/5/move", "user-token", js, "{\"pos\": 1}"))
+    got.append(request(port, "POST", "/plan/5/move", "acct2-token", js, "{\"pos\": 1}"))
+    got.append(request(port, "POST", "/plan/5/move", "acct1-token", js, "{\"pos\": 1}"))
+    got.append(request(port, "POST", "/plan/4/move", "acct1-token", js, "{\"pos\": 99}"))
+    got.append(request(port, "POST", "/plan", "acct1-token", js, item.replace("\"id\": 0", "\"id\": 3").replace("\"pos\": 1", "\"pos\": 2").replace("active", "landed")))
+    got.append(request(port, "GET", "/plan.json", "", "", ""))
+    board_page: str = request(port, "GET", "/", "", "", "")
+    at: int = board_page.find("<tr class=\"plan ")
+    got.append(board_page[at:board_page.find("</tr>", at) + 5])
+    got.append(str(board_page.find("acct1/BOARD <a href=\"/brief/good\">brief</a>") > 0) + " " + str(board_page.find("old landed") > 0) + " " + str(board_page.find("acct9/GHOST</td><td colspan=\"7\">no lane row") > 0))
+    block: str = board_page[board_page.find("<tr class=\"working "):board_page.find("</tr>", board_page.find("<tr class=\"plan ")) + 5]
+    got.append(str(block.find(" joined\"><td>acct1/BOARD") > 0) + " " + str(block.find("<td>mac, super</td>") > 0) + " " + str(block.find("<strong>now: </strong><a href=\"http://gitea.test/o/r/issues/1350\">#1350</a> plan view<br><span class=\"rec\">S1 &lt;b&gt;done&lt;/b&gt;</span>") > 0) + " " + str(occurrences(block, "<tr") == 2 and block.find("plan view", block.find("<tr class=\"plan ")) < 0) + " " + str(board_page.find("<td colspan=\"6\">lang: &lt;b&gt;x&lt;/b&gt; &amp; y</td>") > 0))
+    keep: str = "{\"name\": \"BOARD\", \"model\": \"opus\", \"clone\": \"/var/tmp/x\", \"branch\": \"board\", \"issue\": 1350, \"state\": \"working\", \"report\": \"S1 <b>done</b>\", \"brief\": \"good\""
+    request(port, "POST", "/lane", "acct1-token", "application/json", keep + "}")
+    kept_n: int = occurrences(request(port, "GET", "/lanes.json", "", "", ""), "\"box\":\"mac,super\"")
+    request(port, "POST", "/lane", "acct1-token", "application/json", keep + ", \"box\": \"-\"}")
+    got.append(f"box kept {kept_n} cleared " + str(occurrences(request(port, "GET", "/lanes.json", "", "", ""), "\"box\":\"mac,super\"")))
+    epics_client(port, got)
+
+
+task epics_client(port: int, mut got: List[str]) -> None:
+    """The milestone, epic, queue, advance and slice routes over HTTP (their
+    rules: loopboard_plan_test.velo's `plan_checks`), the JSON reads and the
+    /milestones page."""
+    js: str = "application/json"
+    m: str = "{\"name\": \"0.1.4\", \"state\": \"open\", \"pos\": 1}"
+    got.append(request(port, "POST", "/milestone", "user-token", js, m))
+    got.append(request(port, "POST", "/milestone", "acct1-token", js, m))
+    got.append(request(port, "POST", "/epic", "acct1-token", js, "{\"id\": 0, \"title\": \"loop board\", \"milestone\": \"0.1.4\", \"source\": \"gitea\", \"issue\": 1350}"))
+    got.append(request(port, "POST", "/epic/4/queue", "acct1-token", js, "{\"lane\": \"BOARD\", \"pos\": 9}"))
+    got.append(request(port, "POST", "/lane/BOARD/advance", "acct1-token", js, "{}"))
+    got.append(request(port, "POST", "/slice", "acct1-token", js, "{\"id\": 0, \"epic\": 4, \"pos\": 2, \"issue\": 1350, \"title\": \"epics\", \"model\": \"opus\", \"state\": \"active\"}"))
+    got.append(request(port, "POST", "/slice/6/move", "acct1-token", js, "{\"pos\": 1}"))
+    got.append(request(port, "GET", "/milestones.json", "", "", ""))
+    got.append(request(port, "GET", "/epics.json?history=1", "", "", ""))
+    got.append(request(port, "GET", "/slices.json?history=1&limit=1", "", "", ""))
+    shown: str = request(port, "GET", "/milestones", "", "", "")
+    board_page: str = request(port, "GET", "/", "", "", "")
+    got.append(str(shown.find("<td>active in lane acct1/BOARD</td><td>1/1 landed</td>") < 0 and shown.find("<td>active in lane acct1/BOARD</td><td>0/1 landed</td>") > 0) + " " + str(shown.find("epics 0/1 done, slices 0/1 landed") > 0) + " " + str(board_page.find("<strong>now: </strong><a href=\"http://gitea.test/o/r/issues/1350\">#1350</a> epics") > 0) + " " + str(board_page.find("<strong>epic: </strong><span><a href=\"http://gitea.test/o/r/issues/1350\">#1350</a> loop board</span>") > 0))
+
+
+task file_client(port: int, mut got: List[str], fixtures: str) -> None:
+    """The bench runs and release reports as the page lists them, and every
+    file route: a served brief and summary, and each refusal."""
+    for r in bench_runs(fixtures + "/idle-bench", 10):
+        got.append(f"{r.name} | {r.date} | {r.commit} | {r.steps} | {r.moved} | {r.regressions} | {r.summary}")
+    got.append(", ".join(release_reports(fixtures + "/reports")))
+    board_page: str = request(port, "GET", "/bench", "", "", "")
+    got.append(str(board_page.find("<a href=\"/bench/20261102T010000Z\">20261102T010000Z</a>") > 0) + " " + str(board_page.find("incomplete (no status.tsv)") > 0) + " " + str(board_page.find("<a href=\"http://gitea.test/o/r/src/branch/master/docs/reports/0.1.10/report.md\">0.1.10</a>") > 0) + " " + str(board_page.find(">linked<") < 0))
+    brief: str = request(port, "GET", "/brief/good", "", "", "")
+    got.append(str(brief.startswith("HTTP/1.1 200 OK ")) + " " + brief[brief.find("<pre>"):brief.find("</pre>") + 6].replace("\n", "|"))
+    posted: str = request(port, "GET", "/brief/brief-good", "", "", "")
+    got.append("posted name: " + str(posted.startswith("HTTP/1.1 200 OK ")) + " " + str(posted.find("Lane GOOD: &lt;b&gt;escape me&lt;/b&gt;") > 0))
+    summary: str = request(port, "GET", "/bench/20261102T010000Z", "", "", "")
+    got.append(str(summary.startswith("HTTP/1.1 200 OK ")) + " " + str(summary.find("Regressions: &lt;one&gt; &amp; more") > 0))
+    weekly: str = request(port, "GET", "/landq/report/2026-W47", "", "", "")
+    got.append(str(weekly.startswith("HTTP/1.1 200 OK ")) + " " + weekly[weekly.find("<pre>"):weekly.find("</pre>") + 6].replace("\n", "|"))
+    got.append("a linked reports dir: '" + landq_report_file(fixtures + "/notes-linked", "2026-W47") + "' " + str(landq_report_file(fixtures + "/notes", "2026-W47") != ""))
+    for bad in ["/brief/", "/brief/missing", "/brief/escape", "/brief/x/../../outside", "/brief/..%2Foutside", "/brief//etc/hostname", "/brief/dot.x", "/brief/Upper", "/brief/leak", "/brief/deep", "/brief/brief-escape", "/brief/brief-leak", "/brief/brief-x", "/bench/linked", "/bench/20261104T010000Z", "/bench/20261105T010000Z", "/bench/20261103T010000Z", "/bench/..", "/bench/../outside-run", "/landq/report/", "/landq/report/2026-W99", "/landq/report/../brief-good", "/landq/report/2026-W47.md"]:
+        got.append(bad + " " + request(port, "GET", bad, "", "", ""))
+    got.append(str(holds_token("clean text", fixtures + "/secrets")) + " " + str(holds_token("clean text", fixtures + "/outside.txt")) + " " + str(holds_token("clean text", "")))
+    notes: str = fixtures + "/notes/"
+    got.append(str(path.is_symlink(path.make(notes + "brief-escape.txt"))) + " " + str(path.is_file(path.make(notes + "brief-escape.txt"))) + " " + str(path.is_file(path.make(notes + "brief-x/../../outside.txt"))) + " " + str(path.is_file(path.make(notes + "brief-dot.x.txt"))) + " " + str(path.is_file(path.make(notes + "brief-Upper.txt"))) + " " + str(path.is_file(path.make(notes + "brief-leak.txt"))))
+    bench: str = fixtures + "/idle-bench/"
+    got.append(str(path.is_symlink(path.make(bench + "linked"))) + " " + str(path.is_file(path.make(bench + "linked/summary.md"))) + " " + str(path.is_symlink(path.make(bench + "20261104T010000Z/summary.md"))) + " " + str(path.is_file(path.make(bench + "20261104T010000Z/summary.md"))))
+
+
+task win_rows_line() -> str:
+    """`with_win_nightly` on a pushed `win` row and on none, and the
+    Windows cell green, stale, late within the idle wait, and a dry run
+    green and red."""
+    now: int = iso_epoch("2026-11-20T00:00:00Z")
+    c: Cell = Cell("green, 2 h ago", "ok")
+    rows: List[BoxRow] = [BoxRow("win", c, c, c, c, c, c, Cell("no nightly recorded", "warn"), "", "", "work: win", "w"), BoxRow("mac", c, c, c, c, c, c, c, "", "", "work: mac", "m")]
+    v: WinVerdict = win_verdict(read_small(sys.getenv("LOOPBOARD_FIXTURES") + "/box/nightly-win/latest.verdict"))
+    got: List[BoxRow] = with_win_nightly(rows, v, now)
+    g: WinVerdict = win_verdict(f"stamp={now - 60}\ncommit=abc\nrc=0\nrun=real\n")
+    late: WinVerdict = win_verdict(f"stamp={now - 97200}\ncommit=abc\nrc=0\nrun=real\n")
+    stale: WinVerdict = win_verdict(f"stamp={now - 111600}\ncommit=abc\nrc=0\nrun=real\n")
+    red_dry: WinVerdict = win_verdict(f"stamp={now - 60}\ncommit=abc\nrc=1\nrun=dry\n")
+    dry: WinVerdict = win_verdict(f"stamp={now - 60}\ncommit=abc\nrc=0\nrun=dry\n")
+    cells: List[Cell] = [win_cell(g, now), win_cell(stale, now), win_cell(dry, now), win_cell(late, now), win_cell(red_dry, now)]
+    none: WinVerdict = win_verdict("")
+    return (f"pushed win: {got[0].name} {got[0].nightly.text} {got[0].nightly.level} {got[0].nightly_at} | {got[1].name} {got[1].nightly.text} {got[1].nightly.level}"
+            + f" | no verdict: {len(with_win_nightly(rows, none, now))} rows | green: {cells[0].text} {cells[0].level}"
+            + f" | stale: {cells[1].text} {cells[1].level} | dry: {cells[2].text} {cells[2].level}"
+            + f" | waiting for an idle box: {cells[3].level} | a red dry run: {cells[4].level}")
+
+
+task set_cookie(reply: str) -> str:
+    """A reply's `Set-Cookie` value, "" when it sets none."""
+    head: str = reply[0:reply.find("\r\n\r\n")]
+    for line in head.split("\r\n"):
+        if line.lower().startswith("set-cookie: "):
+            return line[12:]
+    return ""
+
+
+task cookie_id(value: str) -> str:
+    """The session id a `Set-Cookie` value sets."""
+    at: int = value.find("=")
+    end: int = value.find(";")
+    return value[at + 1:end] if at >= 0 and end > at else ""
+
+
+task cookie_shape(value: str) -> str:
+    """A `Set-Cookie` value with its id masked, and whether that id is 64
+    lowercase hex digits."""
+    sid: str = cookie_id(value)
+    mut is_hex: bool = len(sid) == 64
+    for c in sid.encode():
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+            is_hex = False
+    masked: str = value.replace(sid, "<id>") if sid != "" else value
+    return f"{masked} {is_hex}"
+
+
+task page_state(page_text: str, secret: str) -> str:
+    """What the overview shows a browser: its status, whether it says who
+    is signed in, has a token field, offers sign-out and sign-in, and holds
+    neither the session id nor its hash."""
+    leak: bool = secret != "" and (page_text.find(secret) >= 0 or page_text.find(token_hash(secret)) >= 0)
+    return str(page_text.startswith("HTTP/1.1 200")) + " " + str(page_text.find("signed in as user") > 0) + " " + str(page_text.find("name=\"token\"") > 0) + " " + str(page_text.find("action=\"/signout\"") > 0) + " " + str(page_text.find("href=\"/signin\"") > 0) + " " + str(not leak)
+
+
+task signin_client(port: int, mut got: List[str]) -> None:
+    """Sign-in: the role rule, the cookie's flags, the ruling form with and
+    without a session, the Origin rule, sign-out and sign-out-all."""
+    js: str = "application/json"
+    form: str = "application/x-www-form-urlencoded"
+    good: str = "Origin: http://board\r\n"
+    signin: str = request(port, "GET", "/signin", "", "", "")
+    got.append(str(signin.startswith("HTTP/1.1 200")) + " " + str(signin.find("name=\"token\" type=\"password\"") > 0))
+    got.append(request(port, "POST", "/signin", "", form, "token=acct1-token"))
+    got.append(request(port, "POST", "/signin", "", form, "token=not-a-token"))
+    got.append(request(port, "POST", "/signin", "", form, ""))
+    first: str = raw_request(port, "POST", "/signin", "", form, "token=user-token")
+    a: str = cookie_id(set_cookie(first))
+    got.append(status_body(first) + " | " + cookie_shape(set_cookie(first)))
+    b: str = cookie_id(set_cookie(raw_request(port, "POST", "/signin", "", form, "token=+user-token%0A")))
+    got.append(str(b != "" and b != a))
+    ca: str = f"Cookie: theme=dark; {session_cookie}={a}\r\n"
+    cb: str = f"Cookie: {session_cookie}={b}\r\n"
+    for id in ["DEC-S1", "DEC-S2", "DEC-S3", "DEC-S4"]:
+        got.append(request(port, "POST", "/dec", "acct1-token", js, "{\"id\": \"" + id + "\", \"issue\": 1350, \"question\": \"Sign in?\", \"options\": [], \"recommendation\": \"yes\"}"))
+    got.append(page_state(raw_request(port, "GET", "/", ca, "", ""), a))
+    got.append(page_state(raw_request(port, "GET", "/", "", "", ""), ""))
+    got.append(page_state(raw_request(port, "GET", "/", f"Cookie: {session_cookie}=" + "0" * 64 + "\r\n", "", ""), ""))
+    got.append(page_state(raw_request(port, "GET", "/", f"Cookie: {session_cookie}=x'\"<>%00; {session_cookie}=\r\n", "", ""), ""))
+    got.append(page_state(raw_request(port, "GET", "/signin", ca, "", ""), a))
+    for extra in ["", "Origin: http://evil.test\r\n", "Origin: http://board.evil.test\r\n", "Origin: null\r\n", "Referer: http://evil.test/\r\n", "Referer: http://board@evil.test/\r\n", "Origin: https://board\r\n", "Origin: http://evil.test\r\nReferer: http://board/\r\n"]:
+        got.append(extra.replace("\r\n", " ") + "| " + status_body(raw_request(port, "POST", "/dec/DEC-S1/rule", ca + extra, form, "answer=yes")))
+    got.append(status_body(raw_request(port, "POST", "/dec/DEC-S1/rule", f"Cookie: {session_cookie}=" + "0" * 64 + "\r\n" + good, form, "answer=yes")))
+    got.append(status_body(raw_request(port, "POST", "/dec/DEC-S1/rule", ca + good, form, "answer=yes")))
+    got.append(status_body(raw_request(port, "POST", "/dec/DEC-S2/rule", ca + "Referer: http://BOARD/?x\r\n", js, "{\"ruling\": \"by referer\"}")))
+    got.append(request(port, "GET", "/dec/DEC-S1", "", "", "")[0:15] + " " + str(request(port, "GET", "/dec/DEC-S1", "", "", "").find("\"ruling\":\"yes\",\"ruled_at\":\"2026-11-20T00:00:00+00:00\",\"ruled_by\":\"user\"") > 0))
+    got.append(status_body(raw_request(port, "POST", "/signout", ca, "", "")))
+    out: str = raw_request(port, "POST", "/signout", ca + good, "", "")
+    got.append(status_body(out) + " | " + set_cookie(out))
+    got.append(status_body(raw_request(port, "POST", "/dec/DEC-S3/rule", ca + good, form, "answer=yes")))
+    got.append(page_state(raw_request(port, "GET", "/", ca, "", ""), a))
+    c: str = cookie_id(set_cookie(raw_request(port, "POST", "/signin", cb, form, "token=user-token")))
+    got.append(page_state(raw_request(port, "GET", "/", cb, "", ""), b) + " " + page_state(raw_request(port, "GET", "/", f"Cookie: {session_cookie}={c}\r\n", "", ""), c))
+    got.append(request(port, "POST", "/signout-all", "", "", ""))
+    got.append(request(port, "POST", "/signout-all", "user-token", "", ""))
+    got.append(request(port, "POST", "/signout-all", "acct1-token", "", ""))
+    got.append(status_body(raw_request(port, "POST", "/dec/DEC-S3/rule", cb + good, form, "answer=yes")))
+    got.append(page_state(raw_request(port, "GET", "/", cb, "", ""), b))
+    got.append(status_body(raw_request(port, "POST", "/dec/DEC-S3/rule", cb, form, "answer=by+token&token=user-token")))
+    got.append(status_body(raw_request(port, "POST", "/dec/DEC-S4/rule", cb + "Authorization: Bearer acct1-token\r\n" + good, js, "{\"ruling\": \"no\"}")))
+
+
+task box_client(port: int, mut got: List[str]) -> None:
+    """The box writer: its own row and nothing else, and the page's box
+    and backup sections."""
+    js: str = "application/json"
+    form: str = "application/x-www-form-urlencoded"
+    row: str = "{\"name\": \"mac\", \"cores\": 12, \"load\": 3.6, \"memfree_gb\": 8.25, \"pressure\": \"normal\", \"disk_gb\": 130.5, \"ladders\": 1, \"slots\": 2, \"nightly_rc\": 0, \"nightly_age_s\": 7200}"
+    got.append(request(port, "POST", "/box", "", js, row))
+    got.append(request(port, "POST", "/box", "user-token", js, row))
+    got.append(request(port, "POST", "/box", "acct1-token", js, row))
+    got.append(request(port, "POST", "/box", "mac-token", js, row.replace("\"mac\"", "\"linux\"")))
+    got.append(request(port, "POST", "/box", "mac-token", js, row.replace("normal", "fine")))
+    got.append(request(port, "POST", "/box", "mac-token", js, "{\"name\": \"mac\"}"))
+    got.append(request(port, "POST", "/box", "mac-token", js, row))
+    lane: str = "{\"name\": \"BOX\", \"model\": \"opus\", \"clone\": \"/x\", \"branch\": \"b\", \"issue\": 1, \"state\": \"working\", \"report\": \"\"}"
+    got.append(request(port, "POST", "/lane", "mac-token", js, lane))
+    got.append(request(port, "POST", "/lane/BOARD/remove", "mac-token", "", ""))
+    got.append(request(port, "POST", "/plan", "mac-token", js, "{\"id\": 0, \"lane\": \"BOX\", \"pos\": 1, \"issue\": 1, \"title\": \"t\", \"model\": \"m\", \"state\": \"planned\", \"brief\": null}"))
+    got.append(request(port, "POST", "/plan/3/move", "mac-token", js, "{\"pos\": 1}"))
+    got.append(request(port, "POST", "/dec", "mac-token", js, "{\"id\": \"DEC-BOX\", \"issue\": 1, \"question\": \"q\", \"options\": [], \"recommendation\": \"r\"}"))
+    got.append(request(port, "POST", "/dec/DEC-S4/rule", "mac-token", js, "{\"ruling\": \"yes\"}"))
+    got.append(request(port, "POST", "/dec/DEC-S4/rule", "", form, "answer=yes&token=mac-token"))
+    got.append(request(port, "POST", "/queue", "mac-token", js, "{\"id\": 0, \"lane\": \"BOX\", \"issue\": 1, \"commits\": \"c\", \"state\": \"queued\", \"note\": \"\"}"))
+    got.append(request(port, "POST", "/landing", "mac-token", js, "{\"queue_id\": 0, \"hash\": \"h\", \"issue\": 1, \"ladder\": \"\", \"review\": \"\", \"ok\": true}"))
+    got.append(request(port, "POST", "/signin", "", form, "token=mac-token"))
+    got.append(request(port, "POST", "/signout-all", "mac-token", "", ""))
+    page_text: str = request(port, "GET", "/", "", "", "")
+    at: int = page_text.find("<td>work: mac</td>")
+    got.append(page_text[at:page_text.find("</tr>", at)])
+    linux: int = page_text.find("<td>control: fixturebox</td><td>Linux 7.0 x86_64</td>")
+    got.append(str(linux > 0 and linux < at) + " " + str(page_text.find("<td class=\"lv-bad\">some avg10 42.5%") > linux) + " " + str(page_text.find("LANDING.lock held by pid 4242") > linux) + " " + str(page_text.find(".lv-bad{background:") > 0))
+    b: int = page_text.find("<th>destination</th>")
+    got.append(page_text[page_text.find("<tbody>", b):page_text.find("</tbody>", b) + 8])
+    got.append(str(request(port, "GET", "/lanes.json", "", "", "").find("BOX") < 0))
+
+
+task view_client(port: int, mut got: List[str]) -> None:
+    """The time stamps, the menu, the bench page, the box roles and the
+    /nightly page."""
+    js: str = "application/json"
+    row: str = "{\"name\": \"mac\", \"cores\": 12, \"load\": 3.6, \"memfree_gb\": 8.2, \"pressure\": \"normal\", \"disk_gb\": 130.5, \"ladders\": 1, \"slots\": 2, \"nightly_rc\": 0, \"nightly_age_s\": 7200"
+    mac: str = "work: JukkaPekkasMini"
+    got.append(request(port, "POST", "/box", "mac-token", js, row + ", \"role\": \"control\", \"host\": \"JukkaPekkasMini\", \"platform\": \"macOS 26.1 arm64\"}"))
+    page_text: str = request(port, "GET", "/", "", "", "")
+    got.append(str(page_text.find("<td>control: JukkaPekkasMini</td><td>macOS 26.1 arm64</td>") > 0) + " " + str(page_text.find("<td>work: mac</td>") < 0) + " " + str(page_text.find("<td>control: fixturebox</td>") > 0))
+    got.append(request(port, "POST", "/box", "mac-token", js, row + ", \"host\": \"a b\"}"))
+    got.append(request(port, "POST", "/box", "mac-token", js, row + ", \"role\": \"boss\"}"))
+    got.append(request(port, "POST", "/box", "mac-token", js, row + "}"))
+    kept: str = request(port, "GET", "/", "", "", "")
+    got.append(str(kept.find("<td>control: JukkaPekkasMini</td>") > 0) + " " + str(kept.find("<td>macOS 26.1 arm64</td>") > 0))
+    got.append(request(port, "POST", "/box", "mac-token", js, row + ", \"role\": \"work\"}"))
+    got.append(str(request(port, "GET", "/", "", "", "").find("<td>" + mac + "</td>") > 0))
+    got.append(request(port, "POST", "/box", "mac-token", js, row.replace("\"mac\"", "\"linux\"") + ", \"role\": \"control\", \"host\": \"evil\"}"))
+    page_text = request(port, "GET", "/", "", "", "")
+    parts: List[str] = page_text.split("<time ")
+    mut bad: int = 0
+    for k in range(1, len(parts)):
+        el: str = parts[k][0:parts[k].find("</time>")]
+        text: str = el[el.find(">") + 1:]
+        if not (text.endswith(" UTC") or el.find("data-ago=\"1\"") >= 0) or el.find("data-utc=\"") < 0 or el.find(" title=\"") < 0:
+            bad += 1
+    n_time: int = len(parts) - 1
+    n_utc: int = occurrences(page_text, "data-utc=\"")
+    n_title: int = occurrences(page_text, " title=\"")
+    got.append(f"{n_time > 10} {n_utc == n_time} {n_title == n_time} bad={bad} " + str(page_text.find("data-utc=\"2026-11-20T01:00:00Z\"") > 0) + " " + str(page_text.find("+00:00") < 0) + " " + str(page_text.find("evil") < 0))
+    script_at: int = page_text.find("time[data-utc]")
+    got.append(str(script_at > 0) + " " + str(script_at < page_text.find("setInterval(")) + " " + str(page_text.find("getHours()") > 0) + " " + str(local_script.find("input") < 0 and local_script.find("value") < 0 and local_script.find("focus") < 0))
+    for route in ["/", "/milestones", "/issues", "/bench", "/nightly", "/nightly?box=mac", "/ladder", "/trends", "/signin", "/brief/good", "/bench/20261102T010000Z"]:
+        shown: str = request(port, "GET", route, "", "", "")
+        got.append(route + " " + str(shown.startswith("HTTP/1.1 200")) + " " + str(shown.find("<nav class=\"menu\"><a href=\"/\">board</a> <a href=\"/milestones\">milestones</a> <a href=\"/issues\">issues</a> <a href=\"/bench\">bench</a> <a href=\"/nightly\">nightly</a> <a href=\"/ladder\">ladder times</a> <a href=\"/trends\">trends</a> <a href=\"/signin\">sign in</a></nav>") > 0))
+    bench_page_text: str = request(port, "GET", "/bench", "", "", "")
+    got.append(str(page_text.find("Benchmark runs") < 0) + " " + str(page_text.find("Release reports") < 0) + " " + str(page_text.find("/bench/2026") < 0) + " " + str(bench_page_text.find("Benchmark runs") > 0) + " " + str(bench_page_text.find("<time data-utc=\"2026-11-02T01:00:00Z\"") > 0))
+    night: str = request(port, "GET", "/nightly", "", "", "")
+    got.append(str(night.find("<th>commit</th><td><code>2ab2e4fff0</code></td>") > 0) + " " + str(night.find("<th>verdict</th><td>green</td>") > 0) + " " + str(night.find("<th>exit status</th><td>0</td>") > 0) + " " + str(night.find("<th>failed cases</th><td>none</td>") > 0) + " " + str(night.find("data-utc=\"2026-11-20T01:00:00Z\"") > 0) + " " + str(night.find("<pre>== 1. clang-format") > 0) + " " + str(night.find("verify: ALL GREEN (5 rungs)") > 0))
+    mac_night: str = request(port, "GET", "/nightly?box=mac", "", "", "")
+    got.append(str(mac_night.find("<th>exit status</th><td>0</td>") > 0) + " " + str(mac_night.find("newest the nightly report store keeps") > 0) + " " + str(mac_night.find("href=\"/nightly/report/mac/1796069309-6c4bd5ab27\"") > 0) + " " + str(mac_night.find("<div id=\"nightly-mac\"><h3>macOS") > 0) + " " + str(mac_night.find("<code>6c4bd5ab27</code>") > 0) + " " + str(mac_night.find("asan_runtime_tier_1of3 test_world_fs") > 0))
+    got.append("ladder wall time: " + str(page_text.find("<h2>Ladder wall time</h2>") > 0) + " " + str(page_text.find("<td>last 6 h</td><td>0</td>") > 0) + " " + str(page_text.find("<td>landing ladder (land tier)</td>") > 0))
+    win_at: int = page_text.find("<td>work: win</td>")
+    got.append(page_text[win_at:page_text.find("</tr>", win_at)])
+    got.append(win_rows_line())
+    win_night: str = request(port, "GET", "/nightly?box=win", "", "", "")
+    got.append(str(win_night.find("<th>commit</th><td><code>7cca87aff0878f11b86d809af32aa2900e37689d</code></td>") > 0) + " " + str(win_night.find("<th>failed cases</th><td>system_emit_exe</td>") > 0) + " " + str(win_night.find("<th>summary</th><td>99% tests passed, 1 tests failed out of 372</td>") > 0) + " " + str(win_night.find("<pre>The following tests FAILED:") > 0) + " " + str(win_night.find("<th>run</th><td>real</td>") > 0))
+    got.append(request(port, "GET", "/nightly?box=nope", "", "", ""))
+    got.append(request(port, "GET", "/nightly?box=..%2Fetc", "", "", ""))
+    got.append(str(page_text.find("href=\"/nightly?box=mac\"") > 0) + " " + str(page_text.find("href=\"/nightly?box=linux\"") > 0))
+    copy: str = "{\"title\": \"copy\", \"state\": \"open\", \"body\": \"plain\", \"comments\": []}"
+    got.append(request(port, "POST", "/issue/56", "acct1-token", js, copy.replace("plain", "fixture-plain-token-00000001")))
+    got.append(request(port, "POST", "/issue/56", "acct1-token", js, copy.replace("plain", "fixture-plain-token-\\u00300000001")))
+    got.append(request(port, "POST", "/issue/55", "acct1-token", js, copy))
+    got.append(request(port, "GET", "/issue/55.json", "", "", ""))
+    got.append(request(port, "GET", "/issue/77", "", "", ""))
+    got.append(request(port, "GET", "/issue/77.json", "", "", ""))
+
+
+task migration_checks() -> List[str]:
+    """A database whose `writer` CHECK predates the `box` role takes one
+    after `create_schema`, its writers kept; a second run changes nothing."""
+    db: sqlite3.Db = sqlite3.connect(":memory:")
+    run(db, "CREATE TABLE writer(id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, role TEXT NOT NULL CHECK (role IN ('orchestrator', 'user')), created_at TEXT NOT NULL)", [])
+    run(db, "INSERT INTO writer VALUES ('acct1', 'h1', 'orchestrator', 't'), ('user', 'h2', 'user', 't')", [])
+    before: bool = run(db, "INSERT INTO writer VALUES ('mac', 'h3', 'box', 't')", [])
+    ok: bool = create_schema(db) and create_schema(db)
+    after: bool = add_writer(db, "mac", "box", "h3", "t")
+    kept: str = ", ".join([f"{r[0]}:{r[1]}" for r in rows(db, "SELECT id, role FROM writer ORDER BY id", [])])
+    unique: bool = not run(db, "INSERT INTO writer VALUES ('dup', 'h1', 'box', 't')", [])
+    sqlite3.close(db)
+    return [f"migration: {before} {ok} {after} {kept} {unique}"]
+
+
+task session_checks(db: sqlite3.Db, clock: str) -> List[str]:
+    """Sessions straight on the database: the once-a-minute `last_used_at`,
+    the 90-day expiry, the user-role rule and the end of a re-keyed
+    writer's sessions. Leaves no session behind."""
+    mut out: List[str] = []
+    sid: str = create_session(db, "user", clock)
+    out.append(str(len(sid) == 64 and sid != create_session(db, "user", clock)) + " " + str(rows(db, "SELECT count(*) FROM session WHERE id_hash = ?", [sid])[0][0] == "0"))
+    for at in ["2026-11-20T00:00:30+00:00", "2026-11-20T00:01:01+00:00", "2026-11-20T00:01:30+00:00", "2027-02-17T23:59:59+00:00", "2027-02-18T00:00:01+00:00"]:
+        w: Writer = session_writer(db, sid, at)
+        out.append(f"{at} '{w.id}' " + rows(db, "SELECT last_used_at FROM session WHERE id_hash = ?", [token_hash(sid)])[0][0])
+    run(db, "INSERT INTO session(id_hash, writer, created_at, last_used_at) VALUES (?, 'acct1', ?, ?)", [token_hash("orchestrator-session"), clock, clock])
+    out.append("orchestrator session '" + session_writer(db, "orchestrator-session", clock).id + "'")
+    add_writer(db, "user", "user", token_hash("user-token"), clock)
+    out.append("same key '" + session_writer(db, sid, clock).id + "'")
+    add_writer(db, "user", "user", token_hash("new-user-token"), clock)
+    out.append("re-keyed '" + session_writer(db, sid, clock).id + "' " + rows(db, "SELECT count(*) FROM session WHERE writer = 'user'", [])[0][0])
+    add_writer(db, "user", "user", token_hash("user-token"), clock)
+    run(db, "INSERT INTO session(id_hash, writer, created_at, last_used_at) VALUES ('old', 'user', '2026-08-22T00:00:00+00:00', '2026-08-22T00:00:00+00:00'), ('young', 'user', '2026-08-22T00:00:01+00:00', '2026-08-22T00:00:01+00:00')", [])
+    create_session(db, "user", clock)
+    out.append("expired dropped: " + ", ".join([r[0] for r in rows(db, "SELECT id_hash FROM session WHERE id_hash IN ('old', 'young') ORDER BY 1", [])]))
+    run(db, "DELETE FROM session", [])
+    return out
+
+
+# A ladder-stats fixture: two contexts, a fail, a row of another shape, and a
+# partial last line, which is not folded until it ends.
+const fixture_stats: str = """2026-11-18T07:33:56Z\taaaaaaaaaa\tland\tlane\trung:build\t11.50\tpass
+2026-11-18T07:44:04Z\taaaaaaaaaa\tland\tlane\ttest_arena\t0.02\tpass
+2026-11-19T08:00:00Z\tbbbbbbbbbb\tfull\tlane\trung:build\t13.50\tpass
+2026-11-19T08:10:00Z\tbbbbbbbbbb\tfull\tlane\ttest_lang_codegen\t90.00\tfail
+2026-11-19T09:10:00Z\tbbbbbbbbbb\tfull\tlane\ttest_lang_codegen\t70.00\tpass
+2026-11-19T10:00:00Z\tcccccccccc\tland\tlanding\trung:build\t20.00\tpass
+not a stats row
+2026-11-19T11:00:00Z\tcccccccccc\tland\tlanding\ttest_arena\t0.04\tpa"""
+
+# A nightly wrapper log whose latest run is green, after a skipped one.
+const fixture_wrapper: str = """== 2026-11-19T03:00:00+02:00 velo-nightly start
+commit 0b3bd4037
+== 2026-11-19T03:00:00+02:00 velo-nightly skipped: 0b3bd4037 already ran
+== 2026-11-20T03:00:00+02:00 velo-nightly start
+commit 2ab2e4fff
+nightly: 2ab2e4fff0, log nightly-20261120T014933Z.log
+nightly: green
+== 2026-11-20T04:10:54+02:00 velo-nightly end rc=0
+"""
+
+# The ladder log that run names.
+const fixture_ladder_log: str = """== 1. clang-format
+== 2. build (build)
+100% tests passed, 0 tests failed out of 469
+verify: ALL GREEN (5 rungs)
+"""
+
+# Every answer the self-test's client expects, in order, in three parts (a
+# C string literal over 4095 bytes is a warning the parity build makes
+# fatal): the decisions, lanes, queue and ladder; the plans; the files.
+const selftest_expected: str = """HTTP/1.1 401 Unauthorized {"ok":false,"message":"a writer token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"only an orchestrator files a DEC"}
+HTTP/1.1 201 Created {"ok":true,"message":"DEC-1350-1 filed"}
+HTTP/1.1 409 Conflict {"ok":false,"message":"DEC-1350-1 exists"}
+HTTP/1.1 400 Bad Request {"ok":false,"message":"expected string, got number at $.id"}
+HTTP/1.1 400 Bad Request {"ok":false,"message":"an id of letters, digits, . _ - and a question are required"}
+HTTP/1.1 201 Created {"ok":true,"message":"DEC-NOISSUE filed"}
+True True True
+True True True True True True True
+<span>#7</span>
+True True True
+HTTP/1.1 200 OK {"id":"DEC-1350-1","orchestrator":"acct1","issue":1350,"question":"Ship the board?","options":["yes","no"],"recommendation":"yes","ruling":"","ruled_at":"","ruled_by":"","created_at":"2026-11-20T00:00:00+00:00"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"only the user rules"}
+HTTP/1.1 303 See Other
+HTTP/1.1 200 OK {"id":"DEC-1350-1","orchestrator":"acct1","issue":1350,"question":"Ship the board?","options":["yes","no"],"recommendation":"yes","ruling":"yes, it's; DROP TABLE dec; -- é","ruled_at":"2026-11-20T00:00:00+00:00","ruled_by":"user","created_at":"2026-11-20T00:00:00+00:00"}
+HTTP/1.1 409 Conflict {"ok":false,"message":"DEC-1350-1 is ruled already"}
+HTTP/1.1 404 Not Found {"ok":false,"message":"no such DEC"}
+HTTP/1.1 401 Unauthorized {"ok":false,"message":"unknown token"}
+HTTP/1.1 401 Unauthorized {"ok":false,"message":"unknown token"}
+HTTP/1.1 303 See Other
+HTTP/1.1 409 Conflict {"ok":false,"message":"DEC-NOISSUE is ruled already"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 200 OK {"ok":true,"message":"acct1/BOARD working"}
+HTTP/1.1 200 OK {"ok":true,"message":"acct2/BOARD held"}
+HTTP/1.1 400 Bad Request {"ok":false,"message":"CHECK constraint failed: state IN ('working', 'ladder-waiting', 'held', 'done')"}
+HTTP/1.1 400 Bad Request {"ok":false,"message":"a brief name is a-z, 0-9 and - only"}
+HTTP/1.1 200 OK {"items":[{"orchestrator":"acct1","name":"BOARD","model":"opus","clone":"/var/tmp/x","branch":"board","issue":1350,"state":"working","report":"S1 <b>done</b>","brief":"good","updated_at":"2026-11-20T00:00:00+00:00","box":"mac,super"},{"orchestrator":"acct2","name":"BOARD","model":"opus","clone":"/var/tmp/x","branch":"board","issue":1350,"state":"held","report":"S1 <b>done</b>","brief":"","updated_at":"2026-11-20T00:00:00+00:00","box":"mac,super"}],"page":1,"more":false}
+HTTP/1.1 201 Created {"ok":true,"message":"queued 1"}
+HTTP/1.1 404 Not Found {"ok":false,"message":"no queue entry 1 of acct2"}
+HTTP/1.1 200 OK {"ok":true,"message":"entry 1 landing"}
+HTTP/1.1 200 OK {"items":[{"id":1,"orchestrator":"acct1","lane":"BOARD","issue":1350,"commits":"abc123","state":"landing","note":"","updated_at":"2026-11-20T00:00:00+00:00"}]}
+HTTP/1.1 404 Not Found {"ok":false,"message":"no queue entry 1 of acct2"}
+HTTP/1.1 201 Created {"ok":true,"message":"landing of abc123 recorded"}
+HTTP/1.1 200 OK {"items":[]}
+HTTP/1.1 200 OK {"items":[{"id":1,"orchestrator":"acct1","queue_id":1,"hash":"abc123","issue":1350,"ladder":"LAND GREEN","review":"committable","ok":true,"landed_at":"2026-11-20T00:00:00+00:00","subject":"lang: <b>x</b> & y"}],"page":1,"more":false}
+HTTP/1.1 200 OK {"ok":true,"message":"acct2/BOARD removed"}
+True True True True
+test_lang_codegen <td>test_lang_codegen</td><td>2</td><td>80.00</td><td>90.00</td><td>1</td>
+rung:build <td>rung:build</td><td>2</td><td>12.50</td><td>13.50</td><td>0</td>
+test_arena <td>test_arena</td><td>1</td><td>0.02</td><td>0.02</td><td>0</td>
+True False True"""
+
+const selftest_expected_plans: str = """HTTP/1.1 401 Unauthorized {"ok":false,"message":"a writer token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 201 Created {"ok":true,"message":"planned 3"}
+HTTP/1.1 201 Created {"ok":true,"message":"planned 4"}
+HTTP/1.1 201 Created {"ok":true,"message":"planned 5"}
+HTTP/1.1 400 Bad Request {"ok":false,"message":"a brief name is a-z, 0-9 and - only"}
+HTTP/1.1 400 Bad Request {"ok":false,"message":"CHECK constraint failed: state IN ('planned', 'active', 'landed')"}
+HTTP/1.1 404 Not Found {"ok":false,"message":"no plan item 3 of acct2"}
+HTTP/1.1 401 Unauthorized {"ok":false,"message":"a writer token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 404 Not Found {"ok":false,"message":"no plan item 5 of acct2"}
+HTTP/1.1 200 OK {"ok":true,"message":"plan item 5 at 1"}
+HTTP/1.1 200 OK {"ok":true,"message":"plan item 4 at 3"}
+HTTP/1.1 200 OK {"ok":true,"message":"plan item 3 landed"}
+HTTP/1.1 200 OK {"items":[{"id":5,"orchestrator":"acct1","lane":"BOARD","epic":3,"pos":1,"issue":1350,"title":"brief links","model":"opus","state":"planned","brief":"","updated_at":"2026-11-20T00:00:00+00:00"},{"id":4,"orchestrator":"acct1","lane":"BOARD","epic":3,"pos":3,"issue":1350,"title":"plan view","model":"opus","state":"active","brief":"good","updated_at":"2026-11-20T00:00:00+00:00"},{"id":2,"orchestrator":"acct9","lane":"GHOST","epic":2,"pos":1,"issue":0,"title":"no lane yet","model":"sonnet","state":"planned","brief":"","updated_at":"2026-11-19T00:00:01+00:00"}],"page":1,"more":false}
+<tr class="plan lc5"><td colspan="8"><div class="epic"><strong>epic: </strong><span>BOARD<span class="rec"> (board)</span></span></div><ol><li class="planned"><a href="http://gitea.test/o/r/issues/1350">#1350</a> brief links <span class="rec">(opus, planned, <time data-utc="2026-11-20T00:00:00Z" title="2026-11-20 00:00:00 UTC">2026-11-20 00:00:00 UTC</time>) </span></li></ol></td></tr>
+True False True
+True True True True True
+box kept 1 cleared 0
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 200 OK {"ok":true,"message":"milestone 0.1.4 open"}
+HTTP/1.1 201 Created {"ok":true,"message":"epic 4"}
+HTTP/1.1 200 OK {"ok":true,"message":"epic 4 at 1 in BOARD"}
+HTTP/1.1 200 OK {"ok":true,"message":"lane BOARD: epic 3 done (slices not landed: 2), epic 4 current"}
+HTTP/1.1 201 Created {"ok":true,"message":"slice 6"}
+HTTP/1.1 200 OK {"ok":true,"message":"slice 6 at 1"}
+HTTP/1.1 200 OK {"items":[{"name":"0.1.4","orchestrator":"acct1","state":"open","due":"","pos":1,"epics":1,"epics_done":0,"slices":1,"slices_landed":0,"updated_at":"2026-11-20T00:00:00+00:00"}],"page":1,"more":false}
+HTTP/1.1 200 OK {"items":[{"id":3,"orchestrator":"acct1","title":"BOARD","milestone":"","source":"board","issue":0,"state":"done","brief":"","reason":"","lane":"BOARD","pos":0,"slices":3,"landed":1,"updated_at":"2026-11-20T00:00:00+00:00"},{"id":1,"orchestrator":"acct1","title":"BOARD","milestone":"","source":"board","issue":0,"state":"done","brief":"","reason":"","lane":"BOARD","pos":0,"slices":1,"landed":1,"updated_at":"2026-11-20T00:00:00+00:00"}],"page":1,"more":false}
+HTTP/1.1 200 OK {"items":[{"id":3,"orchestrator":"acct1","lane":"BOARD","epic":3,"pos":2,"issue":1350,"title":"bench runs","model":"opus","state":"landed","brief":"good","updated_at":"2026-11-20T00:00:00+00:00"}],"page":1,"more":true}
+True True True True"""
+
+const selftest_expected_files: str = """20261108T010000Z | 2026-11-08 01:00 | - |  | no rows | [] | False
+20261107T010000Z | 2026-11-07 01:00 | - |  | no rows | [] | False
+20261106T010000Z | 2026-11-06 01:00 | - |  | no rows | [] | False
+20261105T010000Z | 2026-11-05 01:00 | cccccccccc | build OK 25s | no rows | [] | True
+20261104T010000Z | 2026-11-04 01:00 | - | build OK 25s | 1 up, 0 down vs 20261102T010000Z | ["a.log|1| x # us #1: 120.0 -> 150.0 (+25.0%)"] | False
+20261103T130000-abcdef12 | 2026-11-03 13:00 | - | build OK 25s | 0 up, 1 down vs 20261102T010000Z | [] | False
+20261103T120000Z | 2026-11-03 12:00 | - | build OK 25s, bench_report ABORTED(load) 10s | 0 up, 1 down vs 20261102T010000Z | [] | False
+20261103T010000Z | 2026-11-03 01:00 | - |  | no rows | [] | False
+20261102T010000Z | 2026-11-02 01:00 | bbbbbbbbbb+dirty | build OK 26s, bench_report FAIL(rc=1) 90s | 0 up, 1 down vs 20261101T010000Z | [] | True
+os3c-20261102 | 2026-11-02 | - | build OK 25s, bench_report ABORTED(load) 40s | 0 up, 2 down vs 20261104T010000Z | [] | False
+0.1.10, 0.1.9
+True True True True
+True <pre>Lane GOOD: &lt;b&gt;escape me&lt;/b&gt; &amp; keep going.|A short word stays: short|</pre>
+posted name: True True
+True True
+True <pre># landq weekly capacity report 2026-W47||Ladder &lt;wall&gt; &amp; budget.|</pre>
+a linked reports dir: '' True
+/brief/ HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/missing HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/escape HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/x/../../outside HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/..%2Foutside HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief//etc/hostname HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/dot.x HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/Upper HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/leak HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/deep HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/brief-escape HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/brief-leak HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/brief/brief-x HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/bench/linked HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/bench/20261104T010000Z HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/bench/20261105T010000Z HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/bench/20261103T010000Z HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/bench/.. HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/bench/../outside-run HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/landq/report/ HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/landq/report/2026-W99 HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/landq/report/../brief-good HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+/landq/report/2026-W47.md HTTP/1.1 404 Not Found {"ok":false,"message":"no such file"}
+False True False
+True True True True True True
+True True True True"""
+
+
+const paging_checks_expected: str = """[] 200 land=20 hash-45 ruled=20 done=20 landed=0 | open=4 live=2 cur=2 queue=2 | newer=0 older=3 back=0
+[1] 200 land=20 hash-45 ruled=20 done=20 landed=0 | open=4 live=2 cur=2 queue=2 | newer=0 older=3 back=0
+[2] 200 land=20 hash-25 ruled=20 done=20 landed=0 | open=4 live=2 cur=2 queue=2 | newer=3 older=3 back=0
+[3] 200 land=5 hash-05 ruled=5 done=5 landed=0 | open=4 live=2 cur=2 queue=2 | newer=3 older=0 back=0
+[4] 200 land=0 - ruled=0 done=0 landed=0 | open=4 live=2 cur=2 queue=2 | newer=0 older=0 back=3
+[0] 200 land=20 hash-45 ruled=20 done=20 landed=0 | open=4 live=2 cur=2 queue=2 | newer=0 older=3 back=0
+[-7] 200 land=20 hash-45 ruled=20 done=20 landed=0 | open=4 live=2 cur=2 queue=2 | newer=0 older=3 back=0
+[99999999999999999999] 200 land=0 - ruled=0 done=0 landed=0 | open=4 live=2 cur=2 queue=2 | newer=0 older=0 back=3
+[abc] 200 land=20 hash-45 ruled=20 done=20 landed=0 | open=4 live=2 cur=2 queue=2 | newer=0 older=3 back=0
+colour lc1 True lane=True plan=True queue=True lc2 lc5 lc5 lc3 lc1
+/landings.json 200 hash=45 ruled=0 open=0 old=0 live=0 planold=0 cur=0 ],"page":1,"more":false}
+/landings.json?page=2&limit=20 200 hash=20 ruled=0 open=0 old=0 live=0 planold=0 cur=0 ],"page":2,"more":true}
+/landings.json?page=3&limit=20 200 hash=5 ruled=0 open=0 old=0 live=0 planold=0 cur=0 ],"page":3,"more":false}
+/landings.json?page=7&limit=7 200 hash=3 ruled=0 open=0 old=0 live=0 planold=0 cur=0 ],"page":7,"more":false}
+/landings.json?limit=1000 200 hash=45 ruled=0 open=0 old=0 live=0 planold=0 cur=0 ],"page":1,"more":false}
+/landings.json?limit=0&page=-4 200 hash=45 ruled=0 open=0 old=0 live=0 planold=0 cur=0 ],"page":1,"more":false}
+/landings.json?page=99999999999999999999 200 hash=0 ruled=0 open=0 old=0 live=0 planold=0 cur=0 ],"page":1000000,"more":false}
+/lanes.json 200 hash=0 ruled=0 open=0 old=0 live=2 planold=0 cur=0 ],"page":1,"more":false}
+/lanes.json?history=1&page=3&limit=20 200 hash=0 ruled=0 open=0 old=5 live=0 planold=0 cur=0 ],"page":3,"more":false}
+/decs.json 200 hash=0 ruled=0 open=2 old=0 live=0 planold=0 cur=0 ],"page":1,"more":false}
+/decs.json?history=1&page=2&limit=20 200 hash=0 ruled=20 open=0 old=0 live=0 planold=0 cur=0 ],"page":2,"more":true}
+/plan.json 200 hash=0 ruled=0 open=0 old=0 live=2 planold=0 cur=2 ],"page":1,"more":false}
+/plan.json?history=1&page=3&limit=20 200 hash=0 ruled=0 open=0 old=0 live=5 planold=5 cur=0 ],"page":3,"more":false}
+before any scan: posted land=20 queue=2 live=3 scan land=0 queue=0 lane=0 note=1
+fresh scan: posted land=0 queue=0 live=2 scan land=1 queue=1 lane=1 note=0
+stale scan: posted land=20 queue=2 live=3 scan land=0 queue=0 lane=0 note=1"""
+
+const nightly_checks_expected: str = """ok 200 rc1=True lines=194 last=True cut=True failed=True token=False gone=False
+leak 200 rc1=True lines=0 last=False cut=False failed=False token=False gone=True
+gone 200 rc1=True lines=0 last=False cut=False failed=False token=False gone=True
+skip 200 rc1=True lines=194 last=True cut=True failed=True token=False gone=False
+studio 200 True True True True
+vm row: True True True True
+unknown box 404
+b/c|a/b||"""
+
+
+const selftest_expected_view: str = """HTTP/1.1 200 OK {"ok":true,"message":"mac reported"}
+True True True
+HTTP/1.1 400 Bad Request {"ok":false,"message":"host is a hostname: letters, digits, . _ -"}
+HTTP/1.1 400 Bad Request {"ok":false,"message":"role is control or work"}
+HTTP/1.1 200 OK {"ok":true,"message":"mac reported"}
+True True
+HTTP/1.1 200 OK {"ok":true,"message":"mac reported"}
+True
+HTTP/1.1 403 Forbidden {"ok":false,"message":"mac reports its own box only"}
+True True True bad=0 True True True
+True True True True
+/ True True
+/milestones True True
+/issues True True
+/bench True True
+/nightly True True
+/nightly?box=mac True True
+/ladder True True
+/trends True True
+/signin True True
+/brief/good True True
+/bench/20261102T010000Z True True
+True True True True True
+True True True True True True True
+True True True True True True
+ladder wall time: True True True
+<td>work: win</td><td>windows</td><td class="lv-warn">no box report</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td><td class="lv-bad"><a href="/nightly?box=win"><time data-utc="2026-11-19T03:00:00Z" data-ago="1" title="2026-11-19 03:00:00 UTC">rc=1, 21 h 0 min ago at 7cca87aff0: 99% tests passed, 1 tests failed out of 372; failed: system_emit_exe</time></a></td>
+pushed win: win rc=1, 21 h 0 min ago at 7cca87aff0: 99% tests passed, 1 tests failed out of 372; failed: system_emit_exe bad 2026-11-19T03:00:00Z | mac green, 2 h ago ok | no verdict: 2 rows | green: green, 60 s ago at abc ok | stale: green, 31 h 0 min ago at abc bad | dry: green, 60 s ago at abc (dry run) warn | waiting for an idle box: ok | a red dry run: bad
+True True True True True
+HTTP/1.1 404 Not Found {"ok":false,"message":"no such box"}
+HTTP/1.1 404 Not Found {"ok":false,"message":"no such box"}
+True True
+HTTP/1.1 400 Bad Request {"ok":false,"message":"the text holds a token"}
+HTTP/1.1 400 Bad Request {"ok":false,"message":"the text holds a token"}
+HTTP/1.1 200 OK {"ok":true,"message":"issue 55 copied with 0 comments"}
+HTTP/1.1 200 OK {"issue":55,"title":"copy","state":"open","body":"plain","fetched_at":"2026-11-20T00:00:00+00:00","fetched_by":"acct1","comments":[],"rulings":[]}
+HTTP/1.1 404 Not Found {"ok":false,"message":"no copy of that issue"}
+HTTP/1.1 404 Not Found {"ok":false,"message":"no copy of that issue"}"""
+
+
+const selftest_expected_sessions: str = """True True
+2026-11-20T00:00:30+00:00 'user' 2026-11-20T00:00:00+00:00
+2026-11-20T00:01:01+00:00 'user' 2026-11-20T00:01:01+00:00
+2026-11-20T00:01:30+00:00 'user' 2026-11-20T00:01:01+00:00
+2027-02-17T23:59:59+00:00 'user' 2027-02-17T23:59:59+00:00
+2027-02-18T00:00:01+00:00 '' 2027-02-17T23:59:59+00:00
+orchestrator session ''
+same key 'user'
+re-keyed '' 0
+expired dropped: young"""
+
+const selftest_expected_signin: str = """True True
+HTTP/1.1 403 Forbidden {"ok":false,"message":"sign-in is for the user only"}
+HTTP/1.1 401 Unauthorized {"ok":false,"message":"unknown token"}
+HTTP/1.1 401 Unauthorized {"ok":false,"message":"a writer token is required"}
+HTTP/1.1 303 See Other | board_session=<id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=7776000 True
+True
+HTTP/1.1 201 Created {"ok":true,"message":"DEC-S1 filed"}
+HTTP/1.1 201 Created {"ok":true,"message":"DEC-S2 filed"}
+HTTP/1.1 201 Created {"ok":true,"message":"DEC-S3 filed"}
+HTTP/1.1 201 Created {"ok":true,"message":"DEC-S4 filed"}
+True True False True False True
+True False True False True True
+True False True False True True
+True False True False True True
+True True True True False True
+| HTTP/1.1 403 Forbidden {"ok":false,"message":"a signed-in ruling comes from the board's own page"}
+Origin: http://evil.test | HTTP/1.1 403 Forbidden {"ok":false,"message":"a signed-in ruling comes from the board's own page"}
+Origin: http://board.evil.test | HTTP/1.1 403 Forbidden {"ok":false,"message":"a signed-in ruling comes from the board's own page"}
+Origin: null | HTTP/1.1 403 Forbidden {"ok":false,"message":"a signed-in ruling comes from the board's own page"}
+Referer: http://evil.test/ | HTTP/1.1 403 Forbidden {"ok":false,"message":"a signed-in ruling comes from the board's own page"}
+Referer: http://board@evil.test/ | HTTP/1.1 403 Forbidden {"ok":false,"message":"a signed-in ruling comes from the board's own page"}
+Origin: https://board | HTTP/1.1 403 Forbidden {"ok":false,"message":"a signed-in ruling comes from the board's own page"}
+Origin: http://evil.test Referer: http://board/ | HTTP/1.1 403 Forbidden {"ok":false,"message":"a signed-in ruling comes from the board's own page"}
+HTTP/1.1 401 Unauthorized {"ok":false,"message":"a writer token is required"}
+HTTP/1.1 303 See Other
+HTTP/1.1 200 OK {"ok":true,"message":"DEC-S2 ruled"}
+HTTP/1.1 200 OK True
+HTTP/1.1 403 Forbidden {"ok":false,"message":"sign out from the board's own page"}
+HTTP/1.1 303 See Other | board_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0
+HTTP/1.1 401 Unauthorized {"ok":false,"message":"a writer token is required"}
+True False True False True True
+True False True False True True True True False True False True
+HTTP/1.1 401 Unauthorized {"ok":false,"message":"a writer token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 200 OK {"ok":true,"message":"sessions ended: 1"}
+HTTP/1.1 401 Unauthorized {"ok":false,"message":"a writer token is required"}
+True False True False True True
+HTTP/1.1 303 See Other
+HTTP/1.1 403 Forbidden {"ok":false,"message":"only the user rules"}"""
+
+
+const selftest_expected_box: str = """HTTP/1.1 401 Unauthorized {"ok":false,"message":"a writer token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"a box token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"a box token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"mac reports its own box only"}
+HTTP/1.1 400 Bad Request {"ok":false,"message":"pressure is normal, warn, critical or unknown"}
+HTTP/1.1 400 Bad Request {"ok":false,"message":"missing key at $.cores"}
+HTTP/1.1 200 OK {"ok":true,"message":"mac reported"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"only an orchestrator files a DEC"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"only the user rules"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"only the user rules"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"sign-in is for the user only"}
+HTTP/1.1 403 Forbidden {"ok":false,"message":"an orchestrator token is required"}
+<td>work: mac</td><td>unknown</td><td class="lv-ok"><time data-utc="2026-11-20T00:00:00Z" data-ago="1" title="2026-11-20 00:00:00 UTC">0 s ago</time></td><td class="lv-ok">0.30 per core (3.60 on 12)</td><td class="lv-ok">8.2 GB free+inactive</td><td class="lv-ok">normal</td><td class="lv-ok">130.5 GB free</td><td class="lv-ok">1/2 gate slots held</td><td class="lv-ok"><a href="/nightly?box=mac"><time data-utc="2026-11-19T22:00:00Z" data-ago="1" title="2026-11-19 22:00:00 UTC">green, 2 h 0 min ago</time></a></td>
+True True True True
+<tbody><tr><td>nas</td><td class="lv-ok"><time data-utc="2026-11-19T23:30:00Z" data-ago="1" title="2026-11-19 23:30:00 UTC">30 min ago</time></td><td>-</td></tr><tr><td>mac</td><td class="lv-bad"><time data-utc="2026-11-19T21:00:02Z" data-ago="1" title="2026-11-19 21:00:02 UTC">2 h 59 min ago</time></td><td class="lv-bad"><time data-utc="2026-11-19T22:30:02Z" data-ago="1" title="2026-11-19 22:30:02 UTC">FAIL 89 min ago: scp exit 255</time></td></tr></tbody>
+True"""
+
+
+task test_writers(db: sqlite3.Db, clock: str) -> None:
+    """The self-test's writers: `<id>-token` is the token of each."""
+    for w in [["acct1", "orchestrator"], ["acct2", "orchestrator"], ["user", "user"], ["mac", "box"]]:
+        add_writer(db, w[0], w[1], token_hash(w[0] + "-token"), clock)
+
+
+task self_test() -> int:
+    """The board against an in-memory database, the fixture directory and its
+    own client."""
+    mut fixtures: str = sys.getenv("LOOPBOARD_FIXTURES")
+    if fixtures == "":
+        fixtures = "tests/fixtures/loopboard"
+    if not path.is_dir(path.make(fixtures + "/notes")):
+        print(f"loopboard: no fixture directory at {fixtures} (set LOOPBOARD_FIXTURES)")
+        return 1
+    db: sqlite3.Db = sqlite3.connect(":memory:")
+    if db == None:
+        print("loopboard: no sqlite3")
+        return 1
+    clock: str = "2026-11-20T00:00:00+00:00"
+    if not create_schema(db) or not wait_when_busy(db):
+        print("loopboard: schema:", sqlite3.errmsg(db))
+        return 1
+    test_writers(db, clock)
+    run(db, "INSERT INTO plan(orchestrator, lane, pos, issue, title, model, state, brief, updated_at, written_by) VALUES ('acct1', 'BOARD', 9, 1, 'old landed', 'opus', 'landed', '', '2026-11-18T23:59:59+00:00', 'acct1')", [])
+    run(db, "INSERT INTO plan(orchestrator, lane, pos, issue, title, model, state, brief, updated_at, written_by) VALUES ('acct9', 'GHOST', 1, 0, 'no lane yet', 'sonnet', 'planned', '', '2026-11-19T00:00:01+00:00', 'acct9')", [])
+    adopt_plans(db, "", "migration", clock)
+    run(db, "INSERT INTO issue_copy(issue, title, state, body, fetched_at, fetched_by) VALUES (77, 'leaky', 'open', 'holds fixture-plain-token-00000001', ?, 'acct1')", [clock])
+    files: Files = Files(fixtures + "/notes", fixtures + "/idle-bench", fixtures + "/reports", fixtures + "/secrets", fixtures + "/transcript-stats.tsv")
+    probe: str = fixtures + "/../../../tools/box_probe.sh"
+    box: BoxFiles = BoxFiles(fixtures + "/box/proc", fixtures + "/box/notes/LANDING.lock", fixtures + "/box/backup/status.tsv", fixtures + "/box", probe, "/fixture/main")
+    store_probe(db, box, clock)
+    t0: int = iso_epoch(clock)
+    cached: List[str] = [f"probe cached: {cached_probe(db, t0 + probe_stale_s).ladders} {cached_probe(db, t0 + probe_stale_s + 1).ladders}", "first_line '" + first_line(fixtures + "/box/proc/loadavg") + "'"]
+    mut pre: List[str] = session_checks(db, clock) + migration_checks() + cached + stats_checks(files, box, clock)
+    mut views: List[str] = []
+    with Domain() as d0:
+        pg = spawn paging_checks(files, box, clock) inside d0
+        ng = spawn nightly_checks(files, box, clock, fixtures + "/nightly") inside d0
+        rs = spawn report_store_checks(files, box, clock) inside d0
+        tr = spawn trend_checks(files, box, clock) inside d0
+        views = await rs
+        views.extend(await tr)
+        views.extend(await pg)
+        views.extend(await ng)
+    pre.extend(views)
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan(1)
+    mut done: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, Board(db, clock, "", "", Fixture(fixture_stats, fixture_wrapper, fixture_ladder_log), "http://gitea.test/o/r/", files, box), ready, stop=stop, host="127.0.0.1") inside d
+        cli = spawn client(ready, stop, selftest_expected_sessions.split("\n") + ["migration: False True True acct1:orchestrator, mac:box, user:user True", "probe cached: 2 -1", "first_line '27.20 18.00 15.00 3/1500 12345'"] + stats_checks_expected.split("\n") + report_store_checks_expected.split("\n") + trend_checks_expected.split("\n") + paging_checks_expected.split("\n") + nightly_checks_expected.split("\n") + selftest_expected.split("\n") + selftest_expected_plans.split("\n") + selftest_expected_files.split("\n") + selftest_expected_signin.split("\n") + selftest_expected_box.split("\n") + selftest_expected_view.split("\n"), fixtures, pre) inside d
+        done = await cli
+        served = await srv
+    left: str = rows(db, "SELECT count(*) FROM session", [])[0][0]
+    if left != "0":
+        print(f"selftest: {left} sessions left after signout-all")
+        done = 0
+    # Every accepted `POST /box` of the mac stores its load, one per
+    # `load_sample_s` (the board's clock stands still here).
+    mac: List[str] = rows(db, "SELECT count(*), max(load) FROM load_sample WHERE box = 'mac'", [])[0]
+    if mac[0] != "1" or mac[1] != "3.6":
+        print(f"selftest: mac load samples {mac[0]} max {mac[1]}, want 1 max 3.6")
+        done = 0
+    sqlite3.close(db)
+    return 0 if done == 1 else 1
+
+
+# --- the paging, colour and nightly checks ------------------------------------
+
+task pad2(n: int) -> str:
+    """`n` (under 100) as two digits."""
+    return "0" + str(n) if n < 10 else str(n)
+
+
+task occurrences(text: str, needle: str) -> int:
+    """How many times `needle` is in `text`."""
+    return len(text.split(needle)) - 1
+
+
+task seed_history(db: sqlite3.Db) -> None:
+    """45 rows of each history, and the current state beside them: three open
+    DECs, two live lanes with a plan and a queue entry each."""
+    for i in range(1, 46):
+        n: str = pad2(i)
+        at: str = f"2026-10-01T00:{n}:00+00:00"
+        run(db, "INSERT INTO landing(orchestrator, queue_id, hash, issue, ladder, review, ok, landed_at, written_by) VALUES ('acct1', 0, ?, 1, 'g', 'r', 1, ?, 'acct1')", ["hash-" + n, at])
+        run(db, "INSERT INTO dec(id, orchestrator, issue, question, options, recommendation, ruling, ruled_at, ruled_by, created_at, created_by) VALUES (?, 'acct1', 1, 'q', '{\"items\":[]}', 'r', 'yes', ?, 'user', ?, 'acct1')", ["RULED-" + n, at, at])
+        run(db, "INSERT INTO lane(orchestrator, name, model, clone, branch, issue, state, report, brief, updated_at, written_by) VALUES ('acct1', ?, 'm', 'c', 'b', 1, 'done', '', '', ?, 'acct1')", ["OLD-" + n, at])
+        run(db, "INSERT INTO plan(orchestrator, lane, pos, issue, title, model, state, brief, updated_at, written_by) VALUES ('acct1', 'LIVE-1', ?, 1, ?, 'm', 'landed', '', ?, 'acct1')", [str(i), "plan-old-" + n, at])
+    for k in [1, 2]:
+        run(db, "INSERT INTO dec(id, orchestrator, issue, question, options, recommendation, created_at, created_by) VALUES (?, 'acct1', 1, 'q', '{\"items\":[]}', 'r', '2026-11-20T00:00:00+00:00', 'acct1')", [f"OPEN-{k}"])
+        run(db, "INSERT INTO lane(orchestrator, name, model, clone, branch, issue, state, report, brief, updated_at, written_by) VALUES ('acct1', ?, 'm', 'c', 'b', 1, ?, '', '', '2026-11-20T00:00:00+00:00', 'acct1')", [f"LIVE-{k}", "working" if k == 1 else "held"])
+        run(db, "INSERT INTO plan(orchestrator, lane, pos, issue, title, model, state, brief, updated_at, written_by) VALUES ('acct1', ?, 1, 1, ?, 'm', 'planned', '', '2026-11-20T00:00:00+00:00', 'acct1')", [f"LIVE-{k}", f"plan-cur-{k}"])
+        run(db, "INSERT INTO queue(orchestrator, lane, issue, commits, state, note, updated_at, written_by) VALUES ('acct1', ?, 1, 'c', 'queued', ?, '2026-11-20T00:00:00+00:00', 'acct1')", [f"LIVE-{k}", f"note-{k}"])
+    adopt_plans(db, "", "migration", "2026-11-20T00:00:00+00:00")
+
+
+task get_body(b: Board, path: str) -> str:
+    """The body of the board's answer to `GET path`, led by its status."""
+    r: Response = b.handle(Request("GET", path, "HTTP/1.1", [], ""))
+    return f"{r.status} " + text_of(r)
+
+
+task paging_checks(files: Files, box: BoxFiles, clock: str) -> List[str]:
+    """Paging, lane colours and the /nightly guard on boards of their own:
+    45 rows of each history give 3 pages, the current state is on every
+    page, and a page that is 0, negative, huge or past the end is an empty
+    or the first page, never an error."""
+    db: sqlite3.Db = sqlite3.connect(":memory:")
+    create_schema(db)
+    seed_history(db)
+    store_probe(db, box, clock)
+    # No scratch dir: the nightly reports' own older/newer links stay out of
+    # the history links counted here.
+    mut no_store: BoxFiles = box.deepcopy()
+    no_store.scratch = ""
+    b: Board = Board(db, clock, "", "", Fixture(fixture_stats, fixture_wrapper, fixture_ladder_log), "", files, no_store)
+    mut out: List[str] = []
+    for raw in ["", "1", "2", "3", "4", "0", "-7", "99999999999999999999", "abc"]:
+        page_text: str = get_body(b, "/?page=" + raw)
+        at_hash: int = page_text.find("<code>hash-")
+        first: str = page_text[at_hash + 6:at_hash + 13] if at_hash >= 0 else "-"
+        tr: str = "<tr class=\""
+        done: int = occurrences(page_text, tr + "done ")
+        live: int = occurrences(page_text, tr + "working ") + occurrences(page_text, tr + "held ")
+        code: str = "<code>hash-"
+        lands: int = occurrences(page_text, code)
+        ruled: int = occurrences(page_text, "RULED-")
+        old: int = occurrences(page_text, "plan-old-")
+        opens: int = occurrences(page_text, "OPEN-")
+        cur: int = occurrences(page_text, "plan-cur-")
+        notes: int = occurrences(page_text, "note-")
+        history: str = f"land={lands} {first} ruled={ruled} done={done} landed={old}"
+        current: str = f"open={opens} live={live} cur={cur} queue={notes}"
+        n_new: int = occurrences(page_text, "← newer")
+        n_old: int = occurrences(page_text, "older →")
+        n_back: int = occurrences(page_text, "back to the latest")
+        links: str = f"newer={n_new} older={n_old} back={n_back}"
+        out.append(f"[{raw}] {page_text[0:3]} {history} | {current} | {links}")
+    c1: str = lane_class("acct1/LIVE-1")
+    page_one: str = get_body(b, "/")
+    tr2: str = "<tr class=\""
+    on_lane: bool = page_one.find(tr2 + "working " + c1 + " joined\">") > 0
+    on_plan: bool = page_one.find(tr2 + "plan " + c1 + "\">") > 0
+    on_queue: bool = page_one.find(tr2 + "queued " + c1 + "\">") > 0
+    same: bool = c1 == lane_class("acct1/LIVE-1")
+    classes: List[str] = [lane_class(k) for k in ["acct1/LIVE-2", "acct1/BOARD", "acct2/BOARD", "acct9/GHOST", "x"]]
+    others: str = " ".join(classes)
+    out.append(f"colour {c1} {same} lane={on_lane} plan={on_plan} queue={on_queue} {others}")
+    for q in ["/landings.json", "/landings.json?page=2&limit=20", "/landings.json?page=3&limit=20", "/landings.json?page=7&limit=7", "/landings.json?limit=1000", "/landings.json?limit=0&page=-4", "/landings.json?page=99999999999999999999", "/lanes.json", "/lanes.json?history=1&page=3&limit=20", "/decs.json", "/decs.json?history=1&page=2&limit=20", "/plan.json", "/plan.json?history=1&page=3&limit=20"]:
+        body: str = get_body(b, q)
+        at_tail: int = body.rfind("],\"page\"")
+        tail: str = body[at_tail:] if at_tail >= 0 else "?"
+        hashes: int = occurrences(body, "hash-")
+        ruled: int = occurrences(body, "RULED-")
+        opens: int = occurrences(body, "OPEN-")
+        olds: int = occurrences(body, "OLD-")
+        lives: int = occurrences(body, "LIVE-")
+        plan_old: int = occurrences(body, "plan-old-")
+        plan_cur: int = occurrences(body, "plan-cur-")
+        out.append(f"{q} {body[0:3]} hash={hashes} ruled={ruled} open={opens} old={olds} live={lives} planold={plan_old} cur={plan_cur} {tail}")
+    out.append(scan_page_line(b, "before any scan"))
+    run(db, "INSERT INTO meta(key, value) VALUES ('scan', ?)", [scan_fixture()])
+    run(db, "INSERT INTO meta(key, value) VALUES ('scan_at', ?)", [clock])
+    out.append(scan_page_line(b, "fresh scan"))
+    run(db, "UPDATE meta SET value = '2026-11-19T00:00:00+00:00' WHERE key = 'scan_at'", [])
+    out.append(scan_page_line(b, "stale scan"))
+    sqlite3.close(db)
+    return out
+
+
+task scan_page_line(b: Board, label: str) -> str:
+    """What the main page shows of the landings, the queue and the lanes: the
+    posted rows (`hash-`, `note-`, `LIVE-`) or the scan's (the fixture's
+    commits, batches and lanes)."""
+    text: str = get_body(b, "/")
+    hashes: int = occurrences(text, "<code>hash-")
+    notes: int = occurrences(text, "note-")
+    lives: int = occurrences(text, "LIVE-1")
+    commits: int = occurrences(text, "<code>bbbb22222")
+    batches: int = occurrences(text, "git/early")
+    lanes: int = occurrences(text, "auto/NEW")
+    stale: int = occurrences(text, "no scan yet") + occurrences(text, "it stopped")
+    return f"{label}: posted land={hashes} queue={notes} live={lives} scan land={commits} queue={batches} lane={lanes} note={stale}"
+
+
+# Ladder runs of every series (two lane runs of one commit, the second
+# from its own rung:format; a landing, a Linux and a merged Mac nightly),
+# runs no series takes (a hand run, a lane run that died at its build, one
+# whose ctest has not ended yet, a landing ladder of the full tier), a lane
+# check over two weeks, and a partial last line.
+const trend_stats: str = """2026-11-19T10:00:10Z\tc1\tfull\tlane\trung:format\t10.00\tpass
+2026-11-19T10:05:10Z\tc1\tfull\tlane\trung:build\t300.00\tpass
+2026-11-19T10:20:10Z\tc1\tfull\tlane\trung:ctest\t900.00\tfail
+2026-11-19T11:00:05Z\tc1\tfull\tlane\trung:format\t5.00\tpass
+2026-11-19T11:10:05Z\tc1\tfull\tlane\trung:ctest\t600.00\tpass
+2026-11-18T09:00:00Z\tc2\tland\tlanding\trung:format\t2.00\tpass
+2026-11-18T09:20:00Z\tc2\tland\tlanding\trung:ctest\t1000.00\tpass
+2026-11-19T01:00:00Z\tc3\tfull\tnightly\trung:format\t20.00\tpass
+2026-11-19T02:00:00Z\tc3\tfull\tnightly\trung:ctest\t3000.00\tpass
+2026-11-18T20:10:00Z\tm4\tfull\tnightly\trung:format\t20.00\tpass\tmac
+2026-11-18T21:00:00Z\tm4\tfull\tnightly\trung:ctest\t2700.00\tpass\tmac
+2026-11-19T12:00:00Z\tc5\tfull\thand\trung:format\t1.00\tpass
+2026-11-19T14:00:00Z\tc7\tfull\tlane\trung:format\t3.00\tpass
+2026-11-19T14:05:00Z\tc7\tfull\tlane\trung:build\t300.00\tfail
+2026-11-18T08:00:00Z\tc8\tfull\tlanding\trung:format\t2.00\tpass
+2026-11-18T08:30:00Z\tc8\tfull\tlanding\trung:ctest\t1500.00\tpass
+2026-11-19T12:00:30Z\tc1\tfull\tlane\tslow_case\t30.00\tpass
+2026-11-18T12:00:30Z\tc1\tfull\tlane\tslow_case\t30.00\tpass
+2026-11-17T12:00:30Z\tc1\tfull\tlane\tslow_case\t30.00\tpass
+2026-11-10T12:00:30Z\tc0\tfull\tlane\tslow_case\t10.00\tpass
+2026-11-09T12:00:30Z\tc0\tfull\tlane\tslow_case\t10.00\tpass
+2026-11-08T12:00:30Z\tc0\tfull\tlane\tslow_case\t10.00\tpass
+2026-11-19T13:00:00Z\tc6\tfull\tlane\trung:format\t1.00\tpass
+2026-11-19T13:01:00Z\tc6\tfull\tlane\trung:build\t60.0"""
+
+
+task lq_landed(n: int, at: int, wait: int, land: int, state: str) -> str:
+    """An `lqticket` scan row of ticket `n`, ended in `state` at `at`
+    after `wait` seconds queued and `land` landing."""
+    t: str = "\t"
+    return ("lqticket" + t + f"{n}" + t + f"number {n}" + t + f"tag t{n}" + t + "clone /c" + t + f"shas s{n}" + t + "issue 0"
+            + t + "tier land" + t + f"submitted_s {at - wait - land}" + t + "--" + t + f"state {state}" + t + f"at_s {at}"
+            + t + f"wait_s {wait}" + t + f"land_s {land}")
+
+
+task trend_checks(files: Files, box: BoxFiles, clock: str) -> List[str]:
+    """`/trends` over `trend_stats` and a scan of landq tickets: the ladder
+    runs and landings it keeps (a second request adds none), the page's
+    charts, weekly rows and grown check, and the runs dropped when the
+    stats file is replaced."""
+    db: sqlite3.Db = sqlite3.connect(":memory:")
+    create_schema(db)
+    t0: int = iso_epoch(clock)
+    scan: List[str] = [lq_landed(1, t0 - 3600, 60, 600, "landed"), lq_landed(2, t0 - 7200, 0, 900, "bounced"), lq_landed(3, t0 - 600, 30, 0, "landed"), "lqdiff\t1\t3\t100\t20", "lqdiff\t2\t1\t5\t5", "lqdiff\tx\t1\t1\t1"]
+    run(db, "INSERT INTO meta(key, value) VALUES ('scan', ?)", ["\n".join(scan)])
+    run(db, "INSERT INTO meta(key, value) VALUES ('scan_at', ?)", [clock])
+    b: Board = Board(db, clock, "", "", Fixture(trend_stats, "", ""), "", files, box)
+    mut out: List[str] = []
+    for i in range(2):
+        body: str = get_body(b, "/trends")
+        charts: int = occurrences(body, "<svg")
+        lane: bool = body.find("<td>lane ladder (full tier)</td><td>2</td>") > 0 and body.find("<td>landing ladder (land tier)</td><td>1</td>") > 0 and body.find("<td>landing: queue wait + ladder + push</td><td>1</td>") > 0
+        grown: bool = body.find("<code>slow_case</code>") > 0
+        menu: bool = body.find("<a href=\"/trends\">trends</a>") > 0
+        diffs: bool = body.find("<td>last 7 days</td><td>1</td><td>+100 −20</td><td>3</td>") > 0
+        hygiene: bool = body.find("<td>shell file read</td><td>3</td><td>3000</td>") > 0
+        out.append(f"/trends {body[0:3]} charts={charts} lane={lane} grown={grown} menu={menu} diffs={diffs} hygiene={hygiene}")
+    front: str = get_body(b, "/")
+    lane24: bool = front.find("<td>lane ladder (full tier)</td><td>last 24 h</td><td>2</td>") > 0
+    lane6: bool = front.find("<td>lane ladder (full tier)</td><td>last 6 h</td><td>0</td>") > 0
+    land24: bool = front.find("<td>landing ladder (land tier)</td><td>last 24 h</td><td>0</td>") > 0
+    out.append(f"front ladder wall time: {lane24} {lane6} {land24}")
+    for r in rows(db, "SELECT base, seq, start_s - ?, end_s - ?, reached FROM ladder_run ORDER BY base, seq", [str(t0), str(t0)]):
+        out.append("run " + r[0].replace("\t", "|") + f" #{r[1]} {r[2]}..{r[3]} reached={r[4]}")
+    for r in rows(db, "SELECT ticket, at_s - ?, wait_s, land_s, state, files, added, deleted FROM landing_run ORDER BY ticket", [str(t0)]):
+        out.append(f"landing {r[0]} at {r[1]} wait {r[2]} land {r[3]} {r[4]} diff {r[5]} +{r[6]} -{r[7]}")
+    up: sqlite3.Db = sqlite3.connect(":memory:")
+    run(up, "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)", [])
+    run(up, "INSERT INTO meta(key, value) VALUES ('stats_head', 'X'), ('stats_offset', '900')", [])
+    create_schema(up)
+    first: str = meta_get(up, "stats_head") + "|" + meta_get(up, "ladder_runs")
+    meta_set(up, "stats_head", "Y")
+    create_schema(up)
+    out.append(f"upgrade: [{first}] then [" + meta_get(up, "stats_head") + "]")
+    sqlite3.close(up)
+    late: Board = Board(db, "2026-12-01T12:00:00+00:00", "", "", Fixture(trend_stats, "", ""), "", files, box)
+    for r in late.trend_runs(iso_epoch("2026-12-01T12:00:00+00:00")):
+        if r.series.startswith("nightly: "):
+            out.append(f"kept {r.series} from {r.start_s} for {r.secs:.0f} s")
+    replaced: Board = Board(db, clock, "", "", Fixture("2026-11-19T00:00:00Z\tz\tfull\tlane\tx\t1.00\tpass\n", "", ""), "", files, box)
+    replaced.fold_stats_in()
+    out.append("after a replacement: " + rows(db, "SELECT count(*) FROM ladder_run", [])[0][0] + " runs")
+    sqlite3.close(db)
+    return out
+
+
+const trend_checks_expected: str = """/trends 200 charts=8 lane=True grown=True menu=True diffs=True hygiene=True
+/trends 200 charts=8 lane=True grown=True menu=True diffs=True hygiene=True
+front ladder wall time: True True True
+run c1|full|lane| #1 -50400..-49190 reached=1
+run c1|full|lane| #2 -46800..-46195 reached=1
+run c2|land|landing| #1 -140402..-139200 reached=1
+run c3|full|nightly| #1 -82820..-79200 reached=1
+run c5|full|hand| #1 -43201..-43200 reached=0
+run c6|full|lane| #1 -39601..-39600 reached=0
+run c7|full|lane| #1 -36003..-35700 reached=0
+run c8|full|landing| #1 -144002..-142200 reached=1
+run m4|full|nightly|mac #1 -100220..-97200 reached=1
+landing 1 at -3600 wait 60 land 600 landed diff 3 +100 -20
+landing 2 at -7200 wait 0 land 900 bounced diff 1 +5 -5
+upgrade: [|1] then [Y]
+kept nightly: Linux from 1796094000 for 2300 s
+kept nightly: macOS from 1796069309 for 4210 s
+kept nightly: macOS from 1795982909 for 3900 s
+kept nightly: Windows from 1795130100 for 2100 s
+after a replacement: 0 runs"""
+
+
+task stats_checks(files: Files, box: BoxFiles, clock: str) -> List[str]:
+    """The stored loads (one per box per `load_sample_s`, an unread one not
+    stored, one older than a day and an hour dropped by the next) and the
+    main page's statistics and paged findings over a scan of 12 findings."""
+    db: sqlite3.Db = sqlite3.connect(":memory:")
+    create_schema(db)
+    t0: int = iso_epoch(clock)
+    mut out: List[str] = []
+    mut stored: List[str] = []
+    for at_load in [[-694801, 50], [0, 20], [100, 30], [300, 40], [900, -10], [1400, 60]]:
+        stored.append(str(record_load(db, "linux", t0 + at_load[0], float(at_load[1]) / 10.0, 12.5)))
+    stored.append(str(record_load(db, "mac", t0 + 10, 1.0, -1.0)))
+    out.append("stored " + " ".join(stored))
+    mut kept: List[str] = []
+    for l in load_samples(db, t0 + 300):
+        kept.append(f"{l.box}@{l.at - t0}={l.load:.1f}")
+    out.append("kept " + " ".join(kept))
+    old: str = rows(db, "SELECT count(*) FROM load_sample WHERE at_s < ?", [str(t0)])[0][0]
+    out.append("before the start " + old)
+    t: str = "\t"
+    mut scan: List[str] = []
+    for i in range(12):
+        scan.append("lqflag" + t + f"20261119T00{i:02d}00Z-growth-c{i}" + t + "rule growth" + t + f"id c{i}" + t + f"what c{i} grew")
+    run(db, "INSERT INTO meta(key, value) VALUES ('scan', ?)", ["\n".join(scan)])
+    run(db, "INSERT INTO meta(key, value) VALUES ('scan_at', ?)", [clock])
+    b: Board = Board(db, clock, "", "", Fixture("", "", ""), "", files, box)
+    for q in ["/", "/?findings=2", "/?findings=x"]:
+        body: str = get_body(b, q)
+        stats: int = occurrences(body, "<section id=\"stats\">")
+        heading: int = occurrences(body, "Ladder-time findings (12)")
+        shown: int = occurrences(body, "<li class=\"lv-bad\">growth c")
+        newest: bool = body.find(">growth c11:") > 0
+        older: bool = body.find("href=\"/?findings=2#findings\"") > 0
+        newer: bool = body.find("href=\"/?findings=1#findings\"") > 0
+        spark: bool = body.find("linux load, last 24 h") > 0
+        out.append(f"{q} stats={stats} heading={heading} shown={shown} newest={newest} older={older} newer={newer} spark={spark}")
+    main_page: str = get_body(b, "/")
+    at_row: int = main_page.find("<td><a href=\"/box/linux\">")
+    row_text: str = main_page[at_row:main_page.find("<svg", at_row)] if at_row >= 0 else "-"
+    out.append("numbers " + row_text)
+    hours: List[List[str]] = rows(db, "SELECT box, hour_s - ?, n, sum, low, high, mem_sum, mem_n FROM load_hour ORDER BY box, hour_s", [str(t0)])
+    for h in hours:
+        out.append("hour " + " ".join(h))
+    run(db, "INSERT INTO ladder_run(base, seq, context, tier, host, start_s, end_s, reached) VALUES ('c|full|lane|', 1, 'lane', 'full', '', ?, ?, 1), ('m|full|nightly|mac', 1, 'nightly', 'full', 'mac', ?, ?, 1)", [str(t0 - 600), str(t0 + 200), str(t0 - 100), str(t0)])
+    run(db, "INSERT INTO box(id, cores, load, memfree_gb, pressure, disk_gb, ladders, slots, nightly_rc, nightly_age_s, reported_at, role, host, platform) VALUES ('mac', 12, 1.0, 8.0, 'normal', 100.0, 0, 2, 0, 60, ?, 'work', 'mini', 'macos')", [clock])
+    for q in ["/box/linux", "/box/linux?range=1h", "/box/linux?range=1m", "/box/linux?range=bogus", "/box/mac", "/box/win", "/box/nope", "/box/..%2Fetc", "/box/"]:
+        body: str = get_body(b, q)
+        charts: int = occurrences(body, "<svg")
+        current: str = body[body.find("<strong>") + 8:body.find("</strong>")] if body.find("<strong>") >= 0 else "-"
+        at_stats: int = body.find("<th>lowest mean free memory</th></tr></thead><tbody><tr>")
+        stats_row: str = body[at_stats + 56:body.find("</tr>", at_stats + 56)] if at_stats > 0 else "-"
+        ran: str = body[body.find("ran in the last"):body.find(" (from the board")] if body.find("ran in the last") > 0 else "-"
+        empty: bool = body.find("no load samples for this box") > 0
+        out.append(f"{q} {body[0:3]} charts={charts} range={current} stats={stats_row} {ran} empty={empty}")
+    sqlite3.close(db)
+    return out
+
+
+const stats_checks_expected: str = """stored True True False True False True True
+kept linux@0=2.0 linux@300=4.0 mac@10=1.0
+before the start 0
+/ stats=1 heading=1 shown=10 newest=True older=True newer=False spark=True
+/?findings=2 stats=1 heading=1 shown=2 newest=False older=False newer=True spark=True
+/?findings=x stats=1 heading=1 shown=10 newest=True older=True newer=False spark=True
+numbers <td><a href="/box/linux">control: fixturebox</a></td><td class="lv-warn">0.85 per core (27.20 on 32)</td><td>2.00 (6%)</td><td>2.00 (6%)</td><td>2.00 (6%)</td><td>2.00 (6%)</td><td><a href="/box/linux">
+hour linux -698400 1 5.0 5.0 5.0 12.5 1
+hour linux 0 3 12.0 2.0 6.0 37.5 3
+hour mac 0 1 1.0 1.0 1.0 0.0 0
+/box/linux 200 charts=3 range=1d stats=<td>2.00 (6%)</td><td>2.00 (6%)</td><td>2.00 (6%)</td><td>12.5 GB</td> ran in the last 1d: 1 lane ladders, 0 landings, 0 nightlies empty=False
+/box/linux?range=1h 200 charts=3 range=1h stats=<td>2.00 (6%)</td><td>2.00 (6%)</td><td>2.00 (6%)</td><td>12.5 GB</td> ran in the last 1h: 1 lane ladders, 0 landings, 0 nightlies empty=False
+/box/linux?range=1m 200 charts=3 range=1m stats=<td>2.00 (6%)</td><td>4.50 (14%)</td><td>6.00 (19%)</td><td>12.5 GB</td> ran in the last 1m: 1 lane ladders, 0 landings, 0 nightlies empty=False
+/box/linux?range=bogus 200 charts=3 range=1d stats=<td>2.00 (6%)</td><td>2.00 (6%)</td><td>2.00 (6%)</td><td>12.5 GB</td> ran in the last 1d: 1 lane ladders, 0 landings, 0 nightlies empty=False
+/box/mac 200 charts=1 range=1d stats=- ran in the last 1d: 0 lane ladders, 0 landings, 1 nightlies empty=True
+/box/win 200 charts=1 range=1d stats=- ran in the last 1d: 0 lane ladders, 0 landings, 1 nightlies empty=True
+/box/nope 404 charts=0 range=- stats=- - empty=False
+/box/..%2Fetc 404 charts=0 range=- stats=- - empty=False
+/box/ 404 charts=0 range=- stats=- - empty=False"""
+
+
+task report_store_checks(files: Files, box: BoxFiles, clock: str) -> List[str]:
+    """The Nightly reports section over the fixture store
+    (box/nightly-reports): each platform's newest run by default, the
+    `?nightly=<platform>&n=<k>` pick with its bounds, a symlinked run left
+    out, and the full-log route with its refusals (a log holding a token,
+    an omitted log, a name that is no run, a platform not known)."""
+    db: sqlite3.Db = sqlite3.connect(":memory:")
+    create_schema(db)
+    store_probe(db, box, clock)
+    b: Board = Board(db, clock, "", "", Fixture("", "", ""), "", files, box)
+    mut out: List[str] = []
+    for q in ["/", "/?nightly=mac&n=1", "/?nightly=mac&n=2", "/?nightly=mac&n=9", "/?nightly=mac&n=x", "/?nightly=linux&n=1"]:
+        body: str = get_body(b, q)
+        at: int = body.find("<div id=\"nightly-mac\">")
+        mac: str = body[at:body.find("</div>", at)] if at >= 0 else ""
+        commit: str = mac[mac.find("<code>") + 6:mac.find("</code>")] if mac.find("<code>") >= 0 else "-"
+        pos: str = mac[mac.find("run "):mac.find(" of 3") + 5] if mac.find(" of 3") >= 0 else "-"
+        newer: bool = mac.find("← newer") >= 0
+        older: bool = mac.find("older →") >= 0
+        linux: bool = body.find("<code>e0f5ed9237+90de391 (dirty tree)</code>") > 0
+        win: bool = body.find("<div id=\"nightly-win\"><h3>Windows (MSVC)</h3><table><tbody><tr><th>started</th>") > 0
+        out.append(f"{q} {body[0:3]} mac {commit} {pos} newer={newer} older={older} linux={linux} win={win}")
+    newest: str = get_body(b, "/")
+    out.append("mac newest: " + str(newest.find("<td class=\"lv-bad\">rc=1</td>") > 0) + " " + str(newest.find("<th>duration</th><td>70 min</td>") > 0) + " " + str(newest.find("<pre>The following tests FAILED:") > 0) + " " + str(newest.find("href=\"/nightly/report/mac/1796069309-6c4bd5ab27\"") > 0) + " " + str(newest.find("<th>the Mac&#39;s cases</th><td>run here: the Mac nightly failed</td>") > 0 or newest.find("<th>the Mac's cases</th><td>run here: the Mac nightly failed</td>") > 0))
+    older_body: str = get_body(b, "/?nightly=mac&n=1")
+    out.append("mac older: " + str(older_body.find("not kept (2000000 bytes)") > 0) + " " + str(older_body.find("<td class=\"lv-ok\">green</td>") > 0))
+    for route in ["/nightly/report/mac/1796069309-6c4bd5ab27", "/nightly/report/mac/1795982909-aaaaaaaaaaaa", "/nightly/report/linux/1796094000-e0f5ed923700", "/nightly/report/mac/1799999999-linked", "/nightly/report/mac/..", "/nightly/report/nope/1796069309-6c4bd5ab27", "/nightly/report/mac", "/nightly/report/mac/1796069309-6c4bd5ab27/verdict"]:
+        body2: str = get_body(b, route)
+        out.append(f"{route} {body2[0:3]} " + str(body2.find("MAC LOG NEWEST") > 0))
+    sqlite3.close(db)
+    return out
+
+
+const report_store_checks_expected: str = """/ 200 mac 6c4bd5ab27 run 1 of 3 newer=False older=True linux=True win=True
+/?nightly=mac&n=1 200 mac aaaaaaaaaaaa run 2 of 3 newer=True older=True linux=True win=True
+/?nightly=mac&n=2 200 mac bbbbbbbbbbbb run 3 of 3 newer=True older=False linux=True win=True
+/?nightly=mac&n=9 200 mac bbbbbbbbbbbb run 3 of 3 newer=True older=False linux=True win=True
+/?nightly=mac&n=x 200 mac 6c4bd5ab27 run 1 of 3 newer=False older=True linux=True win=True
+/?nightly=linux&n=1 200 mac 6c4bd5ab27 run 1 of 3 newer=False older=True linux=True win=True
+mac newest: True True True True True
+mac older: True True
+/nightly/report/mac/1796069309-6c4bd5ab27 200 True
+/nightly/report/mac/1795982909-aaaaaaaaaaaa 404 False
+/nightly/report/linux/1796094000-e0f5ed923700 404 False
+/nightly/report/mac/1799999999-linked 404 False
+/nightly/report/mac/.. 404 False
+/nightly/report/nope/1796069309-6c4bd5ab27 404 False
+/nightly/report/mac 404 False
+/nightly/report/mac/1796069309-6c4bd5ab27/verdict 404 False"""
+
+
+task nightly_checks(files: Files, box: BoxFiles, clock: str, wrappers: str) -> List[str]:
+    """The /nightly page on wrapper logs in `wrappers`: the ladder log's
+    last 200 lines, a log holding a token or missing withheld, a box not
+    known refused."""
+    db: sqlite3.Db = sqlite3.connect(":memory:")
+    create_schema(db)
+    store_probe(db, box, clock)
+    mut out: List[str] = []
+    for name in ["ok", "leak", "gone", "skip"]:
+        b: Board = Board(db, clock, wrappers + "/wrapper-" + name + ".log", wrappers + "/wrapper-" + name + ".log", Fixture("", "", ""), "", files, box)
+        body: str = get_body(b, "/nightly")
+        has_rc: bool = body.find("<th>exit status</th><td>1</td>") > 0
+        shown: int = occurrences(body, "log line ")
+        has_last: bool = body.find("log line 250") > 0
+        cut: bool = body.find("log line 056") < 0 and body.find("log line 057") > 0
+        failed: bool = body.find("12 - test_arena (Failed), 30 - test_x (Timeout), 14 - test_y (Failed)") > 0
+        leaked: bool = body.find("fixture-plain-token") >= 0
+        gone: bool = body.find("the ladder log is not available") > 0
+        out.append(f"{name} {body[0:3]} rc1={has_rc} lines={shown} last={has_last} cut={cut} failed={failed} token={leaked} gone={gone}")
+    run(db, "INSERT INTO box(id, cores, load, memfree_gb, pressure, disk_gb, ladders, slots, nightly_rc, nightly_age_s, reported_at, role, host, platform) VALUES ('studio', 4, 0.5, 8.0, 'normal', 50.0, 0, 1, 0, 60, '2026-11-20T00:00:00+00:00', 'work', 'studio', 'linux')", [])
+    studio: str = get_body(Board(db, clock, "", "", Fixture("", "", ""), "", files, box), "/nightly?box=studio")
+    out.append("studio " + studio[0:3] + " " + str(studio.find("<th>exit status</th><td>0</td>") > 0) + " " + str(studio.find("exit status and age above") > 0) + " " + str(studio.find("report store keeps") < 0) + " " + str(studio.find("id=\"nightly-") < 0))
+    run(db, "INSERT INTO box(id, cores, load, memfree_gb, pressure, disk_gb, ladders, slots, nightly_rc, nightly_age_s, reported_at, role, host, platform) VALUES ('thinkwin-wsl', 8, 0.5, 3.0, 'normal', 200.0, 1, 2, -1, -1, '2026-11-20T00:00:00+00:00', 'work', 'thinkwin-wsl', 'Linux 6.6 x86_64 (WSL2 VM on thinkwin)')", [])
+    front: str = get_body(Board(db, clock, "", "", Fixture("", "", ""), "", files, box), "/")
+    out.append("vm row: " + str(front.find("<p class=\"rec\">thinkwin-wsl is a virtual machine on thinkwin: its cores and memory are a share of thinkwin") > 0) + " " + str(front.find("<td>Linux 6.6 x86_64 (WSL2 VM on thinkwin)</td>") > 0) + " " + str(front.find("1/2 ladders running") > 0) + " " + str(front.find("3.0 GB available") > 0))
+    out.append("unknown box " + get_body(Board(db, clock, "", "", Fixture("", "", ""), "", files, box), "/nightly?box=nope")[0:3])
+    out.append((tail_lines("a\nb\nc\n", 2) + "|" + tail_lines("a\nb", 5) + "|" + tail_lines("", 3) + "|").replace("\n", "/"))
+    sqlite3.close(db)
+    return out
+
+
+task main() -> int:
+    """The self-test."""
+    return self_test()

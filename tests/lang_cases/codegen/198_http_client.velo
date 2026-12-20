@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; a case name is unique across it).
+# Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_peer.c. This file: the client address in
+# `http` (gitea #2215): `Request.client` under `serve_ready` and
+# `serve_ready_tls`, a Request built by hand, and `truncate_ip` on every
+# address shape and on junk.
+
+# @case http_truncate_ip
+"""m"""
+from http import truncate_ip
+
+
+task main() -> int:
+    """Every shape."""
+    cases: List[str] = ["203.0.113.7", "127.0.0.1", "255.255.255.255",
+                        "0.0.0.0", "2001:db8:1:2::5", "::1", "::",
+                        "2001:db8::1", "2001:0db8:00a1:ffff:1:2:3:4",
+                        "2001:0:0:1::", "::ffff:192.0.2.77",
+                        "::FFFF:C000:024D", "fe80::1", "1:2:3:4:5:6:7:8",
+                        "", "1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4",
+                        "1.2.3.4:80", "[::1]", "[::1]:443", "fe80::1%eth0",
+                        "1::2::3", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7",
+                        ":1::", "1:::2", "12345::", "g::1", "::1.2.3.4",
+                        "1.2.3.4::", "::ffff:1.2.3", "a b", "example.org",
+                        "1.2.3.4\n", "0" * 46, "1:2:3:4:5:6:1.2.3.4",
+                        "::ffff:1.2.3.4:5"]
+    for c in cases:
+        print("[" + c.replace("\n", "\\n") + "] -> [" + truncate_ip(c) + "]")
+    return 0
+
+# @case http_client_serve
+"""m"""
+from http import Request, Response, response, serve_ready
+
+
+struct Echo:
+    """Answers with the client address it was handed."""
+    n: int
+
+    def handle(self, req: Request) -> Response:
+        """The client, bracketed."""
+        return response(200, "[" + req.client + "]")
+
+
+task get(port: int) -> str:
+    """One GET; the response's body (its last line)."""
+    match connect("127.0.0.1", port, timeout=5s):
+        case IoError(p, code):
+            return "connect failed"
+        case c:
+            _ = sock_write(c, "GET / HTTP/1.1\r\nHost: x\r\n" +
+                              "Connection: close\r\n\r\n")
+            mut text: str = ""
+            mut more: bool = True
+            while more:
+                match sock_read(c, 4096, timeout=5000):
+                    case IoError(p2, code2):
+                        more = False
+                    case data:
+                        if data == "":
+                            more = False
+                        text = text + data
+            close(c)
+            lines: List[str] = text.split("\r\n")
+            return lines[len(lines) - 1]
+
+
+task main() -> int:
+    """The served client is the dialling address; a Request built by hand
+    with the five fields has none."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    with Domain(20000ms) as d:
+        srv = spawn serve_ready(0, Echo(1), ready, stop=stop,
+                                drain_timeout=10) inside d
+        port: int = recv(ready)
+        print(get(port))
+        send(stop, 1)
+        n = await srv
+    hand: Request = Request("GET", "/", "HTTP/1.1", [], "")
+    print("[" + hand.client + "]")
+    return 0
+
+# @case http_client_serve_tls
+"""`Request.client` under `serve_ready_tls`. Arguments: the fixture cert and
+key. Returns 1 when the handler saw the dialling address."""
+from sys import args
+from http import serve_ready_tls, Request, Response, response
+from tls import TlsContext, TlsError, available, server_context
+from tls import client_context, close_context, connect_tls, handshake_tls
+from tls import read_tls, write_tls, close_conn
+
+
+struct Echo:
+    """Answers with the client address it was handed."""
+    n: int
+
+    def handle(self, req: Request) -> Response:
+        """The client, bracketed."""
+        return response(200, "[" + req.client + "]")
+
+
+task get(ca: str, port: int) -> str:
+    """One GET over TLS; everything the server sent."""
+    ctx: TlsContext = client_context(ca)
+    mut got: str = ""
+    match connect("127.0.0.1", port, timeout=5000):
+        case IoError(ep, code):
+            pass
+        case s:
+            match connect_tls(ctx, s, "localhost"):
+                case TlsError(m, d):
+                    pass
+                case c:
+                    hs = handshake_tls(c, timeout=5000)
+                    w = write_tls(c, "GET / HTTP/1.1\r\nHost: x\r\n" +
+                                     "Connection: close\r\n\r\n")
+                    mut more: bool = True
+                    while more:
+                        match read_tls(c, 4096, timeout=5000):
+                            case TlsError(rm, rd):
+                                more = False
+                            case data:
+                                if data == "":
+                                    more = False
+                                got = got + data
+                    close_conn(c)
+            close(s)
+    close_context(ctx)
+    return got
+
+
+task main() -> int:
+    """1 when the TLS handler saw 127.0.0.1."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    sctx: TlsContext = server_context(argv[0], argv[1])
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn serve_ready_tls(0, sctx, Echo(1), ready, stop=stop,
+                                    drain_timeout=10) inside d
+        port: int = recv(ready)
+        if get(argv[0], port).endswith("[127.0.0.1]"):
+            ok = 1
+        send(stop, 1)
+        n = await srv
+    return ok

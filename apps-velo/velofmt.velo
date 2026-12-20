@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# velofmt — the reprinting formatter (slice 4: token-level layout rules).
+# Reads a .velo program on stdin and prints it back, reconstructed purely
+# from veloscan's token stream (lexemes + positions + COMMENT trivia). velofmt
+# OWNS all whitespace between tokens but never touches the tokens themselves
+# (the syntax-conservative / format-canonical split): the (kind, text)
+# sequence is invariant, pinned by tools/velofmt_preserve.sh. What it
+# normalizes:
+#   - a whitespace-only line comes back empty;
+#   - trailing whitespace before a newline is dropped;
+#   - CRLF comes back LF; a missing final newline is added;
+#   - leading blank lines are dropped (R2), a blank-line run is capped at two
+#     (R1), and trailing blank lines are trimmed;
+#   - INDENT: each block level is re-emitted as exactly four spaces, whatever
+#     the source used (a continuation line inside an unclosed ( [ { keeps its
+#     source column — its alignment is not a block level);
+#   - a run of spaces between two tokens collapses to a single space (tokens
+#     that were adjacent stay adjacent); NEVER inside a lexeme, since a lexeme
+#     is one atomic token;
+#   - a trailing (inline) comment gets exactly two spaces before its `#`
+#     (black/PEP 8); a standalone comment keeps its source column.
+# tools/velofmt_roundtrip.sh pins identity over the (now canonical) corpus
+# (which implies idempotence there); tools/velofmt_rules.sh pins the
+# normalizations against tests/fmt_cases/ input/expected pairs, plus
+# idempotence on each; tools/velofmt_preserve.sh pins that none of this
+# changes the token stream.
+# Run it:  velo apps-velo/velofmt.velo examples/ack.velo   (a file arg)
+#     or:  velo apps-velo/velofmt.velo < examples/ack.velo (stdin)
+#     or:  velo apps-velo/velofmt.velo -i examples/ack.velo (rewrite it)
+# `-i` (gofmt/clang-format semantics, any position among the arguments)
+# formats each file argument and writes the result back to that file instead
+# of stdout; it requires at least one file (there is no stdin to rewrite in
+# place). A file that does not lex is never written — its formatting having
+# failed is exactly why the ORIGINAL must survive untouched — and the run
+# still processes the rest, exiting 1 if anything failed. Like gofmt and
+# clang-format, there is no `--` escape, so a file literally named `-i`
+# cannot be named as a file argument.
+# The file argument comes from the `sys` module (a plain import), so running
+# velofmt on the VM needs libffi; the C backend emits direct calls.
+"""velofmt: reprint velo source from its token stream, normalized."""
+
+from sys import args
+from veloscan import Token, Tok, lex
+
+task line_tail_len(s: str) -> int:
+    """Byte length of s after its last newline (len(s) if none)."""
+    mut k: int = len(s) - 1
+    while k >= 0:
+        if s[k] == "\n":
+            return len(s) - k - 1
+        k -= 1
+    return len(s)
+
+task count_newlines(s: str) -> int:
+    """How many newline bytes s contains."""
+    mut c: int = 0
+    mut k: int = 0
+    while k < len(s):
+        if s[k] == "\n":
+            c += 1
+        k += 1
+    return c
+
+task layout_lines(toks: List[Token]) -> yields str:
+    """The formatted lines the token stream spells, laid out canonically and
+    produced ONE AT A TIME as the stream is walked — the line assembler half
+    of velofmt's pipeline, pulled lazily by `reprint`. Each physical line
+    break is preserved (this is a reprinter, not a wrapper), but the
+    whitespace on every line is velofmt's, not the source's: block levels
+    become four spaces each (`indent`, driven by INDENT/DEDENT), inter-token
+    space-runs collapse to one, and a trailing comment gets two spaces. Empty
+    lexemes (NEWLINE/EOF) carry no bytes; blank lines come from line-number
+    gaps under R1 (a run caps at two) and R2 (no leading blanks). A line
+    inside an unclosed bracket (`bdepth > 0`) is a continuation, not a block,
+    so its leading column is preserved rather than snapped to a level."""
+    mut line: int = 1
+    mut indent: int = 0  # open block levels (from INDENT/DEDENT)
+    mut bdepth: int = 0  # open bracket depth (emitted brackets only)
+    mut buf: str = ""
+    mut started: bool = False
+    mut first: bool = True  # the next lexeme is the first on its line
+    mut prev_end: int = 1  # source end-column of the last lexeme placed
+    for t in toks:
+        if t.kind == Tok.INDENT:
+            indent += 1
+            continue
+        if t.kind == Tok.DEDENT:
+            indent -= 1
+            continue
+        if len(t.text) == 0:
+            continue  # NEWLINE / EOF: no bytes to place
+        if t.line > line:
+            if started or len(buf) > 0:
+                yield buf
+                started = True
+            mut blanks: int = t.line - line - 1
+            if not started:
+                blanks = 0  # R2: no leading blank lines
+            elif blanks > 2:
+                blanks = 2  # R1: a blank run is at most two lines
+            mut b: int = 0
+            while b < blanks:
+                yield ""
+                b += 1
+            line = t.line
+            buf = ""
+            first = True
+        if first:
+            if bdepth > 0 or t.kind == Tok.COMMENT:
+                # a continuation line, or a standalone comment: preserve the
+                # source column (its indent is not a block level we track).
+                mut c: int = 1
+                while c < t.col:
+                    buf = buf + " "
+                    c += 1
+            else:
+                mut d: int = 0
+                while d < indent * 4:
+                    buf = buf + " "
+                    d += 1
+        elif t.kind == Tok.COMMENT:
+            buf = buf + "  "  # two spaces before an inline comment
+        elif t.col > prev_end:
+            buf = buf + " "  # a space-run between tokens collapses to one
+        buf = buf + t.text
+        first = False
+        if t.kind == Tok.LPAREN or t.kind == Tok.LBRACKET or t.kind == Tok.LBRACE:
+            bdepth += 1
+        elif bdepth > 0 and (t.kind == Tok.RPAREN or t.kind == Tok.RBRACKET or t.kind == Tok.RBRACE):
+            bdepth -= 1
+        nl: int = count_newlines(t.text)
+        if nl > 0:
+            # a docstring carries its own newlines verbatim; the cursor lands
+            # after its last line.
+            line += nl
+            prev_end = line_tail_len(t.text) + 1
+        else:
+            prev_end = t.col + len(t.text)
+    if started or len(buf) > 0:
+        yield buf
+
+task reprint(toks: List[Token]) -> None:
+    """Print the source the token stream spells. The layout is `layout_lines`'
+    job; this is its one consumer, pulling a line at a time (a direct for-in
+    over a generator is lazy ON BOTH BACKENDS — the native gate declines a
+    body it cannot step rather than falling back to an eager collect — so no
+    whole-file line list is ever built)."""
+    for ln in layout_lines(toks):
+        print(ln)
+
+task render(toks: List[Token]) -> str:
+    """The exact bytes `reprint` would print to stdout, joined into one
+    string instead — the `-i` in-place path's counterpart to `reprint`,
+    since it writes its result to a file rather than a stream."""
+    mut out: str = ""
+    for ln in layout_lines(toks):
+        out = out + ln + "\n"
+    return out
+
+task report_lex_error(toks: List[Token]) -> bool:
+    """True — having already printed the diagnostic — iff toks carries a lex
+    ERROR token. The one check shared by the stdout path (`format_source`)
+    and the `-i` path (`format_file_in_place`), so the message and the
+    refusal-to-emit can't drift between the two."""
+    for t in toks:
+        if t.kind == Tok.ERROR:
+            print(f"velofmt: {t.line}:{t.col}: {t.text}")
+            return True
+    return False
+
+task format_source(src: str) -> int:
+    """Reprint src to stdout, or — if it does not lex — report the stream's
+    ERROR token and fail (1) without emitting a truncated file."""
+    toks: List[Token] = lex(src)
+    if report_lex_error(toks):
+        return 1
+    reprint(toks)
+    return 0
+
+task write_file(path: str, text: str) -> int ! IoError:
+    """Write text verbatim to path, truncating it first, and return the
+    requested byte count (`write`'s own return, which the native backend
+    does not adjust on a short write — see docs/velofmt-gaps.md). Callers
+    reach this ONLY after formatting has already succeeded — it is the one
+    place that actually overwrites a file, and the anti-clobber rule (never
+    touch a file whose formatting failed) is enforced by
+    `format_file_in_place` deciding whether to call it at all, not by
+    anything here."""
+    with open(path, "w") ! as out:
+        return write(out, text)
+
+task format_file_in_place(path: str, src: str) -> bool:
+    """Format src (already read from path) and, only on success, overwrite
+    path with the result — a lex error, or a failure to reopen path for
+    writing, reports itself and leaves the file byte-for-byte unchanged,
+    which is the property that matters most for `-i`. Returns whether it
+    succeeded."""
+    toks: List[Token] = lex(src)
+    if report_lex_error(toks):
+        return False
+    match write_file(path, render(toks)):
+        case IoError(bad, code):
+            print("velofmt: cannot write", bad)
+            return False
+        case _:
+            return True
+
+task main() -> int:
+    """Format each file argument to stdout, or stdin when given none
+    (`velofmt file.velo` or `... < file.velo`). `-i` (in any position among
+    the arguments) rewrites each file in place instead of printing it, and is
+    an error with no file arguments — there is no stdin to rewrite in place.
+    A file that does not lex (or, under `-i`, that cannot be reopened for
+    writing) is reported and left alone; the rest of the arguments still run,
+    and the overall exit code is 1 if anything failed — a formatter names
+    every bad file, not just the first."""
+    raw: List[str] = args()
+    mut in_place: bool = False
+    mut files: List[str] = []
+    for a in raw:
+        if a == "-i":
+            in_place = True
+        else:
+            files.append(a)
+    if len(files) == 0:
+        if in_place:
+            print("velofmt: -i requires at least one file (there is no stdin to rewrite)")
+            return 1
+        return format_source(read(stdin()))
+    mut rc: int = 0
+    for path in files:
+        match open(path):
+            case IoError(bad, code):
+                print("velofmt: cannot open", bad)
+                rc = 1
+            case f:
+                src: str = read(f)
+                close(f)
+                if in_place:
+                    if not format_file_in_place(path, src):
+                        rc = 1
+                elif format_source(src) != 0:
+                    rc = 1
+    return rc

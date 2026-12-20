@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_scan: what the loop board reads for itself (gitea #1564). A module
+# of apps-velo/loopboard.velo, not a program: no `task main` here.
+#
+# tools/board_scan.sh reads git (origin/master of landq's worktree, else the
+# main repo's), the landing queue's files and each lane manifest with its
+# clone's own state, and prints tab-separated rows (its header says which). The board runs it on a poll,
+# stores the answer, and this module turns the rows into the records its
+# tables already show: a landing from a commit, a queue entry from a
+# `notes/land-*.out`, a lane from a manifest (tools/lane.sh) with a line on
+# its clone. A lane the orchestrator also posted is one lane: the newer of
+# the two writes wins. The scan is trusted only while it is fresh; a board
+# whose scan stopped shows the posted rows again and says so.
+
+"""loopboard_scan: landings, queue and lanes read from git and files."""
+import html
+from loopboard_box import age_text, iso_epoch
+from loopboard_page import time_el
+from loopboard_records import Lane, Landing, QueueEntry
+from loopboard_store import to_int
+
+# The poll: the board scans every ten minutes.
+const scan_period_s: int = 600
+# A scan older than five periods is not shown in place of the posted rows.
+const scan_stale_s: int = 3000
+
+
+struct ScanLane:
+    """A manifest's lane and what its clone says: `git` is the one line the
+    page shows under the lane's report ("" when the clone is not readable)."""
+    lane: Lane
+    git: str
+
+
+task rows_of(text: str, kind: str, width: int) -> List[List[str]]:
+    """The rows of `text` that start with `kind` and have at least `width`
+    tab-separated fields."""
+    mut out: List[List[str]] = []
+    for line in text.split("\n"):
+        f: List[str] = line.split("\t")
+        if len(f) >= width and f[0] == kind:
+            out.append(f)
+    return out
+
+
+task scan_landings(text: str) -> List[Landing]:
+    """The landings, newest first as the scan printed them: the commit's
+    hash, time and `(gitea #N)`, its subject on the second row."""
+    mut out: List[Landing] = []
+    for f in rows_of(text, "landing", 5):
+        out.append(Landing(0, "git", 0, f[1], to_int(f[3]), "", "", True, f[2], f[4]))
+    return out
+
+
+task sorted_by_time(entries: List[QueueEntry]) -> List[QueueEntry]:
+    """`entries`, the oldest update first (a stable insertion sort: the queue
+    is a handful of rows)."""
+    mut out: List[QueueEntry] = []
+    for e in entries:
+        mut at: int = len(out)
+        while at > 0 and out[at - 1].updated_at > e.updated_at:
+            at -= 1
+        out = out[0:at] + [e] + out[at:]
+    return out
+
+
+task scan_queue(text: str) -> List[QueueEntry]:
+    """The queue, oldest first: a batch's name in the lane column, its clone
+    and the verdict line or the stop reason in the note."""
+    mut out: List[QueueEntry] = []
+    for f in rows_of(text, "queue", 7):
+        note: str = f[4] + (": " if f[4] != "" and f[6] != "" else "") + f[6]
+        e: QueueEntry = QueueEntry(0, "git", f[1], 0, f[5], f[2], note, f[3])
+        out.append(e)
+    return sorted_by_time(out)
+
+
+task ago(at: str, now_s: int) -> str:
+    """`at` (ISO 8601) as `N min ago`; "never" for "" or a time not read."""
+    t: int = iso_epoch(at)
+    if t < 0:
+        return "never"
+    return age_text(max(0, now_s - t)) + " ago"
+
+
+task git_line(f: List[str], at: int, now_s: int) -> str:
+    """The clone's state as one line from the six fields of `f` starting at
+    `at`: branch, commits ahead of master, modified files, the last commit
+    and the green stamp, the ladder running or waiting in it."""
+    if f[at] == "":
+        return "clone not readable"
+    mut parts: List[str] = [f[at], f"{f[at + 1]} ahead"]
+    if to_int(f[at + 2]) > 0:
+        parts.append(f"{f[at + 2]} modified")
+    else:
+        parts.append("clean")
+    parts.append("last commit " + ago(f[at + 3], now_s))
+    parts.append("green " + ago(f[at + 4], now_s) if f[at + 4] != "" else "no green stamp")
+    if f[at + 5] != "":
+        parts.append("ladder " + f[at + 5])
+    return ", ".join(parts)
+
+
+task scan_lanes(text: str, now_s: int) -> List[ScanLane]:
+    """The manifests' lanes: the orchestrator is the manifest's `orch`, else
+    `auto`; the clone's line is kept apart from the report."""
+    mut out: List[ScanLane] = []
+    for f in rows_of(text, "lane", 19):
+        orch: str = f[2] if f[2] != "" else "auto"
+        lane: Lane = Lane(orch, f[1], f[4], f[5], f[6], to_int(f[3]), f[9], f[12], f[8], f[11], f[7])
+        out.append(ScanLane(lane, git_line(f, 13, now_s)))
+    return out
+
+
+task scan_clones(text: str, now_s: int) -> List[List[str]]:
+    """The state line of each clone the board asked about, as `[path, line]`."""
+    mut out: List[List[str]] = []
+    for f in rows_of(text, "clone", 8):
+        out.append([f[1], git_line(f, 2, now_s)])
+    return out
+
+
+task with_git(report: str, git: str) -> str:
+    """A lane's report with its clone's line under it."""
+    if git == "":
+        return report
+    return report + " [" + git + "]" if report != "" else "[" + git + "]"
+
+
+task reported(l: Lane, report: str) -> Lane:
+    """`l` with another report."""
+    return Lane(l.orchestrator, l.name, l.model, l.clone, l.branch, l.issue, l.state, report, l.brief, l.updated_at, l.box)
+
+
+task overlay(db: Lane, s: ScanLane) -> Lane:
+    """The posted lane `db` where the manifest `s` is the newer write: the
+    manifest's fields, the posted orchestrator, and the posted brief, box
+    and issue where the manifest has none."""
+    m: Lane = s.lane
+    return Lane(db.orchestrator, m.name, m.model, m.clone, m.branch, m.issue if m.issue > 0 else db.issue, m.state, with_git(m.report, s.git), m.brief if m.brief != "" else db.brief, m.updated_at, m.box if m.box != "" else db.box)
+
+
+task alone(s: ScanLane) -> Lane:
+    """A manifest's lane that no posted lane matches, with its clone's line."""
+    return reported(s.lane, with_git(s.lane.report, s.git))
+
+
+task same_lane(l: Lane, s: ScanLane) -> bool:
+    """Whether the posted lane `l` is the manifest's: the same name, and the
+    same orchestrator when the manifest names one (`auto` matches any)."""
+    return l.name == s.lane.name and (s.lane.orchestrator == "auto" or l.orchestrator == s.lane.orchestrator)
+
+
+task index_of(lanes: List[Lane], s: ScanLane) -> int:
+    """The index of the posted lane the manifest `s` is, -1 for none."""
+    for i in range(len(lanes)):
+        if same_lane(lanes[i], s):
+            return i
+    return -1
+
+
+task put(lanes: List[Lane], i: int, l: Lane) -> List[Lane]:
+    """`lanes` with `l` in place of the one at index `i`."""
+    return lanes[0:i] + [l] + lanes[i + 1:]
+
+
+task without(lanes: List[Lane], i: int) -> List[Lane]:
+    """`lanes` without the one at index `i`."""
+    return lanes[0:i] + lanes[i + 1:]
+
+
+struct Merged:
+    """The lanes the page shows: those not done, and the finished ones."""
+    live: List[Lane]
+    finished: List[Lane]
+
+
+task clone_line(clones: List[List[str]], dir: str) -> str:
+    """The state line of the clone at `dir`, "" for none."""
+    for c in clones:
+        if c[0] == dir and dir != "":
+            return c[1]
+    return ""
+
+
+task has_manifest(scans: List[ScanLane], l: Lane) -> bool:
+    """Whether a manifest is the posted lane `l`."""
+    for s in scans:
+        if same_lane(l, s):
+            return True
+    return False
+
+
+task with_clone_lines(lanes: List[Lane], scans: List[ScanLane], clones: List[List[str]]) -> List[Lane]:
+    """The posted `lanes` with their clone's line added to those no manifest
+    names."""
+    mut out: List[Lane] = []
+    for l in lanes:
+        if has_manifest(scans, l):
+            out.append(l)
+        else:
+            out.append(reported(l, with_git(l.report, clone_line(clones, l.clone))))
+    return out
+
+
+task merge_lanes(live: List[Lane], finished: List[Lane], scans: List[ScanLane], clones: List[List[str]], first_page: bool) -> Merged:
+    """The posted lanes with the manifests merged in. A manifest and a posted
+    lane of one name are one lane, the newer write's fields (the clone's
+    line is added either way); a manifest alone is a lane of its own, a
+    finished one only on the first page of the finished lanes. A posted lane
+    with no manifest gets the line of its clone from `clones` (`scan_clones`)."""
+    mut now: List[Lane] = with_clone_lines(live, scans, clones)
+    mut fin: List[Lane] = finished
+    for s in scans:
+        name: str = s.lane.name
+        done: bool = s.lane.state == "done"
+        t: int = iso_epoch(s.lane.updated_at)
+        i: int = index_of(now, s)
+        j: int = index_of(fin, s)
+        if i >= 0:
+            if t >= iso_epoch(now[i].updated_at):
+                now = put(now, i, overlay(now[i], s))
+            else:
+                now = put(now, i, reported(now[i], with_git(now[i].report, s.git)))
+            if now[i].state == "done":
+                if first_page:
+                    fin = [now[i]] + fin
+                now = without(now, i)
+        elif j >= 0:
+            if t >= iso_epoch(fin[j].updated_at):
+                fin = put(fin, j, overlay(fin[j], s))
+                if fin[j].state != "done":
+                    now = now + [fin[j]]
+                    fin = without(fin, j)
+        elif not done:
+            now = now + [alone(s)]
+        elif first_page:
+            fin = [alone(s)] + fin
+    return Merged(now, fin)
+
+
+task scan_note(at: str, now_s: int) -> html.Element:
+    """The line under the headings that read the scan: how old it is, or that
+    there is none and the posted rows are shown."""
+    t: int = iso_epoch(at)
+    if t < 0:
+        return html.p().cls("lv-warn").text("no scan yet: the landings, queue and lanes shown are the posted ones")
+    age: int = max(0, now_s - t)
+    if age > scan_stale_s:
+        return html.p().cls("lv-bad").text(f"the scan is {age_text(age)} old (it stopped): the landings, queue and lanes shown are the posted ones")
+    return html.p().cls("rec").text("read from git and files ").add(time_el(at)).text(" (" + age_text(age) + " ago, every " + age_text(scan_period_s) + ")")
+
+
+# --- the scan fixture (loopboard_selftest's and loopboard_scan_test's) --------
+
+task scan_fixture() -> str:
+    """A scan answer: two landings, three queue rows (one out of order), two
+    clone rows and four manifests: a live one with a clone, one a posted lane also has, a
+    finished one and one whose clone could not be read."""
+    t: str = "\t"
+    lines: List[str] = [
+        "landing" + t + "bbbb22222" + t + "2026-11-20T01:00:00Z" + t + "1506" + t + "lang: b <x>",
+        "landing" + t + "aaaa11111" + t + "2026-11-20T00:30:00Z" + t + "0" + t + "lang: a",
+        "queue" + t + "late" + t + "queued" + t + "2026-11-20T00:50:00Z" + t + "/c/late" + t + "h2" + t + "",
+        "queue" + t + "early" + t + "landing" + t + "2026-11-20T00:10:00Z" + t + "/c/early" + t + "h1" + t + "verify: LAND GREEN",
+        "queue" + t + "bad" + t + "failed" + t + "2026-11-20T00:20:00Z" + t + "" + t + "" + t + "STOP: conflict",
+        "lane" + t + "NEW" + t + "" + t + "1564" + t + "sonnet" + t + "/c/new" + t + "b1" + t + "linux" + t + "x" + t + "working" + t + "2026-11-20T00:00:00Z" + t + "2026-11-20T00:55:00Z" + t + "making it" + t + "b1" + t + "2" + t + "3" + t + "2026-11-20T00:40:00Z" + t + "2026-11-20T00:20:00Z" + t + "waiting",
+        "lane" + t + "POSTED" + t + "mine" + t + "0" + t + "opus" + t + "/c/p" + t + "b2" + t + "" + t + "" + t + "ladder-waiting" + t + "2026-11-20T00:00:00Z" + t + "2026-11-20T00:58:00Z" + t + "newer" + t + "b2" + t + "0" + t + "0" + t + "2026-11-20T00:58:00Z" + t + "" + t + "",
+        "lane" + t + "OLDPOST" + t + "" + t + "0" + t + "m" + t + "/c/o" + t + "b3" + t + "" + t + "" + t + "working" + t + "2026-11-19T00:00:00Z" + t + "2026-11-19T00:00:00Z" + t + "stale" + t + "b3" + t + "1" + t + "0" + t + "2026-11-19T00:00:00Z" + t + "" + t + "",
+        "lane" + t + "GONE" + t + "" + t + "0" + t + "m" + t + "/c/g" + t + "b4" + t + "" + t + "" + t + "done" + t + "2026-11-19T00:00:00Z" + t + "2026-11-19T10:00:00Z" + t + "all landed" + t + "" + t + "" + t + "" + t + "" + t + "" + t + "",
+        "clone" + t + "/c/p" + t + "b2" + t + "4" + t + "0" + t + "2026-11-20T00:59:00Z" + t + "" + t + "running",
+        "clone" + t + "/c/o" + t + "" + t + "" + t + "" + t + "" + t + "" + t + "",
+        "lane" + t + "short" + t + "row",
+    ]
+    return "\n".join(lines)

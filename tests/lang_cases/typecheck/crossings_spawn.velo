@@ -1,0 +1,2889 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# domain.velo test cases, group `typecheck`: spawn arguments, task-boundary crossings and captured locals.
+# `# @case <name>` blocks loaded by velo_case(); editing these does not
+# recompile the C test.
+
+# @case domain_name_spawn_unknown
+"""`spawn w() inside e` naming a domain that is not the innermost open one
+is a NAME error in the CHECKER (#58) — the one pass both backends run, so
+the C path rejects what the VM rejects instead of silently spawning into
+d. The VM compiler's own arm is defence-in-depth for the checker-less
+path."""
+task w() -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn w() inside e
+        r = await h
+    return r
+
+# @case domain_name_cancel_unknown
+"""`e.cancel()` with only `d` open — same #58 rule, the cancel arm."""
+task w2() -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn w2() inside d
+        e.cancel()
+        r = await h
+    return r
+
+# @case domain_name_outer_shadowed
+"""Naming the OUTER Domain from inside a nested one is unknown — an inner
+block SHADOWS the enclosing name (only the innermost is addressable),
+matching the VM compiler's rule exactly. Addressing an outer scope would
+need a scope index on the opcodes (its own slice, per the backlog)."""
+task w3() -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as outer:
+        with Domain() as inner:
+            h = spawn w3() inside outer
+            r = await h
+    return r
+
+# @case domain_name_spawn_outside
+"""`spawn w() inside d` with NO Domain open at all is rejected by the
+CHECKER (gitea #96) with the VM compiler's own message, so the native path
+no longer reaches its gate decline for this shape."""
+task w() -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """d"""
+    h = spawn w() inside d
+    return await h
+
+# @case domain_name_cancel_outside
+"""`d.cancel()` after the Domain block has closed — nothing is open, so it
+is an ordinary method call on `d`, which is unbound there."""
+task w4() -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn w4() inside d
+        r = await h
+    d.cancel()
+    return r
+
+# @case domain_name_legal_shapes
+"""The accepted shapes: the innermost name, a nested Domain re-using the
+outer's name (shadowing), and cancel inside its own scope."""
+task w5() -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn w5() inside d
+        with Domain() as d:
+            b = spawn w5() inside d
+            d.cancel()
+            r += await b
+        r += await a
+    return r
+
+# @case spawn_target_protocol_method_rejected
+"""`spawn h.handle() inside d` where `h`'s STATIC type is a protocol is
+accepted by check_call as an ordinary method call, but neither backend can
+spawn it: the VM's SPAWN arm requires a bare IDENT callee (fn_lookup/
+coro_lookup by name) and the native gate's spawn_target_decl requires the
+same, so this used to type-check and then fail late on the VM ("spawn
+requires a named task") while declining natively (gitea #285). Rejected
+here instead, at the one checker both backends share."""
+protocol Handler:
+    """A thing that handles."""
+    def handle(self) -> int
+
+struct H:
+    """A handler."""
+    x: int
+    def handle(self) -> int:
+        """impl."""
+        return self.x + 1
+
+task main() -> int:
+    """d"""
+    h: Handler = H(6)
+    with Domain() as d:
+        f = spawn h.handle() inside d
+        v: int = await f
+    return v
+
+# @case spawn_target_struct_method_rejected
+"""Same rule, a CONCRETE struct receiver rather than a protocol one — the
+gate/VM refuse a method-call spawn target regardless of whether the
+receiver's static type is a protocol, a struct, or a sum; this pins the
+struct arm of that same predicate."""
+struct K:
+    """A handler."""
+    x: int
+    def handle(self) -> int:
+        """impl."""
+        return self.x + 1
+
+task main() -> int:
+    """d"""
+    k: K = K(6)
+    with Domain() as d:
+        f = spawn k.handle() inside d
+        v: int = await f
+    return v
+
+# @case spawn_target_dotted_task_accepted
+"""gitea #279 (widening #285): a module-DOTTED spawn target
+(`spawn m.f() inside d`) is now ADMITTED when `m.f` resolves to an ORDINARY
+task in module `m` — both backends gained a real resolver for this shape
+(VM: module_fn_lookup in the SPAWN arm; native: spawn_target_decl now
+delegates to callee_task_decl, the same resolver a plain dotted CALL uses),
+so the #285-era blanket rejection of every dotted spawn target no longer
+holds for this one. `math.floor` is `math`'s own ORDINARY wrapper task (a
+body, not an `@extern`) — see spawn_target_dotted_extern_rejected below for
+the sibling case where the dotted target IS an `@extern` and stays
+rejected, and spawn_target_dotted_module_accepted below for the PLAIN-CALL
+(non-spawn) control this case now matches."""
+import math
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn math.floor(1.5) inside d
+        v: int = await f
+    return v
+
+# @case spawn_target_dotted_alias_accepted
+"""gitea #279: an ALIASED import (`import math as m`) resolves a dotted
+spawn target exactly as the plain name would — dotted_base_module (VM) /
+cg_dotted_base_module (native) / module_lookup (checker) all read the
+alias through velo_ast_import_qualifier, the ONE place an `import X as Y`
+qualifier is read, so a spawn target is not a second copy of that
+resolution that could disagree with the plain dotted-call one."""
+import math as m
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn m.floor(1.5) inside d
+        v: int = await f
+    return v
+
+# @case spawn_target_dotted_extern_rejected
+"""gitea #279: a module-dotted spawn target that resolves to a body-less
+`@extern` (here `math.sqrt`, PUBLIC and blocking, unlike the PRIVATE
+`math._floor` spawn_target_dotted_private_rejected below hits first on) is
+still rejected — cross-module extern/coroutine spawn is unsupported: the
+VM's coro_lookup and build_coro_table are FLAT-name lookups with no module
+filter (a same-named coroutine extern in two modules would collide), and
+native's coroutine-spawn lowering has no dotted-target model. Declined
+explicitly by the checker rather than reaching either backend's unbuilt
+path."""
+import math
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn math.sqrt(4.0) inside d
+        v: float = await f
+    return v
+
+# @case spawn_target_dotted_private_rejected
+"""gitea #279: a module-dotted spawn target naming a module-PRIVATE
+declaration (`math._floor`, the leading underscore — #27) is rejected with
+the SAME "is private to module" wording the plain dotted CALL arm already
+gives a private member access, checked before existence/kind (a private
+name is rejected on its lexeme alone, whether or not a member of that name
+even exists) — so this fires ahead of the `@extern` check above even
+though `_floor` is ALSO an extern; the two rejected-dotted-spawn cases are
+kept apart on purpose so each pins its own message."""
+import math
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn math._floor(1.5) inside d
+        v: float = await f
+    return v
+
+# @case spawn_target_dotted_unknown_rejected
+"""gitea #279: a module-dotted spawn target naming NO member of the module
+at all is "unknown task 'math.nonexistent_task_xyz'" — the dotted twin of
+spawn_target_local_no_task_rejected below, and the reason
+spawn_dotted_task_sig's NULL is reported with the qualified name rather
+than the bare member: 'unknown task' about a member that never existed
+must not read like a report about some OTHER 'nonexistent_task_xyz' in
+scope."""
+import math
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn math.nonexistent_task_xyz(1.5) inside d
+        v: float = await f
+    return v
+
+# @case spawn_target_function_value_rejected
+"""`spawn other(...) inside d` where a LOCAL variable named `other` holds a
+function value, and a DIFFERENT top-level task is *also* named `other`: the
+VM's SPAWN arm resolves the callee by bare-name lookup in the function
+table (fn_lookup), ignoring the local scope entirely, so this used to
+silently spawn the unrelated top-level `other` instead of the local's
+`worker` (measured: `other = worker; spawn other(...)` ran `other`,
+printing 600, not `worker`'s 7). Rejected here instead, with the message
+naming what actually happened: a local shadows a REAL same-named task
+(the review-fixed wording — see spawn_target_local_no_task_rejected below
+for the sibling case where no such task exists at all)."""
+task other(n: int) -> int:
+    """A different task with a distinct effect — the one a shadowing spawn
+    must NOT silently reach."""
+    return n * 100
+
+task worker(n: int) -> int:
+    """The task the local variable actually points to."""
+    return n + 1
+
+task main() -> int:
+    """d"""
+    other = worker
+    with Domain() as d:
+        f = spawn other(6) inside d
+        v: int = await f
+    return v
+
+# @case spawn_target_local_no_task_rejected
+"""The sibling of spawn_target_function_value_rejected: a LOCAL of the
+target's name exists, but NO task of that name exists anywhere (unlike the
+case above, where a same-named `other` task is the very thing being
+shadowed). Checking sig_lookup BEFORE sym_find (gitea #285 review finding)
+is what keeps the diagnostic truthful here — the naive order flagged
+'a local value shadows the task name' even though no task named `h` was
+ever declared to shadow."""
+task main() -> int:
+    """d"""
+    h: int = 5
+    with Domain() as d:
+        f = spawn h() inside d
+        v: int = await f
+    return v
+
+# @case spawn_target_dotted_module_accepted
+"""The PLAIN-CALL twin of spawn_target_dotted_task_accepted above: a
+module-dotted CALL outside of `spawn` is unaffected by this rule — #26's
+dotted-access resolution still runs a plain `math.floor(...)` on both
+backends, exactly as `spawn math.floor(...) inside d` now does too (gitea
+#279 lifted the old blanket rejection for this shape). This control
+predates #279 and stays: it is what proves the SPAWN-specific gate never
+touches an ordinary dotted call."""
+import math
+
+task main() -> int:
+    """d"""
+    return math.floor(1.5)
+
+# @case error_enum_method_spawn_rejected
+"""REJECTED (this slice's scope boundary, gitea #68 S2): a suspending
+construct (`with Domain()` / spawn / await / select / sleep / cancel, or a
+coop loop) inside an enum method body is refused — see the mut_self case's
+doc for why."""
+task helper() -> int:
+    """d"""
+    return 1
+
+enum Color:
+    RED
+    GREEN
+
+    def bad(self) -> int:
+        """d"""
+        with Domain() as d:
+            h = spawn helper() inside d
+            return await h
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case unnamed_set_in_tuple_return_rejected
+"""m"""
+task pair():
+    """gitea #431: an inferred return whose tuple carries a bare set()"""
+    return (set(), 1)
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case unnamed_dict_return_rejected
+"""m"""
+task fresh():
+    """gitea #431: an unannotated `return {}` names no key/value type"""
+    return {}
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case unnamed_list_return_rejected
+"""m"""
+task fresh():
+    """gitea #431: an unannotated `return []` names no element type"""
+    return []
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case unnamed_list_return_method_rejected
+"""m"""
+struct Box:
+    n: int
+    def fresh(self):
+        """gitea #431: the method twin of the task rule"""
+        return []
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case unnamed_set_in_list_binding_rejected
+"""m"""
+task main() -> int:
+    """gitea #431: `[set()]` is `x = set()` one level down"""
+    xs = [set()]
+    return 0
+
+# @case unnamed_dict_in_tuple_binding_rejected
+"""m"""
+task main() -> int:
+    """gitea #431: `mut` binding of a tuple holding `{}`"""
+    mut t = ({}, 1)
+    return 0
+
+# @case unnamed_set_binding_names_set
+"""m"""
+task main() -> int:
+    """gitea #431: the hint names the container KIND"""
+    x = set()
+    return 0
+
+# @case unnamed_dict_binding_names_dict
+"""m"""
+task main() -> int:
+    """gitea #431: the hint names the container KIND"""
+    x = {}
+    return 0
+
+# @case unnamed_nested_annotated_ok
+"""m"""
+task pair() -> Tuple[Set[int], int]:
+    """gitea #431 control: the annotation names every element type"""
+    return (set(), 1)
+
+task rows() -> List[int]:
+    """control"""
+    return []
+
+task main() -> int:
+    """d"""
+    xs: List[Set[int]] = [set()]
+    t: Tuple[Dict[str, int], int] = ({}, 1)
+    mut d: Dict[str, List[int]] = {"a": []}
+    return len(pair()[0]) + len(rows()) + len(xs) + t[1]
+
+# @case set_join_with_bare_set_ok
+"""m"""
+task pick(c: bool, s: Set[int]):
+    """gitea #431 (3): a Set[int] and a bare set() join to Set[int], in either
+    order -- the unannotated return is typed, so it is NOT the unnamed rule"""
+    if c:
+        return s
+    return set()
+
+task pick2(c: bool, s: Set[int]):
+    """the other order"""
+    if c:
+        return set()
+    return s
+
+task main() -> int:
+    """d"""
+    a: Set[int] = {1}
+    mut x = pick(True, a)
+    mut y = pick2(False, a)
+    return len(x) + len(y)
+
+# @case chan_result_spawn_direct_rejected
+"""m"""
+task mk() -> Chan[int]:
+    """a task that mints and returns a channel"""
+    c: Chan[int] = Chan()
+    return c
+
+task main() -> int:
+    """gitea #487: a spawned task's result may not BE a channel"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        c = await f
+    return 0
+
+# @case chan_result_spawn_struct_rejected
+"""m"""
+struct Link:
+    ch: Chan[int]
+    n: int
+
+task mk() -> Link:
+    """a task returning a struct that holds a channel"""
+    c: Chan[int] = Chan()
+    return Link(c, 1)
+
+task main() -> int:
+    """gitea #487: ... or a struct FIELD holding one"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        l = await f
+    return 0
+
+# @case chan_result_spawn_tuple_rejected
+"""m"""
+task mk() -> Tuple[Chan[int], int]:
+    """a task returning a tuple with a channel position"""
+    c: Chan[int] = Chan()
+    return (c, 1)
+
+task main() -> int:
+    """gitea #487: ... or a TUPLE position"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        t = await f
+    return 0
+
+# @case chan_result_spawn_nested_rejected
+"""m"""
+struct Link:
+    ch: Chan[int]
+
+task mk() -> List[Link]:
+    """a channel two levels down: a list of structs holding one"""
+    c: Chan[int] = Chan()
+    return [Link(c)]
+
+task main() -> int:
+    """gitea #487: the walk is transitive"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        ls = await f
+    return 0
+
+# @case chan_result_spawn_fallible_rejected
+"""m"""
+error struct Boom:
+    code: int
+
+task mk() -> Chan[int] ! Boom:
+    """a fallible task whose ok half is a channel"""
+    c: Chan[int] = Chan()
+    return c
+
+task main() -> int:
+    """gitea #487: the union's ok half counts"""
+    with Domain() as d:
+        f = spawn mk() inside d
+    return 0
+
+# @case chan_result_sync_call_ok
+"""m"""
+struct Link:
+    ch: Chan[int]
+
+task mk() -> Link:
+    """returns a struct holding a channel"""
+    c: Chan[int] = Chan()
+    send(c, 7)
+    return Link(c)
+
+task main() -> int:
+    """gitea #487 control: a SYNC call returning a channel is legal -- it
+    shares its caller's channel pool, so nothing is freed early; and a spawn
+    that takes a channel as an ARGUMENT (the spawner outlives it) is too"""
+    l = mk()
+    return recv(l.ch)
+
+# @case chan_arg_spawn_int_result_ok
+"""m"""
+task feed(c: Chan[int]) -> int:
+    """a child that takes a channel and returns a plain int"""
+    send(c, 3)
+    return 1
+
+task main() -> int:
+    """gitea #487 control: a channel as an ARGUMENT crosses; the result is an int"""
+    c: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn feed(c) inside d
+        r = await f
+    return r + recv(c)
+
+# ---- #567 S4: a lambda may not capture a value no task boundary copies ----
+
+# @case lambda_capture_chan_refused
+"""m"""
+task main() -> int:
+    """a Chan capture: the E5/E6 FUNC cell would have to REFUSE per slot"""
+    ch: Chan[int] = Chan(1)
+    send(ch, 3)
+    f: () -> int = lambda: recv(ch)
+    return f()
+
+# @case lambda_capture_socket_refused
+"""m"""
+task main() -> int ! IoError:
+    """a Socket capture: the E1 cell would have to MOVE per slot"""
+    s: Socket = listen(0) !
+    f: (int) -> int = lambda x: x + sock_port(s)
+    close(s)
+    return f(1)
+
+# @case lambda_capture_file_refused
+"""m"""
+task main() -> int ! IoError:
+    """a File capture, the Socket's twin"""
+    fh: File = open("x") !
+    f: (int) -> int = lambda x: x + 1 + len(readline(fh))
+    return f(1)
+
+# @case lambda_capture_struct_chan_refused
+"""m"""
+struct Box:
+    ch: Chan[int]
+    k: int
+
+task main() -> int:
+    """a struct HOLDING a channel is refused as a capture too (the reach
+    walk, tls_reach's third leaf)"""
+    b: Box = Box(Chan(1), 2)
+    f: (int) -> int = lambda x: x + b.k
+    return f(1)
+
+# @case lambda_beside_chan_ok
+"""m"""
+task main() -> int:
+    """a lambda that reads only a scalar beside a channel captures no
+    handle: accepted"""
+    ch: Chan[int] = Chan(1)
+    send(ch, 3)
+    k: int = recv(ch)
+    f: (int) -> int = lambda x: x + k
+    return f(1)
+
+# @case lambda_capture_generic_protocol_may_hold_chan_refused
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task wrap(p: Sized) -> (int) -> int:
+    """the checker sees the lambda before any Box instance exists"""
+    return lambda x: x + p.size()
+
+task main() -> int:
+    """a protocol capture whose generic implementor may hold a Chan in some
+    instance: refused by the tainted walk (gitea #683's pair), so the first
+    check and the re-check agree"""
+    c: Chan[int] = Chan()
+    f: (int) -> int = wrap(Box(c, 4))
+    return f(1)
+
+# @case lambda_capture_concrete_protocol_ok
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task main() -> int:
+    """gitea #707: `s` is declared Sized but bound to a Box[int]; the capture
+    walk reads the held Box[int], so the generic implementor's parameter does
+    not taint it"""
+    s: Sized = Box(1, 5)
+    f: (int) -> int = lambda x: x + s.size()
+    return f(1)
+
+# @case lambda_capture_concrete_protocol_chan_refused
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task main() -> int:
+    """gitea #707: the held value is a Box[Chan[int]]: refused with the
+    STRICT text (a real channel), not the generic-parameter one"""
+    c: Chan[int] = Chan()
+    s: Sized = Box(c, 5)
+    f: (int) -> int = lambda x: x + s.size()
+    return f(1)
+
+# @case lambda_capture_concrete_protocol_rebound_refused
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task main() -> int:
+    """gitea #707: a rebinding forgets the held type, so the declared
+    protocol's generic implementors are asked, and one is a Box[Chan[int]]"""
+    c: Chan[int] = Chan()
+    other: Sized = Box(c, 7)
+    s: Sized = Box(1, 5)
+    s = Box(2, 6)
+    f: (int) -> int = lambda x: x + s.size()
+    return f(1)
+
+# @case lambda_capture_concrete_protocol_rebound_ok
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task main() -> int:
+    """a rebinding forgets the held type, so the declared protocol's generic
+    implementors are asked; the only instance holds an int: accepted"""
+    s: Sized = Box(1, 5)
+    s = Box(2, 6)
+    f: (int) -> int = lambda x: x + s.size()
+    return f(1)
+
+# @case lambda_capture_concrete_protocol_loop_rebound_refused
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task main() -> int:
+    """gitea #707: the loop rebinds `s` to a Box[Chan[int]] after the lambda;
+    the second iteration's capture holds it, so the body is re-checked and
+    the lambda refused"""
+    c: Chan[int] = Chan()
+    s: Sized = Box(1, 5)
+    for i in range(2):
+        f: (int) -> int = lambda x: x + s.size()
+        s = Box(c, 6)
+    return 0
+
+# @case lambda_capture_concrete_protocol_join_refused
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task pick(k: int) -> int:
+    """gitea #707: the arms bind `s` to DIFFERENT held types (a Box[Chan[int]]
+    and a Box[int]); past the join neither is known, so the declared
+    protocol's generic implementor taints the walk"""
+    c: Chan[int] = Chan()
+    s: Sized = Box(1, 5)
+    if k > 0:
+        s: Sized = Box(c, 6)
+    else:
+        s: Sized = Box(1, 7)
+    f: (int) -> int = lambda x: x + s.size()
+    return f(1)
+
+# @case lambda_capture_concrete_protocol_continue_refused
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task main() -> int:
+    """gitea #707 review: a rebinding on a `continue` edge reaches the next
+    iteration's lambda although that arm's state is dropped at the join"""
+    c: Chan[int] = Chan()
+    s: Sized = Box(1, 5)
+    mut i: int = 0
+    while i < 3:
+        f: (int) -> int = lambda x: x + s.size()
+        i += 1
+        if i == 1:
+            s = Box(c, 6)
+            continue
+    return 0
+
+# @case lambda_capture_concrete_protocol_break_refused
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task main() -> int:
+    """gitea #707 review: a rebinding on a `break` edge reaches the lambda
+    after the loop"""
+    c: Chan[int] = Chan()
+    s: Sized = Box(1, 5)
+    mut i: int = 0
+    while i < 3:
+        if i == 0:
+            s = Box(c, 6)
+            break
+        i += 1
+    f: (int) -> int = lambda x: x + s.size()
+    return f(1)
+
+# @case lambda_capture_concrete_protocol_defer_refused
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task main() -> int:
+    """gitea #707 review: a defer body runs at scope exit, after a later
+    rebinding, so it never trusts the held type"""
+    c: Chan[int] = Chan()
+    s: Sized = Box(1, 5)
+    defer:
+        f: (int) -> int = lambda x: x + s.size()
+        print(f(1))
+    s = Box(c, 6)
+    return 0
+
+# @case lambda_capture_concrete_protocol_while_cond_refused
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task call_it(f: (int) -> int) -> int:
+    """d"""
+    return f(1)
+
+task main() -> int:
+    """gitea #707 review: the while condition re-runs after the body rebinds
+    `s`, so its lambda never trusts the held type"""
+    c: Chan[int] = Chan()
+    s: Sized = Box(1, 5)
+    mut i: int = 0
+    while call_it(lambda x: x + s.size()) > 0 and i < 2:
+        s = Box(c, 6)
+        i += 1
+    return 0
+
+# @case lambda_capture_concrete_protocol_while_cond_if_refused
+"""m"""
+protocol Sized:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task call_it(f: (int) -> int) -> int:
+    """d"""
+    return f(1)
+
+task main() -> int:
+    """the same, the rebinding under an `if` in the body"""
+    c: Chan[int] = Chan()
+    s: Sized = Box(1, 5)
+    mut i: int = 0
+    while i < 3 and call_it(lambda x: x + s.size()) > 0:
+        if i == 1:
+            s = Box(c, 6)
+        i += 1
+    return 0
+
+# @case chan_elem_struct_fn_field_refused
+"""m"""
+struct Op:
+    k: int
+    f: (int) -> int
+
+task main() -> int:
+    """a struct holding a function value is not a channel element (E7, at
+    any depth)"""
+    ch: Chan[Op] = Chan()
+    return 0
+
+# @case chan_elem_list_of_fn_refused
+"""m"""
+task main() -> int:
+    """a List of function values is not a channel element (E7, at any
+    depth)"""
+    ch: Chan[List[(int) -> int]] = Chan()
+    return 0
+
+# @case chan_elem_generic_protocol_fn_refused
+"""m"""
+protocol Pr:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task main() -> int:
+    """a generic implementor instantiated with a function type, behind a
+    protocol channel element: settled after the fixpoint"""
+    f: (int) -> int = lambda x: x + 1
+    b: Pr = Box(f, 3)
+    ch: Chan[Pr] = Chan()
+    return b.size()
+
+# @case chan_elem_generic_variant_fn_refused
+"""m"""
+struct Cell[T]:
+    v: T
+
+struct Plain:
+    n: int
+
+type S = Cell | Plain
+
+task mk(f: (int) -> int) -> S:
+    """d"""
+    return Cell(f)
+
+task main() -> int:
+    """a sum variant instantiated with a function type, as a channel
+    element"""
+    f: (int) -> int = lambda x: x + 1
+    s: S = mk(f)
+    ch: Chan[S] = Chan()
+    return 0
+
+# @case chan_elem_generic_protocol_int_ok
+"""m"""
+protocol Pr:
+    def size(self) -> int
+
+struct Box[T]:
+    v: T
+    n: int
+
+    def size(self) -> int:
+        """size."""
+        return self.n
+
+task main() -> int:
+    """the same shape instantiated with an int: accepted"""
+    b: Pr = Box(1, 3)
+    ch: Chan[Pr] = Chan()
+    return b.size()
+
+# @case lambda_spawn_inside_enclosing_domain_refused
+"""m"""
+task kid(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """a lambda body is compiled with no open Domain and may run after the
+    block closed: `inside d` there names no Domain (gitea #546 G7)"""
+    with Domain() as d:
+        f = lambda: spawn kid(1) inside d
+        print(1)
+# ---------------------------------------------------------------------------
+# gitea #713 (#546 G4, DEC-546-2 (a)): the CHECKER owns every crossing REFUSE
+# cell of the result edge and the channel element, at ANY depth -- one reach
+# walk over the crossing table's member column (tc_type_cross_refused). The
+# result edge is refused where the value CROSSES (the `await`, a select
+# capture); a future result at the spawn (the VM faults the child at its
+# finish). Each shape below used to pass the checker and fault on every VM
+# run ("awaited task failed", "cannot send this value on a channel", 1304).
+
+# @case g4_await_file_moves
+"""m"""
+task opener() -> File:
+    """a File result MOVES out (the E5 FILE cell, gitea #468)"""
+    match open("g4a.tmp", "w"):
+        case IoError(p, c):
+            return opener()
+        case f:
+            return f
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn opener() inside d
+        h: File = await f
+    close(h)
+    return 0
+
+# @case g4_await_struct_file_rejected
+"""m"""
+struct H:
+    """d"""
+    f: File
+    n: int
+
+task opener() -> H:
+    """a struct FIELD holding a File"""
+    match open("g4b.tmp", "w"):
+        case IoError(p, c):
+            return opener()
+        case f:
+            return H(f, 4)
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn opener() inside d
+        h: H = await f
+    close(h.f)
+    return h.n
+
+# @case g4_await_list_struct_file_rejected
+"""m"""
+struct S:
+    """d"""
+    f: File
+
+task mk() -> List[S]:
+    """a List of a struct holding a File (two levels down)"""
+    mut xs: List[S] = []
+    return xs
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        xs: List[S] = await f
+    return len(xs)
+
+# @case g4_await_tuple_file_rejected
+"""m"""
+task mk() -> Tuple[int, File]:
+    """a tuple POSITION holding a File"""
+    match open("g4d.tmp", "w"):
+        case IoError(p, c):
+            return mk()
+        case f:
+            return (1, f)
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        t: Tuple[int, File] = await f
+    close(t[1])
+    return t[0]
+
+# @case g4_await_sum_variant_file_rejected
+"""m"""
+struct A:
+    """d"""
+    f: File
+
+struct B:
+    """d"""
+    n: int
+
+type S = A | B
+
+task mk() -> S:
+    """a sum VARIANT holding a File (statically: the variant may be it)"""
+    return B(3)
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        s: S = await f
+    return 0
+
+# @case g4_chan_elem_protocol_open_implementor_ok
+"""m"""
+protocol Src:
+    def next(mut self) -> str
+
+struct Empty:
+    """d"""
+    n: int
+    def next(mut self) -> str:
+        """d"""
+        return ""
+
+struct ChanSrc:
+    """an implementor holding a channel, defined anywhere in the program"""
+    c: Chan[str]
+    def next(mut self) -> str:
+        """d"""
+        return recv(self.c)
+
+struct Resp:
+    """d"""
+    status: int
+    source: Src
+
+task main() -> int:
+    """a PROTOCOL's implementors are an OPEN set: the crossing walk does not
+    enumerate them (the stdlib's `Chan[Request, Response]` shape, whose
+    Response.source a program may implement over a channel), so this element
+    type stays legal; a ChanSrc actually sent is the VM's run-time refusal"""
+    ch: Chan[Resp] = Chan(2)
+    send(ch, Resp(200, Empty(0)))
+    r: Resp = recv(ch)
+    return r.status
+
+# @case g4_await_fallible_file_moves
+"""m"""
+task mk() -> File ! IoError:
+    """the ok half of a fallible result is a File"""
+    f: File = open("g4g.tmp", "w") !
+    return f
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        h = await f
+    return 0
+
+# @case g4_await_struct_socket_rejected
+"""m"""
+struct H:
+    """d"""
+    s: Socket
+
+task mk() -> H:
+    """a Socket NESTED in a result: no move (only a bare Socket moves)"""
+    match listen(0):
+        case IoError(p, c):
+            return mk()
+        case s:
+            return H(s)
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        h: H = await f
+    close(h.s)
+    return 0
+
+# @case g4_spawn_result_inferred_future_rejected
+"""m"""
+task w(n: int) -> int:
+    """d"""
+    return n
+
+task mk(n: int):
+    """an INFERRED future result"""
+    with Domain() as d:
+        f = spawn w(n) inside d
+        return f
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        g = spawn mk(4) inside d
+    return 0
+
+# @case g4_await_generic_box_file_rejected
+"""m"""
+struct Box[T]:
+    """d"""
+    v: T
+
+task mk() -> Box[File]:
+    """a generic struct INSTANCE whose substituted field is a File"""
+    match open("g4j.tmp", "w"):
+        case IoError(p, c):
+            return mk()
+        case f:
+            return Box(f)
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        b: Box[File] = await f
+    close(b.v)
+    return 0
+
+# @case g4_select_capture_file_moves
+"""m"""
+task get() -> File:
+    """d"""
+    match open("g4k.tmp", "w"):
+        case IoError(p, c):
+            return get()
+        case f:
+            return f
+
+task opener() -> File:
+    """d"""
+    time.sleep(1)
+    return get()
+
+task main() -> int:
+    """a select CAPTURE of a File result moves too (the E6 FILE cell)"""
+    with Domain() as d:
+        f = spawn opener() inside d
+        select:
+            case h = await f:
+                close(h)
+                return 3
+    return 0
+import time
+# @case g4_chan_elem_struct_chan_ok
+"""m"""
+struct Box:
+    """d"""
+    c: Chan[int]
+
+task main() -> int:
+    """a channel element STRUCT holding a Chan: shared, counted (gitea
+    #1451)"""
+    outer: Chan[Box] = Chan(2)
+    return 0
+
+# @case g4_chan_elem_struct_file_rejected
+"""m"""
+struct H:
+    """d"""
+    f: File
+
+task main() -> int:
+    """a channel element STRUCT holding a File"""
+    c: Chan[H] = Chan(2)
+    return 0
+
+# @case g4_chan_elem_list_chan_ok
+"""m"""
+task main() -> int:
+    """a channel element List holding Chans: each shared, counted"""
+    outer: Chan[List[Chan[int]]] = Chan(2)
+    return 0
+
+# @case g4_chan_elem_dict_struct_socket_rejected
+"""m"""
+struct H:
+    """d"""
+    s: Socket
+
+task main() -> int:
+    """a Dict value two levels down holds a Socket"""
+    c: Chan[Dict[str, H]] = Chan(2)
+    return 0
+
+# @case g4_chan_elem_tuple_struct_file_rejected
+"""m"""
+struct H:
+    """d"""
+    f: File
+
+task main() -> int:
+    """a tuple POSITION's struct holds a File"""
+    c: Chan[Tuple[int, H]] = Chan(2)
+    return 0
+
+# @case g4_chan_elem_struct_func_rejected
+"""m"""
+struct H:
+    """d"""
+    f: (int) -> int
+
+task main() -> int:
+    """a nested function value keeps its DEC-567-4 message"""
+    c: Chan[H] = Chan(2)
+    return 0
+
+# @case g4_chan_elem_protocol_impl_func_rejected
+"""m"""
+protocol Shape:
+    def area(self) -> int
+
+struct Op:
+    """an implementor holding a function value"""
+    f: (int) -> int
+    def area(self) -> int:
+        """d"""
+        return self.f(2)
+
+task main() -> int:
+    """a function value behind a PROTOCOL element stays refused (DEC-567-4):
+    the FUNC walk enumerates implementors, unlike the crossing member walk"""
+    c: Chan[Shape] = Chan(2)
+    return 0
+
+# gitea #713 review: the SAME generic decl twice on one path is walked per
+# instance, and a fallible result's ERROR half is walked too.
+# @case g4_await_box_box_file_rejected
+"""m"""
+struct Box[T]:
+    """d"""
+    v: T
+
+task mk() -> Box[Box[File]]:
+    """d"""
+    match open("f5.tmp", "w"):
+        case IoError(p, c):
+            return mk()
+        case f:
+            return Box(Box(f))
+
+task main() -> int:
+    """Box[Box[File]] awaited."""
+    with Domain() as d:
+        g = spawn mk() inside d
+        got: Box[Box[File]] = await g
+    close(got.v.v)
+    return 2
+
+# @case g4_chan_elem_box_box_rejected
+"""m"""
+struct H:
+    """d"""
+    f: File
+    n: int
+
+task opener() -> H:
+    """d"""
+    match open("pp.tmp", "w"):
+        case IoError(p, c):
+            return opener()
+        case f:
+            return H(f, 4)
+
+struct Box[T]:
+    """d"""
+    v: T
+
+task main() -> int:
+    """Chan[Box[Box[H]]]: the same generic decl twice on one path."""
+    ch: Chan[Box[Box[H]]] = Chan(2)
+    b: Box[Box[H]] = Box(Box(opener()))
+    send(ch, b)
+    got: Box[Box[H]] = recv(ch)
+    return got.v.v.n
+
+# @case g4_chan_elem_polyrec_rejected
+"""m"""
+struct H:
+    """d"""
+    f: File
+    n: int
+
+task opener() -> H:
+    """d"""
+    match open("pp.tmp", "w"):
+        case IoError(p, c):
+            return opener()
+        case f:
+            return H(f, 4)
+
+struct R[T]:
+    """d"""
+    x: T
+    r: List[R[H]]
+
+task main() -> int:
+    """polymorphic recursion: R[int] holds R[H] which holds a File."""
+    h = opener()
+    empty: List[R[H]] = []
+    inner: R[H] = R(h, empty)
+    outer: R[int] = R(1, [inner])
+    ch: Chan[R[int]] = Chan(2)
+    send(ch, outer)
+    got: R[int] = recv(ch)
+    close(h.f)
+    return got.x
+
+# @case g4_await_error_half_file_rejected
+"""m"""
+error struct E:
+    """d"""
+    xs: List[File]
+
+task mk() -> int ! E:
+    """d"""
+    mut xs: List[File] = []
+    match open("h1.tmp", "w"):
+        case IoError(p, c):
+            return 1
+        case f:
+            xs.append(f)
+    fail E(xs)
+
+task main() -> int:
+    """an error half holding a File, awaited."""
+    with Domain() as d:
+        g = spawn mk() inside d
+        r = await g
+    match r:
+        case E(xs):
+            return len(xs)
+        case v:
+            return v
+
+# @case g4_spawn_error_half_chan_rejected
+"""m"""
+error struct E:
+    """d"""
+    c: List[Chan[int]]
+
+task mk(c: Chan[int]) -> int ! E:
+    """d"""
+    fail E([c])
+
+task main() -> int:
+    """an error half holding a Chan, awaited."""
+    c: Chan[int] = Chan(2)
+    with Domain() as d:
+        g = spawn mk(c) inside d
+        r = await g
+    match r:
+        case E(xs):
+            return len(xs)
+        case v:
+            return v
+
+# Controls: what stays legal.
+
+# @case g4_chan_elem_polyrec_divergent_ok
+"""m"""
+struct Box[T]:
+    """d"""
+    v: T
+
+struct R[T]:
+    """d"""
+    x: T
+    r: List[R[Box[T]]]
+
+task main() -> int:
+    """DIVERGENT polymorphic recursion (each level a new instance, nothing
+    refused inside): the walk follows a revisited generic decl's type
+    arguments only, so it terminates and admits it (gitea #713 review)"""
+    e: List[R[Box[int]]] = []
+    ch: Chan[R[int]] = Chan(2)
+    send(ch, R(1, e))
+    got: R[int] = recv(ch)
+    return got.x
+
+# @case g741_spawn_arg_struct_file_rejected
+"""m"""
+struct H:
+    """d"""
+    f: File
+
+task use(a: H) -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """a struct holding a File as a spawn ARGUMENT (E1 member column)"""
+    match open("g741.tmp", "w"):
+        case IoError(p, c):
+            return 1
+        case f:
+            h = H(f)
+            with Domain() as d:
+                g = spawn use(h) inside d
+                r: int = await g
+            return r
+    return 0
+
+# @case g741_spawn_arg_nested_struct_file_rejected
+"""m"""
+struct H:
+    """d"""
+    f: File
+
+struct W:
+    """d"""
+    h: H
+
+task use(a: W) -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """a struct two levels down holds a File"""
+    match open("g741.tmp", "w"):
+        case IoError(p, c):
+            return 1
+        case f:
+            h = H(f)
+            with Domain() as d:
+                g = spawn use(W(h)) inside d
+                r: int = await g
+            return r
+    return 0
+
+# @case g741_spawn_arg_list_struct_file_rejected
+"""m"""
+struct H:
+    """d"""
+    f: File
+
+task use(a: List[H]) -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """a List of structs holding a File"""
+    match open("g741.tmp", "w"):
+        case IoError(p, c):
+            return 1
+        case f:
+            h = H(f)
+            with Domain() as d:
+                g = spawn use([h]) inside d
+                r: int = await g
+            return r
+    return 0
+
+# @case g741_spawn_arg_tuple_struct_file_rejected
+"""m"""
+struct H:
+    """d"""
+    f: File
+
+task use(a: Tuple[int, H]) -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """a tuple position's struct holds a File"""
+    match open("g741.tmp", "w"):
+        case IoError(p, c):
+            return 1
+        case f:
+            h = H(f)
+            with Domain() as d:
+                g = spawn use((1, h)) inside d
+                r: int = await g
+            return r
+    return 0
+
+# @case g741_spawn_arg_struct_chan_ok
+"""m"""
+struct H:
+    """d"""
+    c: Chan[int]
+
+task use(a: H) -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """a struct holding a Chan as a spawn ARGUMENT stays legal: a conduit is
+    SHARED on E1 (the parent outlives the joined child)"""
+    h = H(Chan(2))
+    with Domain() as d:
+        g = spawn use(h) inside d
+        r: int = await g
+    return r
+
+# @case g741_spawn_arg_struct_socket_rejected
+"""m"""
+struct Bag:
+    """d"""
+    socks: List[Socket]
+
+task use(b: Bag) -> int:
+    """d"""
+    return len(b.socks)
+
+task main() -> int:
+    """a struct holding Sockets as a spawn ARGUMENT (E1 member column)"""
+    b = Bag([])
+    with Domain() as d:
+        g = spawn use(b) inside d
+        r: int = await g
+    return r
+
+# @case g766_spawn_arg_generic_param_file_rejected
+"""gitea #766: a GENERIC task's parameter is only a type variable until the
+call binds it -- the member walk reads the INSTANTIATED type, so the refusal
+fires at the spawn line (also in a non-recording, front-end-only check)."""
+struct H:
+    """d"""
+    f: File
+
+task use[T](a: T) -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """a struct holding a File passed to a generic parameter"""
+    match open("g766.tmp", "w"):
+        case IoError(p, c):
+            return 1
+        case f:
+            with Domain() as d:
+                g = spawn use(H(f)) inside d
+                r: int = await g
+            return r
+    return 0
+
+# @case g766_spawn_arg_generic_list_param_socket_rejected
+"""gitea #766: the instantiation reaches through a container type argument
+(`a: List[T]` bound to `List[Bag]`)."""
+struct Bag:
+    """d"""
+    socks: List[Socket]
+
+task use[T](a: List[T]) -> int:
+    """d"""
+    return len(a)
+
+task main() -> int:
+    """a List of structs holding Sockets, through a generic parameter"""
+    with Domain() as d:
+        g = spawn use([Bag([])]) inside d
+        r: int = await g
+    return r
+
+# @case g766_spawn_arg_generic_param_plain_ok
+"""gitea #766: a generic parameter bound to a plain value, and a bare File
+bound to `T`, still spawn (the bare handle MOVES)."""
+struct P:
+    """d"""
+    n: int
+
+task use[T](a: T) -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        g = spawn use(P(1)) inside d
+        r: int = await g
+    return r
+
+# @case g4_sync_call_struct_file_ok
+"""m"""
+struct H:
+    """d"""
+    f: File
+    n: int
+
+task opener() -> H:
+    """d"""
+    match open("g4s.tmp", "w"):
+        case IoError(p, c):
+            return opener()
+        case f:
+            return H(f, 4)
+
+task main() -> int:
+    """a SYNC call returning a struct holding a File: no task boundary"""
+    h: H = opener()
+    close(h.f)
+    return h.n
+
+# @case g4_unread_file_results_ok
+"""m"""
+struct H:
+    """d"""
+    f: File
+    n: int
+
+task opener() -> H:
+    """d"""
+    match open("g4u.tmp", "w"):
+        case IoError(p, c):
+            return opener()
+        case f:
+            return H(f, 4)
+
+task opener2() -> File:
+    """d"""
+    match open("g4v.tmp", "w"):
+        case IoError(p, c):
+            return opener2()
+        case f:
+            return f
+
+task main() -> int:
+    """a BARE spawn and a never-awaited one: nothing crosses (both backends
+    run this), so neither spawn is refused -- only an await would be"""
+    with Domain() as d:
+        spawn opener() inside d
+        h = spawn opener2() inside d
+    return 3
+
+# @case g4_spawn_arg_file_move_ok
+"""m"""
+task use(f: File) -> int:
+    """d"""
+    close(f)
+    return 4
+
+task main() -> int:
+    """a File spawn ARGUMENT: the E1 cell MOVES it"""
+    match open("g4t.tmp", "w"):
+        case IoError(p, c):
+            return 1
+        case f:
+            with Domain() as d:
+                g = spawn use(f) inside d
+                r: int = await g
+            return r
+    return 0
+
+# @case g4_spawn_result_sockets_ok
+"""m"""
+task mk() -> Socket ! IoError:
+    """a fallible Socket result: its ok half MOVES (gitea #238)"""
+    s: Socket = listen(0) !
+    return s
+
+task mk2() -> Socket:
+    """a bare Socket result MOVES"""
+    match listen(0):
+        case IoError(p, c):
+            return mk2()
+        case s:
+            return s
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        f = spawn mk() inside d
+        g = spawn mk2() inside d
+        h = await f
+        k: Socket = await g
+    close(k)
+    return 0
+
+# @case g4_spawn_result_range_none_ok
+"""m"""
+struct M:
+    """d"""
+    r: range
+
+task a(n: int) -> range:
+    """d"""
+    return range(n)
+
+task b(n: int) -> None:
+    """d"""
+    print(n)
+
+task c(n: int) -> M:
+    """d"""
+    return M(range(n))
+
+task e(n: int) -> Tuple[int, range]:
+    """d"""
+    return (n, range(n))
+
+task main() -> int:
+    """range / None results SHARE (gitea #714): bare, in a field, in a tuple"""
+    mut t: int = 0
+    with Domain() as d:
+        f1 = spawn a(3) inside d
+        f2 = spawn b(3) inside d
+        f3 = spawn c(3) inside d
+        f4 = spawn e(3) inside d
+        r: range = await f1
+        n: None = await f2
+        m: M = await f3
+        p: Tuple[int, range] = await f4
+    for i in r:
+        t += i
+    return t
+
+# @case g4_spawn_result_struct_func_ok
+"""m"""
+struct M:
+    """d"""
+    f: (int) -> int
+
+task mk(k: int) -> M:
+    """a function value in a result struct COPIES (gitea #567 S4)"""
+    return M(lambda x: x + k)
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        g = spawn mk(4) inside d
+        m: M = await g
+    return m.f(3)
+
+# @case g4_chan_elem_nested_scalars_ok
+"""m"""
+enum Color:
+    """d"""
+    RED
+    GREEN
+
+struct M:
+    """d"""
+    c: Color
+    r: range
+    xs: List[str]
+
+task main() -> int:
+    """an enum / range / List member rides the element's deep copy"""
+    ch: Chan[M] = Chan(2)
+    send(ch, M(Color.GREEN, range(3), ["a"]))
+    m: M = recv(ch)
+    return len(m.xs)
+
+# @case g4_generic_spawn_typevar_ok
+"""m"""
+task ident[T](x: T) -> T:
+    """d"""
+    return x
+
+task wrap[T](x: T) -> T:
+    """a generic body spawning a T-returning task: each clone is asked"""
+    with Domain() as d:
+        f = spawn ident(x) inside d
+        r = await f
+    return r
+
+task main() -> int:
+    """d"""
+    return wrap(3) + len(wrap("ab"))
+# gitea #740: a HAND-WRITTEN defer at a defer body's own top level is refused
+# by the checker (the parser no longer bans it at any depth).
+# @case spawn_move_in_comprehension_element_rejected
+"""gitea #759: a handle-moving spawn in a comprehension element re-moves per element."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task plain(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    with Domain() as d:
+        hs = [spawn reader(g) inside d for i in range(3)]
+        for h in hs:
+            r: int = await h
+    return 0
+
+
+# @case spawn_move_in_comprehension_filter_rejected
+"""gitea #759: the same move in the comprehension FILTER."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task plain(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    with Domain() as d:
+        xs = [i for i in range(3) if (await (spawn reader(g) inside d)) > 0]
+    return 0
+
+
+# @case spawn_nonmoving_in_comprehension_ok
+"""gitea #759 control: a spawn moving no handle in a comprehension element is fine."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task plain(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        hs = [spawn plain(i) inside d for i in range(3)]
+        for h in hs:
+            r: int = await h
+    return 0
+
+
+# @case spawn_move_in_while_condition_rejected
+"""gitea #760: a handle-moving spawn in a while condition re-moves per test."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task plain(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    mut n: int = 0
+    with Domain() as d:
+        while n < 3 and (await (spawn reader(g) inside d)) > 0:
+            n += 1
+    return n
+
+
+# @case spawn_nonmoving_in_while_condition_ok
+"""gitea #760 control: a non-moving spawn in a while condition is fine."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task plain(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """d"""
+    mut n: int = 0
+    with Domain() as d:
+        while n < 3 and (await (spawn plain(n) inside d)) >= 0:
+            n += 1
+    return n
+
+
+# @case spawn_move_in_match_guard_then_use_rejected
+"""gitea #762 (F6b): a failed guard moved the handle, a later arm uses it."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task plain(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    n: int = 1
+    with Domain() as d:
+        match n:
+            case 1 if (await (spawn reader(g) inside d)) < 0:
+                return 1
+            case _:
+                close(g)
+    return 0
+
+
+# @case spawn_nonmoving_in_match_guard_ok
+"""gitea #762 control: a non-moving spawn in a guard, and a guard that only reads a handle."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task plain(n: int) -> int:
+    """d"""
+    return n
+
+task touch(f: File) -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    n: int = 1
+    with Domain() as d:
+        match n:
+            case 1 if (await (spawn plain(n) inside d)) > 0:
+                return 1
+            case 2 if touch(g) == 0:
+                return 2
+            case _:
+                pass
+    close(g)
+    return 0
+
+
+# @case spawn_move_in_for_body_still_rejected
+"""gitea #759/#760 control: the same move in a for BODY stays rejected by the loop rule."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task plain(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    mut total: int = 0
+    with Domain() as d:
+        for i in range(3):
+            total += await (spawn reader(g) inside d)
+    return total
+
+
+# @case spawn_move_in_select_timeout_rejected
+"""gitea #762 sibling: a handle-moving spawn in a select timeout duration."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task boom(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    with Domain() as d:
+        f = spawn boom(1) inside d
+        select:
+            case v = await f:
+                close(g)
+                return v
+            timeout (await (spawn reader(g) inside d)) * 1ms:
+                return 0
+    return 0
+
+# @case while_cond_move_body_revive_ok
+"""gitea #760 (#743 S3): the condition moves g, the body binds it again before the next test."""
+task reader(f: File) -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    mut n: int = 0
+    with Domain() as d:
+        while (await (spawn reader(g) inside d)) == 0 and n < 3:
+            g = stdin()
+            n += 1
+    return n
+
+
+# @case while_cond_move_close_after_loop_rejected
+"""gitea #760 (#743 S3, post-loop rule): the loop leaves through the condition, which moved g; the body's revive does not reach the exit."""
+task reader(f: File) -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    mut n: int = 0
+    with Domain() as d:
+        while (await (spawn reader(g) inside d)) == 0 and n < 3:
+            g = stdin()
+            n += 1
+    close(g)
+    return n
+
+
+# @case match_guard_two_moves_rejected
+"""gitea #762 (F6, #743 S3): a failed first guard moved g; the second guard moves it again."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 0
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    n: int = 1
+    with Domain() as d:
+        match n:
+            case 1 if (await (spawn reader(g) inside d)) > 0:
+                return 1
+            case 1 if (await (spawn reader(g) inside d)) > 0:
+                return 2
+            case _:
+                pass
+    return 0
+
+
+# @case match_guard_single_move_ok
+"""gitea #762 (#743 S3): ONE guard runs once, so a move in it with no later use is fine (the hotfix refused it)."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    n: int = 1
+    with Domain() as d:
+        match n:
+            case 1 if (await (spawn reader(g) inside d)) > 0:
+                return 1
+            case _:
+                pass
+    return 0
+
+
+# @case match_guard_live_arm_before_move_then_use_rejected
+"""gitea #762 (#743 S3 review): the no-match path carries the guard's move."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    n: int = 1
+    with Domain() as d:
+        match n:
+            case 2:
+                pass
+            case 1 if (await (spawn reader(g) inside d)) > 0:
+                return 1
+    close(g)
+    return 0
+
+
+# @case match_guard_move_then_nomatch_use_rejected
+"""gitea #762 (#743 S3 review): every arm diverges, the no-match path still carries the move."""
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    n: int = 1
+    with Domain() as d:
+        match n:
+            case 1 if (await (spawn reader(g) inside d)) > 0:
+                return 1
+            case 2:
+                return 2
+    close(g)
+    return 0
+
+
+# @case match_refine_guard_single_move_ok
+"""gitea #762 (#743 S3 review): a refinement arm's spliced guard does not move twice."""
+type Pos = int where self > 0
+
+task reader(f: File) -> int:
+    """d"""
+    close(f)
+    return 7
+
+task main() -> int:
+    """d"""
+    g = stdin()
+    n: int = 1
+    with Domain() as d:
+        match n:
+            case Pos as p if (await (spawn reader(g) inside d)) > 0:
+                return 1
+            case _:
+                pass
+    return 0
+
+# @case reach_depth_chan_elem_rejected
+"""gitea #1007: a 32-deep struct chain as a channel element is refused for the walk's depth bound, not as a TlsConn."""
+struct W31:
+    """s"""
+    n: int
+struct W30:
+    """s"""
+    c: W31
+struct W29:
+    """s"""
+    c: W30
+struct W28:
+    """s"""
+    c: W29
+struct W27:
+    """s"""
+    c: W28
+struct W26:
+    """s"""
+    c: W27
+struct W25:
+    """s"""
+    c: W26
+struct W24:
+    """s"""
+    c: W25
+struct W23:
+    """s"""
+    c: W24
+struct W22:
+    """s"""
+    c: W23
+struct W21:
+    """s"""
+    c: W22
+struct W20:
+    """s"""
+    c: W21
+struct W19:
+    """s"""
+    c: W20
+struct W18:
+    """s"""
+    c: W19
+struct W17:
+    """s"""
+    c: W18
+struct W16:
+    """s"""
+    c: W17
+struct W15:
+    """s"""
+    c: W16
+struct W14:
+    """s"""
+    c: W15
+struct W13:
+    """s"""
+    c: W14
+struct W12:
+    """s"""
+    c: W13
+struct W11:
+    """s"""
+    c: W12
+struct W10:
+    """s"""
+    c: W11
+struct W9:
+    """s"""
+    c: W10
+struct W8:
+    """s"""
+    c: W9
+struct W7:
+    """s"""
+    c: W8
+struct W6:
+    """s"""
+    c: W7
+struct W5:
+    """s"""
+    c: W6
+struct W4:
+    """s"""
+    c: W5
+struct W3:
+    """s"""
+    c: W4
+struct W2:
+    """s"""
+    c: W3
+struct W1:
+    """s"""
+    c: W2
+struct W0:
+    """s"""
+    c: W1
+
+task main() -> None:
+    """d"""
+    c: Chan[W0] = Chan(2)
+
+# @case reach_depth_spawn_result_rejected
+"""gitea #1007: a 32-deep struct chain as a spawned task's result is refused for the walk's depth bound, not as a channel."""
+struct W31:
+    """s"""
+    n: int
+struct W30:
+    """s"""
+    c: W31
+struct W29:
+    """s"""
+    c: W30
+struct W28:
+    """s"""
+    c: W29
+struct W27:
+    """s"""
+    c: W28
+struct W26:
+    """s"""
+    c: W27
+struct W25:
+    """s"""
+    c: W26
+struct W24:
+    """s"""
+    c: W25
+struct W23:
+    """s"""
+    c: W24
+struct W22:
+    """s"""
+    c: W23
+struct W21:
+    """s"""
+    c: W22
+struct W20:
+    """s"""
+    c: W21
+struct W19:
+    """s"""
+    c: W20
+struct W18:
+    """s"""
+    c: W19
+struct W17:
+    """s"""
+    c: W18
+struct W16:
+    """s"""
+    c: W17
+struct W15:
+    """s"""
+    c: W16
+struct W14:
+    """s"""
+    c: W15
+struct W13:
+    """s"""
+    c: W14
+struct W12:
+    """s"""
+    c: W13
+struct W11:
+    """s"""
+    c: W12
+struct W10:
+    """s"""
+    c: W11
+struct W9:
+    """s"""
+    c: W10
+struct W8:
+    """s"""
+    c: W9
+struct W7:
+    """s"""
+    c: W8
+struct W6:
+    """s"""
+    c: W7
+struct W5:
+    """s"""
+    c: W6
+struct W4:
+    """s"""
+    c: W5
+struct W3:
+    """s"""
+    c: W4
+struct W2:
+    """s"""
+    c: W3
+struct W1:
+    """s"""
+    c: W2
+struct W0:
+    """s"""
+    c: W1
+
+task mk() -> W0:
+    """d"""
+    return W0(W1(W2(W3(W4(W5(W6(W7(W8(W9(W10(W11(W12(W13(W14(W15(W16(W17(W18(W19(W20(W21(W22(W23(W24(W25(W26(W27(W28(W29(W30(W31(1))))))))))))))))))))))))))))))))
+
+task main() -> int:
+    """m"""
+    with Domain() as d:
+        g = spawn mk() inside d
+        r: W0 = await g
+        return 0
+    return 0
+
+# @case reach_depth_lambda_capture_rejected
+"""gitea #1007: a lambda capturing a 32-deep struct chain is refused for the walk's depth bound, not as a Socket/File/Chan."""
+struct W31:
+    """s"""
+    n: int
+struct W30:
+    """s"""
+    c: W31
+struct W29:
+    """s"""
+    c: W30
+struct W28:
+    """s"""
+    c: W29
+struct W27:
+    """s"""
+    c: W28
+struct W26:
+    """s"""
+    c: W27
+struct W25:
+    """s"""
+    c: W26
+struct W24:
+    """s"""
+    c: W25
+struct W23:
+    """s"""
+    c: W24
+struct W22:
+    """s"""
+    c: W23
+struct W21:
+    """s"""
+    c: W22
+struct W20:
+    """s"""
+    c: W21
+struct W19:
+    """s"""
+    c: W20
+struct W18:
+    """s"""
+    c: W19
+struct W17:
+    """s"""
+    c: W18
+struct W16:
+    """s"""
+    c: W17
+struct W15:
+    """s"""
+    c: W16
+struct W14:
+    """s"""
+    c: W15
+struct W13:
+    """s"""
+    c: W14
+struct W12:
+    """s"""
+    c: W13
+struct W11:
+    """s"""
+    c: W12
+struct W10:
+    """s"""
+    c: W11
+struct W9:
+    """s"""
+    c: W10
+struct W8:
+    """s"""
+    c: W9
+struct W7:
+    """s"""
+    c: W8
+struct W6:
+    """s"""
+    c: W7
+struct W5:
+    """s"""
+    c: W6
+struct W4:
+    """s"""
+    c: W5
+struct W3:
+    """s"""
+    c: W4
+struct W2:
+    """s"""
+    c: W3
+struct W1:
+    """s"""
+    c: W2
+struct W0:
+    """s"""
+    c: W1
+
+task main() -> int:
+    """m"""
+    x: W0 = W0(W1(W2(W3(W4(W5(W6(W7(W8(W9(W10(W11(W12(W13(W14(W15(W16(W17(W18(W19(W20(W21(W22(W23(W24(W25(W26(W27(W28(W29(W30(W31(1))))))))))))))))))))))))))))))))
+    f = lambda: x
+    return 0
+
+# @case reach_depth_chan_elem_ok
+"""gitea #1007: a 31-deep struct chain as a channel element is within the bound (the deepest accepted)."""
+struct W30:
+    """s"""
+    n: int
+struct W29:
+    """s"""
+    c: W30
+struct W28:
+    """s"""
+    c: W29
+struct W27:
+    """s"""
+    c: W28
+struct W26:
+    """s"""
+    c: W27
+struct W25:
+    """s"""
+    c: W26
+struct W24:
+    """s"""
+    c: W25
+struct W23:
+    """s"""
+    c: W24
+struct W22:
+    """s"""
+    c: W23
+struct W21:
+    """s"""
+    c: W22
+struct W20:
+    """s"""
+    c: W21
+struct W19:
+    """s"""
+    c: W20
+struct W18:
+    """s"""
+    c: W19
+struct W17:
+    """s"""
+    c: W18
+struct W16:
+    """s"""
+    c: W17
+struct W15:
+    """s"""
+    c: W16
+struct W14:
+    """s"""
+    c: W15
+struct W13:
+    """s"""
+    c: W14
+struct W12:
+    """s"""
+    c: W13
+struct W11:
+    """s"""
+    c: W12
+struct W10:
+    """s"""
+    c: W11
+struct W9:
+    """s"""
+    c: W10
+struct W8:
+    """s"""
+    c: W9
+struct W7:
+    """s"""
+    c: W8
+struct W6:
+    """s"""
+    c: W7
+struct W5:
+    """s"""
+    c: W6
+struct W4:
+    """s"""
+    c: W5
+struct W3:
+    """s"""
+    c: W4
+struct W2:
+    """s"""
+    c: W3
+struct W1:
+    """s"""
+    c: W2
+struct W0:
+    """s"""
+    c: W1
+
+task main() -> None:
+    """d"""
+    c: Chan[W0] = Chan(2)
+
+# @case reach_depth_spawn_result_ok
+"""gitea #1007: a 31-deep struct chain as a spawned task's result is within the bound."""
+struct W30:
+    """s"""
+    n: int
+struct W29:
+    """s"""
+    c: W30
+struct W28:
+    """s"""
+    c: W29
+struct W27:
+    """s"""
+    c: W28
+struct W26:
+    """s"""
+    c: W27
+struct W25:
+    """s"""
+    c: W26
+struct W24:
+    """s"""
+    c: W25
+struct W23:
+    """s"""
+    c: W24
+struct W22:
+    """s"""
+    c: W23
+struct W21:
+    """s"""
+    c: W22
+struct W20:
+    """s"""
+    c: W21
+struct W19:
+    """s"""
+    c: W20
+struct W18:
+    """s"""
+    c: W19
+struct W17:
+    """s"""
+    c: W18
+struct W16:
+    """s"""
+    c: W17
+struct W15:
+    """s"""
+    c: W16
+struct W14:
+    """s"""
+    c: W15
+struct W13:
+    """s"""
+    c: W14
+struct W12:
+    """s"""
+    c: W13
+struct W11:
+    """s"""
+    c: W12
+struct W10:
+    """s"""
+    c: W11
+struct W9:
+    """s"""
+    c: W10
+struct W8:
+    """s"""
+    c: W9
+struct W7:
+    """s"""
+    c: W8
+struct W6:
+    """s"""
+    c: W7
+struct W5:
+    """s"""
+    c: W6
+struct W4:
+    """s"""
+    c: W5
+struct W3:
+    """s"""
+    c: W4
+struct W2:
+    """s"""
+    c: W3
+struct W1:
+    """s"""
+    c: W2
+struct W0:
+    """s"""
+    c: W1
+
+task mk() -> W0:
+    """d"""
+    return W0(W1(W2(W3(W4(W5(W6(W7(W8(W9(W10(W11(W12(W13(W14(W15(W16(W17(W18(W19(W20(W21(W22(W23(W24(W25(W26(W27(W28(W29(W30(1)))))))))))))))))))))))))))))))
+
+task main() -> int:
+    """m"""
+    with Domain() as d:
+        g = spawn mk() inside d
+        r: W0 = await g
+        return 0
+    return 0
+
+# @case reach_depth_lambda_capture_ok
+"""gitea #1007: a lambda capturing a 31-deep struct chain is within the bound."""
+struct W30:
+    """s"""
+    n: int
+struct W29:
+    """s"""
+    c: W30
+struct W28:
+    """s"""
+    c: W29
+struct W27:
+    """s"""
+    c: W28
+struct W26:
+    """s"""
+    c: W27
+struct W25:
+    """s"""
+    c: W26
+struct W24:
+    """s"""
+    c: W25
+struct W23:
+    """s"""
+    c: W24
+struct W22:
+    """s"""
+    c: W23
+struct W21:
+    """s"""
+    c: W22
+struct W20:
+    """s"""
+    c: W21
+struct W19:
+    """s"""
+    c: W20
+struct W18:
+    """s"""
+    c: W19
+struct W17:
+    """s"""
+    c: W18
+struct W16:
+    """s"""
+    c: W17
+struct W15:
+    """s"""
+    c: W16
+struct W14:
+    """s"""
+    c: W15
+struct W13:
+    """s"""
+    c: W14
+struct W12:
+    """s"""
+    c: W13
+struct W11:
+    """s"""
+    c: W12
+struct W10:
+    """s"""
+    c: W11
+struct W9:
+    """s"""
+    c: W10
+struct W8:
+    """s"""
+    c: W9
+struct W7:
+    """s"""
+    c: W8
+struct W6:
+    """s"""
+    c: W7
+struct W5:
+    """s"""
+    c: W6
+struct W4:
+    """s"""
+    c: W5
+struct W3:
+    """s"""
+    c: W4
+struct W2:
+    """s"""
+    c: W3
+struct W1:
+    """s"""
+    c: W2
+struct W0:
+    """s"""
+    c: W1
+
+task main() -> int:
+    """m"""
+    x: W0 = W0(W1(W2(W3(W4(W5(W6(W7(W8(W9(W10(W11(W12(W13(W14(W15(W16(W17(W18(W19(W20(W21(W22(W23(W24(W25(W26(W27(W28(W29(W30(1)))))))))))))))))))))))))))))))
+    f = lambda: x
+    return 0
+
+# @case g4_chan_elem_generic_range_rejected
+"""A generic's `Chan[T]` is checked per instantiation: T = a range is not
+carried."""
+
+task gce_rt[T](v: T) -> int:
+    """through a channel of T"""
+    c: Chan[T] = Chan(1)
+    send(c, v)
+    return 1
+
+task main() -> int:
+    """the range instantiation"""
+    print(gce_rt(3))
+    print(gce_rt(range(3)))
+    return 0
+
+# @case g4_chan_elem_generic_reply_range_rejected
+"""A generic request channel's reply type is checked per instantiation too."""
+
+task mk[R](r: R) -> int:
+    """builds a request channel replying R"""
+    c: Chan[int, R] = Chan(1)
+    return 1
+
+task main() -> int:
+    """the range reply"""
+    print(mk(3))
+    print(mk(range(3)))
+    return 0
+
+# @case g4_chan_elem_generic_field_range_rejected
+"""A methodless generic struct's `Chan[T]` field is not cloned: a send on it
+checks the element."""
+
+struct Gbox[T]:
+    """b"""
+    c: Chan[T]
+
+task use(b: Gbox[range]) -> int:
+    """sends a range"""
+    send(b.c, range(3))
+    return 1
+
+task main() -> int:
+    """m"""
+    return 0
+
+# @case chan_pure_function_value_ok
+"""gitea #1832: a pure function value is a channel element."""
+task main() -> int:
+    """d"""
+    c: Chan[(int) -> int] = Chan(1)
+    send(c, lambda x: x + 1)
+    f = recv(c)
+    return f(1)
+
+# @case chan_mutating_function_value_refused
+"""gitea #1832: a function value that mutates what it captured stays in its
+task."""
+task main() -> int:
+    """d"""
+    c: Chan[(int) mutates -> int] = Chan(1)
+    return 0
+
+# @case chan_parking_function_value_refused
+"""gitea #1832: a function value that parks is not carried on a channel."""
+task main() -> int:
+    """d"""
+    c: Chan[(int) parks -> int] = Chan(1)
+    return 0

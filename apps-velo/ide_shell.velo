@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# velo-ide's shell pane (docs/ide-design.md section 3): the text a child
+# `velo --shell` writes, kept as lines of styled spans, and the input line
+# the pane owns. Nothing here touches the process; ide.velo feeds the bytes
+# in and sends the lines out.
+"""velo-ide's shell pane: the output's lines and the input line."""
+
+import term
+import tui
+
+
+struct ShellPane:
+    """A shell's pane. `lines` are the finished lines, the newest `limit` of
+    them at least and fewer than twice that (the oldest go in batches, so a
+    flood of output does not copy the list per line); `partial` is the text
+    after the last newline (the prompt, while the shell waits), in the style
+    `style` its first byte starts in; `input` is the line being typed, which
+    Enter sends."""
+    lines: List[List[tui.Span]]
+    partial: str
+    style: term.Style
+    input: tui.Input
+    limit: int
+
+
+task shell_pane(limit: int = 2000) -> ShellPane:
+    """An empty pane keeping the newest `limit` lines (and fewer than twice
+    that)."""
+    return ShellPane([], "", term.style(), tui.input(), max(limit, 1))
+
+
+task _line_spans(line: str, style: term.Style) -> List[tui.Span]:
+    """What a terminal shows of `line` starting in `style`: the text after
+    its last carriage return (a progress line redraws itself that way; a
+    CR ending the line is CRLF's), in the style set before that CR."""
+    mut body: str = line
+    if body.endswith("\r"):
+        body = body[0:len(body) - 1]
+    at: int = body.rfind("\r")
+    if at < 0:
+        return tui.ansi_spans(body, style)
+    return tui.ansi_spans(body[at + 1:len(body)],
+                          tui.ansi_style(body[0:at + 1], style))
+
+
+task _finish(mut p: ShellPane, line: str) -> None:
+    """`line` (in `p.style`) becomes the newest finished line."""
+    p.lines.append(_line_spans(line, p.style))
+    p.style = tui.ansi_style(line, p.style)
+    # TODO(#2096): the dropped lines' spans are not reclaimed, so a long
+    # session still grows about 3 KB per line of output.
+    if len(p.lines) >= 2 * p.limit:
+        p.lines = p.lines[len(p.lines) - p.limit:len(p.lines)]
+
+
+task feed(mut p: ShellPane, text: str) -> None:
+    """The child wrote `text`: each newline finishes a line. A partial line
+    that a carriage return redrew keeps only what follows the CR (its style
+    carried), so a progress line that never ends stays bounded."""
+    parts: List[str] = (p.partial + text).split("\n")
+    for i in range(len(parts) - 1):
+        _finish(p, parts[i])
+    rest: str = parts[len(parts) - 1]
+    at: int = rest[0:max(len(rest) - 1, 0)].rfind("\r")
+    if at >= 0:
+        p.style = tui.ansi_style(rest[0:at + 1], p.style)
+        rest = rest[at + 1:len(rest)]
+    p.partial = rest
+
+
+task enter(mut p: ShellPane) -> str:
+    """Enter: the typed line joins the output after the prompt (a pipe has
+    no echo) and is returned, with its newline, for the child's stdin."""
+    typed: str = p.input.text
+    _finish(p, p.partial + typed)
+    p.partial = ""
+    p.input = tui.input()
+    return typed + "\n"
+
+
+task _put_spans(mut buf: tui.Buffer, x: int, y: int, right: int,
+                spans: List[tui.Span]) -> int:
+    """`spans` from (`x`, `y`) end to end, clipped at column `right`; the
+    column after the last."""
+    mut col: int = x
+    for sp in spans:
+        if col >= right:
+            return col
+        col = buf.put_str(col, y, tui.truncate(sp.text, right - col), sp.style)
+    return col
+
+
+task render_pane(p: ShellPane, title: str, focused: bool, area: tui.Rect,
+                 mut buf: tui.Buffer) -> None:
+    """The pane in `area`: a border titled `title` (bold when `focused`),
+    the newest lines that fit, and on the row after them the partial line
+    and the input line, with the cursor when `focused`."""
+    st: term.Style = term.style(mods=term.Modifier.BOLD) if focused else term.style()
+    tui.block(title=title, title_style=st).render(area, buf)
+    inner: tui.Rect = area.inner(1)
+    if inner.width <= 0 or inner.height <= 0:
+        return
+    rows: int = inner.height - 1
+    first: int = max(len(p.lines) - rows, 0)
+    for i in range(first, len(p.lines)):
+        _ = _put_spans(buf, inner.x, inner.y + i - first, inner.right(), p.lines[i])
+    y: int = inner.y + min(rows, len(p.lines))
+    x: int = _put_spans(buf, inner.x, y, inner.right(), _line_spans(p.partial, p.style))
+    if x < inner.right():
+        cursor: term.Style = p.input.cursor_style if focused else p.input.style
+        line: tui.Input = tui.Input(p.input.text, p.input.cursor, p.input.style, cursor)
+        line.render(tui.Rect(x, y, inner.right() - x, 1), buf)

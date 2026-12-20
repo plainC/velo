@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: 0BSD
+"""A stateful counter resource mounted beside a stateless route: `POST /counter` bumps, `GET /counter...` reads, anything else is 405; the count persists across connections."""
+
+from http import Request, Response, Resource, Handler, response, response_error
+from http import response_set_header, router, route, mount, serve_resource
+from http import serve_ready, path_tail
+
+
+struct Hello:
+    """`GET /` -> `200 "hello"`: a stateless `Handler`, copied into every
+    connection exactly as before resources existed."""
+    def handle(self, req: Request) -> Response:
+        """One route's whole reply."""
+        return response(200, "hello")
+
+
+struct Counter:
+    """ONE copy lives on the resource task (`serve_resource`), so `n`
+    persists across connections and every bump is serialized by
+    construction -- no lock, no shared object."""
+    n: int
+    def handle(mut self, req: Request) -> Response:
+        """`POST` bumps and reports; `GET` reports the count and the part
+        of the target below the mount (`path_tail`); any other verb is the
+        resource's OWN 405 (a mount answers every method)."""
+        match req.method:
+            case "POST":
+                self.n += 1
+                return response(200, str(self.n))
+            case "GET":
+                return response(200, str(self.n) + " " + path_tail(req.path, "/counter"))
+            case other:
+                mut r: Response = response_error(405)
+                response_set_header(r, "allow", "GET, POST")
+                return r
+
+
+task probe(port: int, req: str):
+    """One connection, one raw request; prints the reply's status line,
+    its `allow:` header if any, and its body."""
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            print("connect failed")
+        case c:
+            _ = sock_write(c, req)
+            resp = sock_read(c, 4096)
+            close(c)
+            match resp:
+                case IoError(ep2, code2):
+                    print("read failed")
+                case body:
+                    for line in body.split("\r\n"):
+                        if line.startswith("HTTP/") or line.startswith("allow:"):
+                            print(line)
+                    sep: int = body.find("\r\n\r\n")
+                    if sep >= 0:
+                        print(body[sep + 4:])
+
+
+task client(ready: Chan[int]) -> int:
+    """`recv`s the readiness signal (it carries the bound port), then five
+    connections: the stateless route, two bumps, a read below the mount
+    point with a query, and a verb the resource refuses."""
+    port: int = recv(ready)
+    probe(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    probe(port, "POST /counter HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+    probe(port, "POST /counter HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+    probe(port, "GET /counter/x?q=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    probe(port, "DELETE /counter HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    return 1
+
+
+task main() -> int:
+    """The resource is the PROGRAM's child, spawned beside `serve_ready`
+    (never by it): its inbox is the one channel both share, `mount` makes
+    the router forward `/counter...` to it, and `d.cancel()` after the server
+    has stopped ends it quietly (a cancelled child is not a fault, so no
+    line reaches stderr). max_conns=5: one per probe."""
+    inbox: Chan[Request, Response] = Chan(64)
+    mut r = router()
+    route(r, "GET", "/", Hello())
+    mount(r, "/counter", inbox, max_queue=32)
+    ready: Chan[int] = Chan()
+    mut rc: int = 0
+    with Domain(10000ms, isolate=True) as d:
+        res = spawn serve_resource(Counter(0), inbox) inside d
+        srv = spawn serve_ready(0, r, ready, 5) inside d
+        cli = spawn client(ready) inside d
+        rc = await cli
+        rs = await srv
+        d.cancel()
+    return rc

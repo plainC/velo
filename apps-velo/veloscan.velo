@@ -1,0 +1,435 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# veloscan — the shared velo lexer module (see docs/velofmt-gaps.md for the
+# story). Produces the full token stream — layout tokens (INDENT / DEDENT /
+# NEWLINE / EOF, empty lexemes) AND trivia (COMMENT tokens) — with 1-based
+# line/col positions, mirroring the C lexer (src/velo/lang/lexer.c) exactly;
+# see tools/velofmt_parity.sh for the pinned agreement. Consumers:
+# apps-velo/velodump.velo (the token dump) and apps-velo/velofmt.velo (the
+# reprinter). A module, not a program: no `task main` here.
+"""veloscan: lex velo source into a List[Token], mirroring the C lexer."""
+
+# The token kinds, mirroring the C lexer's names exactly — @derive[name]
+# makes str(kind) render the member name, so the dump format is unchanged.
+# UNSET is scan()'s internal "no match yet" sentinel; it is never emitted.
+@unique
+@derive[name]
+enum Tok:
+    EOF, NEWLINE, INDENT, DEDENT, COMMENT
+    IDENT, INT, FLOAT, STRING, FSTRING, RSTRING, CHAR, BYTES, DURATION, SIZE
+    KW_TASK, KW_ASYNC, KW_STRUCT, KW_PROTOCOL, KW_DEF, KW_RETURN
+    KW_IF, KW_ELIF, KW_ELSE, KW_FOR, KW_IN, KW_WHILE, KW_BREAK
+    KW_CONTINUE, KW_PASS, KW_SPAWN, KW_INSIDE, KW_WITH, KW_AS
+    KW_LAMBDA, KW_SELECT, KW_CASE, KW_MATCH, KW_TIMEOUT
+    KW_IMPORT, KW_TRUE, KW_FALSE, KW_NONE, KW_AND, KW_OR, KW_NOT
+    KW_AWAIT, KW_TRY, KW_EXCEPT, KW_FINALLY, KW_RAISE, KW_FROM
+    KW_ENUM, KW_TYPE, KW_CONST, KW_YIELD, KW_YIELDS
+    KW_ERROR, KW_FAIL, KW_DEFER, KW_ERRDEFER, KW_DEL
+    PLUS, MINUS, STAR, STARSTAR, SLASH, SLASHSLASH, PERCENT
+    AMP, PIPE, CARET, TILDE, SHL, SHR
+    ASSIGN, EQ, NE, LT, LE, GT, GE, PLUSEQ, MINUSEQ, STAREQ, SLASHEQ, SLASHSLASHEQ, PERCENTEQ
+    STARSTAREQ, PIPEEQ, AMPEQ, CARETEQ, SHLEQ, SHREQ, ARROW, BANG
+    LPAREN, RPAREN, LBRACKET, RBRACKET, LBRACE, RBRACE
+    COLON, COMMA, DOT, AT, ERROR
+    UNSET
+
+struct Token:
+    line: int
+    col: int
+    kind: Tok
+    text: str
+
+task kw_kind(name: str) -> Tok:
+    """The keyword kind for spelling name, or Tok.IDENT — the one table both
+    classifying and naming (str(kind) via @derive[name])."""
+    match name:
+        case "task": return Tok.KW_TASK
+        case "async": return Tok.KW_ASYNC
+        case "struct": return Tok.KW_STRUCT
+        case "protocol": return Tok.KW_PROTOCOL
+        case "def": return Tok.KW_DEF
+        case "return": return Tok.KW_RETURN
+        case "if": return Tok.KW_IF
+        case "elif": return Tok.KW_ELIF
+        case "else": return Tok.KW_ELSE
+        case "for": return Tok.KW_FOR
+        case "in": return Tok.KW_IN
+        case "while": return Tok.KW_WHILE
+        case "break": return Tok.KW_BREAK
+        case "continue": return Tok.KW_CONTINUE
+        case "pass": return Tok.KW_PASS
+        case "spawn": return Tok.KW_SPAWN
+        case "inside": return Tok.KW_INSIDE
+        case "with": return Tok.KW_WITH
+        case "as": return Tok.KW_AS
+        case "lambda": return Tok.KW_LAMBDA
+        case "select": return Tok.KW_SELECT
+        case "case": return Tok.KW_CASE
+        case "match": return Tok.KW_MATCH
+        case "timeout": return Tok.KW_TIMEOUT
+        case "import": return Tok.KW_IMPORT
+        case "True": return Tok.KW_TRUE
+        case "False": return Tok.KW_FALSE
+        case "None": return Tok.KW_NONE
+        case "and": return Tok.KW_AND
+        case "or": return Tok.KW_OR
+        case "not": return Tok.KW_NOT
+        case "await": return Tok.KW_AWAIT
+        case "try": return Tok.KW_TRY
+        case "except": return Tok.KW_EXCEPT
+        case "finally": return Tok.KW_FINALLY
+        case "raise": return Tok.KW_RAISE
+        case "from": return Tok.KW_FROM
+        case "enum": return Tok.KW_ENUM
+        case "type": return Tok.KW_TYPE
+        case "const": return Tok.KW_CONST
+        case "yield": return Tok.KW_YIELD
+        case "yields": return Tok.KW_YIELDS
+        case "error": return Tok.KW_ERROR
+        case "fail": return Tok.KW_FAIL
+        case "defer": return Tok.KW_DEFER
+        case "errdefer": return Tok.KW_ERRDEFER
+        case "del": return Tok.KW_DEL
+        case _: return Tok.IDENT
+
+task is_digit(c: str) -> bool:
+    """True if c is an ASCII decimal digit."""
+    return c.isdigit()
+
+task is_hex_digit(c: str) -> bool:
+    """True if c is an ASCII hexadecimal digit."""
+    return c.isdigit() or (c >= "a" and c <= "f") or (c >= "A" and c <= "F")
+
+task is_ident_start(c: str) -> bool:
+    """True if c can start an identifier ([A-Za-z_])."""
+    return c.isalpha() or c == "_"
+
+task is_ident_char(c: str) -> bool:
+    """True if c can continue an identifier ([A-Za-z0-9_])."""
+    return c.isalnum() or c == "_"
+
+task three_char_op(tri: str) -> Tok:
+    """The kind of a three-character operator, or Tok.UNSET if tri is not one."""
+    match tri:
+        case "//=": return Tok.SLASHSLASHEQ
+        case "**=": return Tok.STARSTAREQ
+        case "<<=": return Tok.SHLEQ
+        case ">>=": return Tok.SHREQ
+        case _: return Tok.UNSET
+
+task two_char_op(pair: str) -> Tok:
+    """The kind of a two-character operator, or Tok.UNSET if pair is not one."""
+    match pair:
+        case "->": return Tok.ARROW
+        case "<=": return Tok.LE
+        case ">=": return Tok.GE
+        case "==": return Tok.EQ
+        case "!=": return Tok.NE
+        case "+=": return Tok.PLUSEQ
+        case "-=": return Tok.MINUSEQ
+        case "*=": return Tok.STAREQ
+        case "/=": return Tok.SLASHEQ
+        case "%=": return Tok.PERCENTEQ
+        case "|=": return Tok.PIPEEQ
+        case "&=": return Tok.AMPEQ
+        case "^=": return Tok.CARETEQ
+        case "<<": return Tok.SHL
+        case ">>": return Tok.SHR
+        case "**": return Tok.STARSTAR
+        case "//": return Tok.SLASHSLASH
+        case _: return Tok.UNSET
+
+task one_char_op(c: str) -> Tok:
+    """The kind of a one-character token, or Tok.UNSET if c is not one."""
+    match c:
+        case "+": return Tok.PLUS
+        case "-": return Tok.MINUS
+        case "*": return Tok.STAR
+        case "/": return Tok.SLASH
+        case "%": return Tok.PERCENT
+        case "&": return Tok.AMP
+        case "|": return Tok.PIPE
+        case "^": return Tok.CARET
+        case "~": return Tok.TILDE
+        case "!": return Tok.BANG
+        case "=": return Tok.ASSIGN
+        case "<": return Tok.LT
+        case ">": return Tok.GT
+        case "(": return Tok.LPAREN
+        case ")": return Tok.RPAREN
+        case "[": return Tok.LBRACKET
+        case "]": return Tok.RBRACKET
+        case "{": return Tok.LBRACE
+        case "}": return Tok.RBRACE
+        case ":": return Tok.COLON
+        case ",": return Tok.COMMA
+        case ".": return Tok.DOT
+        case "@": return Tok.AT
+        case _: return Tok.UNSET
+
+error struct LexError:
+    msg: str
+    line: int
+    col: int
+
+task lex(src: str) -> List[Token]:
+    """Lex src into the token stream (COMMENT tokens included). Mirrors the
+    C lexer's list contract even on failure: the tokens up to the error,
+    then an ERROR token (the message as its lexeme), then the trailing EOF.
+    scan() bails out of its nested loops with `fail LexError(...)`; the
+    match here turns that error VALUE into stream tokens (the errors-as-
+    values migration of the old raise/except pair)."""
+    mut toks: List[Token] = []
+    match scan(src, toks):
+        case LexError(msg, line, col):
+            toks.append(Token(line, col, Tok.ERROR, msg))
+            toks.append(Token(line, 1, Tok.EOF, ""))
+        case _:
+            pass
+    return toks
+
+task scan(src: str, mut toks: List[Token]) -> int ! LexError:
+    """The lexer driver: append src's tokens to toks; fail with LexError
+    on a lex error (lex() converts the error value into stream tokens)."""
+    n: int = len(src)
+    mut indents: List[int] = [0]
+    # Implicit line joining (gap G2, mirrored from lexer.c): inside an
+    # unclosed ( [ { no NEWLINE is emitted and continuation-line leading
+    # whitespace is insignificant. Depth counts emitted bracket tokens only.
+    mut depth: int = 0
+    mut i: int = 0
+    mut line: int = 1
+    while i < n:
+        # ---- line start: leading indentation (mirrors the C driver) ----
+        mut ls: int = i
+        mut has_tab: bool = False
+        while i < n and (src[i] == " " or src[i] == "\t" or src[i] == "\r"):
+            if src[i] == "\t":
+                has_tab = True
+            i += 1
+        if i < n and src[i] == "\n":
+            i += 1  # blank line: no tokens
+            line += 1
+            continue
+        if i < n and src[i] == "#":
+            cstart: int = i  # comment-only line: COMMENT, no NEWLINE
+            while i < n and src[i] != "\n":
+                i += 1
+            mut cend: int = i
+            if cend > cstart and src[cend - 1] == "\r":
+                cend -= 1
+            toks.append(Token(line, cstart - ls + 1, Tok.COMMENT, src[cstart:cend]))
+            if i < n:
+                i += 1
+                line += 1
+            continue
+        if i >= n:
+            break  # trailing blanks before EOF
+        if depth == 0:
+            # a continuation line (depth > 0) skips the indent rules entirely
+            if has_tab:
+                fail LexError("tab in indentation; use 4 spaces per level", line, 1)
+            width: int = i - ls
+            if width % 4 != 0:
+                fail LexError("indentation must be a multiple of 4 spaces", line, width + 1)
+            if width > indents[-1]:
+                indents.append(width)
+                toks.append(Token(line, i - ls + 1, Tok.INDENT, ""))
+            else:
+                while width < indents[-1]:
+                    indents.pop()
+                    toks.append(Token(line, i - ls + 1, Tok.DEDENT, ""))
+                if width != indents[-1]:
+                    fail LexError("unindent does not match any outer level", line, width + 1)
+        # ---- tokens on the line ----
+        mut at_eol: bool = False
+        while not at_eol:
+            while i < n and (src[i] == " " or src[i] == "\r"):
+                i += 1
+            if i >= n or src[i] == "\n":
+                at_eol = True
+            elif src[i] == "#":
+                cstart2: int = i  # trailing comment, then NEWLINE
+                while i < n and src[i] != "\n":
+                    i += 1
+                mut cend2: int = i
+                if cend2 > cstart2 and src[cend2 - 1] == "\r":
+                    cend2 -= 1
+                toks.append(Token(line, cstart2 - ls + 1, Tok.COMMENT, src[cstart2:cend2]))
+                at_eol = True
+            else:
+                col: int = i - ls + 1
+                start: int = i
+                c: str = src[i]
+                mut kind: Tok = Tok.UNSET
+                if is_digit(c):
+                    # Hex/binary/octal (the prefix needs at least one body
+                    # digit, else the leading 0 lexes alone as an INT).
+                    if c == "0" and i + 2 < n and (src[i + 1] == "x" or src[i + 1] == "X") and is_hex_digit(src[i + 2]):
+                        i += 2
+                        while i < n and is_hex_digit(src[i]):
+                            i += 1
+                        kind = Tok.INT
+                    elif c == "0" and i + 2 < n and (src[i + 1] == "b" or src[i + 1] == "B") and (src[i + 2] == "0" or src[i + 2] == "1"):
+                        i += 2
+                        while i < n and (src[i] == "0" or src[i] == "1"):
+                            i += 1
+                        kind = Tok.INT
+                    elif c == "0" and i + 2 < n and (src[i + 1] == "o" or src[i + 1] == "O") and ord(src[i + 2]) >= 48 and ord(src[i + 2]) <= 55:
+                        i += 2
+                        while i < n and ord(src[i]) >= 48 and ord(src[i]) <= 55:
+                            i += 1
+                        kind = Tok.INT
+                    else:
+                        while i < n and is_digit(src[i]):
+                            i += 1
+                        kind = Tok.INT
+                        if i + 1 < n and src[i] == "." and is_digit(src[i + 1]):
+                            i += 1  # fraction: FLOAT
+                            while i < n and is_digit(src[i]):
+                                i += 1
+                            kind = Tok.FLOAT
+                        # An exponent needs at least one digit after [eE][-+]?
+                        # (`1e` stays INT `1` + IDENT `e`, as in the C rules).
+                        if i < n and (src[i] == "e" or src[i] == "E"):
+                            mut ed: int = i + 1
+                            if ed < n and (src[ed] == "+" or src[ed] == "-"):
+                                ed += 1
+                            if ed < n and is_digit(src[ed]):
+                                i = ed
+                                while i < n and is_digit(src[i]):
+                                    i += 1
+                                kind = Tok.FLOAT
+                        if kind == Tok.INT:
+                            # Duration suffix on a plain integer: ms/us/ns/s.
+                            if i + 1 < n and src[i + 1] == "s" and (src[i] == "m" or src[i] == "u" or src[i] == "n"):
+                                i += 2
+                                kind = Tok.DURATION
+                            elif i < n and src[i] == "s":
+                                i += 1
+                                kind = Tok.DURATION
+                        if kind == Tok.INT:
+                            # Size suffix on a plain integer: B/KB/MB/GB/TB.
+                            if i + 1 < n and src[i + 1] == "B" and (src[i] == "K" or src[i] == "M" or src[i] == "G" or src[i] == "T"):
+                                i += 2
+                                kind = Tok.SIZE
+                            elif i < n and src[i] == "B":
+                                i += 1
+                                kind = Tok.SIZE
+                elif c == "f" and i + 1 < n and src[i + 1] == "\"":
+                    i += 2  # f"…": escape-aware single-quoted body
+                    while i < n and src[i] != "\"":
+                        if src[i] == "\\" and i + 1 < n:
+                            i += 1
+                        i += 1
+                    if i >= n:
+                        fail LexError("unterminated f-string", line, col)
+                    i += 1
+                    kind = Tok.FSTRING
+                elif c == "r" and i + 1 < n and src[i + 1] == "\"":
+                    i += 2  # r"…": escape-aware shape, undecoded
+                    while i < n and src[i] != "\"":
+                        if src[i] == "\\" and i + 1 < n:
+                            i += 1
+                        i += 1
+                    if i >= n:
+                        fail LexError("unterminated raw string", line, col)
+                    i += 1
+                    kind = Tok.RSTRING
+                elif c == "b" and i + 1 < n and src[i + 1] == "\"":
+                    i += 2  # b"…": escape-aware shape, decoded by the parser
+                    while i < n and src[i] != "\"":
+                        if src[i] == "\\" and i + 1 < n:
+                            i += 1
+                        i += 1
+                    if i >= n:
+                        fail LexError("unterminated bytes literal", line, col)
+                    i += 1
+                    kind = Tok.BYTES
+                elif is_ident_start(c):
+                    while i < n and is_ident_char(src[i]):
+                        i += 1
+                    name: str = src[start:i]
+                    if len(name) >= 6 and name[0:6] == "velo__":
+                        fail LexError("identifier starts with the runtime's velo__ prefix", line, col)
+                    if "___" in name:
+                        fail LexError("identifier contains ___, reserved for minted names", line, col)
+                    kind = kw_kind(name)
+                elif c == "\"":
+                    if i + 2 < n and src[i + 1] == "\"" and src[i + 2] == "\"":
+                        i += 3  # """…""": raw multi-line body
+                        mut closed: bool = False
+                        while not closed:
+                            if i + 2 < n and src[i] == "\"" and src[i + 1] == "\"" and src[i + 2] == "\"":
+                                i += 3
+                                closed = True
+                            elif i >= n - 2:
+                                fail LexError("unterminated docstring", line, col)
+                            else:
+                                i += 1
+                        kind = Tok.STRING
+                    else:
+                        i += 1  # "…": escape-aware body
+                        while i < n and src[i] != "\"":
+                            if src[i] == "\\" and i + 1 < n:
+                                i += 1
+                            i += 1
+                        if i >= n:
+                            fail LexError("unterminated string", line, col)
+                        i += 1
+                        kind = Tok.STRING
+                elif c == "'":
+                    i += 1  # '…': escape-aware body
+                    while i < n and src[i] != "'":
+                        if src[i] == "\\" and i + 1 < n:
+                            i += 1
+                        i += 1
+                    if i >= n:
+                        fail LexError("unterminated char literal", line, col)
+                    i += 1
+                    kind = Tok.CHAR
+                else:
+                    if i + 2 < n:
+                        kind = three_char_op(src[i:i + 3])
+                        if kind != Tok.UNSET:
+                            i += 3
+                    if kind == Tok.UNSET and i + 1 < n:
+                        kind = two_char_op(src[i:i + 2])
+                        if kind != Tok.UNSET:
+                            i += 2
+                    if kind == Tok.UNSET:
+                        kind = one_char_op(c)
+                        if kind != Tok.UNSET:
+                            i += 1
+                    if kind == Tok.UNSET:
+                        fail LexError("unexpected character " + c, line, col)
+                text: str = src[start:i]
+                toks.append(Token(line, col, kind, text))
+                if kind == Tok.LPAREN or kind == Tok.LBRACKET or kind == Tok.LBRACE:
+                    depth += 1
+                elif depth > 0 and (kind == Tok.RPAREN or kind == Tok.RBRACKET or kind == Tok.RBRACE):
+                    depth -= 1
+                # A multi-line token (a docstring) carries newlines: keep the
+                # line counter and line start accurate for what follows.
+                mut k: int = 0
+                while k < len(text):
+                    if text[k] == "\n":
+                        line += 1
+                        ls = start + k + 1
+                    k += 1
+        # ---- end of a content line ----
+        if depth == 0:
+            toks.append(Token(line, i - ls + 1, Tok.NEWLINE, ""))
+        if i < n and src[i] == "\n":
+            i += 1
+            line += 1
+        else:
+            break
+    while len(indents) > 1:
+        indents.pop()
+        toks.append(Token(line, 1, Tok.DEDENT, ""))
+    toks.append(Token(line, 1, Tok.EOF, ""))
+    # The ok half is the token count. lex() reads only the error
+    # discrimination and discards it, but a `-> int ! LexError` still owes a
+    # value on this path — falling off the end left it undefined.
+    return len(toks)

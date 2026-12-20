@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: 0BSD
+# A NAMED `continue` crossing an inner async park loop AND a `with Domain()`
+# it opens each outer iteration, to the OUTER loop's own label — the async
+# native backend's own goto-machine (the async walker's `loop_ctx_t`, gitea
+# #63 slice 3). Through slice 2 that context did not chain past its own loop
+# level, so it could only ever target the loop it belonged to; a named
+# target now walks the chain by label, exactly mirroring the VM's own
+# backward search over `co->loops[]` (compiler.c).
+#
+# THREE PROPERTIES IN ONE PROGRAM, each one only `codegen_parity_asan` can
+# fully see (the #60 slice 3 lesson: an emitted-C leak or use-after-free
+# prints the right answer and passes an unsanitized parity run):
+#
+#   - the CROSSING itself: `continue outer` from the inner loop skips the
+#     rest of THIS outer iteration (break-shaped for the inner loop, per
+#     DEC-63-3) while `outer` itself keeps iterating — the load-bearing
+#     asymmetry a naive "just retarget the goto" implementation would apply
+#     to every intervening level instead of only the named target.
+#   - the DOMAIN JOIN: the escape leaves a `with Domain()` scope with an
+#     OUTSTANDING spawned child, and must JOIN it (wait) rather than cancel
+#     it — proven by the child's own side effect (its print) actually
+#     happening, in the same position a cancel would have skipped it.
+#   - the DEFER ORDER: a `defer:` armed at each loop level runs LIFO on the
+#     way out — the inner loop's own defer, then the Domain's join, then the
+#     outer loop's defer — for every exit this program takes, crossing or
+#     not.
+#
+# Run it:  velo examples/named_loop_async.velo
+#          ->  prints v 0 / defer-inner 0 0 / child-done 0 1 /
+#              defer-outer 0 / v 0 / defer-inner 1 0 / child-done 1 1 /
+#              defer-outer 1 / -1
+
+"""A named continue crossing an async park loop and a with-Domain() block."""
+
+task worker(n: int) -> int:
+    """Spawned+awaited each iteration — what makes the inner loop park."""
+    return n
+
+task announce(tag: int, n: int) -> int:
+    """The child left OUTSTANDING by the crossing continue below: its own
+    print only runs if the Domain-join actually WAITS for it rather than
+    cancelling it, which is what this task's presence in the output pins."""
+    print("child-done", tag, n)
+    return n
+
+task main() -> int:
+    """`outer` is named because a target needs it; the inner loop is not —
+    an unnamed break/continue always keeps targeting it, unchanged since
+    before #63."""
+    for i in range(2) as outer:
+        defer:
+            print("defer-outer", i)
+        with Domain() as d:
+            for j in range(3):
+                defer:
+                    print("defer-inner", i, j)
+                h = spawn worker(j) inside d
+                v: int = await h
+                if j == 1:
+                    # Leaves an OUTSTANDING spawned child every time it
+                    # fires — the Domain-join property above.
+                    spawn announce(i, j) inside d
+                    continue outer
+                print("v", v)
+    print(-1)
+    return 0

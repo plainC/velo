@@ -1,0 +1,297 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The gitea #350 S4 fixture behind tests/integration/test_lang_emit_lib.c: a
+# velo PASS over the curated `ast` set (src/velo/lang/stdlib/ast.velo), callable
+# from C — the whole point of the epic (#351 writes the first compiler pass in
+# velo and links it into `velo` through exactly this surface).
+#
+# A SUM `type X = A | B` crosses BY VALUE as `struct astpass_<X> { tag; union
+# { struct astpass_<A> *A; ... } as; }`, its tag the variant's 1-based order
+# in the declaration (0 = None), through generated converters that TRANSLATE
+# to and from the unit's internal struct_index tag; a `List[<sum>]` is an
+# array of that mirror. Every ast field shape crosses here: int/bool/str,
+# an enum (BinOp), a struct pointer (Type), a sum by value (Expr/Stmt), a
+# List[struct] (SourcePos, Param, KwArg) and a List[sum] (Call.args,
+# TaskDecl.body).
+#
+# Each export covers one axis:
+#   count_binary - a sum IN (Expr), recursing through Binary/Unary/Call; None
+#                  counts 0 — the None case and the "NULL payload is None" rule.
+#                  (The captures are `bop`/`uop`, not one `op`: the native
+#                  match lowering binds one C variable per capture NAME, so a
+#                  name bound to BinOp in one arm and UnOp in another declines
+#                  — a pre-existing gate rule, not an S4 one.)
+#   negate       - a sum IN and OUT: negates every Int literal, rebuilding only
+#                  the spine above it, so every OTHER subtree is the SAME object
+#                  in the result — the host asserts that sharing survived
+#   square       - returns Binary(MUL, e, e): ONE subtree in two slots
+#   echo_expr    - a round trip: SourcePos survives, sharing survives, a None
+#                  comes back as NONE
+#   render       - the source text of an Expr (a local printer in
+#                  ast.expr_to_source's spelling — see _src for why not the
+#                  stdlib's) — what the host's printout and the VM twin
+#                  (astpass_main.velo) share
+#   first_stmt   - a TaskDecl IN (params, a Type with args, a List[Stmt] body),
+#                  a Stmt OUT
+#   stmt_name    - a Stmt IN, matched
+#   pos_of       - the first SourcePos of a leaf as "path:line:col"
+#   nth_arg      - a List[sum] FIELD read that FAULTS out of range: the host
+#                  gets the sum's zero {NONE, {NULL}} and an untouched arena
+#   negate_all   - a List[Expr] IN and OUT (a None element stays None)
+#   count_all    - a List[Expr] IN
+#   ret_type_name- a struct-pointer field (Type) behind a TaskDecl
+#   scalar_total / scalar_echo - the Scalars struct: a float field and lists
+#                  of int / bool / enum / str / bytes / float — every scalar
+#                  kind no ast type reaches, for the bridge's converter (S5)
+#   walk / ring_cells / stopped - a LOCAL sum (`Link`, declared after ast's structs
+#                  so its variants' struct_index differs from their 1-based
+#                  tag — the tag-translation pin) and a CYCLE closing through
+#                  a sum field, crossing in and out intact
+
+# NAMING: this unit and mathkit.velo link into ONE test binary under the same
+# default internal prefix (`velo_user_`), so no task here may share a name
+# with one of mathkit's (`ring` collided — `multiple definition of
+# velo_user_ring` — hence `ring_cells`). `@abi[prefix=...]` is the recorded
+# answer for two MODULE units (docs/modules.md), but it is refused in an
+# IMPORTED module, and astpass_main.velo imports this file for the VM twin.
+"""astpass: a velo pass over the curated `ast` set, callable from C."""
+from ast import *
+
+@export
+task count_binary(e: Expr) -> int:
+    """Count the Binary nodes in e (0 for None), walking Unary and Call too."""
+    if e == None:
+        return 0
+    match e:
+        case Binary(bop, lhs, rhs, pos):
+            return 1 + count_binary(lhs) + count_binary(rhs)
+        case Unary(uop, operand, pos):
+            return count_binary(operand)
+        case Call(callee, cargs, ckwargs, pos):
+            mut n: int = count_binary(callee)
+            for a in cargs:
+                n = n + count_binary(a)
+            for kw in ckwargs:
+                n = n + count_binary(kw.value)
+            return n
+    return 0
+
+@export
+task negate(e: Expr) -> Expr:
+    """Negate every Int literal in e, rebuilding only the spine above it; every
+    other subtree (an Ident, a Call) is the SAME object in the result."""
+    match e:
+        case Int(text, pos):
+            return Unary(UnOp.NEG, e, [])
+        case Binary(bop, lhs, rhs, pos):
+            return Binary(bop, negate(lhs), negate(rhs), pos)
+        case Unary(uop, operand, pos):
+            return Unary(uop, negate(operand), pos)
+    return e
+
+@export
+task square(e: Expr) -> Expr:
+    """Return e * e: ONE subtree in both operand slots."""
+    return Binary(BinOp.MUL, e, e, [])
+
+@export
+task echo_expr(e: Expr) -> Expr:
+    """Return e unchanged (a round trip through both converters)."""
+    return e
+
+task _src(e: Expr) -> str:
+    """The source text of the shapes this fixture builds, in ast.expr_to_source's
+    own spelling — a LOCAL printer because the stdlib's does not lower natively
+    today: its `match` binds one capture name to two types (`value`: a Bool's
+    bool, a Propagate's Expr) and names more than 16 captures, both of which
+    the native match gate declines (codegen_gate_stmt.c, the capture-consistency
+    rule). Recorded as residue, not S4's to fix."""
+    match e:
+        case Ident(name, pos, builtin):
+            return name
+        case Int(text, pos):
+            return text
+        case Binary(bop, lhs, rhs, pos):
+            return "(" + _src(lhs) + " " + binop_to_source(bop) + " " + _src(rhs) + ")"
+        case Unary(uop, operand, pos):
+            return "(" + unop_to_source(uop) + _src(operand) + ")"
+        case Call(callee, cargs, ckwargs, pos):
+            mut parts: List[str] = []
+            for a in cargs:
+                parts.append(_src(a))
+            for kw in ckwargs:
+                parts.append(kw.name + "=" + _src(kw.value))
+            mut out: str = _src(callee) + "("
+            mut i: int = 0
+            for part in parts:
+                if i > 0:
+                    out = out + ", "
+                out = out + part
+                i = i + 1
+            return out + ")"
+    return "<opaque>"
+
+@export
+task render(e: Expr) -> str:
+    """Return e as source text (the shapes the fixture builds); "<none>" for None."""
+    if e == None:
+        return "<none>"
+    return _src(e)
+
+@export
+task first_stmt(t: TaskDecl) -> Stmt:
+    """Return the first statement of t's body, or Pass when the body is empty."""
+    if len(t.body) == 0:
+        return Pass([])
+    return t.body[0]
+
+@export
+task stmt_name(s: Stmt) -> str:
+    """Return the statement's kind — "Let <name>", "Return", "ExprStmt", "Pass"."""
+    match s:
+        case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+            return "Let " + name
+        case Return(has_value, value, pos):
+            return "Return"
+        case ExprStmt(value, pos):
+            return "ExprStmt"
+        case Pass(pos):
+            return "Pass"
+    return "other"
+
+@export
+task pos_of(e: Expr) -> str:
+    """Return the first SourcePos of an Ident or Int as "path:line:col"; "-" when it has none."""
+    mut ps: List[SourcePos] = []
+    match e:
+        case Ident(name, pos, builtin):
+            ps = pos
+        case Int(text, pos):
+            ps = pos
+    if len(ps) == 0:
+        return "-"
+    return ps[0].path + ":" + str(ps[0].line) + ":" + str(ps[0].col)
+
+@export
+task nth_arg(c: Expr, i: int) -> Expr:
+    """Return the i'th positional argument of a Call (faults when i is out of range); None for anything else."""
+    match c:
+        case Call(callee, cargs, ckwargs, pos):
+            v = cargs[i]
+            return v
+    return None
+
+@export
+task negate_all(es: List[Expr]) -> List[Expr]:
+    """Return negate over every element of es (a None element stays None)."""
+    return [negate(e) for e in es]
+
+@export
+task count_all(es: List[Expr]) -> int:
+    """Return the total Binary count over es (a None element counts 0)."""
+    mut n: int = 0
+    for e in es:
+        n = n + count_binary(e)
+    return n
+
+@export
+task ret_type_name(t: TaskDecl) -> str:
+    """Return t's declared return type name (`Type.name`), or "" when it declares none."""
+    if not t.has_ret:
+        return ""
+    return t.ret_type.name
+
+@export
+task struct_field_count(s: StructDecl) -> int:
+    """Return the number of fields s declares (gitea #350 S5: the one export
+    naming StructDecl, so the bridge's unit test has a shape table for the
+    reflect-only StructDecl/Field pair too — every curated kind, not only the
+    ones a pass takes and returns)."""
+    return len(s.fields)
+
+struct Scalars:
+    """Every scalar field and list-element kind the bridge converts that no
+    `ast` type reaches (gitea #350 S5 review, S5): a float field, and lists
+    of int / bool / enum / str / bytes / float. `scalar_total` sums what it
+    can so the LIBRARY reads a bridged one (the table-independent reader)."""
+    f: float
+    xs: List[int]
+    bs: List[bool]
+    es: List[BinOp]
+    ss: List[str]
+    ys: List[bytes]
+    fs: List[float]
+
+@export
+task scalar_total(s: Scalars) -> float:
+    """f + sum(xs) + the count of true bs + sum of es ordinals + total bytes
+    of ss and ys + sum(fs), as a float."""
+    mut t: float = s.f
+    for x in s.xs:
+        t = t + x
+    for b in s.bs:
+        if b:
+            t = t + 1
+    for e in s.es:
+        t = t + int(e)
+    for a in s.ss:
+        t = t + len(a)
+    for y in s.ys:
+        t = t + len(y)
+    for g in s.fs:
+        t = t + g
+    return t
+
+@export
+task scalar_echo(s: Scalars) -> Scalars:
+    """Return s unchanged (a round trip through both list converters)."""
+    return s
+
+struct Cell:
+    """A chain cell: `link` is the next Cell, a Stop, or None at the end."""
+    v: int
+    link: Link
+
+struct Stop:
+    """Ends a chain with a reason."""
+    why: str
+
+type Link = Cell | Stop
+
+@export
+task walk(c: Cell, limit: int) -> int:
+    """Sum v over at most `limit` cells following `link`; a Stop adds 1000 and
+    ends the walk, a None ends it. A ring of three walked seven steps sums its
+    values seven times over only if the cycle crossed intact."""
+    mut n: int = 0
+    mut steps: int = 0
+    mut cur: Link = c
+    while cur != None and steps < limit:
+        match cur:
+            case Cell(v, link):
+                n = n + v
+                cur = link
+            case Stop(why):
+                n = n + 1000
+                cur = None
+        steps = steps + 1
+    return n
+
+@export
+task ring_cells(n: int) -> Cell:
+    """Build a ring of n cells valued 1..n whose last link is the first cell."""
+    mut head: Cell = Cell(1, None)
+    mut tail: Cell = head
+    mut i: int = 2
+    while i <= n:
+        mut q: Cell = Cell(i, None)
+        tail.link = q
+        tail = q
+        i = i + 1
+    tail.link = head
+    return head
+
+@export
+task stopped(why: str) -> Cell:
+    """Build a one-cell chain valued 7 that ends in Stop(why)."""
+    return Cell(7, Stop(why))

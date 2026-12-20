@@ -1,0 +1,271 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_stats: the loop board's statistics section (gitea #1651). A
+# module of apps-velo/loopboard.velo, not a program.
+#
+# LANDINGS. Read from landq's tickets as the scan printed them (`lqticket`
+# rows, loopboard_landq.velo): a window of the last hour, 6 and 12 hours, a
+# day and a week counts the tickets that ENDED in it, landed or bounced
+# (landq archives a ticket after 14 days, so a week is always whole). A
+# bounce's cause is read from its note:
+#   conflict     `conflict ...`: its commits did not pick onto master
+#   flake        `red: ...` and a LATER ticket landed the same commits: the
+#                ladder went red and the unchanged commits then went green
+#   real catch   `red: ...` and no later ticket landed those commits
+#   fetch/other  anything else (`fetch: ...`, `empty: ...`)
+# The flake test is ladder_stats.sh's CATCH vs FLAKE heuristic on tickets:
+# a real failure resubmitted unchanged and lucky the second time reads as a
+# flake, and a flake fixed by a rebase reads as a catch.
+#
+# LOAD. The board samples each box's 1-minute load (the Linux box it runs
+# on from its own /proc, a pushed box at its report) into its database at
+# most every `load_sample_s`; beside the load now, its mean over the last
+# hour, 6 hours, day and week (with each one's share of the box's cores),
+# and the last day as a sparkline of `load_buckets` means, a 15-minute
+# bucket with no sample a gap; the box's name and sparkline link to its
+# page (loopboard_load.velo).
+#
+# UTILISATION. landq's capacity model (landq_capacity, what `landq.sh
+# capacity` prints) per executor, as a bar chart.
+#
+# The charts come from the `chart` module and take the page's --chart-*
+# colours (loopboard_page.velo's style sets them for light and dark).
+"""loopboard_stats: landings and bounce causes per window, load and utilisation."""
+
+import chart
+import html
+import math
+from landq_capacity import Capacity, models
+from landq_store import Entry
+from loopboard_box import BoxRow
+from loopboard_landq import LandqView, view_boxes
+from loopboard_lanes import table_of
+from loopboard_load import load_text
+
+# The board stores a box's load at most this often.
+const load_sample_s: int = 300
+# The sparkline's span and its bucket count: a mean per 15 minutes (the
+# load table's heading says so).
+const load_span_s: int = 86400
+const load_buckets_n: int = 96
+
+
+struct Window:
+    """One window's tickets that ended in it: landed, and the bounces by
+    cause."""
+    label: str
+    landed: int
+    flake: int
+    conflict: int
+    caught: int
+    other: int
+
+
+struct LoadSample:
+    """One stored reading: the box's id, when (epoch seconds) and its
+    1-minute load."""
+    box: str
+    at: int
+    load: float
+
+
+task bounced(w: Window) -> int:
+    """The window's bounces, every cause."""
+    return w.flake + w.conflict + w.caught + w.other
+
+
+task commits_of(e: Entry) -> str:
+    """The commits a ticket carried: the full hashes landq resolved, else
+    what was submitted."""
+    return e.state.shas if e.state.shas != "" else e.ticket.shas
+
+
+task relanded(e: Entry, es: List[Entry]) -> bool:
+    """Whether a ticket after `e` landed the same commits."""
+    mine: str = commits_of(e)
+    for o in es:
+        if o.ticket.number > e.ticket.number and o.state.state == "landed" and commits_of(o) == mine:
+            return True
+    return False
+
+
+task bounce_cause(e: Entry, es: List[Entry]) -> str:
+    """A bounced ticket's cause: `conflict`, `flake`, `catch` or `other`."""
+    note: str = e.state.note
+    if note.startswith("conflict"):
+        return "conflict"
+    if note.startswith("red"):
+        return "flake" if relanded(e, es) else "catch"
+    return "other"
+
+
+task windows(es: List[Entry], now: int) -> List[Window]:
+    """The tickets that ended in each window up to `now`."""
+    mut out: List[Window] = []
+    labels: List[str] = ["1 h", "6 h", "12 h", "1 day", "1 week"]
+    spans: List[int] = [3600, 21600, 43200, 86400, 604800]
+    for j in range(len(spans)):
+        span: int = spans[j]
+        mut n: Window = Window(labels[j], 0, 0, 0, 0, 0)
+        for e in es:
+            at: int = e.state.at
+            if at <= now and at > now - span:
+                if e.state.state == "landed":
+                    n.landed += 1
+                elif e.state.state == "bounced":
+                    cause: str = bounce_cause(e, es)
+                    if cause == "flake":
+                        n.flake += 1
+                    elif cause == "conflict":
+                        n.conflict += 1
+                    elif cause == "catch":
+                        n.caught += 1
+                    else:
+                        n.other += 1
+        out.append(n)
+    return out
+
+
+task percent(part: int, whole: int) -> str:
+    """`part` of `whole` as a whole percent, "-" when `whole` is 0."""
+    if whole <= 0:
+        return "-"
+    return f"{(part * 100 + whole // 2) // whole}%"
+
+
+task share(part: int, whole: int) -> float:
+    """`part` of `whole` in percent, NaN (a gap) when `whole` is 0."""
+    if whole <= 0:
+        return math.nan
+    return float(part) * 100.0 / float(whole)
+
+
+task window_table(ws: List[Window]) -> html.Element:
+    """Per window: landed, bounced, the bounce rate and the bounces by
+    cause."""
+    mut body = html.tbody()
+    for w in ws:
+        b: int = bounced(w)
+        mut tr = html.tr()
+        tr.add(html.td().text(w.label))
+        tr.add(html.td().text(str(w.landed)))
+        tr.add(html.td().text(str(b)))
+        tr.add(html.td().text(percent(b, b + w.landed)))
+        tr.add(html.td().text(str(w.flake)))
+        tr.add(html.td().text(str(w.conflict)))
+        tr.add(html.td().text(str(w.caught)))
+        tr.add(html.td().text(str(w.other)))
+        body.add(tr)
+    return table_of(["window", "landed", "bounced", "bounce rate", "flake", "rebase conflict", "real catch", "fetch/other"], body)
+
+
+task bounce_chart(ws: List[Window]) -> str:
+    """The bounce rate per window, stacked by cause, in percent of the
+    window's ended tickets."""
+    mut labels: List[str] = []
+    mut flake: List[float] = []
+    mut conflict: List[float] = []
+    mut caught: List[float] = []
+    mut other: List[float] = []
+    for w in ws:
+        ended: int = bounced(w) + w.landed
+        labels.append(w.label)
+        flake.append(share(w.flake, ended))
+        conflict.append(share(w.conflict, ended))
+        caught.append(share(w.caught, ended))
+        other.append(share(w.other, ended))
+    mut c = chart.bar(labels, stacked=True, title="Bounce rate by cause", y_label="% of ended tickets", width=480, height=240)
+    c.add("flake", flake).add("rebase conflict", conflict).add("real catch", caught).add("fetch/other", other)
+    return chart.render(c)
+
+
+task load_buckets(samples: List[LoadSample], box: str, now: int) -> List[float]:
+    """`box`'s load over the last `load_span_s` up to `now`, as the mean of
+    each of `load_buckets_n` equal buckets, oldest first; NaN (a gap) for a
+    bucket with no sample."""
+    width: int = load_span_s // load_buckets_n
+    start: int = now - load_span_s
+    mut sums: List[float] = []
+    mut counts: List[int] = []
+    for i in range(load_buckets_n):
+        sums.append(0.0)
+        counts.append(0)
+    for s in samples:
+        if s.box == box and s.at > start and s.at <= now and s.load >= 0.0:
+            k: int = min(load_buckets_n - 1, (s.at - start - 1) // width)
+            sums[k] = sums[k] + s.load
+            counts[k] = counts[k] + 1
+    mut out: List[float] = []
+    for i in range(load_buckets_n):
+        out.append(sums[i] / float(counts[i]) if counts[i] > 0 else math.nan)
+    return out
+
+
+task box_mean(samples: List[LoadSample], box: str, now: int, span: int) -> float:
+    """`box`'s mean load over the `span` seconds up to `now`, NaN for no
+    reading."""
+    mut sum: float = 0.0
+    mut n: int = 0
+    for s in samples:
+        if s.box == box and s.at > now - span and s.at <= now and s.load >= 0.0:
+            sum += s.load
+            n += 1
+    return sum / float(n) if n > 0 else math.nan
+
+
+task load_table(boxes: List[BoxRow], samples: List[LoadSample], cores: List[int], now: int) -> html.Element:
+    """Per box: its load now (the box table's cell), its mean over the last
+    hour, 6 hours, day and week with each one's share of its cores
+    (`cores`, in the order of `boxes`; 0 unknown), and its last day, which
+    links to the box's page."""
+    mut body = html.tbody()
+    for i in range(len(boxes)):
+        b: BoxRow = boxes[i]
+        n: int = cores[i] if i < len(cores) else 0
+        mut tr = html.tr()
+        tr.add(html.td().add(html.a().attr("href", f"/box/{b.name}").text(b.label)))
+        mut now_td = html.td().text(b.load.text)
+        if b.load.level != "":
+            now_td.cls("lv-" + b.load.level)
+        tr.add(now_td)
+        for span in [3600, 21600, 86400, 604800]:
+            tr.add(html.td().text(load_text(box_mean(samples, b.name, now, span), n)))
+        spark: str = chart.render(chart.sparkline(load_buckets(samples, b.name, now), width=240, height=24, title=f"{b.name} load, last 24 h"))
+        tr.add(html.td().add(html.a().attr("href", f"/box/{b.name}").add(html.raw(spark))))
+        body.add(tr)
+    return table_of(["box", "load now", "mean 1 h", "6 h", "24 h", "7 d", "last 24 h, mean per 15 min"], body)
+
+
+task utilisation_chart(cs: List[Capacity]) -> str:
+    """Each executor's utilisation in percent, "all" last; an executor
+    with no measure a gap."""
+    mut labels: List[str] = []
+    mut util: List[float] = []
+    for c in cs:
+        labels.append(c.executor)
+        util.append(c.utilisation * 100.0 if c.utilisation >= 0.0 else math.nan)
+    mut ch = chart.bar(labels, title="landq utilisation", y_label="%", width=360, height=200, legend=False)
+    ch.add("utilisation", util)
+    return chart.render(ch)
+
+
+task stats_section(v: LandqView, boxes: List[BoxRow], samples: List[LoadSample], cores: List[int], now: int) -> html.Element:
+    """The statistics: landings and bounces per window, each box's load,
+    and landq's utilisation."""
+    mut sec = html.section().id("stats")
+    sec.add(html.h2().text("Statistics"))
+    sec.add(html.h3().text("Landings"))
+    if not v.seen:
+        sec.add(html.p().cls("rec").text("landq has no state here yet"))
+    else:
+        ws: List[Window] = windows(v.entries, now)
+        sec.add(window_table(ws))
+        sec.add(html.div().cls("chart").add(html.raw(bounce_chart(ws))))
+        sec.add(html.p().cls("rec").text("a flake: a red ladder whose same commits a later ticket landed; a real catch: red, and they did not"))
+    sec.add(html.h3().text("Load"))
+    sec.add(load_table(boxes, samples, cores, now))
+    if v.seen:
+        cs: List[Capacity] = models(v.rows, view_boxes(v), now)
+        sec.add(html.h3().text("landq utilisation"))
+        sec.add(html.div().cls("chart").add(html.raw(utilisation_chart(cs))))
+    return sec

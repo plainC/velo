@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: 0BSD
+# TEXT CLASSIFIER, THE TRAINING HALF (gitea #109, classifier epic slice C18).
+#
+# Reads a labelled corpus, fits a bag-of-words vocabulary, trains a logistic
+# regression (or a one-hidden-layer MLP with --hidden) by plain gradient
+# descent on `@grad`'s synthesized derivative, reports accuracy on a held-out
+# split, and writes the model. The SERVING half is a separate program
+# (DEC-CLS-1, C19) that reads the file this one writes.
+#
+# Run it:  velo examples/classifier_train.velo examples/data/sms_sample.tsv \
+#              --out spam.safetensors --seed 7
+#
+# THIS FILE IS docs/classifier-app-design.md SECTION 1.4'S LISTING, BYTE FOR
+# BYTE (gitea #187, DEC-CLS-7) -- gated by the ctest case
+# `classifier_examples_match_listings` (tools/check_listing_match.sh). Every
+# naming/API delta the earlier slices (D-CT1..D-CT11) found and fixed at the
+# root -- the argparse hybrid surface included -- is folded into the listing
+# itself now rather than tracked here as a difference from it; see the design
+# doc's own C18 history for how each one closed.
+"""Train a spam classifier from a labelled TSV corpus and save it."""
+
+from argparse import parser, opt_str, opt_int, opt_float, parse, Spec, ArgError
+from autograd import grad
+from datasets import read_delimited, column, fit_vocab, encode_labels
+from datasets import label_column, train_test_split, DataError
+from model import Classifier, save, ModelError, init_model
+
+
+@grad[constants=[x, y]]
+task logistic_loss(w: Tensor[F32], b: Tensor[F32], x: Tensor[F32],
+                   y: Tensor[F32]) -> float:
+    """Mean binary cross-entropy of `sigmoid(x @ w + b)` against `y`, over
+    the WHOLE batch -- every extent run-time, read off the arguments
+    (gitea #173, D-CT7). Straight-line three-address code, as every
+    `@grad` body is: the training LOOP lives outside, in `run`. `b` is
+    section 1.4's own `Tensor[F32]` bias, a `[1, 1]` that BROADCASTS down
+    every row of `z` (gitea #174, D-CT8 closed) and is differentiated like
+    any other Tensor parameter -- its gradient is the column sum. `n` is
+    now section 1.4's own `n = float(len(x))` -- CLOSED by gitea #185
+    (DEC-TM-17): a non-differentiable scalar CALL over a tracked tensor's
+    own SHAPE is an admitted constant-producing `@grad` body statement, so
+    `n` is no longer a caller-computed parameter (D-CT10 CLOSES; see the
+    file's own header). `m = 0.0 - s` is section 1.4's own text, verbatim
+    -- CLOSED by gitea #186 (DEC-TM-18): a bare float literal combined
+    with a plain scalar body-local is now an admitted `@grad` binary
+    shape, so the `zero: float = 0.0` workaround (D-CT11) is gone."""
+    z = x.matmul(w)
+    zb = z + b
+    p = zb.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    s = tot.sum()
+    m = 0.0 - s
+    n = float(len(x))
+    loss = m / n
+    return loss
+
+
+@grad[constants=[x, y]]
+task mlp_loss(w1: Tensor[F32], b1: Tensor[F32], w2: Tensor[F32],
+              b2: Tensor[F32], x: Tensor[F32], y: Tensor[F32]) -> float:
+    """The same loss behind one hidden ReLU layer of `--hidden` units --
+    every extent run-time (gitea #173, D-CT7), so the hidden width is
+    whatever the caller asked for rather than a fixed compile-time one.
+    Both biases are section 1.4's own `Tensor[F32]` rows (gitea #174):
+    `b1` is a `[1, hidden]` that stretches down the batch, `b2` a
+    `[1, 1]`, and both are trained. `n` is section 1.4's own `n =
+    float(len(x))`, computed inside the body -- CLOSED by gitea #185
+    (D-CT10; see the file's own header and `logistic_loss`'s doc
+    above). `m = 0.0 - s` is section 1.4's own text, verbatim -- CLOSED by
+    gitea #186 (DEC-TM-18; D-CT11, see the file's own header)."""
+    h0 = x.matmul(w1)
+    h1 = h0 + b1
+    h = h1.relu()
+    o0 = h.matmul(w2)
+    o1 = o0 + b2
+    p = o1.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    s = tot.sum()
+    m = 0.0 - s
+    n = float(len(x))
+    loss = m / n
+    return loss
+
+
+task predict(m: Classifier, x: Tensor[F32]) -> Tensor[F32]:
+    """Forward pass only -- shared verbatim with
+    `examples/classifier_serve.velo` (`+ m.b1` is the singleton-axis
+    broadcast of a `[1, k]` bias across every row of the batch)."""
+    if m.hidden == 0:
+        return (x.matmul(m.w1) + m.b1).sigmoid()
+    h = (x.matmul(m.w1) + m.b1).relu()
+    return (h.matmul(m.w2) + m.b2).sigmoid()
+
+
+task accuracy(m: Classifier, x: Tensor[F32], y: Tensor[F32]) -> float:
+    """The fraction of rows whose predicted class matches the target, over
+    a whole `Classifier`."""
+    n: int = len(x)
+    p = predict(m, x)
+    mut hits: int = 0
+    mut i: int = 0
+    while i < n:
+        yes: bool = p[i, 0] >= 0.5
+        want: bool = y[i, 0] >= 0.5
+        if yes == want:
+            hits = hits + 1
+        i = i + 1
+    return float(hits) / float(n)
+
+
+task run(argv: List[str]) -> int ! DataError | ArgError | IoError:
+    """Load, split, train, score, save (the error set widens for `parse`'s
+    and `read_delimited`'s own propagated errors)."""
+    mut specs: List[Spec] = []
+    specs.append(opt_str("out", "model.safetensors",
+                         "where to write the model"))
+    specs.append(opt_int("seed", 7, "the shuffle/init seed"))
+    specs.append(opt_int("epochs", 200, "how many gradient steps"))
+    specs.append(opt_float("lr", 0.5, "the learning rate"))
+    specs.append(opt_int("hidden", 0,
+                         "hidden units (0 = logistic regression)"))
+    p = parser("classifier_train", "train a text classifier", specs)
+    opts = parse(p, argv) !
+    if len(opts.rest()) < 1:
+        fail DataError("missing corpus path " +
+                       "(usage: classifier_train <corpus.tsv> [options])", 0)
+    corpus: str = opts.rest()[0]
+
+    table = read_delimited(corpus, "\t", False) !
+    labels = encode_labels(column(table, 0))
+    vocab = fit_vocab(column(table, 1), 2)
+    # No vocabulary CAP and no zero-padding: the fitted matrix goes into
+    # `@grad` at its own run-time shape.
+    x = vocab.transform(column(table, 1))
+    y = label_column(labels.labels, labels.code_of("spam")!)
+    split = train_test_split(x, y, 0.2, opts.get_int("seed")) !
+
+    lr: float = opts.get_float("lr")
+    hidden: int = opts.get_int("hidden")
+    d: int = vocab.dim()
+    mut m: Classifier = init_model(vocab, d, hidden, opts.get_int("seed"))
+    epochs: int = opts.get_int("epochs")
+
+    mut loss: float = 0.0
+    mut epoch: int = 0
+
+    if hidden == 0:
+        mut w: Tensor[F32] = m.w1
+        mut b: Tensor[F32] = m.b1
+        mut gw: Tensor[F32] = Tensor[F32](d, 1)
+        mut gb: Tensor[F32] = Tensor[F32](1, 1)
+        while epoch < epochs:
+            loss = logistic_loss_grad(w, b, split.x_train, split.y_train,
+                                      gw, gb)
+            w = w - lr * gw
+            b = b - lr * gb
+            if epoch % 20 == 0:
+                print(f"epoch {epoch}: loss = {loss:.6f}")
+            epoch = epoch + 1
+        m.w1 = w
+        m.b1 = b
+    else:
+        mut w1: Tensor[F32] = m.w1
+        mut b1: Tensor[F32] = m.b1
+        mut w2: Tensor[F32] = m.w2
+        mut b2: Tensor[F32] = m.b2
+        mut g1: Tensor[F32] = Tensor[F32](d, hidden)
+        mut gb1: Tensor[F32] = Tensor[F32](1, hidden)
+        mut g2: Tensor[F32] = Tensor[F32](hidden, 1)
+        mut gb2: Tensor[F32] = Tensor[F32](1, 1)
+        while epoch < epochs:
+            loss = mlp_loss_grad(w1, b1, w2, b2, split.x_train,
+                                 split.y_train, g1, gb1, g2, gb2)
+            w1 = w1 - lr * g1
+            b1 = b1 - lr * gb1
+            w2 = w2 - lr * g2
+            b2 = b2 - lr * gb2
+            if epoch % 20 == 0:
+                print(f"epoch {epoch}: loss = {loss:.6f}")
+            epoch = epoch + 1
+        m.w1 = w1
+        m.b1 = b1
+        m.w2 = w2
+        m.b2 = b2
+    train_acc: float = accuracy(m, split.x_train, split.y_train)
+    test_acc: float = accuracy(m, split.x_test, split.y_test)
+    print(f"vocabulary: {vocab.dim()} terms")
+    print(f"train accuracy = {train_acc:.4f}")
+    print(f"test accuracy  = {test_acc:.4f}")
+
+    match save(opts.get_str("out"), m):
+        case ModelError(msg, line):
+            print(f"could not save the model: {msg}")
+            return 1
+        case IoError(path, code):
+            print(f"could not save the model: {path} ({code})")
+            return 1
+        case n2:
+            # A method call nested inside a single-quoted string inside an
+            # f-string's own double-quoted interpolation does not parse
+            # ("invalid f-string interpolation", probed directly), so
+            # `opts.get_str("out")` is bound to a local first, the same
+            # idiom `model.velo`'s own `save` uses one line above it.
+            out_path: str = opts.get_str("out")
+            print(f"saved {out_path}")
+    return 0
+
+
+task main(argv: List[str]) -> int:
+    """Report a corpus, argument, or I/O problem as a message and a
+    status, never a traceback."""
+    match run(argv):
+        case DataError(msg, line):
+            print(f"corpus error at line {line}: {msg}")
+            return 2
+        case ArgError(msg):
+            print(f"argument error: {msg}")
+            return 2
+        case IoError(path, code):
+            print(f"io error: {path} ({code})")
+            return 3
+        case rc:
+            return rc

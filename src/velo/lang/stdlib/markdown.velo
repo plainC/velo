@@ -1,0 +1,1670 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `markdown` standard-library module: a CommonMark subset read into a
+# typed document and rendered through the typed `html` library
+# (docs/lang/markdown.md lists what the subset holds).
+#
+# TWO PHASES, as CommonMark defines them. The block phase walks the lines:
+# a container (a block quote, a list item) strips its marker from each line
+# it owns and parses those views again, one level deeper; a view is a line
+# number, a byte offset, the visual column there and the spaces left of a
+# tab it split, so no level copies a line. The inline phase reads one
+# paragraph's text into tokens (text, finished nodes, `*`/`_` delimiter
+# runs, `[` openers) and resolves emphasis with CommonMark's delimiter
+# algorithm over a linked list, so a run of unmatched delimiters is not
+# searched twice.
+#
+# SAFE BY CONSTRUCTION: every piece of document text becomes an
+# `html.Text` (escaped when rendered); no raw HTML passes through (`<` is
+# text); a link or image whose URL has a scheme other than http, https or
+# mailto renders as its text, so `html`'s scheme check never faults on a
+# document.
+#
+# BOUNDS (docs/dos-census.md): block nesting and inline nesting are each at
+# most `max_depth` levels, past which `parse` fails with a MarkdownError at
+# the line; a link destination's parentheses nest at most 32 deep; a code
+# span finds its closing run through a table built once per paragraph; a
+# title's failed search for its closing quote is remembered. The work is
+# linear in the text times the block depth, and so is the memory, which is
+# large: a few hundred bytes per input byte at depth 1 (docs/dos-census.md
+# has the figures), so a caller taking untrusted text caps its size first.
+# `max_depth` is at most 256, which keeps the native
+# backend's call depth bounded.
+"""Markdown (a CommonMark subset) to a typed document, and to HTML through
+the `html` library.
+
+@author Velo"""
+
+import html
+import toml
+
+# The deepest nesting `parse` accepts by default, of blocks (block quotes,
+# list items) and of inlines (emphasis, links, images) each.
+const default_max_depth: int = 32
+const _max_depth_limit: int = 256
+
+# A document block: a heading, a paragraph, a code block, a block quote, a
+# list or a thematic break.
+type Block = Heading | Paragraph | CodeBlock | BlockQuote | BulletList | OrderedList | ThematicBreak
+
+# An inline element of a heading or a paragraph.
+type Inline = Text | Code | Emph | Strong | Link | Image | SoftBreak | HardBreak
+
+
+struct Text:
+    """Literal text, escapes and character references already decoded."""
+    text: str
+
+
+struct Code:
+    """A code span's text."""
+    text: str
+
+
+struct Emph:
+    """Emphasis (`*a*`, `_a_`)."""
+    children: List[Inline]
+
+
+struct Strong:
+    """Strong emphasis (`**a**`, `__a__`)."""
+    children: List[Inline]
+
+
+struct Link:
+    """An inline link `[text](url "title")`; `title` "" when none."""
+    url: str
+    title: str
+    children: List[Inline]
+
+
+struct Image:
+    """An inline image `![alt](url "title")`; `title` "" when none."""
+    url: str
+    title: str
+    alt: List[Inline]
+
+
+struct SoftBreak:
+    """A line ending inside a paragraph."""
+
+
+struct HardBreak:
+    """A line ending after two spaces or a backslash."""
+
+
+struct Heading:
+    """An ATX heading (`#` to `######`) at its 1-based `line`."""
+    level: int
+    children: List[Inline]
+    line: int
+
+
+struct Paragraph:
+    """A paragraph at its first line."""
+    children: List[Inline]
+    line: int
+
+
+struct CodeBlock:
+    """A fenced or indented code block: `info` the fence's info string ("",
+    or the language first: `velo`), `text` its lines, each ending in a
+    newline."""
+    info: str
+    text: str
+    line: int
+
+
+struct BlockQuote:
+    """A block quote (`> `) and the blocks inside it."""
+    children: List[Block]
+    line: int
+
+
+struct ListItem:
+    """One item of a list and the blocks inside it."""
+    children: List[Block]
+    line: int
+
+
+struct BulletList:
+    """A bullet list (`-`, `+` or `*`); `tight` when no blank line separates
+    its items or their blocks (its paragraphs render without `<p>`)."""
+    items: List[ListItem]
+    tight: bool
+    line: int
+
+
+struct OrderedList:
+    """An ordered list (`1.` or `1)`) counting from `start`."""
+    items: List[ListItem]
+    start: int
+    tight: bool
+    line: int
+
+
+struct ThematicBreak:
+    """A thematic break (`---`, `***`, `___`)."""
+    line: int
+
+
+struct Doc:
+    """A parsed document: its blocks, and its front matter (an empty table
+    unless `parse` was asked for front matter and the text opens with
+    one)."""
+    blocks: List[Block]
+    front_matter: toml.TTable
+
+
+error struct MarkdownError:
+    """Where a document cannot be read: nesting past `max_depth`, or front
+    matter that is not closed or not TOML. `file` may be ""; `line` and
+    `col` are 1-based (0 without one)."""
+    msg: str
+    file: str
+    line: int
+    col: int
+
+    def __str__(self) -> str:
+        """`file:line:col: msg`, the parts that are known."""
+        mut out: str = ""
+        if self.file != "":
+            out = self.file + ":"
+        if self.line > 0:
+            out = out + f"{self.line}:{self.col}:"
+        if out != "":
+            out = out + " "
+        return out + self.msg
+
+
+# ---- character classes --------------------------------------------------------
+
+task _is_ws(o: int) -> bool:
+    """Whether byte `o` is Markdown whitespace (space, tab, line ending,
+    form feed, vertical tab); -1 (an edge) counts."""
+    return o == 32 or o == 9 or o == 10 or o == 13 or o == 12 or o == 11 or o < 0
+
+
+task _is_punct(o: int) -> bool:
+    """Whether byte `o` is ASCII punctuation."""
+    return (o >= 33 and o <= 47) or (o >= 58 and o <= 64) or (o >= 91 and o <= 96) or (o >= 123 and o <= 126)
+
+
+task _is_digit(o: int) -> bool:
+    """Whether byte `o` is `0`..`9`."""
+    return o >= 48 and o <= 57
+
+
+task _is_alnum(o: int) -> bool:
+    """Whether byte `o` is an ASCII letter or digit."""
+    return _is_digit(o) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122)
+
+
+task _hexval(o: int) -> int:
+    """The value of hex digit byte `o`, or -1."""
+    if _is_digit(o):
+        return o - 48
+    if o >= 97 and o <= 102:
+        return o - 87
+    if o >= 65 and o <= 70:
+        return o - 55
+    return -1
+
+
+task _utf8(cp: int) -> str:
+    """Code point `cp` as UTF-8; U+FFFD for 0, a surrogate or past
+    U+10FFFF."""
+    mut c: int = cp
+    if c == 0 or (c >= 0xD800 and c <= 0xDFFF) or c > 0x10FFFF:
+        c = 0xFFFD
+    if c < 0x80:
+        return chr(c)
+    if c < 0x800:
+        return chr(0xC0 | (c >> 6)) + chr(0x80 | (c & 0x3F))
+    if c < 0x10000:
+        return chr(0xE0 | (c >> 12)) + chr(0x80 | ((c >> 6) & 0x3F)) + chr(0x80 | (c & 0x3F))
+    return chr(0xF0 | (c >> 18)) + chr(0x80 | ((c >> 12) & 0x3F)) + chr(0x80 | ((c >> 6) & 0x3F)) + chr(0x80 | (c & 0x3F))
+
+
+task _named_entity(name: str) -> str:
+    """The text of the named character reference `name` (the common ones);
+    "" for a name this subset does not know (it stays literal)."""
+    if name == "amp":
+        return "&"
+    if name == "lt":
+        return "<"
+    if name == "gt":
+        return ">"
+    if name == "quot":
+        return "\""
+    if name == "apos":
+        return "'"
+    if name == "nbsp":
+        return _utf8(0xA0)
+    if name == "copy":
+        return _utf8(0xA9)
+    if name == "reg":
+        return _utf8(0xAE)
+    if name == "trade":
+        return _utf8(0x2122)
+    if name == "mdash":
+        return _utf8(0x2014)
+    if name == "ndash":
+        return _utf8(0x2013)
+    if name == "hellip":
+        return _utf8(0x2026)
+    if name == "laquo":
+        return _utf8(0xAB)
+    if name == "raquo":
+        return _utf8(0xBB)
+    if name == "times":
+        return _utf8(0xD7)
+    if name == "rarr":
+        return _utf8(0x2192)
+    if name == "larr":
+        return _utf8(0x2190)
+    return ""
+
+
+struct _Ref:
+    """A character reference read at some offset: its text and the offset
+    past it; `end` -1 when none is there."""
+    text: str
+    end: int
+
+
+task _entity(s: str, i: int) -> _Ref:
+    """The character reference at `s[i]` (an `&`): `&#N;`, `&#xH;` or a
+    known name; `end` -1 when there is none."""
+    n: int = len(s)
+    mut j: int = i + 1
+    if j < n and s[j] == "#":
+        j += 1
+        mut cp: int = 0
+        mut digits: int = 0
+        if j < n and (s[j] == "x" or s[j] == "X"):
+            j += 1
+            while j < n and digits < 7 and _hexval(ord(s[j])) >= 0:
+                cp = cp * 16 + _hexval(ord(s[j]))
+                digits += 1
+                j += 1
+            if digits == 0 or digits > 6:
+                return _Ref("", -1)
+        else:
+            while j < n and digits < 8 and _is_digit(ord(s[j])):
+                cp = cp * 10 + ord(s[j]) - 48
+                digits += 1
+                j += 1
+            if digits == 0 or digits > 7:
+                return _Ref("", -1)
+        if j < n and s[j] == ";":
+            return _Ref(_utf8(cp), j + 1)
+        return _Ref("", -1)
+    while j < n and j - i <= 32 and _is_alnum(ord(s[j])):
+        j += 1
+    if j < n and j > i + 1 and s[j] == ";":
+        t: str = _named_entity(s[i + 1:j])
+        if t != "":
+            return _Ref(t, j + 1)
+    return _Ref("", -1)
+
+
+task _unescape(s: str) -> str:
+    """`s` with backslash escapes and character references decoded (a link
+    destination, a title, an info string)."""
+    if s.find("\\") < 0 and s.find("&") < 0:
+        return s
+    mut parts: List[str] = []
+    n: int = len(s)
+    mut i: int = 0
+    mut run: int = 0
+    while i < n:
+        c: str = s[i]
+        if c == "\\" and i + 1 < n and _is_punct(ord(s[i + 1])):
+            parts.append(s[run:i])
+            parts.append(s[i + 1])
+            i += 2
+            run = i
+        elif c == "&":
+            r: _Ref = _entity(s, i)
+            if r.end > 0:
+                parts.append(s[run:i])
+                parts.append(r.text)
+                i = r.end
+                run = i
+            else:
+                i += 1
+        else:
+            i += 1
+    parts.append(s[run:n])
+    return "".join(parts)
+
+
+# ---- the block phase -----------------------------------------------------------
+
+struct _V:
+    """A view of one line: line `ln` from byte `off`, at visual column
+    `col`; `pad` > 0 when the byte at `off` is a tab of which only `pad`
+    columns are left."""
+    ln: int
+    off: int
+    col: int
+    pad: int
+
+
+struct _Parsed:
+    """Blocks parsed from a run of views, with the first and last view
+    index each one took (a blank line between two blocks shows as a gap)."""
+    blocks: List[Block]
+    starts: List[int]
+    ends: List[int]
+
+
+struct _P:
+    """The block parser: the lines, where they start in the source (`base`,
+    the front matter's lines), the name for errors and the depth bound."""
+    lines: List[str]
+    base: int
+    file: str
+    max_depth: int
+
+    def err(self, msg: str, v: _V) -> MarkdownError:
+        """An error at view `v`'s line."""
+        return MarkdownError(msg, self.file, self.base + v.ln + 1, 1)
+
+    def start(self, v: _V) -> int:
+        """The byte where `v`'s content starts (past a split tab)."""
+        if v.pad > 0:
+            return v.off + 1
+        return v.off
+
+    def rest(self, v: _V) -> str:
+        """`v`'s content as text, a split tab's columns as spaces."""
+        s: str = self.lines[v.ln]
+        if v.pad > 0:
+            return " " * v.pad + s[v.off + 1:len(s)]
+        return s[v.off:len(s)]
+
+    def indent(self, v: _V) -> int:
+        """The columns of whitespace `v` opens with."""
+        s: str = self.lines[v.ln]
+        n: int = len(s)
+        mut w: int = v.pad
+        mut col: int = v.col + v.pad
+        mut p: int = self.start(v)
+        while p < n:
+            o: int = ord(s[p])
+            if o == 32:
+                w += 1
+                col += 1
+            elif o == 9:
+                t: int = 4 - col % 4
+                w += t
+                col += t
+            else:
+                break
+            p += 1
+        return w
+
+    def first(self, v: _V) -> int:
+        """The byte of `v`'s first non-whitespace character (or the line's
+        length)."""
+        s: str = self.lines[v.ln]
+        n: int = len(s)
+        mut p: int = self.start(v)
+        while p < n and (s[p] == " " or s[p] == "\t"):
+            p += 1
+        return p
+
+    def blank(self, v: _V) -> bool:
+        """Whether `v` holds only whitespace."""
+        return self.first(v) >= len(self.lines[v.ln])
+
+    def byte(self, v: _V, p: int) -> int:
+        """The byte at `p` of `v`'s line, or -1 past its end."""
+        s: str = self.lines[v.ln]
+        if p >= len(s):
+            return -1
+        return ord(s[p])
+
+    def advance(self, v: _V, cols: int) -> _V:
+        """`v` past `cols` columns of whitespace (fewer if its whitespace
+        ends first); a tab it splits leaves its remaining columns as
+        `pad`."""
+        s: str = self.lines[v.ln]
+        n: int = len(s)
+        mut rem: int = cols
+        mut p: int = v.off
+        mut pad: int = v.pad
+        mut col: int = v.col
+        if pad > 0:
+            take: int = rem if rem < pad else pad
+            pad -= take
+            rem -= take
+            col += take
+            if pad == 0:
+                p += 1
+        while rem > 0 and p < n:
+            o: int = ord(s[p])
+            if o == 32:
+                p += 1
+                col += 1
+                rem -= 1
+            elif o == 9:
+                t: int = 4 - col % 4
+                if t <= rem:
+                    p += 1
+                    col += t
+                    rem -= t
+                else:
+                    pad = t - rem
+                    col += rem
+                    rem = 0
+            else:
+                break
+        return _V(v.ln, p, col, pad)
+
+    def skip(self, v: _V, nbytes: int) -> _V:
+        """`v` past `nbytes` bytes of a marker (no tab among them)."""
+        return _V(v.ln, self.start(v) + nbytes, v.col + v.pad + nbytes, 0)
+
+    def body(self, v: _V) -> _V:
+        """`v` past all its leading whitespace."""
+        return self.advance(v, self.indent(v))
+
+    def run_len(self, v: _V, p: int, ch: str) -> int:
+        """How many `ch` bytes start at byte `p` of `v`'s line."""
+        s: str = self.lines[v.ln]
+        n: int = len(s)
+        mut q: int = p
+        while q < n and s[q] == ch:
+            q += 1
+        return q - p
+
+    def fence(self, v: _V) -> int:
+        """The length of the code fence `v` opens (3 or more backticks or
+        tildes after at most 3 columns of indent, a backtick fence's info
+        string holding no backtick), or 0."""
+        if self.indent(v) >= 4:
+            return 0
+        p: int = self.first(v)
+        o: int = self.byte(v, p)
+        if o != 96 and o != 126:
+            return 0
+        k: int = self.run_len(v, p, chr(o))
+        if k < 3:
+            return 0
+        if o == 96:
+            s: str = self.lines[v.ln]
+            if s.find("`", p + k) >= 0:
+                return 0
+        return k
+
+    def closes_fence(self, v: _V, ch: str, k: int) -> bool:
+        """Whether `v` closes a fence of `k` `ch` bytes: at most 3 columns
+        of indent, at least `k` of them, then only whitespace."""
+        if self.indent(v) >= 4:
+            return False
+        p: int = self.first(v)
+        m: int = self.run_len(v, p, ch)
+        if m < k:
+            return False
+        s: str = self.lines[v.ln]
+        mut q: int = p + m
+        while q < len(s):
+            if s[q] != " " and s[q] != "\t":
+                return False
+            q += 1
+        return True
+
+    def heading_level(self, v: _V) -> int:
+        """The level of the ATX heading `v` opens (1 to 6 `#`, then
+        whitespace or the end), or 0."""
+        if self.indent(v) >= 4:
+            return 0
+        p: int = self.first(v)
+        k: int = self.run_len(v, p, "#")
+        if k < 1 or k > 6:
+            return 0
+        o: int = self.byte(v, p + k)
+        if o == -1 or o == 32 or o == 9:
+            return k
+        return 0
+
+    def is_break(self, v: _V) -> bool:
+        """Whether `v` is a thematic break: 3 or more of one of `*`, `-`,
+        `_`, with only spaces and tabs between, after at most 3 columns of
+        indent."""
+        if self.indent(v) >= 4:
+            return False
+        s: str = self.lines[v.ln]
+        n: int = len(s)
+        mut p: int = self.first(v)
+        o: int = self.byte(v, p)
+        if o != 42 and o != 45 and o != 95:
+            return False
+        ch: str = s[p]
+        mut k: int = 0
+        while p < n:
+            if s[p] == ch:
+                k += 1
+            elif s[p] != " " and s[p] != "\t":
+                return False
+            p += 1
+        return k >= 3
+
+    def is_quote(self, v: _V) -> bool:
+        """Whether `v` opens with a block quote marker."""
+        return self.indent(v) < 4 and self.byte(v, self.first(v)) == 62
+
+    def unquote(self, v: _V) -> _V:
+        """`v` past its block quote marker and one column of whitespace."""
+        mut b: _V = self.body(v)
+        mut w: _V = self.skip(b, 1)
+        if self.indent(w) >= 1:
+            return self.advance(w, 1)
+        return w
+
+    def marker(self, v: _V) -> _Marker:
+        """The list marker `v` opens with (`kind` 0 when none): `-`, `+`,
+        `*`, or 1 to 9 digits then `.` or `)`, followed by whitespace or
+        the end of the line."""
+        mut none: _Marker = _Marker(0, "", 0, 0, False, v)
+        if self.indent(v) >= 4:
+            return none
+        s: str = self.lines[v.ln]
+        n: int = len(s)
+        mut b: _V = self.body(v)
+        p: int = b.off
+        if p >= n:
+            return none
+        c: str = s[p]
+        mut kind: int = 0
+        mut width: int = 0
+        mut num: int = 0
+        if c == "-" or c == "+" or c == "*":
+            kind = 1
+            width = 1
+        else:
+            mut q: int = p
+            while q < n and q - p < 10 and _is_digit(ord(s[q])):
+                num = num * 10 + ord(s[q]) - 48
+                q += 1
+            if q == p or q - p > 9 or q >= n or (s[q] != "." and s[q] != ")"):
+                return none
+            kind = 2
+            width = q - p + 1
+            c = s[q]
+        mut after: _V = self.skip(b, width)
+        if self.blank(after):
+            return _Marker(kind, c, num, after.col + 1, True, after)
+        sp: int = self.indent(after)
+        if sp == 0:
+            return none
+        if sp >= 5:
+            return _Marker(kind, c, num, after.col + 1, False, self.advance(after, 1))
+        return _Marker(kind, c, num, after.col + sp, False, self.advance(after, sp))
+
+    def starts_block(self, v: _V) -> bool:
+        """Whether `v` interrupts a paragraph: a fence, an ATX heading, a
+        thematic break, a block quote, or a list item that is not empty
+        (an ordered one only when it counts from 1)."""
+        if self.indent(v) >= 4:
+            return False
+        if self.fence(v) > 0 or self.heading_level(v) > 0 or self.is_break(v) or self.is_quote(v):
+            return True
+        mut m: _Marker = self.marker(v)
+        if m.kind == 0 or m.empty:
+            return False
+        return m.kind == 1 or m.num == 1
+
+    def open_para(self, v: _V) -> bool:
+        """Whether `v`, a container's last line, leaves a paragraph open (so
+        the next line may continue it lazily): past nested markers, text
+        that starts no other block."""
+        mut w: _V = v
+        mut guard: int = 0
+        while guard <= self.max_depth:
+            guard += 1
+            if self.blank(w) or self.indent(w) >= 4:
+                return False
+            if self.is_quote(w):
+                w = self.unquote(w)
+                continue
+            if self.is_break(w):
+                return False
+            mut m: _Marker = self.marker(w)
+            if m.kind != 0:
+                if m.empty:
+                    return False
+                w = m.content
+                continue
+            break
+        return self.fence(w) == 0 and self.heading_level(w) == 0
+
+    def para_after(self, v: _V, para: bool) -> bool:
+        """Whether a paragraph is open after a container's line `v`, given
+        whether one was open before it: `v` continues the open one (it
+        starts no block), or leaves one open (`open_para`)."""
+        if self.blank(v):
+            return False
+        if para and not self.starts_block(v):
+            return True
+        return self.open_para(v)
+
+    def lazy(self, v: _V) -> bool:
+        """Whether `v`, a line its container's marker does not reach, may
+        continue the container's open paragraph lazily: not blank and
+        starting no block, a list item of any number included."""
+        return not self.blank(v) and not self.starts_block(v) and self.marker(v).kind == 0
+
+    def fence_state(self, v: _V, open: int, ch: str) -> _Fence:
+        """The fence state after line `v` of a container (`open` the open
+        fence's length, 0 for none)."""
+        if open > 0:
+            if self.closes_fence(v, ch, open):
+                return _Fence(0, "")
+            return _Fence(open, ch)
+        k: int = self.fence(v)
+        if k > 0:
+            return _Fence(k, self.lines[v.ln][self.first(v)])
+        return _Fence(0, "")
+
+    def blocks(mut self, mut vs: List[_V], depth: int) -> _Parsed ! MarkdownError:
+        """The blocks of views `vs`, a container `depth` levels deep."""
+        mut out: _Parsed = _Parsed([], [], [])
+        n: int = len(vs)
+        if n > 0 and depth > self.max_depth:
+            fail self.err(f"nesting deeper than {self.max_depth} levels", vs[0])
+        mut i: int = 0
+        while i < n:
+            mut v: _V = vs[i]
+            if self.blank(v):
+                i += 1
+                continue
+            start: int = i
+            ln: int = self.base + v.ln + 1
+            if self.indent(v) >= 4:
+                mut parts: List[str] = []
+                mut last: int = i
+                while i < n:
+                    mut w: _V = vs[i]
+                    if self.blank(w):
+                        i += 1
+                        continue
+                    if self.indent(w) < 4:
+                        break
+                    while last < i:
+                        parts.append(self.rest(self.advance(vs[last], 4)).strip() if self.blank(vs[last]) else self.rest(self.advance(vs[last], 4)))
+                        last += 1
+                    parts.append(self.rest(self.advance(w, 4)))
+                    i += 1
+                    last = i
+                i = last
+                out.blocks.append(CodeBlock("", "\n".join(parts) + "\n", ln))
+                out.starts.append(start)
+                out.ends.append(i - 1)
+                continue
+            k: int = self.fence(v)
+            if k > 0:
+                fi: int = self.indent(v)
+                p: int = self.first(v)
+                s: str = self.lines[v.ln]
+                ch: str = s[p]
+                info: str = _unescape(s[p + k:len(s)].strip())
+                i += 1
+                mut parts2: List[str] = []
+                mut closed: bool = False
+                while i < n:
+                    mut w2: _V = vs[i]
+                    if self.closes_fence(w2, ch, k):
+                        closed = True
+                        i += 1
+                        break
+                    wi: int = self.indent(w2)
+                    parts2.append(self.rest(self.advance(w2, wi if wi < fi else fi)))
+                    i += 1
+                mut text: str = ""
+                if len(parts2) > 0:
+                    text = "\n".join(parts2) + "\n"
+                out.blocks.append(CodeBlock(info, text, ln))
+                out.starts.append(start)
+                out.ends.append(i - 1)
+                continue
+            lvl: int = self.heading_level(v)
+            if lvl > 0:
+                s3: str = self.lines[v.ln]
+                mut t: str = s3[self.first(v) + lvl:len(s3)].strip()
+                mut e: int = len(t)
+                while e > 0 and t[e - 1] == "#":
+                    e -= 1
+                if e == 0:
+                    t = ""
+                elif e < len(t) and (t[e - 1] == " " or t[e - 1] == "\t"):
+                    t = t[0:e].strip()
+                out.blocks.append(Heading(lvl, _inlines(self, t, ln) !, ln))
+                out.starts.append(start)
+                out.ends.append(i)
+                i += 1
+                continue
+            if self.is_break(v):
+                out.blocks.append(ThematicBreak(ln))
+                out.starts.append(start)
+                out.ends.append(i)
+                i += 1
+                continue
+            if self.is_quote(v):
+                mut inner: List[_V] = []
+                mut fs: _Fence = _Fence(0, "")
+                mut para: bool = False
+                while i < n:
+                    mut w3: _V = vs[i]
+                    if self.is_quote(w3):
+                        mut iv: _V = self.unquote(w3)
+                        inner.append(iv)
+                        fs = self.fence_state(iv, fs.len, fs.ch)
+                        para = fs.len == 0 and self.para_after(iv, para)
+                        i += 1
+                    elif para and self.lazy(w3):
+                        inner.append(w3)
+                        i += 1
+                    else:
+                        break
+                mut sub: _Parsed = self.blocks(inner, depth + 1) !
+                out.blocks.append(BlockQuote(sub.blocks, ln))
+                out.starts.append(start)
+                out.ends.append(i - 1)
+                continue
+            mut m: _Marker = self.marker(v)
+            if m.kind != 0:
+                i = self.list_block(vs, i, depth, out) !
+                continue
+            mut lines: List[str] = [self.rest(self.body(v))]
+            i += 1
+            while i < n:
+                mut w4: _V = vs[i]
+                if self.blank(w4) or self.starts_block(w4):
+                    break
+                lines.append(self.rest(self.body(w4)))
+                i += 1
+            ptext: str = "\n".join(lines).rstrip()
+            out.blocks.append(Paragraph(_inlines(self, ptext, ln) !, ln))
+            out.starts.append(start)
+            out.ends.append(i - 1)
+        return out
+
+    def list_block(mut self, mut vs: List[_V], at: int, depth: int, mut out: _Parsed) -> int ! MarkdownError:
+        """Parse the list opening at view `at` into `out`; the index of the
+        view past it."""
+        n: int = len(vs)
+        mut first: _Marker = self.marker(vs[at])
+        ln: int = self.base + vs[at].ln + 1
+        mut items: List[ListItem] = []
+        mut tight: bool = True
+        mut i: int = at
+        mut last_end: int = at
+        while i < n:
+            mut v: _V = vs[i]
+            if i > at:
+                if self.is_break(v):
+                    break
+                mut mm: _Marker = self.marker(v)
+                if mm.kind != first.kind or mm.ch != first.ch:
+                    break
+                if last_end < i - 1:
+                    tight = False
+            mut m: _Marker = self.marker(v)
+            iln: int = self.base + v.ln + 1
+            mut item: List[_V] = [m.content]
+            i += 1
+            mut fs: _Fence = self.fence_state(m.content, 0, "")
+            mut para: bool = fs.len == 0 and self.para_after(m.content, False)
+            while i < n:
+                mut w: _V = vs[i]
+                if self.blank(w):
+                    if m.empty and len(item) == 1:
+                        break
+                    item.append(w)
+                    para = False
+                    i += 1
+                    continue
+                if w.col + self.indent(w) >= m.width:
+                    mut iv: _V = self.advance(w, m.width - w.col)
+                    item.append(iv)
+                    fs = self.fence_state(iv, fs.len, fs.ch)
+                    para = fs.len == 0 and self.para_after(iv, para)
+                    i += 1
+                    continue
+                if para and self.lazy(w):
+                    item.append(w)
+                    i += 1
+                    continue
+                break
+            while len(item) > 1 and self.blank(item[len(item) - 1]):
+                item.pop()
+                i -= 1
+            mut sub: _Parsed = self.blocks(item, depth + 1) !
+            mut j: int = 1
+            while j < len(sub.starts):
+                if sub.starts[j] > sub.ends[j - 1] + 1:
+                    tight = False
+                j += 1
+            items.append(ListItem(sub.blocks, iln))
+            last_end = i - 1
+            while i < n and self.blank(vs[i]):
+                i += 1
+        if i > last_end + 1:
+            i = last_end + 1
+        if first.kind == 1:
+            out.blocks.append(BulletList(items, tight, ln))
+        else:
+            out.blocks.append(OrderedList(items, first.num, tight, ln))
+        out.starts.append(at)
+        out.ends.append(last_end)
+        return i
+
+
+struct _Marker:
+    """A list marker: `kind` 1 bullet, 2 ordered (0 none), `ch` the bullet
+    or the delimiter, `num` the ordered start, `width` the absolute column
+    the item's content starts at, `empty` when nothing follows the marker on
+    its line, `content` the view of the item's first line."""
+    kind: int
+    ch: str
+    num: int
+    width: int
+    empty: bool
+    content: _V
+
+
+struct _Fence:
+    """An open code fence in a container's lines: its length (0 none) and
+    byte."""
+    len: int
+    ch: str
+
+
+# ---- the inline phase ----------------------------------------------------------
+
+# Token kinds of the inline phase: literal text,
+const _T_TEXT: int = 0
+# a finished inline node,
+const _T_NODE: int = 1
+# a `*` or `_` delimiter run,
+const _T_DELIM: int = 2
+# a `[` or `![` opener.
+const _T_OPEN: int = 3
+
+
+struct _Tok:
+    """One token of a paragraph: `text` (a text, an unused opener), `node`
+    and its tree `depth` (a node), or a delimiter run of `count` `ch`
+    bytes left of `orig`, linked through `dprev`/`dnext`, with the
+    emphasis it `opens` and `closes` (1 `em`, 2 `strong`, innermost
+    first)."""
+    kind: int
+    text: str
+    node: Inline
+    depth: int
+    ch: str
+    count: int
+    orig: int
+    can_open: bool
+    can_close: bool
+    dprev: int
+    dnext: int
+    opens: List[int]
+    closes: List[int]
+
+
+struct _Frame:
+    """An open emphasis while a token range is built: `kind` (1 `em`, 2
+    `strong`, 0 the root), its children, the text not yet closed into a
+    `Text`, and its deepest child."""
+    kind: int
+    kids: List[Inline]
+    parts: List[str]
+    depth: int
+
+
+struct _Tail:
+    """A link's `(url "title")` read after `]`: `end` past the `)`, -1 when
+    there is none."""
+    url: str
+    title: str
+    end: int
+
+
+struct _I:
+    """The inline parser over one paragraph's text `s`."""
+    s: str
+    n: int
+    line: int
+    file: str
+    max_depth: int
+    toks: List[_Tok]
+    parts: List[str]
+    dtop: int
+    opens: List[int]
+    link_floor: int
+    bt_start: List[int]
+    bt_len: List[int]
+    bt_next: List[int]
+    bt_cur: Dict[int, int]
+    bt_k: int
+    no_dq: int
+    no_sq: int
+    no_pa: int
+
+    def err(self, msg: str) -> MarkdownError:
+        """An error at the paragraph's line."""
+        return MarkdownError(msg, self.file, self.line, 1)
+
+    def byte(self, p: int) -> int:
+        """The byte at `p`, or -1 outside the text."""
+        if p < 0 or p >= self.n:
+            return -1
+        return ord(self.s[p])
+
+    def flush(mut self) -> None:
+        """Close the pending text into a text token."""
+        if len(self.parts) > 0:
+            t: str = "".join(self.parts)
+            self.parts = []
+            self.toks.append(_Tok(_T_TEXT, t, Text(""), 0, "", 0, 0, False, False, -1, -1, [], []))
+        return None
+
+    def node(mut self, mut x: Inline, depth: int) -> None:
+        """Append a finished node."""
+        self.flush()
+        self.toks.append(_Tok(_T_NODE, "", x, depth, "", 0, 0, False, False, -1, -1, [], []))
+        return None
+
+    def unlink(mut self, k: int) -> None:
+        """Take delimiter token `k` out of the delimiter list."""
+        p: int = self.toks[k].dprev
+        x: int = self.toks[k].dnext
+        if p >= 0:
+            self.toks[p].dnext = x
+        if x >= 0:
+            self.toks[x].dprev = p
+        else:
+            self.dtop = p
+        self.toks[k].dprev = -1
+        self.toks[k].dnext = -1
+        return None
+
+    def emphasis(mut self, bottom: int) -> None:
+        """Match the delimiter runs above token `bottom` into emphasis
+        (CommonMark's process-emphasis), then drop them from the list."""
+        mut c: int = -1
+        mut k: int = self.dtop
+        while k >= 0 and k > bottom:
+            c = k
+            k = self.toks[k].dprev
+        mut ob: List[int] = [bottom, bottom, bottom, bottom, bottom, bottom, bottom, bottom, bottom, bottom, bottom, bottom]
+        while c >= 0:
+            mut ct: _Tok = self.toks[c]
+            if not ct.can_close:
+                c = ct.dnext
+                continue
+            mut key: int = ct.orig % 3
+            if ct.can_open:
+                key += 3
+            if ct.ch == "_":
+                key += 6
+            lower: int = ob[key] if ob[key] > bottom else bottom
+            mut o: int = ct.dprev
+            mut found: bool = False
+            while o >= 0 and o > lower:
+                mut ot0: _Tok = self.toks[o]
+                if ot0.ch == ct.ch and ot0.can_open:
+                    odd: bool = (ct.can_open or ot0.can_close) and (ot0.orig + ct.orig) % 3 == 0 and not (ot0.orig % 3 == 0 and ct.orig % 3 == 0)
+                    if not odd:
+                        found = True
+                        break
+                o = ot0.dprev
+            if found:
+                mut ot: _Tok = self.toks[o]
+                use: int = 2 if ot.count >= 2 and ct.count >= 2 else 1
+                ot.count -= use
+                ct.count -= use
+                ot.opens.append(use)
+                ct.closes.append(use)
+                ot.dnext = c
+                ct.dprev = o
+                if ot.count == 0:
+                    self.unlink(o)
+                if ct.count == 0:
+                    nx: int = ct.dnext
+                    self.unlink(c)
+                    c = nx
+            else:
+                ob[key] = ct.dprev
+                nx2: int = ct.dnext
+                if not ct.can_open:
+                    self.unlink(c)
+                c = nx2
+        while self.dtop >= 0 and self.dtop > bottom:
+            self.unlink(self.dtop)
+        return None
+
+    def build(mut self, lo: int, hi: int) -> _Frame ! MarkdownError:
+        """The inlines of tokens `lo`..`hi`, emphasis nested, adjacent text
+        joined; `depth` the deepest node."""
+        mut fr: List[_Frame] = [_Frame(0, [], [], 0)]
+        mut k: int = lo
+        while k < hi:
+            mut t: _Tok = self.toks[k]
+            if t.kind == _T_TEXT or t.kind == _T_OPEN:
+                fr[len(fr) - 1].parts.append(t.text)
+            elif t.kind == _T_NODE:
+                _add(fr[len(fr) - 1], t.node, t.depth)
+            else:
+                for u in t.closes:
+                    mut f: _Frame = fr.pop()
+                    _close_text(f)
+                    if f.kind == 2:
+                        _add(fr[len(fr) - 1], Strong(f.kids), f.depth + 1)
+                    else:
+                        _add(fr[len(fr) - 1], Emph(f.kids), f.depth + 1)
+                if t.count > 0:
+                    fr[len(fr) - 1].parts.append(t.ch * t.count)
+                mut q: int = len(t.opens) - 1
+                while q >= 0:
+                    fr.append(_Frame(t.opens[q], [], [], 0))
+                    q -= 1
+                if len(fr) > self.max_depth:
+                    fail self.err(f"inline nesting deeper than {self.max_depth} levels")
+            k += 1
+        mut root: _Frame = fr[0]
+        _close_text(root)
+        if root.depth >= self.max_depth:
+            fail self.err(f"inline nesting deeper than {self.max_depth} levels")
+        return root
+
+    def backticks(mut self) -> None:
+        """Index the backtick runs (backslashes ignored: a code span's
+        closing run may follow one): each run's start and length, and the
+        next run of the same length (-1 for none), so a code span opening
+        at a run's start finds its close at once."""
+        mut p: int = 0
+        while p < self.n:
+            if self.s[p] == "`":
+                q0: int = p
+                while p < self.n and self.s[p] == "`":
+                    p += 1
+                self.bt_start.append(q0)
+                self.bt_len.append(p - q0)
+                self.bt_next.append(-1)
+            else:
+                p += 1
+        mut seen: Dict[int, int] = {}
+        mut r: int = len(self.bt_len) - 1
+        while r >= 0:
+            if self.bt_len[r] in seen:
+                self.bt_next[r] = seen[self.bt_len[r]]
+            seen[self.bt_len[r]] = r
+            r -= 1
+        self.bt_cur = seen
+        return None
+
+    def code_span(mut self, i: int) -> int:
+        """At a backtick at `i` (a run's start, or inside a run whose first
+        backticks were escaped): a code span (the offset past its closing
+        run of the same length), or the backticks as literal text. A span
+        consumes the text up to its close, and an opener inside a run
+        finds its close through a cursor per length that only moves forward
+        along that length's chain (`bt_cur`), so the work is linear in the
+        runs."""
+        while self.bt_start[self.bt_k] + self.bt_len[self.bt_k] <= i:
+            self.bt_k += 1
+        j: int = self.bt_start[self.bt_k] + self.bt_len[self.bt_k]
+        want: int = j - i
+        mut c: int = -1
+        if self.bt_start[self.bt_k] == i:
+            c = self.bt_next[self.bt_k]
+        elif want in self.bt_cur:
+            mut r: int = self.bt_cur[want]
+            while r >= 0 and r <= self.bt_k:
+                r = self.bt_next[r]
+            self.bt_cur[want] = r
+            c = r
+        if c < 0:
+            self.parts.append(self.s[i:j])
+            return j
+        cs: int = self.bt_start[c]
+        mut body: str = self.s[j:cs].replace("\n", " ")
+        if len(body) >= 2 and body[0] == " " and body[len(body) - 1] == " " and body.strip() != "":
+            body = body[1:len(body) - 1]
+        self.node(Code(body), 1)
+        return cs + want
+
+    def delim(mut self, i: int) -> int:
+        """A `*` or `_` run at `i` as a delimiter token; past it."""
+        ch: str = self.s[i]
+        mut j: int = i
+        while j < self.n and self.s[j] == ch:
+            j += 1
+        before: int = self.byte(i - 1)
+        after: int = self.byte(j)
+        left: bool = not _is_ws(after) and (not _is_punct(after) or _is_ws(before) or _is_punct(before))
+        right: bool = not _is_ws(before) and (not _is_punct(before) or _is_ws(after) or _is_punct(after))
+        mut op: bool = left
+        mut cl: bool = right
+        if ch == "_":
+            op = left and (not right or _is_punct(before))
+            cl = right and (not left or _is_punct(after))
+        self.flush()
+        k: int = len(self.toks)
+        self.toks.append(_Tok(_T_DELIM, "", Text(""), 0, ch, j - i, j - i, op, cl, self.dtop, -1, [], []))
+        if self.dtop >= 0:
+            self.toks[self.dtop].dnext = k
+        self.dtop = k
+        return j
+
+    def ws(self, p: int) -> int:
+        """Past spaces, tabs and at most one line ending at `p`."""
+        mut q: int = p
+        mut nl: int = 0
+        while q < self.n:
+            c: str = self.s[q]
+            if c == " " or c == "\t":
+                q += 1
+            elif c == "\n" and nl == 0:
+                nl += 1
+                q += 1
+            else:
+                break
+        return q
+
+    def tail(mut self, p: int) -> _Tail:
+        """The `(destination "title")` of an inline link at `p` (the byte
+        after `]`); `end` -1 when it is not one."""
+        none: _Tail = _Tail("", "", -1)
+        if self.byte(p) != 40:
+            return none
+        mut q: int = self.ws(p + 1)
+        mut url: str = ""
+        if self.byte(q) == 60:
+            r: int = q + 1
+            mut e: int = r
+            while e < self.n and self.s[e] != ">" and self.s[e] != "<" and self.s[e] != "\n":
+                if self.s[e] == "\\" and e + 1 < self.n:
+                    e += 1
+                e += 1
+            if self.byte(e) != 62:
+                return none
+            url = self.s[r:e]
+            q = e + 1
+        else:
+            r2: int = q
+            mut e2: int = q
+            mut nest: int = 0
+            while e2 < self.n:
+                o: int = ord(self.s[e2])
+                if o <= 32 or o == 127:
+                    break
+                if o == 92 and e2 + 1 < self.n and _is_punct(ord(self.s[e2 + 1])):
+                    e2 += 2
+                    continue
+                if o == 40:
+                    nest += 1
+                    if nest > 32:
+                        return none
+                elif o == 41:
+                    if nest == 0:
+                        break
+                    nest -= 1
+                e2 += 1
+            if nest != 0:
+                return none
+            url = self.s[r2:e2]
+            q = e2
+        q2: int = self.ws(q)
+        mut title: str = ""
+        o2: int = self.byte(q2)
+        if q2 > q and (o2 == 34 or o2 == 39 or o2 == 40):
+            close: str = ")" if o2 == 40 else chr(o2)
+            mut memo: int = self.no_dq
+            if o2 == 39:
+                memo = self.no_sq
+            elif o2 == 40:
+                memo = self.no_pa
+            if memo >= 0 and q2 >= memo:
+                return none
+            mut e3: int = q2 + 1
+            mut found: bool = False
+            while e3 < self.n:
+                c3: str = self.s[e3]
+                if c3 == "\\" and e3 + 1 < self.n:
+                    e3 += 2
+                    continue
+                if c3 == close:
+                    found = True
+                    break
+                if o2 == 40 and c3 == "(":
+                    break
+                e3 += 1
+            if not found:
+                if e3 >= self.n:
+                    if o2 == 34:
+                        self.no_dq = q2
+                    elif o2 == 39:
+                        self.no_sq = q2
+                    else:
+                        self.no_pa = q2
+                return none
+            title = _unescape(self.s[q2 + 1:e3])
+            q2 = self.ws(e3 + 1)
+        if self.byte(q2) != 41:
+            return none
+        return _Tail(_unescape(url), title, q2 + 1)
+
+    def close_bracket(mut self, i: int) -> int ! MarkdownError:
+        """At `]` (byte `i`): a link or an image when an opener waits and a
+        destination follows, else a literal `]`; past what was read."""
+        if len(self.opens) == 0:
+            self.parts.append("]")
+            return i + 1
+        b: int = self.opens[len(self.opens) - 1]
+        mut bt: _Tok = self.toks[b]
+        image: bool = bt.text == "!["
+        if not image and b < self.link_floor:
+            self.opens.pop()
+            self.parts.append("]")
+            return i + 1
+        t: _Tail = self.tail(i + 1)
+        if t.end < 0:
+            self.opens.pop()
+            self.parts.append("]")
+            return i + 1
+        self.flush()
+        self.emphasis(b)
+        mut kids: _Frame = self.build(b + 1, len(self.toks)) !
+        while len(self.toks) > b:
+            self.toks.pop()
+        if self.link_floor > b:
+            self.link_floor = b
+        self.opens.pop()
+        if image:
+            self.node(Image(t.url, t.title, kids.kids), kids.depth + 1)
+        else:
+            self.node(Link(t.url, t.title, kids.kids), kids.depth + 1)
+            self.link_floor = b
+        return t.end
+
+    def run(mut self) -> List[Inline] ! MarkdownError:
+        """The paragraph's inlines."""
+        self.backticks()
+        mut i: int = 0
+        mut run: int = 0
+        while i < self.n:
+            c: str = self.s[i]
+            if c != "\\" and c != "`" and c != "*" and c != "_" and c != "[" and c != "]" and c != "!" and c != "&" and c != "\n":
+                i += 1
+                continue
+            if i > run:
+                self.parts.append(self.s[run:i])
+            if c == "\\":
+                o: int = self.byte(i + 1)
+                if o == 10:
+                    self.node(HardBreak(), 1)
+                    i = self.skip_spaces(i + 2)
+                elif _is_punct(o):
+                    self.parts.append(self.s[i + 1])
+                    i += 2
+                else:
+                    self.parts.append("\\")
+                    i += 1
+            elif c == "`":
+                i = self.code_span(i)
+            elif c == "*" or c == "_":
+                i = self.delim(i)
+            elif c == "[":
+                self.flush()
+                self.opens.append(len(self.toks))
+                self.toks.append(_Tok(_T_OPEN, "[", Text(""), 0, "", 0, 0, False, False, -1, -1, [], []))
+                i += 1
+            elif c == "!":
+                if self.byte(i + 1) == 91:
+                    self.flush()
+                    self.opens.append(len(self.toks))
+                    self.toks.append(_Tok(_T_OPEN, "![", Text(""), 0, "", 0, 0, False, False, -1, -1, [], []))
+                    i += 2
+                else:
+                    self.parts.append("!")
+                    i += 1
+            elif c == "]":
+                i = self.close_bracket(i) !
+            elif c == "&":
+                r: _Ref = _entity(self.s, i)
+                if r.end > 0:
+                    self.parts.append(r.text)
+                    i = r.end
+                else:
+                    self.parts.append("&")
+                    i += 1
+            else:
+                mut sp: int = 0
+                while sp < i - run and self.s[i - 1 - sp] == " ":
+                    sp += 1
+                if sp > 0 and len(self.parts) > 0:
+                    lastp: str = self.parts[len(self.parts) - 1]
+                    self.parts[len(self.parts) - 1] = lastp[0:len(lastp) - sp]
+                if sp >= 2:
+                    self.node(HardBreak(), 1)
+                else:
+                    self.node(SoftBreak(), 1)
+                i = self.skip_spaces(i + 1)
+            run = i
+        if self.n > run:
+            self.parts.append(self.s[run:self.n])
+        self.flush()
+        self.emphasis(-1)
+        mut root: _Frame = self.build(0, len(self.toks)) !
+        return root.kids
+
+    def skip_spaces(self, p: int) -> int:
+        """Past the spaces and tabs at `p`."""
+        mut q: int = p
+        while q < self.n and (self.s[q] == " " or self.s[q] == "\t"):
+            q += 1
+        return q
+
+
+task _close_text(mut f: _Frame) -> None:
+    """Close `f`'s pending text into a `Text` child."""
+    if len(f.parts) > 0:
+        t: str = "".join(f.parts)
+        f.parts = []
+        if t != "":
+            f.kids.append(Text(t))
+            if f.depth < 1:
+                f.depth = 1
+    return None
+
+
+task _add(mut f: _Frame, mut x: Inline, depth: int) -> None:
+    """Append node `x` of tree depth `depth` to `f`."""
+    _close_text(f)
+    f.kids.append(x)
+    if depth > f.depth:
+        f.depth = depth
+    return None
+
+
+task _inlines(p: _P, text: str, line: int) -> List[Inline] ! MarkdownError:
+    """The inlines of a paragraph's or a heading's `text`."""
+    mut none: Dict[int, int] = {}
+    mut ip: _I = _I(text, len(text), line, p.file, p.max_depth, [], [], -1, [], -1, [], [], [], none, 0, -1, -1, -1)
+    return ip.run() !
+
+
+# ---- the API ---------------------------------------------------------------------
+
+task _empty_table() -> toml.TTable:
+    """An empty TOML table (a document without front matter)."""
+    mut idx: Dict[str, int] = {}
+    return toml.TTable([], idx, 0, 0, False)
+
+
+task parse(text: str, *, max_depth: int = default_max_depth, front_matter: bool = False, file: str = "") -> Doc ! MarkdownError:
+    """The Markdown document `text`, CommonMark's subset (docs/lang/
+    markdown.md). Every text parses but one nested more than `max_depth`
+    levels (block quotes and list items, or emphasis, links and images),
+    which is a `MarkdownError` at its line. With `front_matter`, a first
+    line `+++` opens TOML front matter closed by the next `+++` line, read
+    with `toml.parse` into `Doc.front_matter` (an error in it is a MarkdownError
+    at the document's line); `file` names the text in errors. A
+    `max_depth` outside 1 to 256 is a fault."""
+    if max_depth < 1 or max_depth > _max_depth_limit:
+        fault(f"markdown.parse(): max_depth must be 1 to {_max_depth_limit}")
+    mut src: str = text
+    if src.find("\r") >= 0:
+        src = src.replace("\r\n", "\n").replace("\r", "\n")
+    if src.find("\x00") >= 0:
+        src = src.replace("\x00", _utf8(0xFFFD))
+    mut lines: List[str] = src.split("\n")
+    if len(lines) > 0 and lines[len(lines) - 1] == "":
+        lines.pop()
+    mut base: int = 0
+    mut front: toml.TTable = _empty_table()
+    if front_matter and len(lines) > 0 and lines[0].rstrip() == "+++":
+        mut close: int = -1
+        mut k: int = 1
+        while k < len(lines):
+            if lines[k].rstrip() == "+++":
+                close = k
+                break
+            k += 1
+        if close < 0:
+            fail MarkdownError("front matter opened by '+++' is not closed", file, 1, 1)
+        mut body: List[str] = []
+        k = 1
+        while k < close:
+            body.append(lines[k])
+            k += 1
+        match toml.parse("\n".join(body) + "\n", file=file):
+            case toml.TomlError(m, f, l, c, key):
+                mut msg: str = m
+                if key != "":
+                    msg = key + ": " + m
+                fail MarkdownError("front matter: " + msg, file, l + 1, c)
+            case t:
+                front = t
+        mut rest: List[str] = []
+        k = close + 1
+        while k < len(lines):
+            rest.append(lines[k])
+            k += 1
+        lines = rest
+        base = close + 1
+    mut vs: List[_V] = []
+    mut j: int = 0
+    while j < len(lines):
+        vs.append(_V(j, 0, 0, 0))
+        j += 1
+    mut p: _P = _P(lines, base, file, max_depth)
+    got: _Parsed = p.blocks(vs, 0) !
+    return Doc(got.blocks, front)
+
+
+task plain_text(xs: List[Inline]) -> str:
+    """The text of inlines with their markup dropped (a heading as a title,
+    an image's alt text): a line break reads as a space."""
+    mut parts: List[str] = []
+    _plain(parts, xs)
+    return "".join(parts)
+
+
+task _plain(mut parts: List[str], xs: List[Inline]) -> None:
+    """Append the text of `xs` to `parts`."""
+    for x in xs:
+        match x:
+            case Text(t):
+                parts.append(t)
+            case Code(t):
+                parts.append(t)
+            case Emph(k):
+                _plain(parts, k)
+            case Strong(k):
+                _plain(parts, k)
+            case Link(_, _, k):
+                _plain(parts, k)
+            case Image(_, _, k):
+                _plain(parts, k)
+            case _:
+                parts.append(" ")
+    return None
+
+
+task _url_ok(u: str) -> bool:
+    """Whether a link or image URL may be rendered: relative, or with the
+    scheme `http`, `https` or `mailto`. The scheme is read as a browser
+    reads it (case folded, whitespace and control bytes dropped), so no
+    spelling of `javascript:` or `data:` gets through."""
+    mut sch: List[str] = []
+    mut i: int = 0
+    n: int = len(u)
+    while i < n:
+        o: int = ord(u[i])
+        if o == 58:
+            s: str = "".join(sch).lower()
+            return s == "http" or s == "https" or s == "mailto"
+        if o == 47 or o == 63 or o == 35:
+            return True
+        if o > 32:
+            sch.append(u[i])
+        i += 1
+    return True
+
+
+task _href(u: str) -> str:
+    """`u` with each space and control byte percent-encoded, as an
+    attribute value a browser reads as one URL."""
+    mut parts: List[str] = []
+    mut run: int = 0
+    mut i: int = 0
+    while i < len(u):
+        o: int = ord(u[i])
+        if o <= 32 or o == 127:
+            parts.append(u[run:i])
+            parts.append("%" + "0123456789ABCDEF"[o >> 4] + "0123456789ABCDEF"[o & 15])
+            run = i + 1
+        i += 1
+    if run == 0:
+        return u
+    parts.append(u[run:len(u)])
+    return "".join(parts)
+
+
+task _render_inlines(mut out: List[html.Html], xs: List[Inline]) -> None:
+    """Append the HTML of `xs` to `out`."""
+    for x in xs:
+        match x:
+            case Text(t):
+                out.append(html.text(t))
+            case Code(t):
+                out.append(html.code().text(t))
+            case Emph(k):
+                mut e: html.Element = html.em()
+                mut ke: List[html.Html] = []
+                _render_inlines(ke, k)
+                out.append(e.extend(ke))
+            case Strong(k):
+                mut st: html.Element = html.strong()
+                mut ks: List[html.Html] = []
+                _render_inlines(ks, k)
+                out.append(st.extend(ks))
+            case Link(u, t, k):
+                mut kl: List[html.Html] = []
+                _render_inlines(kl, k)
+                if _url_ok(u):
+                    mut a: html.Element = html.a().attr("href", _href(u))
+                    if t != "":
+                        a.attr("title", t)
+                    out.append(a.extend(kl))
+                else:
+                    for y in kl:
+                        out.append(y)
+            case Image(u, t, k):
+                alt: str = plain_text(k)
+                if _url_ok(u):
+                    mut im: html.Element = html.img().attr("src", _href(u)).attr("alt", alt)
+                    if t != "":
+                        im.attr("title", t)
+                    out.append(im)
+                else:
+                    out.append(html.text(alt))
+            case SoftBreak():
+                out.append(html.text("\n"))
+            case HardBreak():
+                out.append(html.br())
+                out.append(html.text("\n"))
+    return None
+
+
+task _render_blocks(mut out: List[html.Html], bs: List[Block], tight: bool) -> None:
+    """Append the HTML of `bs` to `out`, a newline between blocks; in a
+    tight list item a paragraph is its inlines alone."""
+    mut first: bool = True
+    for b in bs:
+        if not first:
+            out.append(html.text("\n"))
+        first = False
+        match b:
+            case Heading(lvl, k, _):
+                mut kh: List[html.Html] = []
+                _render_inlines(kh, k)
+                out.append(html.element(f"h{lvl}").extend(kh))
+            case Paragraph(k, _):
+                mut kp: List[html.Html] = []
+                _render_inlines(kp, k)
+                if tight:
+                    for y in kp:
+                        out.append(y)
+                else:
+                    out.append(html.p().extend(kp))
+            case CodeBlock(info, t, _):
+                mut c: html.Element = html.code()
+                lang: str = _first_word(info)
+                if lang != "":
+                    c.attr("class", "language-" + lang)
+                c.text(t)
+                out.append(html.pre().add(c))
+            case BlockQuote(k, _):
+                mut kq: List[html.Html] = [html.text("\n")]
+                _render_blocks(kq, k, False)
+                kq.append(html.text("\n"))
+                out.append(html.element("blockquote").extend(kq))
+            case BulletList(items, t, _):
+                out.append(_render_list(html.ul(), items, t))
+            case OrderedList(items, start, t, _):
+                mut ol: html.Element = html.ol()
+                if start != 1:
+                    ol.attr("start", f"{start}")
+                out.append(_render_list(ol, items, t))
+            case ThematicBreak(_):
+                out.append(html.hr())
+    return None
+
+
+task _render_list(mut l: html.Element, items: List[ListItem], tight: bool) -> html.Element:
+    """`l` (a `ul` or `ol`) holding `items`, one per line."""
+    l.text("\n")
+    for it in items:
+        mut kids: List[html.Html] = []
+        _render_blocks(kids, it.children, tight)
+        l.add(html.li().extend(kids))
+        l.text("\n")
+    return l
+
+
+task _first_word(s: str) -> str:
+    """The first word of an info string (its language)."""
+    mut i: int = 0
+    while i < len(s) and s[i] != " " and s[i] != "\t":
+        i += 1
+    return s[0:i]
+
+
+task to_nodes(doc: Doc) -> List[html.Html]:
+    """`doc`'s blocks as `html` nodes, a newline text between blocks: text
+    escaped by `html.render`, no raw HTML, a link or image whose URL is not
+    relative, http, https or mailto rendered as its text."""
+    mut out: List[html.Html] = []
+    _render_blocks(out, doc.blocks, False)
+    return out
+
+
+task to_html(text: str, *, max_depth: int = default_max_depth, file: str = "") -> str ! MarkdownError:
+    """The Markdown document `text` as HTML text: `parse` then `to_nodes`,
+    rendered with `html.render`; a final newline."""
+    doc: Doc = parse(text, max_depth=max_depth, file=file) !
+    mut parts: List[str] = []
+    for n in to_nodes(doc):
+        parts.append(html.render(n))
+    if len(parts) > 0:
+        parts.append("\n")
+    return "".join(parts)

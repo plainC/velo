@@ -1,0 +1,1778 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `toml` standard-library module: parse TOML 1.1 into a typed tree,
+# without boxing (docs/settings-design.md).
+#
+# Ordinary velo over `str`, `List` and `Dict`, as json and xml are: it lowers
+# natively and runs the same on both backends.
+#
+# THE TREE is the static sum `Toml`, json's shape with a position on every
+# node (a 1-based line and a column counted in bytes, as the compiler's
+# diagnostics do), so a typed reader can point at any value. Entry order is
+# file order; a table's keys are also indexed (`TTable.index`, key -> entry position).
+#
+# THE PARSE is the internal module `_tomlparse` (the flat table of tables
+# and its reopening rules, the nesting bound `max_depth`); this module
+# holds the tree, the queries, the typed decoding helpers, the writer and
+# the document.
+#
+# THE DOCUMENT (`TomlDoc`, at the end) keeps the text and where each part of
+# it stands, so an edit rewrites only what it touches.
+"""toml: parse TOML 1.1 into a Toml tree of positioned values.
+
+@author Velo"""
+
+import _tomlparse
+import datetime
+import fs
+import sort
+
+# The default nesting bound of `parse`: tables, arrays, inline tables and the
+# segments of a key, together.
+const max_depth: int = 128
+# The default size bound of a file read through `load` (1 MiB).
+const max_file_bytes: int = 1048576
+
+struct TStr:
+    """A string value."""
+    value: str
+    line: int
+    col: int
+
+struct TInt:
+    """An integer value (int64)."""
+    value: int
+    line: int
+    col: int
+
+struct TFloat:
+    """A float value."""
+    value: float
+    line: int
+    col: int
+
+struct TBool:
+    """A boolean value."""
+    value: bool
+    line: int
+    col: int
+
+struct TDateTime:
+    """An offset date-time (a `Fixed` zone; `Z` is offset 0) or a local
+    date-time (the `Naive` zone)."""
+    value: datetime.DateTime
+    line: int
+    col: int
+
+struct TDate:
+    """A local date."""
+    value: datetime.Date
+    line: int
+    col: int
+
+struct TTime:
+    """A local time."""
+    value: datetime.Time
+    line: int
+    col: int
+
+struct TArr:
+    """An array (a static one or an array of tables)."""
+    items: List[Toml]
+    line: int
+    col: int
+
+struct TEntry:
+    """One key of a table, at the key's position; `src` the source it was
+    read from (0 for a single parse)."""
+    key: str
+    value: Toml
+    line: int
+    col: int
+    src: int
+
+struct TTable:
+    """A table: its entries in file order, `index` from key to entry."""
+    entries: List[TEntry]
+    index: Dict[str, int]
+    line: int
+    col: int
+    inline: bool
+
+struct TText:
+    """A value given as text outside a TOML file (an environment variable,
+    a `key=value` override, docs/settings-design.md 6.2): the decoder reads
+    it by the field's type, a `str` field verbatim and anything else in
+    TOML's syntax. `parse` never answers one."""
+    value: str
+    line: int
+    col: int
+
+# A TOML value: a scalar, a date or time, an array or a table; or text not
+# yet read as one (`TText`).
+type Toml = TStr | TInt | TFloat | TBool | TDateTime | TDate | TTime | TArr | TTable | TText
+
+error struct TomlError:
+    """Where a document is not TOML, or not the shape asked for: `file`
+    (may be ""), a 1-based `line` and `col` (0 without a position), and the
+    `key` in TOML's own spelling ("" for a syntax error)."""
+    msg: str
+    file: str
+    line: int
+    col: int
+    key: str
+
+    def __str__(self) -> str:
+        """`file:line:col: key: msg`, the parts that are known."""
+        mut out: str = ""
+        if self.file != "":
+            out = self.file + ":"
+        if self.line > 0:
+            out = out + f"{self.line}:{self.col}:"
+        if out != "":
+            out = out + " "
+        if self.key != "":
+            out = out + self.key + ": "
+        return out + self.msg
+
+task parse(text: str, *, max_depth: int = max_depth, file: str = "") -> TTable ! TomlError:
+    """The TOML document `text` as its root table. A document that is not
+    TOML 1.1, or nests deeper than `max_depth`, is a `TomlError` at its line
+    and column; `file` names the text in errors. The parse recurses once per
+    level, so a `max_depth` far above the default needs the stack for it."""
+    if max_depth < 1:
+        fault("toml.parse(): max_depth must be at least 1")
+    mut p: _tomlparse.P = _tomlparse.start(text, max_depth, file, False) !
+    p.document() !
+    return p.build_tab(0)
+
+
+
+
+# ---- queries -----------------------------------------------------------------
+
+struct _Step:
+    """One step of a query path: a key, or an array index (`idx` >= 0)."""
+    key: str
+    idx: int
+
+task _steps(path: str) -> List[_Step] ! TomlError:
+    """`server.port`, `servers[1].name`, `"a.b".c` as steps."""
+    mut out: List[_Step] = []
+    n: int = len(path)
+    mut k: int = 0
+    mut want_key: bool = True
+    while k < n:
+        c: str = path[k]
+        if c == "[":
+            if want_key and len(out) > 0:
+                fail TomlError("empty key in the query path", "", 0, 0, path)
+            j: int = path.find("]", k)
+            if j < 0 or j == k + 1:
+                fail TomlError("bad index in the query path", "", 0, 0, path)
+            v: int = _tomlparse.num(path, k + 1, j)
+            if v < 0 or (j > k + 2 and path[k + 1] == "0"):
+                fail TomlError("bad index in the query path", "", 0, 0, path)
+            out.append(_Step("", v))
+            k = j + 1
+            want_key = False
+        elif c == ".":
+            if want_key:
+                fail TomlError("empty key in the query path", "", 0, 0, path)
+            k += 1
+            want_key = True
+        elif not want_key:
+            fail TomlError("expected '.' or '[' after a key in the query path", "",
+                           0, 0, path)
+        elif c == "\"":
+            j: int = path.find("\"", k + 1)
+            if j < 0:
+                fail TomlError("unterminated quote in the query path", "", 0, 0,
+                               path)
+            out.append(_Step(path[k + 1:j], -1))
+            k = j + 1
+            want_key = False
+        else:
+            st: int = k
+            while k < n and _tomlparse.bare_key_byte(ord(path[k])):
+                k += 1
+            if k == st:
+                fail TomlError("bad character in the query path", "", 0, 0, path)
+            out.append(_Step(path[st:k], -1))
+            want_key = False
+    if want_key:
+        fail TomlError("empty key in the query path", "", 0, 0, path)
+    return out
+
+task _kind(v: Toml) -> str:
+    """The TOML kind of `v`, with an article, for messages."""
+    match v:
+        case TStr(_, _, _):
+            return "a string"
+        case TInt(_, _, _):
+            return "an integer"
+        case TFloat(_, _, _):
+            return "a float"
+        case TBool(_, _, _):
+            return "a boolean"
+        case TDateTime(_, _, _):
+            return "a date-time"
+        case TDate(_, _, _):
+            return "a date"
+        case TTime(_, _, _):
+            return "a time"
+        case TArr(_, _, _):
+            return "an array"
+        case TText(_, _, _):
+            return "a text"
+        case _:
+            return "a table"
+
+task _pos(v: Toml) -> List[int]:
+    """`[line, col]` of `v`."""
+    match v:
+        case TStr(_, l, c):
+            return [l, c]
+        case TInt(_, l, c):
+            return [l, c]
+        case TFloat(_, l, c):
+            return [l, c]
+        case TBool(_, l, c):
+            return [l, c]
+        case TDateTime(_, l, c):
+            return [l, c]
+        case TDate(_, l, c):
+            return [l, c]
+        case TTime(_, l, c):
+            return [l, c]
+        case TArr(_, l, c):
+            return [l, c]
+        case TTable(_, _, l, c, _):
+            return [l, c]
+        case TText(_, l, c):
+            return [l, c]
+        case _:
+            return [0, 0]
+
+task _cut(s: str, most: int) -> str:
+    """`s` cut to at most `most` code points, "..." marking a cut."""
+    mut cps: int = 0
+    mut k: int = 0
+    while k < len(s):
+        if (ord(s[k]) & 192) != 128:
+            if cps == most:
+                return s[0:k] + "..."
+            cps += 1
+        k += 1
+    return s
+
+task _shown(v: Toml) -> str:
+    """`v` for a message: its kind, and a scalar's text cut to 40 code
+    points (`the string "80x"`, `the integer 5`, `a table`)."""
+    match v:
+        case TStr(s, _, _):
+            return "the string " + _quote_str(_cut(s, 40))
+        case TInt(i, _, _):
+            return f"the integer {i}"
+        case TFloat(f, _, _):
+            return f"the float {f}"
+        case TBool(b, _, _):
+            if b:
+                return "the boolean true"
+            return "the boolean false"
+        case TDateTime(d, _, _):
+            return f"the date-time {d.isoformat()}"
+        case TDate(d, _, _):
+            return f"the date {d.isoformat()}"
+        case TTime(t, _, _):
+            return f"the time {t.isoformat()}"
+        case TText(s, _, _):
+            return "the text " + _quote_str(_cut(s, 40))
+        case _:
+            return _kind(v)
+
+task _quote_str(s: str) -> str:
+    """`s` as a TOML basic string, its control characters escaped."""
+    mut parts: List[str] = ["\""]
+    for c in s:
+        o: int = ord(c)
+        if c == "\"" or c == "\\":
+            parts.append("\\" + c)
+        elif o < 32 or o == 127:
+            parts.append("\\u00" + _HEX[o // 16] + _HEX[o % 16])
+        else:
+            parts.append(c)
+    parts.append("\"")
+    return "".join(parts)
+
+const _HEX: str = "0123456789abcdef"
+
+task _wrong(want: str, v: Toml, path: str) -> TomlError:
+    """"expected <want>, got <the value>" at `v`."""
+    p: List[int] = _pos(v)
+    return TomlError(f"expected {want}, got {_shown(v)}", "", p[0], p[1], path)
+
+task get(v: Toml, path: str) -> Toml ! TomlError:
+    """The value at `path` below `v` (`server.port`, `servers[1].name`,
+    `"a.b".c`), or a TomlError naming the path: a missing key, an index out
+    of range, or a step into a value that is not a table or an array."""
+    steps: List[_Step] = _steps(path) !
+    mut cur: Toml = v
+    for st in steps:
+        if st.idx >= 0:
+            match cur:
+                case TArr(items, l, c):
+                    if st.idx >= len(items):
+                        fail TomlError(f"index {st.idx} out of range (length {len(items)})",
+                                       "", l, c, path)
+                    cur = items[st.idx]
+                case _:
+                    fail _wrong("an array", cur, path)
+        else:
+            match cur:
+                case TTable(es, idx, l, c, _):
+                    if not (st.key in idx):
+                        fail TomlError("missing key", "", l, c, path)
+                    cur = es[idx[st.key]].value
+                case _:
+                    fail _wrong("a table", cur, path)
+    return cur
+
+task get_str(v: Toml, path: str) -> str ! TomlError:
+    """The string at `path` below `v` (see `get`)."""
+    w: Toml = get(v, path) !
+    match w:
+        case TStr(s, _, _):
+            return s
+        case _:
+            fail _wrong("a string", w, path)
+
+task get_int(v: Toml, path: str) -> int ! TomlError:
+    """The integer at `path` below `v` (see `get`)."""
+    w: Toml = get(v, path) !
+    match w:
+        case TInt(i, _, _):
+            return i
+        case _:
+            fail _wrong("an integer", w, path)
+
+task get_float(v: Toml, path: str) -> float ! TomlError:
+    """The float at `path` below `v`; an integer within +-2^53 reads as its
+    float (see `get`)."""
+    w: Toml = get(v, path) !
+    match w:
+        case TFloat(f, _, _):
+            return f
+        case TInt(i, l, c):
+            # Beyond +-2^53 not every integer is exact: refused, not rounded.
+            if i > 9007199254740992 or i < -9007199254740992:
+                fail TomlError(f"the integer {i} is beyond +-2^53; read it with get_int",
+                               "", l, c, path)
+            return float(i)
+        case _:
+            fail _wrong("a float", w, path)
+
+task get_bool(v: Toml, path: str) -> bool ! TomlError:
+    """The boolean at `path` below `v` (see `get`)."""
+    w: Toml = get(v, path) !
+    match w:
+        case TBool(b, _, _):
+            return b
+        case _:
+            fail _wrong("a boolean", w, path)
+
+
+# ---- typed decoding: the contract of @derive[toml] ---------------------------
+#
+# A type's derived decoder (typecheck_derive_toml.c) calls these, as json's
+# derived code calls `_dj_*`. `path` is the key being decoded in TOML's own
+# spelling ("" for the root table), `file` the name errors carry.
+
+task _td_key(path: str, key: str) -> str:
+    """Key `key` of the table at `path`."""
+    if path == "":
+        return _tomlparse.quote_key(key)
+    return path + "." + _tomlparse.quote_key(key)
+
+task _td_wrong(want: str, v: Toml, path: str, file: str) -> TomlError:
+    """`_wrong`, naming `file`."""
+    e: TomlError = _wrong(want, v, path)
+    return TomlError(e.msg, file, e.line, e.col, e.key)
+
+task _td_tab(v: Toml, path: str, file: str) -> TTable ! TomlError:
+    """The table `v`."""
+    match _td_text(v, "a table", path, file) !:
+        case TTable(es, idx, l, c, inl):
+            return TTable(es, idx, l, c, inl)
+        case _:
+            fail _td_wrong("a table", v, path, file)
+
+task _td_has(t: TTable, key: str) -> bool:
+    """Whether table `t` holds `key`."""
+    return key in t.index
+
+task _td_at(t: TTable, key: str) -> Toml:
+    """The value of `key`, which table `t` holds."""
+    return t.entries[t.index[key]].value
+
+task _td_empty(t: TTable) -> Toml:
+    """An empty table at `t`'s position: an absent sub-table, decoded so its
+    fields' defaults apply."""
+    return TTable([], {}, t.line, t.col, False)
+
+task _td_missing(t: TTable, path: str, key: str, file: str, why: str) -> TomlError:
+    """A required key absent from table `t`, at the table's position; `why`
+    says what needs it."""
+    return TomlError(f"missing key ({why})", file, t.line, t.col,
+                     _td_key(path, key))
+
+task _td_distance(a: str, b: str) -> int:
+    """The edit distance of `a` and `b`, or 3 when it is more than 2."""
+    if len(a) - len(b) > 2 or len(b) - len(a) > 2:
+        return 3
+    mut prev: List[int] = []
+    mut j: int = 0
+    while j <= len(b):
+        prev.append(j)
+        j += 1
+    mut i: int = 1
+    while i <= len(a):
+        mut cur: List[int] = [i]
+        j = 1
+        while j <= len(b):
+            mut best: int = prev[j - 1]
+            if a[i - 1] != b[j - 1]:
+                best += 1
+            if prev[j] + 1 < best:
+                best = prev[j] + 1
+            if cur[j - 1] + 1 < best:
+                best = cur[j - 1] + 1
+            cur.append(best)
+            j += 1
+        prev = cur
+        i += 1
+    if prev[len(b)] > 2:
+        return 3
+    return prev[len(b)]
+
+task _td_known(t: TTable, known: List[str], tag: str, path: str,
+               file: str) -> None ! TomlError:
+    """Fails at the first key of `t` that is not in `known` (the `strict`
+    rule), suggesting the nearest known name within two edits. A non-empty
+    `tag` is the key a sum's variant is told by, known too."""
+    for e in t.entries:
+        if not (e.key in known) and (tag == "" or e.key != tag):
+            mut best: str = ""
+            mut dist: int = 3
+            for k in known:
+                d: int = _td_distance(e.key, k)
+                # Within two edits, and fewer than either name's length.
+                if d < dist and d < len(e.key) and d < len(k):
+                    dist = d
+                    best = k
+            mut msg: str = "unknown key"
+            if best != "":
+                msg = f"unknown key; did you mean {_tomlparse.quote_key(best)}?"
+            fail TomlError(msg, file, e.line, e.col, _td_key(path, e.key))
+    return None
+
+task _td_text(v: Toml, want: str, path: str, file: str) -> Toml ! TomlError:
+    """`v`, or for a `TText` the TOML value its text spells, positioned
+    within the text; text that spells none is "expected <want>"."""
+    match v:
+        case TText(s, _, _):
+            match parse_value(s):
+                case TomlError(_, _, _, _, _):
+                    fail _td_wrong(want, v, path, file)
+                case x:
+                    return x
+        case _:
+            return v
+
+task _td_str(v: Toml, path: str, file: str) -> str ! TomlError:
+    """The string `v`; a `TText` verbatim."""
+    match v:
+        case TStr(s, _, _):
+            return s
+        case TText(s, _, _):
+            return s
+        case _:
+            fail _td_wrong("a string", v, path, file)
+
+task _td_int(v: Toml, path: str, file: str) -> int ! TomlError:
+    """The integer `v`."""
+    match _td_text(v, "an integer", path, file) !:
+        case TInt(i, _, _):
+            return i
+        case _:
+            fail _td_wrong("an integer", v, path, file)
+
+task _td_float(v: Toml, path: str, file: str) -> float ! TomlError:
+    """The float `v`, or an integer within +-2^53 as its float."""
+    match _td_text(v, "a float", path, file) !:
+        case TFloat(f, _, _):
+            return f
+        case TInt(i, l, c):
+            if i > 9007199254740992 or i < -9007199254740992:
+                fail TomlError(f"the integer {i} is beyond +-2^53, where a float is not exact",
+                               file, l, c, path)
+            return float(i)
+        case _:
+            fail _td_wrong("a float", v, path, file)
+
+task _td_bool(v: Toml, path: str, file: str) -> bool ! TomlError:
+    """The boolean `v`."""
+    match _td_text(v, "a boolean", path, file) !:
+        case TBool(b, _, _):
+            return b
+        case _:
+            fail _td_wrong("a boolean", v, path, file)
+
+task _td_datetime(v: Toml, path: str, file: str) -> datetime.DateTime ! TomlError:
+    """The offset or local date-time `v`."""
+    match _td_text(v, "a date-time", path, file) !:
+        case TDateTime(d, _, _):
+            return d
+        case _:
+            fail _td_wrong("a date-time", v, path, file)
+
+task _td_date(v: Toml, path: str, file: str) -> datetime.Date ! TomlError:
+    """The local date `v`."""
+    match _td_text(v, "a date", path, file) !:
+        case TDate(d, _, _):
+            return d
+        case _:
+            fail _td_wrong("a date", v, path, file)
+
+task _td_time(v: Toml, path: str, file: str) -> datetime.Time ! TomlError:
+    """The local time `v`."""
+    match _td_text(v, "a time", path, file) !:
+        case TTime(t, _, _):
+            return t
+        case _:
+            fail _td_wrong("a time", v, path, file)
+
+task _td_arr(v: Toml, path: str, file: str) -> List[Toml] ! TomlError:
+    """The items of array `v`."""
+    match _td_text(v, "an array", path, file) !:
+        case TArr(items, _, _):
+            return items
+        case _:
+            fail _td_wrong("an array", v, path, file)
+
+task _td_member(v: Toml, names: List[str], path: str, file: str) -> TomlError:
+    """A string `v` that names no enum member or sum variant of `names`."""
+    mut quoted: List[str] = []
+    for n in names:
+        quoted.append(_quote_str(n))
+    return _td_wrong("one of " + ", ".join(quoted), v, path, file)
+
+task _td_read(path: str, max_bytes: int) -> str ! TomlError:
+    """The text of the file `path`, at most `max_bytes` (0: no bound); an
+    IoError becomes a TomlError naming the file."""
+    match fs.read_file(path, max_bytes):
+        case IoError(m, code):
+            fail TomlError(_td_why(m, code, max_bytes, "read"), path, 0, 0, "")
+        case text:
+            return text
+
+
+task _td_why(m: str, code: int, max_bytes: int, verb: str) -> str:
+    """An IoError of a file read or written, as a TomlError's message."""
+    kind: fs.ErrorKind = fs.error_kind(IoError(m, code))
+    if kind == fs.ErrorKind.TOO_LARGE:
+        return f"file larger than {max_bytes} bytes"
+    if kind == fs.ErrorKind.NOT_FOUND:
+        return "no such file"
+    if kind == fs.ErrorKind.IS_DIR:
+        return "a directory, not a file"
+    if kind == fs.ErrorKind.SANDBOX:
+        return "outside the file root"
+    return f"cannot {verb} the file (IoError {code} {m})"
+
+
+# ---- writing: the contract of toml.encode and to_toml ------------------------
+#
+# `x.to_toml()` (minted by @derive[toml]) builds the value's tree with no
+# positions (line and col 0); `toml.encode(x)` writes that tree through
+# `_te_doc`. The text is TOML 1.0 syntax, which 1.0 and 1.1 readers both take:
+# no `\e` or `\xHH` escape, an inline table on one line, every float with a
+# `.`, an exponent, or as `inf` / `nan`.
+
+
+task _te_table(entries: List[TEntry]) -> TTable:
+    """A table of `entries`, in their order, with its key index."""
+    mut index: Dict[str, int] = {}
+    mut i: int = 0
+    for e in entries:
+        index[e.key] = i
+        i += 1
+    return TTable(entries, index, 0, 0, False)
+
+
+task _te_hex2(o: int) -> str:
+    """`o` (0..255) as two upper-case hex digits."""
+    digits: str = "0123456789ABCDEF"
+    return digits[o // 16] + digits[o % 16]
+
+
+task _te_str(s: str) -> str:
+    """`s` as a basic string: the quote, the backslash and every control
+    character but tab escaped, as `\\uXXXX` where TOML 1.0 has no short
+    form."""
+    mut out: List[str] = ["\""]
+    mut start: int = 0
+    mut i: int = 0
+    n: int = len(s)
+    while i < n:
+        o: int = ord(s[i])
+        if o == 34 or o == 92 or (o < 32 and o != 9) or o == 127:
+            if i > start:
+                out.append(s[start:i])
+            if o == 34:
+                out.append("\\\"")
+            elif o == 92:
+                out.append("\\\\")
+            elif o == 8:
+                out.append("\\b")
+            elif o == 10:
+                out.append("\\n")
+            elif o == 12:
+                out.append("\\f")
+            elif o == 13:
+                out.append("\\r")
+            else:
+                out.append("\\u00" + _te_hex2(o))
+            start = i + 1
+        i += 1
+    if n > start:
+        out.append(s[start:n])
+    out.append("\"")
+    return "".join(out)
+
+
+task _te_key(k: str) -> str:
+    """`k` as one key segment: bare when it is one or more of A-Z a-z 0-9
+    `_` `-`, else a basic string."""
+    if len(k) == 0:
+        return "\"\""
+    for c in k:
+        o: int = ord(c)
+        if not ((o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or o == 95 or o == 45):
+            return _te_str(k)
+    return k
+
+
+task _te_float(f: float) -> str:
+    """`f` in its shortest round-trip spelling, always read back as a float
+    (`1.0`, never `1`)."""
+    if f != f:
+        return "nan"
+    s: str = str(f)
+    if s.find(".") >= 0 or s.find("e") >= 0 or s.find("n") >= 0:
+        return s
+    return s + ".0"
+
+
+task _te_value(v: Toml) -> str:
+    """`v` as an inline value: a table as `{ k = v, ... }` on one line."""
+    match v:
+        case TStr(s, _, _):
+            return _te_str(s)
+        case TInt(n, _, _):
+            return str(n)
+        case TFloat(f, _, _):
+            return _te_float(f)
+        case TBool(b, _, _):
+            if b:
+                return "true"
+            return "false"
+        case TDateTime(d, _, _):
+            return d.isoformat()
+        case TDate(d, _, _):
+            return d.isoformat()
+        case TTime(t, _, _):
+            return t.isoformat()
+        case TArr(items, _, _):
+            mut parts: List[str] = []
+            for x in items:
+                parts.append(_te_value(x))
+            return "[" + ", ".join(parts) + "]"
+        case TTable(entries, _, _, _, _):
+            if len(entries) == 0:
+                return "{}"
+            mut parts: List[str] = []
+            for e in entries:
+                parts.append(_te_key(e.key) + " = " + _te_value(e.value))
+            return "{ " + ", ".join(parts) + " }"
+        case TText(t, _, _):
+            return _te_str(t)
+    fault("toml: a None value has no TOML form")
+    return ""
+
+
+task encode_value(v: Toml) -> str:
+    """`v` as one inline TOML value, as `encode` writes it (`9090`,
+    `"light"`, `[80, 100]`, `{ host = "x" }`); `parse_value` reads it back.
+    A `TText` is written as a string."""
+    return _te_value(v)
+
+
+task _te_shape(v: Toml) -> int:
+    """How a table entry is written: 0 inline as `key = value`, 1 as a
+    `[table]` section, 2 as `[[table]]` blocks (a non-empty array whose
+    items are all tables)."""
+    match v:
+        case TTable(_, _, _, _, inline):
+            if inline:
+                return 0
+            return 1
+        case TArr(items, _, _):
+            if len(items) == 0:
+                return 0
+            for x in items:
+                if _te_shape(x) != 1:
+                    return 0
+            return 2
+        case _:
+            return 0
+    return 0
+
+
+task _te_body(mut w: List[str], t: TTable, path: str) -> None:
+    """Table `t`'s entries at `path` ("" for the root): its inline values
+    first, then each sub-table and array of tables under its header."""
+    for e in t.entries:
+        if _te_shape(e.value) == 0:
+            w.append(_te_key(e.key) + " = " + _te_value(e.value) + "\n")
+    for e in t.entries:
+        shape: int = _te_shape(e.value)
+        if shape == 0:
+            continue
+        mut p: str = _te_key(e.key)
+        if path != "":
+            p = path + "." + p
+        if shape == 1:
+            match e.value:
+                case TTable(es, idx, l, c, inl):
+                    if len(w) > 0:
+                        w.append("\n")
+                    w.append("[" + p + "]\n")
+                    _te_body(w, TTable(es, idx, l, c, inl), p)
+                case _:
+                    pass
+        else:
+            match e.value:
+                case TArr(items, _, _):
+                    for x in items:
+                        match x:
+                            case TTable(es, idx, l, c, inl):
+                                if len(w) > 0:
+                                    w.append("\n")
+                                w.append("[[" + p + "]]\n")
+                                _te_body(w, TTable(es, idx, l, c, inl), p)
+                            case _:
+                                pass
+                case _:
+                    pass
+
+
+task _te_doc(v: Toml) -> str:
+    """The document whose root table is `v`."""
+    match v:
+        case TTable(es, idx, l, c, inl):
+            mut w: List[str] = []
+            _te_body(w, TTable(es, idx, l, c, inl), "")
+            return "".join(w)
+        case _:
+            fault("toml.encode(): a document is a table")
+    return ""
+
+
+# ---- the editable document: TomlDoc ------------------------------------------
+#
+# `parse_doc` parses as `parse` does and keeps the text and where each table,
+# entry and value stands in it (`_tomlparse.TSpan`, `_tomlparse.P.nvs` /
+# `nve`). An edit records a REPLACEMENT of a span of that text (`_Edit`) and
+# `render` splices them in,
+# so an unedited document renders byte for byte. Each edit claims a key path
+# (`_claims`); an edit whose path is a prefix of a claimed one, or extends
+# one, first applies the recorded edits and parses the result again
+# (`_flush`), since the spans it would use may be ones already replaced.
+# Distinct keys never flush, so n edits cost one sort, not n parses.
+
+
+struct _Edit:
+    """Replace bytes `at`..`end` of the document's text with `text`; a
+    `late` one (sections appended at the end) goes after every other edit
+    at its place, one blank line after the text before it."""
+    at: int
+    end: int
+    text: str
+    late: bool = False
+
+
+struct _Hit:
+    """Where a key path leads in a document's parse: `k` steps were
+    followed, all of them when found. Found, `node` is the value and `t`,
+    `e` its table and entry, or `a`, `ai` its array and index (`a` -1 for a
+    table's entry). Not found, `t` is the table that lacks key `k`. `ik` is
+    the step count at which the walk went into the first value written in
+    the text (an inline table or an array; node `inode`), else -1."""
+    k: int
+    node: int
+    t: int
+    e: int
+    a: int
+    ai: int
+    ik: int
+    inode: int
+
+
+struct TomlDoc:
+    """A TOML document kept for editing (docs/settings-design.md section 5):
+    `render` gives its text back byte for byte but for the edits made
+    through its methods and `update[T]`, which change only the text of what
+    they set, so comments, key order and blank lines survive. `file` names
+    it in errors. Made by `parse_doc` or `load_doc`, written by `save_doc`."""
+    file: str
+    _orig: str
+    _p: _tomlparse.P
+    _edits: List[_Edit]
+    _claims: Dict[str, int]
+    _nl: str
+
+    def set_str(mut self, key: str, v: str) -> None ! TomlError:
+        """Set `key` (a path as `get` takes it: `server.host`,
+        `servers[1].name`) to the string `v`: the value replaced where it
+        stands (keeping a literal or multi-line string's style when `v` can
+        be written in it), or the key inserted when absent."""
+        self._set(_steps(key) !, TStr(v, 0, 0)) !
+        return None
+
+    def set_int(mut self, key: str, v: int) -> None ! TomlError:
+        """Set `key` to the integer `v`, as `set_str` does."""
+        self._set(_steps(key) !, TInt(v, 0, 0)) !
+        return None
+
+    def set_float(mut self, key: str, v: float) -> None ! TomlError:
+        """Set `key` to the float `v`, as `set_str` does."""
+        self._set(_steps(key) !, TFloat(v, 0, 0)) !
+        return None
+
+    def set_bool(mut self, key: str, v: bool) -> None ! TomlError:
+        """Set `key` to the boolean `v`, as `set_str` does."""
+        self._set(_steps(key) !, TBool(v, 0, 0)) !
+        return None
+
+    def set_datetime(mut self, key: str, v: datetime.DateTime) -> None ! TomlError:
+        """Set `key` to the date-time `v` (RFC 3339), as `set_str` does."""
+        self._set(_steps(key) !, TDateTime(v, 0, 0)) !
+        return None
+
+    def set_date(mut self, key: str, v: datetime.Date) -> None ! TomlError:
+        """Set `key` to the local date `v`, as `set_str` does."""
+        self._set(_steps(key) !, TDate(v, 0, 0)) !
+        return None
+
+    def set_time(mut self, key: str, v: datetime.Time) -> None ! TomlError:
+        """Set `key` to the local time `v`, as `set_str` does."""
+        self._set(_steps(key) !, TTime(v, 0, 0)) !
+        return None
+
+    def set_value(mut self, key: str, v: Toml) -> None ! TomlError:
+        """Set `key` to any value (an array, an inline table: see
+        `parse_value`). A table that is not inline, or an array of them, is
+        written as `[table]` / `[[table]]` sections when the key is absent or
+        held as sections; a key whose value stands on a `key = ...` line
+        gets it inline."""
+        self._set(_steps(key) !, v) !
+        return None
+
+    def remove(mut self, key: str) -> bool ! TomlError:
+        """Remove `key`: its whole line with its trailing comment, a
+        table's sections, or the element of an array; True when it was
+        there."""
+        return self._remove(_steps(key) !) !
+
+    # ---- the edits -------------------------------------------------------
+
+    def _bad(self, steps: List[_Step], k: int, nd: int, msg: str) -> TomlError:
+        """`msg` about the first `k` steps of a path, at node `nd` (-1: no
+        position)."""
+        mut line: int = 0
+        mut col: int = 0
+        if nd >= 0:
+            line = self._p.nodes[nd].line
+            col = self._p.nodes[nd].col
+        return TomlError(msg, self.file, line, col, _spell(steps, k))
+
+    def _walk(self, steps: List[_Step]) -> _Hit ! TomlError:
+        """Follow `steps` from the root table as far as the parse has them."""
+        mut h: _Hit = _Hit(0, -1, 0, -1, -1, -1, -1, -1)
+        mut cur: int = -1
+        n: int = len(steps)
+        while h.k < n:
+            s: _Step = steps[h.k]
+            mut v: int = -1
+            if s.idx < 0:
+                if cur >= 0:
+                    fail self._bad(steps, h.k, cur, "not a table")
+                if not (s.key in self._p.tabs[h.t].index):
+                    return h
+                h.e = self._p.tabs[h.t].index[s.key]
+                h.a = -1
+                v = self._p.tabs[h.t].vals[h.e]
+            else:
+                if cur < 0 or self._p.nodes[cur].kind != _tomlparse.N_ARR:
+                    fail self._bad(steps, h.k, cur, "not an array")
+                a: int = self._p.nodes[cur].ref
+                if s.idx >= len(self._p.arrs[a].items):
+                    fail self._bad(steps, h.k + 1, cur,
+                                   f"index {s.idx} out of range (length {len(self._p.arrs[a].items)})")
+                h.a = a
+                h.ai = s.idx
+                v = self._p.arrs[a].items[s.idx]
+            h.k += 1
+            h.node = v
+            if h.k < n:
+                if h.ik < 0 and self._p.nvs[v] >= 0:
+                    h.ik = h.k
+                    h.inode = v
+                if self._p.nodes[v].kind == _tomlparse.N_TAB:
+                    h.t = self._p.nodes[v].ref
+                    cur = -1
+                else:
+                    cur = v
+        return h
+
+    def _conflict(self, steps: List[_Step], m: int) -> bool:
+        """Whether the first `m` steps are a prefix of a claimed path, or
+        extend one (or are one). `_claims` maps each claimed path's code
+        (`_code`) to 1, and each proper prefix of one to 2 (3: both)."""
+        mut c: str = ""
+        mut i: int = 0
+        while i < m:
+            c = c + _code(steps[i])
+            if c in self._claims and (self._claims[c] & 1) != 0:
+                return True
+            i += 1
+        return c in self._claims
+
+    def _claim(mut self, steps: List[_Step], m: int) -> None:
+        """Claim the first `m` steps for an edit recorded now."""
+        mut c: str = ""
+        mut i: int = 0
+        while i < m:
+            c = c + _code(steps[i])
+            mut bit: int = 2
+            if i == m - 1:
+                bit = 1
+            if c in self._claims:
+                self._claims[c] = self._claims[c] | bit
+            else:
+                self._claims[c] = bit
+            i += 1
+        return None
+
+    def _edit(mut self, at: int, end: int, text: str) -> None:
+        """Record a replacement of bytes `at`..`end`."""
+        self._edits.append(_Edit(at, end, text))
+        return None
+
+    def _flush(mut self) -> None ! TomlError:
+        """Apply the recorded edits and parse the result again."""
+        if len(self._edits) == 0:
+            return None
+        text: str = _splice(self._p.s, self._edits, self._nl)
+        mut p: _tomlparse.P = _tomlparse.start(text, self._p.max_depth, self.file, True) !
+        p.document() !
+        self._p = p
+        self._edits = []
+        self._claims = {}
+        return None
+
+    def _settle(mut self, steps: List[_Step], m: int) -> _Hit ! TomlError:
+        """The walk of `steps` once no claimed path conflicts with their
+        first `m`, flushing when one does."""
+        if self._conflict(steps, m) or len(self._edits) >= 1048576:
+            self._flush() !
+        return self._walk(steps) !
+
+    def _set(mut self, steps: List[_Step], v: Toml) -> None ! TomlError:
+        """Set the value at `steps` to `v`."""
+        n: int = len(steps)
+        mut h: _Hit = self._settle(steps, n) !
+        mut m: int = n
+        if h.k < n:
+            m = self._insert_claim(steps, h, v)
+            if m < n and self._conflict(steps, m):
+                h = self._settle(steps, m) !
+        if h.k == n:
+            nd: int = h.node
+            if self._p.nvs[nd] >= 0:
+                at: int = self._p.nvs[nd]
+                end: int = self._p.nve[nd]
+                self._edit(at, end, _restyle(self._p.s[at:end], v))
+            elif h.a >= 0:
+                self._set_element(steps, h, v) !
+            else:
+                first: int = self._drop(nd, _te_shape(v) != 0)
+                if _te_shape(v) != 0 and first >= 0:
+                    self._edit(first, first,
+                               _sections(_keys(steps, n), v, self._nl))
+                else:
+                    self._insert(steps, n - 1, h.t, -1, -1, v) !
+            self._claim(steps, n)
+            return None
+        self._insert(steps, h.k, h.t, h.ik, h.inode, v) !
+        self._claim(steps, m)
+        return None
+
+    def _set_element(mut self, steps: List[_Step], h: _Hit, v: Toml) -> None ! TomlError:
+        """Replace the table at index `h.ai` of an array of tables with
+        `v`, where it stands."""
+        match v:
+            case TTable(es, idx, l, c, inl):
+                first: int = self._drop(h.node, True)
+                if first < 0:
+                    fail self._bad(steps, len(steps), h.node,
+                                   "cannot place the table")
+                path: str = _keys(steps, len(steps))
+                mut w: List[str] = ["[[" + path + "]]\n"]
+                _te_body(w, TTable(es, idx, l, c, False), path)
+                self._edit(first, first, _nl_to("".join(w), self._nl))
+            case _:
+                fail self._bad(steps, len(steps), h.node,
+                               "an array of tables holds only tables")
+        return None
+
+    def _insert_claim(self, steps: List[_Step], h: _Hit, v: Toml) -> int:
+        """How many steps an insertion at a walk that stopped at `h`
+        claims: the inline value it rewrites, the new table it makes, or
+        the whole key."""
+        n: int = len(steps)
+        if h.ik >= 0:
+            return h.ik
+        t: int = h.t
+        if (t != 0 and self._p.sp[t].hls < 0 and self._p.sp[t].sect < 0 and
+                not _has_index(steps, h.k)):
+            return n - 1
+        if (self._p.sp[t].sect < 0 and n - h.k > 1 and _te_shape(v) == 0 and
+                not _has_index(steps, h.k)):
+            return n - 1
+        return n
+
+    def _insert(mut self, steps: List[_Step], k: int, t: int, ik: int,
+                inode: int, v: Toml) -> None ! TomlError:
+        """Make the keys `steps[k:]` in table `t` with the value `v`: inside
+        the inline value `inode` (entered at step `ik`) by rewriting it, in
+        a section as a new line, or as a new section at the end."""
+        n: int = len(steps)
+        mut j: int = k
+        while j < n:
+            if steps[j].idx >= 0:
+                fail self._bad(steps, j + 1, -1, f"index {steps[j].idx} out of range")
+            j += 1
+        if ik >= 0:
+            old: Toml = self._p.build(inode)
+            nv: Toml = _tput(old, steps, ik, v, self.file) !
+            self._edit(self._p.nvs[inode], self._p.nve[inode], _te_value(nv))
+            return None
+        shape: int = _te_shape(v)
+        sp: _tomlparse.TSpan = self._p.sp[t]
+        # A table that has no lines of its own (a header made it on the way
+        # to a deeper one): a new section for it, unless an array of tables
+        # stands above it, where a header would name its last element.
+        implicit: bool = t != 0 and sp.hls < 0 and sp.sect < 0
+        if implicit or (sp.sect < 0 and n - k > 1):
+            if not _has_index(steps, k):
+                if shape != 0:
+                    self._append(_sections(_keys(steps, n), v, self._nl))
+                else:
+                    mut w: str = "[" + _keys(steps, n - 1) + "]" + self._nl
+                    w = w + _te_key(steps[n - 1].key) + " = " + _te_value(v) + self._nl
+                    self._append(w)
+                return None
+        if sp.sect < 0 and not implicit and shape != 0 and not _has_index(steps, k):
+            self._append(_sections(_keys(steps, n), v, self._nl))
+            return None
+        # A line in the section that holds `t`: its own, or, for a table a
+        # dotted key (or a header) made, the nearest one above it, with the
+        # key written from there.
+        mut sec: int = t
+        mut rel: str = ""
+        while sec != 0 and self._p.sp[sec].hls < 0:
+            rel = _te_key(self._p.tabs[sec].key) + "." + rel
+            sec = self._p.tabs[sec].ut
+        mut line_of: int = sec
+        if self._p.sp[t].tail >= 0:
+            line_of = t
+        mut key: str = rel
+        j = k
+        while j < n:
+            if j > k:
+                key = key + "."
+            key = key + _te_key(steps[j].key)
+            j += 1
+        self._line(line_of, sec, key + " = " + _te_value(v))
+        return None
+
+    def _line(mut self, t: int, sec: int, text: str) -> None:
+        """Insert the line `text` after the last entry line of table `t`
+        (at its indentation), else at the top of section `sec`."""
+        s: str = self._p.s
+        mut at: int = -1
+        mut indent: str = ""
+        mut after: str = ""
+        if self._p.sp[t].tail >= 0:
+            at = self._p.sp[t].tail
+            mut k: int = self._p.sp[t].tls
+            while k < len(s) and (s[k] == " " or s[k] == "\t"):
+                k += 1
+            indent = s[self._p.sp[t].tls:k]
+        elif sec == 0:
+            at = len(s)
+            if self._p.first >= 0:
+                at = self._p.first
+                after = self._nl
+        else:
+            at = self._p.sp[sec].hle
+        mut pre: str = ""
+        if at > 0 and s[at - 1] != "\n":
+            pre = self._nl
+        self._edit(at, at, pre + indent + text + self._nl + after)
+        return None
+
+    def _append(mut self, text: str) -> None:
+        """Append the sections `text` at the end, after one blank line."""
+        n: int = len(self._p.s)
+        self._edits.append(_Edit(n, n, text, True))
+        return None
+
+    def _remove(mut self, steps: List[_Step]) -> bool ! TomlError:
+        """Remove the value at `steps`; False when absent."""
+        n: int = len(steps)
+        mut h: _Hit = self._settle(steps, n) !
+        if h.k < n:
+            return False
+        mut m: int = n
+        if h.ik >= 0:
+            m = h.ik
+        elif h.a >= 0:
+            m = n - 1
+        if m < n and self._conflict(steps, m):
+            h = self._settle(steps, m) !
+            if h.k < n:
+                return False
+        if h.ik >= 0:
+            old: Toml = self._p.build(h.inode)
+            nv: Toml = _tdel(old, steps, h.ik, self.file) !
+            self._edit(self._p.nvs[h.inode], self._p.nve[h.inode], _te_value(nv))
+        elif h.a < 0 and self._p.sp[h.t].kls[h.e] >= 0:
+            self._edit(self._p.sp[h.t].kls[h.e], self._p.sp[h.t].kle[h.e], "")
+        else:
+            self._drop(h.node, False)
+        self._claim(steps, m)
+        return True
+
+    def _drop(mut self, nd: int, keep_first: bool) -> int:
+        """Delete the lines of node `nd`, a table or an array of tables
+        written as sections or dotted keys, a section between two blank
+        lines taking one of them along (but the first section, with
+        `keep_first`: new text goes where it stood); the start of its first
+        header line, or -1 when it has none."""
+        mut spans: List[int] = []
+        self._spans(nd, spans)
+        if len(spans) >= 3 * 16777216:
+            fault("toml: more than 16777216 lines in one removal")
+        mut keys: List[int] = []
+        mut j: int = 0
+        while j < len(spans):
+            keys.append(spans[j] * 16777216 + j // 3)
+            j += 3
+        mut first: int = -1
+        mut upto: int = -1
+        for key in sort.sorted(keys):
+            r: int = (key % 16777216) * 3
+            # A section's span holds its own entries' lines: skip those.
+            if spans[r + 1] > upto:
+                mut end: int = spans[r + 1]
+                if spans[r + 2] == 1 and (first >= 0 or not keep_first):
+                    end = _blank_after(self._p.s, spans[r], end)
+                self._edit(spans[r], end, "")
+                upto = end
+            if spans[r + 2] == 1 and first < 0:
+                first = spans[r]
+        return first
+
+    def _spans(self, nd: int, mut out: List[int]) -> None:
+        """The lines of node `nd` as (start, end, is-header) triples: each
+        section's header through its last entry line, each entry's line."""
+        kind: int = self._p.nodes[nd].kind
+        if kind == _tomlparse.N_ARR:
+            for x in self._p.arrs[self._p.nodes[nd].ref].items:
+                self._spans(x, out)
+            return None
+        if kind != _tomlparse.N_TAB:
+            return None
+        t: int = self._p.nodes[nd].ref
+        hls: int = self._p.sp[t].hls
+        if hls >= 0:
+            out.append(hls)
+            out.append(max(self._p.sp[t].hle, self._p.sp[t].tail))
+            out.append(1)
+        mut j: int = 0
+        while j < len(self._p.tabs[t].keys):
+            ls: int = self._p.sp[t].kls[j]
+            if ls >= 0:
+                out.append(ls)
+                out.append(self._p.sp[t].kle[j])
+                out.append(0)
+            else:
+                self._spans(self._p.tabs[t].vals[j], out)
+            j += 1
+        return None
+
+
+task _blank_after(s: str, at: int, end: int) -> int:
+    """`end`, or past the blank line there when `at` starts the text or
+    follows a blank line."""
+    mut before: bool = at == 0
+    if at >= 1 and s[at - 1] == "\n":
+        before = at == 1 or s[at - 2] == "\n"
+        if at >= 2 and s[at - 2] == "\r":
+            before = at == 2 or s[at - 3] == "\n"
+    if not before:
+        return end
+    if end < len(s) and s[end] == "\n":
+        return end + 1
+    if end + 1 < len(s) and s[end] == "\r" and s[end + 1] == "\n":
+        return end + 2
+    return end
+
+
+task _code(s: _Step) -> str:
+    """One step of a claimed path, coded so a path's code has one reading:
+    a key as its length and text, an index as `#<n>`."""
+    if s.idx >= 0:
+        return f"#{s.idx};"
+    return f"{len(s.key)}:{s.key}"
+
+
+task _has_index(steps: List[_Step], k: int) -> bool:
+    """Whether one of the first `k` steps is an array index."""
+    mut i: int = 0
+    while i < k:
+        if steps[i].idx >= 0:
+            return True
+        i += 1
+    return False
+
+
+task _spell(steps: List[_Step], k: int) -> str:
+    """The first `k` steps in TOML's spelling, for messages."""
+    mut out: str = ""
+    mut i: int = 0
+    while i < k and i < len(steps):
+        if steps[i].idx >= 0:
+            out = out + f"[{steps[i].idx}]"
+        elif out == "":
+            out = _tomlparse.quote_key(steps[i].key)
+        else:
+            out = out + "." + _tomlparse.quote_key(steps[i].key)
+        i += 1
+    return out
+
+
+task _keys(steps: List[_Step], k: int) -> str:
+    """The keys among the first `k` steps as a header name (`a.b`): an
+    index drops out, since a header names an array's last element, and
+    the text is written where that element stands."""
+    mut out: str = ""
+    mut i: int = 0
+    while i < k:
+        if steps[i].idx < 0:
+            if out != "":
+                out = out + "."
+            out = out + _te_key(steps[i].key)
+        i += 1
+    return out
+
+
+task _nl_to(text: str, nl: str) -> str:
+    """`text`, written with LF line ends, with `nl` ones."""
+    if nl == "\n":
+        return text
+    return text.replace("\n", nl)
+
+
+task _sections(path: str, v: Toml, nl: str) -> str:
+    """`v`, a table or an array of tables, as sections named `path`."""
+    mut w: List[str] = []
+    match v:
+        case TTable(es, idx, l, c, inl):
+            w.append("[" + path + "]\n")
+            _te_body(w, TTable(es, idx, l, c, False), path)
+        case TArr(items, _, _):
+            for x in items:
+                match x:
+                    case TTable(es, idx, l, c, inl):
+                        if len(w) > 0:
+                            w.append("\n")
+                        w.append("[[" + path + "]]\n")
+                        _te_body(w, TTable(es, idx, l, c, False), path)
+                    case _:
+                        pass
+        case _:
+            pass
+    return _nl_to("".join(w), nl)
+
+
+task _splice(s: str, edits: List[_Edit], nl: str) -> str:
+    """`s` with each edit's span replaced, in text order (insertions at one
+    place in the order made); `nl` ends the line a `late` edit follows."""
+    if len(edits) >= 16777216:
+        fault("toml: more than 16777216 edits of one document")
+    mut keys: List[int] = []
+    mut i: int = 0
+    for e in edits:
+        # At one place: insertions, then a replaced span, then a late edit.
+        mut key: int = e.at * 67108864 + i
+        if e.late:
+            key += 33554432
+        elif e.end > e.at:
+            key += 16777216
+        keys.append(key)
+        i += 1
+    mut out: List[str] = []
+    mut pos: int = 0
+    mut last: str = ""
+    for key in sort.sorted(keys):
+        e: _Edit = edits[key % 16777216]
+        if e.at < pos:
+            fault("toml: internal error: two edits of one span")
+        if e.at > pos:
+            out.append(s[pos:e.at])
+            last = s[e.at - 1:e.at]
+        if e.late and last != "":
+            if last != "\n":
+                out.append(nl)
+            out.append(nl)
+        mut text: str = e.text
+        # A line insert at a text without a final newline starts one; a
+        # second insert there follows the first's.
+        if (e.end == e.at and not e.late and last == "\n" and
+                text.startswith(nl) and e.at == len(s) and len(s) > 0 and
+                s[len(s) - 1] != "\n"):
+            text = text[len(nl):]
+        if text != "":
+            out.append(text)
+            last = text[len(text) - 1:]
+        pos = e.end
+    out.append(s[pos:])
+    return "".join(out)
+
+
+task _lit_ok(s: str, multi: bool) -> bool:
+    """Whether `s` can be written as a literal string: one-line, or with
+    `multi` the `'''` form."""
+    for c in s:
+        o: int = ord(c)
+        if (o < 32 and o != 9 and not (multi and o == 10)) or o == 127:
+            return False
+        if o == 39 and not multi:
+            return False
+    if multi and (s.find("'''") >= 0 or s.endswith("'")):
+        return False
+    return True
+
+
+task _ml_basic(s: str) -> str:
+    """`s` as the body of a `\"\"\"` string: newlines kept, the backslash,
+    the quote and the other control characters escaped."""
+    mut out: List[str] = []
+    for c in s:
+        o: int = ord(c)
+        if o == 10:
+            out.append("\n")
+        elif o == 34 or o == 92 or (o < 32 and o != 9) or o == 127:
+            e: str = _te_str(c)
+            out.append(e[1:len(e) - 1])
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+task _restyle(old: str, v: Toml) -> str:
+    """The text of `v` replacing the value text `old`: a string keeps
+    `old`'s style (literal, multi-line) when it can be written in it."""
+    match v:
+        case TStr(s, _, _):
+            mut lead: str = ""
+            if s.startswith("\n"):
+                lead = "\n"
+            if old.startswith("'''"):
+                if _lit_ok(s, True):
+                    return "'''" + lead + s + "'''"
+            elif old.startswith("\"\"\""):
+                return "\"\"\"" + lead + _ml_basic(s) + "\"\"\""
+            elif old.startswith("'"):
+                if _lit_ok(s, False):
+                    return "'" + s + "'"
+            return _te_str(s)
+        case _:
+            return _te_value(v)
+    return _te_value(v)
+
+
+task _tput(v: Toml, steps: List[_Step], k: int, nv: Toml, file: str) -> Toml ! TomlError:
+    """`v` with the value at `steps[k:]` below it set to `nv`; a missing key
+    is made, an inline table on the way."""
+    if k == len(steps):
+        return nv
+    s: _Step = steps[k]
+    match v:
+        case TTable(es, idx, l, c, inl):
+            if s.idx >= 0:
+                fail TomlError("not an array", file, l, c, _spell(steps, k + 1))
+            mut out: List[TEntry] = []
+            mut found: bool = False
+            for e in es:
+                if e.key == s.key:
+                    out.append(TEntry(e.key, _tput(e.value, steps, k + 1, nv, file) !,
+                                      e.line, e.col, e.src))
+                    found = True
+                else:
+                    out.append(e)
+            if not found:
+                empty: Toml = TTable([], {}, 0, 0, True)
+                out.append(TEntry(s.key, _tput(empty, steps, k + 1, nv, file) !,
+                                  0, 0, 0))
+            t: TTable = _te_table(out)
+            return TTable(t.entries, t.index, l, c, inl)
+        case TArr(items, l, c):
+            if s.idx < 0 or s.idx >= len(items):
+                fail TomlError("not a table", file, l, c, _spell(steps, k + 1))
+            mut out: List[Toml] = []
+            mut i: int = 0
+            for x in items:
+                if i == s.idx:
+                    out.append(_tput(x, steps, k + 1, nv, file) !)
+                else:
+                    out.append(x)
+                i += 1
+            return TArr(out, l, c)
+        case _:
+            pos: List[int] = _pos(v)
+            fail TomlError("not a table", file, pos[0], pos[1], _spell(steps, k))
+    return v
+
+
+task _tdel(v: Toml, steps: List[_Step], k: int, file: str) -> Toml ! TomlError:
+    """`v` without the value at `steps[k:]` below it (which is there)."""
+    s: _Step = steps[k]
+    last: bool = k == len(steps) - 1
+    match v:
+        case TTable(es, idx, l, c, inl):
+            mut out: List[TEntry] = []
+            for e in es:
+                if e.key != s.key:
+                    out.append(e)
+                elif not last:
+                    out.append(TEntry(e.key, _tdel(e.value, steps, k + 1, file) !,
+                                      e.line, e.col, e.src))
+            t: TTable = _te_table(out)
+            return TTable(t.entries, t.index, l, c, inl)
+        case TArr(items, l, c):
+            mut out: List[Toml] = []
+            mut i: int = 0
+            for x in items:
+                if i != s.idx:
+                    out.append(x)
+                elif not last:
+                    out.append(_tdel(x, steps, k + 1, file) !)
+                i += 1
+            return TArr(out, l, c)
+        case _:
+            pass
+    return v
+
+
+task _doc_nl(text: str) -> str:
+    """The line end the text uses first: CRLF or LF (LF when none)."""
+    k: int = text.find("\n")
+    if k > 0 and text[k - 1] == "\r":
+        return "\r\n"
+    return "\n"
+
+
+task parse_doc(text: str, *, max_depth: int = max_depth, file: str = "") -> TomlDoc ! TomlError:
+    """The TOML document `text` kept for editing; it fails as `parse` does.
+    `render(parse_doc(t)) == t` for every document `t`."""
+    if max_depth < 1:
+        fault("toml.parse_doc(): max_depth must be at least 1")
+    mut p: _tomlparse.P = _tomlparse.start(text, max_depth, file, True) !
+    p.document() !
+    return TomlDoc(file, text, p, [], {}, _doc_nl(text))
+
+
+task load_doc(path: str, *, max_bytes: int = max_file_bytes) -> TomlDoc ! TomlError:
+    """The TOML file `path` (at most `max_bytes`, 0 for no bound) kept for
+    editing, its path naming it in errors."""
+    text: str = _td_read(path, max_bytes) !
+    return parse_doc(text, file=path) !
+
+
+task render(doc: TomlDoc) -> str:
+    """The document's text with its edits spliced in."""
+    return _splice(doc._p.s, doc._edits, doc._nl)
+
+
+task save_doc(mut doc: TomlDoc, path: str, *, force: bool = False) -> None ! TomlError:
+    """Write the rendered document to `path` (`fs.write_file`, atomic).
+    Unless `force`, it refuses ("changed on disk since it was read") when
+    the file's bytes differ from the text the document was opened from or
+    last saved as (an absent file reads as empty), so an editor re-reads
+    and applies its edits again rather than lose another writer's. The
+    edits are applied and parsed first: a document they made invalid fails
+    before the file is touched."""
+    doc._flush() !
+    text: str = doc._p.s
+    if not force:
+        # Read one byte past the text it must equal: a longer file differs.
+        mut disk: str = ""
+        match fs.read_file(path, len(doc._orig) + 1):
+            case IoError(m, code):
+                kind: fs.ErrorKind = fs.error_kind(IoError(m, code))
+                if kind == fs.ErrorKind.TOO_LARGE:
+                    disk = doc._orig + "?"
+                elif kind != fs.ErrorKind.NOT_FOUND:
+                    fail TomlError(_td_why(m, code, 0, "read"), path, 0, 0, "")
+            case t:
+                disk = t
+        if disk != doc._orig:
+            fail TomlError("changed on disk since it was read", path, 0, 0, "")
+    match fs.write_file(path, text):
+        case IoError(m, code):
+            fail TomlError(_td_why(m, code, 0, "write"), path, 0, 0, "")
+        case done:
+            pass
+    doc._orig = text
+    return None
+
+
+task parse_value(text: str, *, max_depth: int = max_depth) -> Toml ! TomlError:
+    """One TOML value from `text` (`[80, 100]`, `{ a = 1 }`, `"x"`), with
+    blanks, newlines and comments around it, for `TomlDoc.set_value`."""
+    if max_depth < 1:
+        fault("toml.parse_value(): max_depth must be at least 1")
+    mut p: _tomlparse.P = _tomlparse.start(text, max_depth, "", False) !
+    p.ws_nl() !
+    if p.i >= p.n:
+        fail p.err("expected a value", p.i)
+    v: int = p.value(1, -1, -1, "", -1) !
+    p.ws_nl() !
+    if p.i < p.n:
+        fail p.err("expected the end of the value", p.i)
+    return p.build(v)
+
+
+# ---- typed write-back: toml.update[T] ----------------------------------------
+#
+# `toml.update[T](doc, x)` (a door minted per @derive[toml] type) decodes the
+# document as T (not strict) and compares the two values' trees: only a key
+# whose value differs is written, so a default the document leaves out stays
+# out (DEC-TOML-10).
+
+
+task _tu_tree(mut doc: TomlDoc) -> Toml ! TomlError:
+    """The document's current tree, its edits applied."""
+    doc._flush() !
+    return doc._p.build_tab(0)
+
+
+task _tu_same(a: Toml, b: Toml) -> bool:
+    """Whether two trees hold the same values (positions and key order
+    aside; a NaN equals a NaN)."""
+    match a:
+        case TStr(x, _, _):
+            match b:
+                case TStr(y, _, _):
+                    return x == y
+                case _:
+                    return False
+        case TInt(x, _, _):
+            match b:
+                case TInt(y, _, _):
+                    return x == y
+                case _:
+                    return False
+        case TFloat(x, _, _):
+            match b:
+                case TFloat(y, _, _):
+                    return x == y or (x != x and y != y)
+                case _:
+                    return False
+        case TBool(x, _, _):
+            match b:
+                case TBool(y, _, _):
+                    return x == y
+                case _:
+                    return False
+        case TDateTime(x, _, _):
+            match b:
+                case TDateTime(y, _, _):
+                    return x.isoformat() == y.isoformat()
+                case _:
+                    return False
+        case TDate(x, _, _):
+            match b:
+                case TDate(y, _, _):
+                    return x.isoformat() == y.isoformat()
+                case _:
+                    return False
+        case TTime(x, _, _):
+            match b:
+                case TTime(y, _, _):
+                    return x.isoformat() == y.isoformat()
+                case _:
+                    return False
+        case TArr(xs, _, _):
+            match b:
+                case TArr(ys, _, _):
+                    if len(xs) != len(ys):
+                        return False
+                    mut i: int = 0
+                    while i < len(xs):
+                        if not _tu_same(xs[i], ys[i]):
+                            return False
+                        i += 1
+                    return True
+                case _:
+                    return False
+        case TTable(xe, _, _, _, _):
+            match b:
+                case TTable(ye, yi, _, _, _):
+                    if len(xe) != len(ye):
+                        return False
+                    for e in xe:
+                        if not (e.key in yi):
+                            return False
+                        if not _tu_same(e.value, ye[yi[e.key]].value):
+                            return False
+                    return True
+                case _:
+                    return False
+    return False
+
+
+task _tu_paired(a: Toml, b: Toml) -> bool:
+    """Whether both are arrays of tables of one length (compared table by
+    table, so one changed field of one element writes that field only)."""
+    if _te_shape(a) != 2 or _te_shape(b) != 2:
+        return False
+    match a:
+        case TArr(xs, _, _):
+            match b:
+                case TArr(ys, _, _):
+                    return len(xs) == len(ys)
+                case _:
+                    return False
+        case _:
+            return False
+    return False
+
+
+task _tu_items(mut doc: TomlDoc, path: List[_Step], new: Toml, old: Toml,
+              raw: Toml) -> None ! TomlError:
+    """`_tu_diff` of each element of two paired arrays of tables; `raw` is
+    the document's own array."""
+    match new:
+        case TArr(xs, _, _):
+            match old:
+                case TArr(ys, _, _):
+                    mut i: int = 0
+                    while i < len(xs):
+                        mut p: List[_Step] = path.copy()
+                        p.append(_Step("", i))
+                        sub: Toml = _tu_at(raw, "", i)
+                        _tu_diff(doc, p, xs[i], ys[i], sub, True) !
+                        i += 1
+                case _:
+                    pass
+        case _:
+            pass
+    return None
+
+
+task _tu_apply(mut doc: TomlDoc, new: Toml, old: Toml) -> None ! TomlError:
+    """Write into `doc` each key whose value in `new` differs from `old`,
+    what the document decodes to, and remove each key `new` lacks. `doc`
+    has no recorded edits (`_tu_tree` flushed them)."""
+    raw: Toml = doc._p.build_tab(0)
+    _tu_diff(doc, [], new, old, raw, True) !
+    return None
+
+
+task _tu_at(raw: Toml, key: str, i: int) -> Toml:
+    """Key `key` of table `raw`, or item `i` (>= 0) of array `raw`; both
+    there."""
+    match raw:
+        case TTable(re, ri, _, _, _):
+            return re[ri[key]].value
+        case TArr(items, _, _):
+            return items[i]
+        case _:
+            pass
+    return raw
+
+
+task _tu_raw(raw: Toml, has: bool, key: str) -> bool:
+    """Whether the document's own table `raw` (when `has`) holds `key`."""
+    if not has:
+        return False
+    match raw:
+        case TTable(_, ri, _, _, _):
+            return key in ri
+        case _:
+            return False
+    return False
+
+
+task _tu_diff(mut doc: TomlDoc, path: List[_Step], new: Toml, old: Toml,
+              raw: Toml, has: bool) -> None ! TomlError:
+    """`_tu_apply` below the tables at `path`; `raw` is the document's own
+    table there when `has` (an array of tables the document lacks is
+    written whole, not element by element: its elements are not there)."""
+    match new:
+        case TTable(ne, ni, _, _, _):
+            match old:
+                case TTable(oe, oi, _, _, _):
+                    for e in ne:
+                        mut p: List[_Step] = path.copy()
+                        p.append(_Step(e.key, -1))
+                        if e.key in oi:
+                            o: Toml = oe[oi[e.key]].value
+                            there: bool = _tu_raw(raw, has, e.key)
+                            mut sub: Toml = raw
+                            if there:
+                                sub = _tu_at(raw, e.key, -1)
+                            if _te_shape(e.value) == 1 and _te_shape(o) == 1:
+                                _tu_diff(doc, p, e.value, o, sub, there) !
+                            elif there and _tu_paired(e.value, o):
+                                _tu_items(doc, p, e.value, o, sub) !
+                            elif not _tu_same(e.value, o):
+                                doc._set(p, e.value) !
+                        else:
+                            doc._set(p, e.value) !
+                    for e in oe:
+                        if not (e.key in ni):
+                            mut p: List[_Step] = path.copy()
+                            p.append(_Step(e.key, -1))
+                            doc._remove(p) !
+                case _:
+                    pass
+        case _:
+            pass
+    return None

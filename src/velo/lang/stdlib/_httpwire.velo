@@ -1,0 +1,697 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The request framing and the time bounds behind the `http` module, internal
+# to the standard library (a leading `_` on a module): `http.parse_request`,
+# `read_request`, `read_request_tls` and the server loops drive it, and only
+# they see its names. The parse's design and rulings are
+# docs/http-module-notes.md.
+"""_httpwire: the HTTP/1.1 request parser (headers, `Content-Length` and
+chunked bodies, the size policy), the header lookups it shares, and the
+deadline helpers the read and serve loops use.
+
+@author Velo"""
+
+from datetime import monotonic_ns
+from http import Header, Request, HttpError, Incomplete
+from http import max_header_bytes, max_request_target_bytes, max_body_bytes
+
+
+# The largest `request_timeout` / `idle_timeout`, the socket timeouts' own
+# range (ms in a uint32), so a deadline in ns cannot overflow.
+const _max_timeout_ms: int = 4294967295
+
+
+struct Limits:
+    """`serve`'s per-connection settings past `read_timeout` and
+    `write_timeout`, carried as one value: `request` is `request_timeout`,
+    `idle` is `idle_timeout` (ms; None = no bound), `compress` is
+    `serve`'s switch (each response through `compress_response`),
+    `conn_requests` is `max_conn_requests` (0 = no cap)."""
+    request: int | None
+    idle: int | None
+    compress: bool
+    conn_requests: int
+
+
+task limits(request_timeout: int | None, idle_timeout: int | None,
+           compress: bool, max_conn_requests: int) -> Limits:
+    """`Limits` of `serve`'s four keywords. A negative timeout faults, and
+    so does a `request_timeout` of 0 (DEC-TIMEOUT-3: every request would be
+    late); an `idle_timeout` of 0 waits for no next request. A negative
+    `max_conn_requests` faults; 0 is no cap (R210)."""
+    if request_timeout is not None and request_timeout <= 0:
+        fault("http.serve(): request_timeout must be positive or None")
+    if idle_timeout is not None and idle_timeout < 0:
+        fault("http.serve(): idle_timeout must be >= 0 or None")
+    if max_conn_requests < 0:
+        fault("http.serve(): max_conn_requests must be 0 (no cap) or positive")
+    return Limits(request_timeout, idle_timeout, compress, max_conn_requests)
+
+
+task check_rw(read_timeout: int | None, write_timeout: int | None,
+              name: str) -> None:
+    """Fault on a negative `read_timeout` or `write_timeout` before the
+    server starts (a connection would only fault in its own handler)."""
+    if read_timeout is not None and read_timeout < 0:
+        fault(name + "(): read_timeout must be >= 0 or None")
+    if write_timeout is not None and write_timeout < 0:
+        fault(name + "(): write_timeout must be >= 0 or None")
+
+
+task deadline_after(ms: int | None) -> int:
+    """`monotonic_ns()` plus `ms` (at most `_max_timeout_ms`; 0 is now), or 0
+    (no deadline) for None."""
+    if ms is None:
+        return 0
+    return monotonic_ns() + min(max(ms, 0), _max_timeout_ms) * 1000000
+
+
+task due(deadline: int) -> bool:
+    """Whether `deadline` (`deadline_after`'s, 0 = none) has passed."""
+    return deadline != 0 and monotonic_ns() >= deadline
+
+
+task left(deadline: int) -> int | None:
+    """The ms left before `deadline` (0 = none: None), rounded up, so it is
+    0 only once the deadline has passed."""
+    if deadline == 0:
+        return None
+    rem: int = deadline - monotonic_ns()
+    if rem <= 0:
+        return 0
+    return (rem + 999999) // 1000000
+
+
+task _min_wait(a: int | None, b: int | None) -> int | None:
+    """The smaller of two bounds in ms, None being no bound."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return min(a, b)
+
+
+task wait_left(read_timeout: int | None, deadline: int) -> int | None:
+    """`read_timeout` cut to what is left before `deadline` (0: none), in ms
+    (None: no bound); 0 once it has passed, a poll."""
+    return _min_wait(read_timeout, left(deadline))
+
+
+task next_wait(buf: str, served: int, deadline: int, read_timeout: int | None,
+                idle_timeout: int | None) -> int | None:
+    """`_handle_conn`'s next read bound: between kept-alive requests the
+    smaller of `idle_timeout` and `read_timeout` (0 polls: only a request
+    already sent is served), else `wait_left`."""
+    if buf == "" and served > 0:
+        return _min_wait(idle_timeout, read_timeout)
+    return wait_left(read_timeout, deadline)
+
+# A chunk-size LINE's own length cap, in bytes (gitea #196) -- independent
+# of `max_header_bytes`/`max_body_bytes`: a legitimate chunk-size line is
+# always short (an 8-hex-digit size, `_parse_hex_nonneg_int`'s own cap,
+# plus a short `;ext`), so one that has grown past this with no CRLF in
+# sight can only be garbage or an attack, never merely "not here yet" --
+# see `_parse_chunked_body`.
+const _max_chunk_line_bytes: int = 256
+task _parse_nonneg_int(s: str, at: int) -> int ! HttpError:
+    """A non-negative decimal integer: digits only, non-empty. Hand-rolled
+    rather than `int(s)` so a bad `Content-Length` reports this module's own
+    400 class instead of a `ValueError` the caller would have to translate;
+    it also refuses a leading `+`/`-` and leading/trailing junk that `int()`
+    might otherwise be more permissive about, matching `Content-Length`'s
+    own grammar (RFC 9110: 1*DIGIT). Capped at 18 digits so accumulation
+    cannot wrap int64 and silently produce a small or negative value that
+    would slip past the caller's own size check -- any real
+    `Content-Length` this server would ever accept is far shorter. A
+    failure's `pos` is `at`, the header line's offset."""
+    if len(s) == 0 or len(s) > 18:
+        fail HttpError("invalid Content-Length", 400, at)
+    mut v: int = 0
+    for c in s:
+        if not c.isdigit():
+            fail HttpError("invalid Content-Length", 400, at)
+        v = v * 10 + (ord(c) - 48)
+    return v
+
+
+task _hex_digit(c: str) -> int:
+    """`c`'s value as a hex digit (case-insensitive), or `-1` if it is not
+    one -- `json.velo`'s own `_hex_digit` helper, re-declared here rather
+    than imported: a leading-`_` name is module-private (naming.md #27),
+    so this module writes its own copy for its own chunk-size parsing
+    (`_parse_hex_nonneg_int`), the same way `headers_get` is this
+    module's own generalisation rather than a shared cross-module
+    private."""
+    o: int = ord(c)
+    if o >= 48 and o <= 57:
+        return o - 48
+    if o >= 97 and o <= 102:
+        return o - 97 + 10
+    if o >= 65 and o <= 70:
+        return o - 65 + 10
+    return -1
+
+
+task _parse_hex_nonneg_int(s: str, at: int) -> int ! HttpError:
+    """A non-negative hexadecimal integer: hex digits only, non-empty,
+    capped at 8 digits (max `0xFFFFFFFF`, ~4.29 GB) -- `_parse_nonneg_
+    int`'s own hex sibling, for a chunk-size line's size token
+    (`_parse_chunked_body`, gitea #196). The 8-digit cap is deliberately
+    far tighter than `_parse_nonneg_int`'s 18-decimal-digit one: it exists
+    only so the accumulation below (`v * 16 + d`, at most 8 times) cannot
+    approach int64 overflow before `_parse_chunked_body`'s own
+    `max_body_bytes` check ever runs, not to allow any real chunk this
+    server would accept anywhere near that value -- a value in that range
+    is refused by the size-policy check long before it would matter. A
+    bad or over-long hex token is this module's 400, at `at`, the size
+    line's offset."""
+    if len(s) == 0 or len(s) > 8:
+        fail HttpError("invalid chunk size", 400, at)
+    mut v: int = 0
+    for c in s:
+        d: int = _hex_digit(c)
+        if d < 0:
+            fail HttpError("invalid chunk size", 400, at)
+        v = v * 16 + d
+    return v
+
+
+task _content_length(headers: List[Header], at: int) -> int ! HttpError:
+    """The parsed value of the FIRST `Content-Length` header, or `0` if
+    there is none (no header means no body, not an error). A malformed
+    value is a 400; a value over the module's `max_body_bytes` policy is a
+    413 (checked here, not left for the accumulation loop to discover byte
+    by byte). A failure's `pos` is `at`, the header line's offset."""
+    for h in headers:
+        if h.name == "content-length":
+            v: int = _parse_nonneg_int(h.value, at)!
+            if v > max_body_bytes:
+                fail HttpError("request body exceeds the maximum size", 413,
+                               at)
+            return v
+    return 0
+
+
+task headers_get(headers: List[Header], name: str) -> str:
+    """The value of the FIRST entry of `headers` named `name`
+    (case-insensitive), or `""` if absent -- `header_get`'s own body,
+    generalised off a bare `List[Header]` (gitea #195) so both
+    `req.headers` and a `Response`'s own `r.headers` can share it (the
+    KEEP-ALIVE section's `_request_wants_close`/`_response_wants_close`
+    read the SAME `connection` header off two different struct types)."""
+    key: str = name.lower()
+    for h in headers:
+        if h.name == key:
+            return h.value
+    return ""
+
+
+task _headers_count(headers: List[Header], name: str) -> int:
+    """How many entries of `headers` are named `name` (case-insensitive)
+    -- PRESENCE, as distinct from `headers_get`'s VALUE, which answers
+    `""` for an absent header and for a present-but-empty one alike.
+    `parse_headers`'s message-framing checks (DEC-196-1/DEC-196-2, and
+    gitea #305's `Host` check) key on this, never on the value, and
+    refuse a framing header that appears more than once (gitea #196
+    review)."""
+    key: str = name.lower()
+    mut n: int = 0
+    for h in headers:
+        if h.name == key:
+            n += 1
+    return n
+
+struct ParsedPrefix:
+    """`parse_prefix`'s successful result: the parsed `Request`, and HOW
+    MANY BYTES of its input `raw` the request occupied (gitea #195,
+    PIPELINING -- see docs/http-module-notes.md's KEEP-ALIVE section for why
+    this is a STRUCT, not a `Tuple[Request, int]`: the tuple shape
+    DECLINES natively as a fallible sync task's OK half, measured
+    directly with `--why-not-native` before this struct was written)."""
+    req: Request
+    consumed: int
+
+
+struct _ChunkedBody:
+    """`_parse_chunked_body`'s successful result: the fully DE-CHUNKED
+    body bytes, and how many bytes of `raw`, FROM THE START (byte 0, the
+    same absolute coordinate `ParsedPrefix.consumed` uses), the whole
+    chunked encoding occupied -- every size line, chunk's data and its
+    trailing CRLF, the zero-size terminator line, and any trailer section
+    through its own closing blank line. `parse_prefix` uses `consumed`
+    directly as its own result's `consumed` for a chunked request, the
+    same role `body_end` plays for a `Content-Length` one."""
+    body: str
+    consumed: int
+
+
+struct ChunkDecode:
+    """`_parse_chunked_body`'s RESUMABLE state, owned by the accumulate-
+    and-retry loop that feeds it (`_handle_conn`, `read_request`,
+    `read_request_tls`; `parse_request` makes a fresh one per call) and
+    handed back on every retry for the SAME request: `pos` is the
+    absolute offset in the loop's buffer of the next chunk-size line
+    (a `pos` BELOW the body's start -- a fresh state's 0 -- means "not
+    started" and the first call begins at the body's start; a stale
+    `pos` ABOVE it is undetectable from inside the decoder and is used
+    as-is, which is why the reset below is load-bearing and pinned by
+    `native_http_chunked_two_chunked_pipelined`),
+    `pieces` the data of every chunk fully consumed so far, `decoded`
+    their total size. The decoder advances all three ONLY as it consumes
+    a COMPLETE chunk, so a retry after `Incomplete` ("not here yet") resumes
+    at the last chunk boundary instead of re-decoding from the body's
+    start -- which is what makes the whole request O(chunks) rather than
+    O(reads x chunks). MEASURED (#196 review B1, resumption's own
+    motivation): re-decoding the whole buffer on every 4096-byte
+    `sock_read` took an in-policy request of 2^17 one-byte chunks (786 KB
+    encoded, 128 KB decoded, both under `max_body_bytes`) past an 8 GB
+    cage in 34 s -- the runtime keeps a task's garbage until the task
+    ends, so reads x chunks of small slices was the killer, not the
+    decode itself. The loop RESETS the state (a fresh `ChunkDecode(0,
+    [], 0)`) the moment a request is consumed; a state is never shared
+    across two requests, since `pos` indexes the buffer the loop slices
+    after each one."""
+    pos: int
+    pieces: List[str]
+    decoded: int
+
+
+task _parse_chunked_body(raw: str, start: int,
+                         mut st: ChunkDecode) -> _ChunkedBody ! HttpError | Incomplete:
+    """Decode a `Transfer-Encoding: chunked` body starting at byte `start`
+    of `raw` (the offset right after the request's header block, gitea
+    #196): a size line (hex digits, an optional `;ext` ignored -- the
+    `;` must follow the digits DIRECTLY; RFC 9112 permits whitespace
+    before it, which this decoder deliberately refuses as a 400 along
+    with every other non-hex byte in the size token), that many
+    chunk bytes, a trailing CRLF, repeated until the zero-size chunk, then
+    an optional trailer section (SKIPPED, never parsed as headers) up
+    through its own closing blank line. See docs/http-module-notes.md's
+    CHUNKED TRANSFER ENCODING section for the whole contract; this task is
+    `parse_prefix`'s own body once a `Transfer-Encoding: chunked` header
+    is seen, exactly the way `_content_length` + the plain body slice is
+    its body for a `Content-Length` request.
+
+    `Incomplete` whenever the bytes seen so far end mid-size-line,
+    mid-chunk, or mid-trailer, WITH ONE EXCEPTION EACH: a chunk-size line
+    with no CRLF in sight that has already grown past
+    `_max_chunk_line_bytes`, or a trailer section with no closing blank
+    line that has already grown past `max_header_bytes`, is malformed
+    (400) rather than incomplete -- a legitimate one of either is always
+    short, so a long one can only be garbage or an attack, and looping on
+    it would hang the connection instead of rejecting it (the same
+    argument docs/http-module-notes.md's SIZE POLICY section makes for the
+    header block itself).
+
+    413 THE INSTANT A CHUNK'S DECLARED SIZE WOULD PUSH THE RUNNING DECODED
+    TOTAL PAST `max_body_bytes` -- checked against the size line ALONE,
+    before any of that chunk's data bytes need be available at all, so an
+    oversize chunk is refused WITHOUT EVER READING IT. A SEPARATE running
+    check on the ENCODED byte count consumed so far (`pos - start`, at the
+    top of every iteration) is ALSO capped at `max_body_bytes`, independent
+    of the decoded total -- without it, many tiny chunks (`"1\\r\\nX\\r\\n"`,
+    six encoded bytes per one decoded byte) could hold the decoded total
+    under the cap while the encoded framing overhead itself grows without
+    bound; docs/http-module-notes.md's CHUNKED TRANSFER ENCODING section states
+    both bounds together.
+
+    400 for a chunk-size line with no valid hex token (`_parse_hex_nonneg_
+    int`), or a chunk whose data is not immediately followed by `\\r\\n`
+    once all of it has arrived (a missing/short chunk terminator can only
+    be a malformed stream, never merely "not here yet" -- the data is
+    already fully in hand when this is checked)."""
+    # Resume where the previous call for this request stopped (`st`'s
+    # own docstring); a fresh state starts at the body. The decoded body
+    # is accumulated as a LIST of chunk slices and joined ONCE at the end,
+    # and the size-line search reads a WINDOW of at most
+    # `_max_chunk_line_bytes + 2` bytes rather than the whole remainder:
+    # copying `raw[pos:]` and re-concatenating `body` on EVERY chunk was
+    # quadratic in the chunk COUNT (a single decode of 2^14 one-byte
+    # chunks: 939 MB -> 25 MB with the window and the list, MEASURED,
+    # #196 review B1). The window can hide no legal size line, because
+    # `_max_chunk_line_bytes` is ALREADY this task's own ceiling on one (a
+    # longer line is a 400 either way).
+    if st.pos < start:
+        st.pos = start
+    mut pos: int = st.pos
+    while True:
+        if pos - start > max_body_bytes:
+            fail HttpError("request body exceeds the maximum size", 413, pos)
+        mut win_end: int = pos + _max_chunk_line_bytes + 2
+        if win_end > len(raw):
+            win_end = len(raw)
+        rest: str = raw[pos:win_end]
+        line_end: int = rest.find("\r\n")
+        if line_end < 0:
+            if len(rest) > _max_chunk_line_bytes:
+                fail HttpError("malformed chunk size line", 400, pos)
+            fail Incomplete("no complete chunk size line yet")
+        if line_end > _max_chunk_line_bytes:
+            # Unreachable with the window above (`rest` is at most
+            # `_max_chunk_line_bytes + 2` bytes, so a found CRLF starts no
+            # later than `_max_chunk_line_bytes`); kept as the belt that
+            # holds if the window is ever widened.
+            fail HttpError("malformed chunk size line", 400, pos)
+        size_line: str = rest[0:line_end]
+        semi: int = size_line.find(";")
+        mut hex_part: str = size_line
+        if semi >= 0:
+            hex_part = size_line[0:semi]
+        chunk_size: int = _parse_hex_nonneg_int(hex_part, pos)!
+        data_start: int = pos + line_end + 2
+        if chunk_size == 0:
+            # The zero-size chunk: whatever follows its own `\r\n` is the
+            # (optional) trailer section, ending at its own blank line.
+            # `data_start - 2` re-includes that CRLF in the search window
+            # so a trailer-LESS terminator (bytes `data_start:data_start+2`
+            # already being `\r\n`) is found by the SAME `\r\n\r\n` search
+            # as a real trailer's closing blank line -- the identical trick
+            # the header block above uses to find ITS OWN terminator.
+            search_from: int = data_start - 2
+            mut tail_end: int = search_from + max_header_bytes + 4
+            if tail_end > len(raw):
+                tail_end = len(raw)
+            tail: str = raw[search_from:tail_end]
+            term_idx: int = tail.find("\r\n\r\n")
+            if term_idx < 0:
+                if len(tail) > max_header_bytes:
+                    fail HttpError("malformed chunk trailer section", 400,
+                                   data_start)
+                fail Incomplete("no end of the chunk trailer section yet")
+            return _ChunkedBody("".join(st.pieces),
+                                search_from + term_idx + 4)
+        if st.decoded + chunk_size > max_body_bytes:
+            fail HttpError("request body exceeds the maximum size", 413, pos)
+        available: int = len(raw) - data_start
+        if available < chunk_size + 2:
+            fail Incomplete("chunk data not all here yet")
+        chunk_data: str = raw[data_start:data_start + chunk_size]
+        terminator: str = raw[data_start + chunk_size:data_start + chunk_size + 2]
+        if terminator != "\r\n":
+            fail HttpError("malformed chunk terminator", 400,
+                           data_start + chunk_size)
+        st.pieces.append(chunk_data)
+        st.decoded = st.decoded + chunk_size
+        pos = data_start + chunk_size + 2
+        st.pos = pos
+    # Unreachable (the loop's only exits are the `return` above and the
+    # `fail`s throughout) but required: the checker does not treat
+    # `while True:` as an unconditional loop for return-coverage (same note
+    # as json.velo's `_parse_string_text`).
+    return _ChunkedBody("", 0)
+
+
+struct _ParsedHead:
+    """`parse_headers`'s successful result: the request line's three
+    fields, the header list, WHERE the body starts (`body_start`, the byte
+    offset of `raw` right after the blank line), whether the body is
+    `Transfer-Encoding: chunked` (`chunked`; when it is not, `content_
+    length` is `_content_length`'s already-validated value, 0 meaning "no
+    body"), and whether `Expect: 100-continue` was seen (`expect_
+    continue`) -- gitea #305, see docs/http-module-notes.md's EXPECT: 100-
+    CONTINUE section. This struct is deliberately the HEADERS-ONLY half of
+    what `parse_prefix` used to compute in one pass: a caller with a live
+    Socket (`read_request`/`read_request_tls`/`_handle_conn`) can now ask
+    "are the headers done yet, and if so what do they say" WITHOUT also
+    needing the body to have fully arrived -- exactly the moment the
+    Expect check must fire, since sending `100 Continue` (or failing
+    `417`) BEFORE the body arrives is the whole point (RFC 9110 section
+    10.1.1). `parse_prefix` itself calls this and then does the body-
+    specific work (chunked decode or the Content-Length slice)."""
+    method: str
+    path: str
+    version: str
+    headers: List[Header]
+    body_start: int
+    chunked: bool
+    content_length: int
+    expect_continue: bool
+
+
+task _http_version_well_formed(version: str) -> bool:
+    """True when `version` has the general LEXICAL shape RFC 9112 section
+    2.3's `HTTP-version = HTTP-name "/" DIGIT "." DIGIT` grammar is built
+    from -- the literal `HTTP/`, then a digit-only major, `.`, a digit-only
+    minor -- WHETHER OR NOT it names a version this module actually speaks.
+    `parse_headers` (gitea #308) uses this to tell apart a MALFORMED
+    version token (400 -- e.g. a missing version, `HTTP/1` with no minor at
+    all, or `HTTPX/1.1`) from a well-formed one this module simply does not
+    support (505 "HTTP Version Not Supported", RFC 9110 section 15.6.6 --
+    e.g. `HTTP/2.0`, `HTTP/1.2`): a malformed token is the CLIENT not
+    speaking HTTP at all, while a well-formed-but-unsupported one is a real
+    HTTP peer this server cannot talk to at that version -- different RFC
+    statuses, so they need different code, not just different messages.
+    DELIBERATELY MORE LENIENT than the grammar's own single-DIGIT major/
+    minor: a multi-digit field (`HTTP/10.0`) is accepted as well-formed by
+    this check -- this module does not itself speak one, so it still falls
+    through to 505, exactly like any other well-formed-but-unsupported
+    version, rather than the arguably-more-pedantic 400 a strict grammar
+    read would give it. `str.isdigit()` (shared with `char.isdigit()`,
+    `native.c`/`cgobj.h`) already answers False on an empty string, so it
+    alone decides both "non-empty" and "all digits" for each field."""
+    if not version.startswith("HTTP/"):
+        return False
+    rest: str = version[5:]
+    dot: int = rest.find(".")
+    if dot < 0:
+        return False
+    major: str = rest[0:dot]
+    minor: str = rest[dot + 1:]
+    return major.isdigit() and minor.isdigit()
+
+
+task _header_at(headers: List[Header], starts: List[int], name: str,
+              nth: int) -> int:
+    """The byte offset of the `nth` (0-based) `name` line among `headers`,
+    whose offsets `starts` holds; -1 when there is no such line."""
+    mut seen: int = 0
+    mut i: int = 0
+    while i < len(headers):
+        if headers[i].name == name:
+            if seen == nth:
+                return starts[i]
+            seen += 1
+        i += 1
+    return -1
+
+
+task parse_headers(raw: str) -> _ParsedHead ! HttpError | Incomplete:
+    """Parse the HEADERS-ONLY prefix of `raw` as a (possibly incomplete)
+    HTTP/1.1 (or HTTP/1.0, gitea #195 DEC-195-4) request: the request line
+    (`METHOD SP path SP HTTP/1.1` or `HTTP/1.0`) and the headers up to the
+    blank line -- `parse_prefix`'s own former FIRST half, factored out
+    (gitea #305) so a caller with a live Socket can learn "the headers are
+    complete, and here is what they say" as soon as that much has
+    arrived, independent of whether the BODY has. See `_ParsedHead`'s own
+    docstring for what this returns on success; on failure:
+
+    - no blank line (`\\r\\n\\r\\n`) yet, and the bytes seen so far are still
+      within `max_header_bytes`: `Incomplete`.
+    - the header block (everything up to the blank line) exceeds
+      `max_header_bytes`: status 431 (gitea #308; never 0 -- this request is
+      never going to complete under the policy, so it must not be retried).
+    - the request line is not exactly three space-separated tokens, or the
+      method/path is empty: status 400.
+    - the request-target (`path`) exceeds `max_request_target_bytes`:
+      status 414 (gitea #308; checked once the request line is already
+      known to be well-formed, so a too-long path is never reported as a
+      malformed request line instead).
+    - the version token does not have the well-formed shape `HTTP/<digits>.
+      <digits>` (RFC 9112 section 2.3's `HTTP-version` grammar -- e.g. a
+      missing version, `HTTP/1` with no minor, or `HTTPX/1.1`): status 400.
+    - the version token IS well-formed but names neither `HTTP/1.1` nor
+      `HTTP/1.0` (e.g. `HTTP/2.0`, `HTTP/1.2`): status 505 (gitea #308, RFC
+      9110 section 15.6.6, "HTTP Version Not Supported") -- see
+      `_http_version_well_formed`'s own doc comment for the well-formed/
+      malformed split this status depends on.
+    - a header line has no `:`: status 400.
+    - HTTP/1.1 (never HTTP/1.0 -- RFC 9112 section 3.2 makes `Host`
+      mandatory only for 1.1) carries no `Host` header, or more than one:
+      status 400 (gitea #305; see docs/http-module-notes.md's HOST HEADER
+      VALIDATION section).
+    - BOTH `Transfer-Encoding` and `Content-Length` are present (gitea
+      #196, DEC-196-1): status 400 -- RFC 9112 §6.3 permits treating
+      `Transfer-Encoding` as authoritative and IGNORING `Content-Length`
+      in this case, but this module takes the STRICTER, REFUSING posture
+      instead (a server behind a reverse proxy is exactly the request-
+      smuggling-prone position §6.3 warns about: two framing headers
+      that disagree is a sign the request is deliberately ambiguous, not
+      a case to silently resolve one way).
+    - `Transfer-Encoding` is present and is anything other than exactly
+      `chunked` (case-insensitively; gitea #196, DEC-196-2): status 501 --
+      this module supports no other transfer coding (`gzip`, `identity`,
+      a codings LIST such as `gzip, chunked`), and answering anything but
+      a clean rejection for one would risk silently mis-framing the body.
+    - (a `Content-Length` body, UNCHANGED from pre-#196:) `Content-Length`
+      is present but not a valid non-negative integer: status 400 (from
+      `_parse_nonneg_int`).
+    - `Content-Length` exceeds `max_body_bytes`: status 413 (from
+      `_content_length`).
+    - `Expect` is present and is anything other than exactly
+      `100-continue` (case-insensitively; gitea #305): status 417 --
+      checked LAST, only once the request is otherwise acceptable (every
+      check above this one already failed loudly), matching RFC 9110
+      section 10.1.1's "a server that receives an Expect field ... with a
+      value it does not support MUST respond with a 417"; see
+      docs/http-module-notes.md's EXPECT: 100-CONTINUE section.
+
+    A chunked body's own reject classes (size line, trailer, chunk
+    terminator, the two independent 413 bounds) are `_parse_chunked_
+    body`'s own docstring, checked only once the caller starts decoding
+    the body itself -- unchanged by this split."""
+    sep_idx: int = raw.find("\r\n\r\n")
+    if sep_idx < 0:
+        if len(raw) > max_header_bytes:
+            fail HttpError("request header block too large", 431,
+                           max_header_bytes)
+        fail Incomplete("no blank line after the headers yet")
+    header_block: str = raw[0:sep_idx]
+    if len(header_block) > max_header_bytes:
+        fail HttpError("request header block too large", 431,
+                       max_header_bytes)
+    lines: List[str] = header_block.split("\r\n")
+    request_line: str = lines[0]
+    parts: List[str] = request_line.split(" ")
+    if len(parts) != 3:
+        fail HttpError("malformed request line", 400, 0)
+    method: str = parts[0]
+    path: str = parts[1]
+    version: str = parts[2]
+    if len(method) == 0 or len(path) == 0:
+        fail HttpError("malformed request line", 400, 0)
+    if len(path) > max_request_target_bytes:
+        fail HttpError("request-target too long", 414, len(method) + 1)
+    if version != "HTTP/1.1" and version != "HTTP/1.0":
+        version_at: int = len(method) + len(path) + 2
+        if _http_version_well_formed(version):
+            fail HttpError("HTTP version not supported: " + version, 505,
+                           version_at)
+        fail HttpError("unsupported or missing HTTP version", 400, version_at)
+    mut headers: List[Header] = []
+    # Each header line's byte offset in `raw`, for a failure's `pos`.
+    mut starts: List[int] = []
+    mut at: int = len(request_line) + 2
+    mut i: int = 1
+    n: int = len(lines)
+    while i < n:
+        line: str = lines[i]
+        colon: int = line.find(":")
+        if colon < 0:
+            fail HttpError("header line missing ':'", 400, at)
+        name: str = line[0:colon].strip().lower()
+        value: str = line[colon + 1:].strip()
+        headers.append(Header(name, value))
+        starts.append(at)
+        at = at + len(line) + 2
+        i += 1
+    body_start: int = sep_idx + 4
+    # RFC 9112 section 3.2 (gitea #305): an HTTP/1.1 request MUST carry
+    # exactly one `Host` header; HTTP/1.0 has no such requirement at all
+    # (may have zero, and this module does not police more than one on
+    # that version either -- the RFC's own MUST is 1.1-only). Checked by
+    # PRESENCE (`_headers_count`), the same reason DEC-196-1/DEC-196-2
+    # below key on count rather than value -- see that comment.
+    if version == "HTTP/1.1":
+        host_count: int = _headers_count(headers, "host")
+        if host_count == 0:
+            fail HttpError("missing Host header", 400, sep_idx)
+        if host_count > 1:
+            fail HttpError("duplicate Host header", 400,
+                           _header_at(headers, starts, "host", 1))
+    # PRESENCE is decided by `_headers_count`, never by the VALUE:
+    # `headers_get` answers `""` for an absent header AND for a present-
+    # but-empty one, and keying DEC-196-1/DEC-196-2 on the value let a bare
+    # `Transfer-Encoding:` line (empty value) bypass BOTH -- the body bytes
+    # then parsed as a pipelined SECOND request, the exact smuggling shape
+    # DEC-196-1 exists to refuse (#196 review B2). A header present TWICE
+    # is refused outright (400): only the first line's value is ever read,
+    # so `Transfer-Encoding: chunked` + `Transfer-Encoding: gzip` would
+    # otherwise be accepted as plain chunked while the reverse order is a
+    # 501 -- a verdict that depends on the attacker's line ORDER (S1). A
+    # duplicated `Content-Length` is refused the same way: first-wins
+    # there was a LIVE CL.CL desync (second review of #196) -- `Content-
+    # Length: 0` + `Content-Length: 45` served the 45 "body" bytes as a
+    # pipelined second request, invisible to a front end that honours
+    # the LAST value. RFC 9112 §6.3 requires rejecting differing values;
+    # refusing any repeat is the simpler rule and loses nothing real.
+    te_count: int = _headers_count(headers, "transfer-encoding")
+    cl_count: int = _headers_count(headers, "content-length")
+    te_at: int = _header_at(headers, starts, "transfer-encoding", 0)
+    cl_at: int = _header_at(headers, starts, "content-length", 0)
+    if te_count > 0 and cl_count > 0:
+        fail HttpError(
+            "Transfer-Encoding and Content-Length must not both be present",
+            400, max(te_at, cl_at))
+    if te_count > 1:
+        fail HttpError("duplicate Transfer-Encoding header", 400,
+                       _header_at(headers, starts, "transfer-encoding", 1))
+    if cl_count > 1:
+        fail HttpError("duplicate Content-Length header", 400,
+                       _header_at(headers, starts, "content-length", 1))
+    mut chunked: bool = False
+    mut content_length: int = 0
+    if te_count > 0:
+        transfer_encoding: str = headers_get(headers, "transfer-encoding").strip().lower()
+        if transfer_encoding != "chunked":
+            fail HttpError("unsupported transfer-encoding", 501, te_at)
+        chunked = True
+    else:
+        content_length = _content_length(headers, cl_at)!
+    # RFC 9110 section 10.1.1 (gitea #305): evaluated LAST, so any 400/413/
+    # 501 above wins over a 417 -- "only when the request is otherwise
+    # acceptable" (the issue's own wording). See docs/http-module-notes.md's
+    # EXPECT: 100-CONTINUE section for why this lives here rather than in
+    # the caller: a caller with a live Socket needs to know the ANSWER
+    # (`expect_continue`) as soon as headers are done, without waiting for
+    # the body -- but the ANSWER must already reflect every other check
+    # above, or a request that is going to be rejected anyway would still
+    # earn an interim `100 Continue` it has no business getting.
+    expect: str = headers_get(headers, "expect")
+    mut expect_continue: bool = False
+    if expect != "":
+        if expect.strip().lower() == "100-continue":
+            expect_continue = True
+        else:
+            fail HttpError("unsupported expectation", 417,
+                           _header_at(headers, starts, "expect", 0))
+    return _ParsedHead(method, path, version, headers, body_start, chunked,
+                        content_length, expect_continue)
+
+
+task parse_prefix(raw: str, mut st: ChunkDecode) -> ParsedPrefix ! HttpError | Incomplete:
+    """Parse `raw` as a (possibly incomplete) request, headers AND body:
+    `parse_headers` above for the header half (every reject class listed
+    there applies here unchanged), then the body -- bounded by `Content-
+    Length` (absent = no body), OR, since gitea #196, DECODED from
+    `Transfer-Encoding: chunked` (docs/http-module-notes.md's CHUNKED TRANSFER
+    ENCODING section). Widened (gitea #195) to also report `consumed`: the
+    number of bytes of `raw`, from the start, the successfully-parsed
+    request occupies (`body_start + content_length` for a `Content-Length`
+    body, or `_parse_chunked_body`'s own `consumed` for a chunked one), so
+    a caller that keeps reading off the SAME connection (`_handle_conn`'s
+    per-connection loop) can carry `raw[consumed:]` -- any bytes already
+    read for a NEXT, possibly-pipelined request -- into its next attempt
+    instead of dropping them. `http.parse_request` is a thin wrapper that
+    calls this and drops the count.
+
+    The body's OWN reject classes, beyond `parse_headers`'s:
+    - a chunked body's own reject classes (size line, trailer, chunk
+      terminator, the two independent 413 bounds) are `_parse_chunked_
+      body`'s own docstring.
+    - the body bytes present so far are fewer than `Content-Length`:
+      `Incomplete`."""
+    head: _ParsedHead = parse_headers(raw)!
+    if head.chunked:
+        decoded: _ChunkedBody = _parse_chunked_body(raw, head.body_start, st)!
+        return ParsedPrefix(
+            Request(head.method, head.path, head.version, head.headers,
+                     decoded.body),
+            decoded.consumed)
+    available: int = len(raw) - head.body_start
+    if head.content_length > available:
+        fail Incomplete("body shorter than its Content-Length so far")
+    body_end: int = head.body_start + head.content_length
+    body: str = raw[head.body_start:body_end]
+    return ParsedPrefix(
+        Request(head.method, head.path, head.version, head.headers, body),
+        body_end)

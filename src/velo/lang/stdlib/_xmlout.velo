@@ -1,0 +1,394 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The XML serializer behind the `xml` module, internal to the standard
+# library (a leading `_` on a module): `render`, `XmlWriter` and the
+# reader's namespace bookkeeping drive it, and only they see its names
+# (docs/xml-design.md section 4).
+"""_xmlout: the one XML serializer (`Serializer`: escaping, the namespace
+bindings in scope, indentation) that `xml.render` and `XmlWriter` share, with
+the UTF-8 repair and whitespace helpers it uses.
+
+@author Velo"""
+
+from xml import Xml, Element, Text, Comment, Pi, Attr
+from _xmlname import is_space, misuse, qname_ok, qname_prefix, is_decl
+from _xmlname import check_binding, comment_problem, local_name, pi_problem
+from _xmlname import same_local, XML_NS
+
+
+task blank(s: str) -> bool:
+    """Whether `s` is XML whitespace only."""
+    mut i: int = 0
+    n: int = len(s)
+    while i < n:
+        if not is_space(ord(s[i])):
+            return False
+        i += 1
+    return True
+
+
+task element_only(kids: List[Xml]) -> bool:
+    """Whether `kids` are element content an indented render may lay out:
+    some markup, and no text but whitespace-only runs (a CDATA section is
+    text, whatever it holds)."""
+    mut markup: bool = False
+    for c in kids:
+        match c:
+            case Text(v, cd):
+                if cd or not blank(v):
+                    return False
+            case _:
+                markup = True
+    return markup
+
+
+task preserves(attrs: List[Attr]) -> bool:
+    """Whether `attrs` hold `xml:space="preserve"`."""
+    for a in attrs:
+        if a.name == "xml:space" and a.value == "preserve":
+            return True
+    return False
+
+
+task cont(s: str, i: int, lo: int, hi: int) -> bool:
+    """Whether byte `i` of `s` exists and lies in [lo, hi]."""
+    if i >= len(s):
+        return False
+    o: int = ord(s[i])
+    return o >= lo and o <= hi
+
+
+task utf8(s: str) -> str:
+    """`s` when it is valid UTF-8; else `s` with each byte that does not
+    belong to a valid sequence (a stray continuation, a bad or truncated
+    lead, an overlong form, an encoded surrogate) as U+FFFD."""
+    match s.encode().decode():
+        case ValueError(_, _):
+            pass
+        case _:
+            return s
+    mut out: List[str] = []
+    n: int = len(s)
+    mut start: int = 0
+    mut i: int = 0
+    while i < n:
+        o: int = ord(s[i])
+        mut w: int = 0
+        if o < 128:
+            w = 1
+        elif o >= 194 and o <= 223:
+            w = 2 if cont(s, i + 1, 128, 191) else 0
+        elif o >= 224 and o <= 239:
+            lo: int = 160 if o == 224 else 128
+            hi: int = 159 if o == 237 else 191
+            if cont(s, i + 1, lo, hi) and cont(s, i + 2, 128, 191):
+                w = 3
+        elif o >= 240 and o <= 244:
+            lo2: int = 144 if o == 240 else 128
+            hi2: int = 143 if o == 244 else 191
+            if (cont(s, i + 1, lo2, hi2) and cont(s, i + 2, 128, 191) and
+                    cont(s, i + 3, 128, 191)):
+                w = 4
+        if w == 0:
+            out.append(s[start:i])
+            out.append(str(char(65533)))
+            i += 1
+            start = i
+        else:
+            i += w
+    out.append(s[start:n])
+    return "".join(out)
+
+
+task put(mut parts: List[str], raw: str, mode: int) -> None:
+    """Append `raw` to `parts` escaped (the one escaper `render` and
+    `XmlWriter` write through): `mode` 0 as text (`& < >`, CR as
+    `&#13;`), 1 as a double-quoted attribute value (`& < "`, tab, LF and
+    CR as character references), 2 as the content of a comment,
+    processing instruction or CDATA section (nothing escapes there). A
+    character XML cannot carry (a C0 control, U+FFFE, U+FFFF) is written
+    as U+FFFD, and so is each byte of `raw` that is not part of a valid
+    UTF-8 sequence (a str sliced by bytes can hold one). A run of plain
+    bytes is appended as one slice."""
+    s: str = utf8(raw)
+    n: int = len(s)
+    mut start: int = 0
+    mut i: int = 0
+    while i < n:
+        o: int = ord(s[i])
+        mut rep: str = ""
+        mut width: int = 1
+        if o < 32:
+            if o == 13:
+                if mode != 2:
+                    rep = "&#13;"
+            elif o == 9 or o == 10:
+                if mode == 1:
+                    rep = "&#9;" if o == 9 else "&#10;"
+            else:
+                rep = str(char(65533))
+        elif o == 38 and mode != 2:
+            rep = "&amp;"
+        elif o == 60 and mode != 2:
+            rep = "&lt;"
+        elif o == 62 and mode == 0:
+            rep = "&gt;"
+        elif o == 34 and mode == 1:
+            rep = "&quot;"
+        elif (o == 239 and i + 2 < n and ord(s[i + 1]) == 191 and
+                ord(s[i + 2]) >= 190):
+            rep = str(char(65533))
+            width = 3
+        if rep != "":
+            if i > start:
+                parts.append(s[start:i])
+            parts.append(rep)
+            start = i + width
+        i += width
+    if start == 0:
+        parts.append(s)
+    elif start < n:
+        parts.append(s[start:n])
+    return None
+
+
+struct Serializer:
+    """The one serializer's state, `render`'s and an `XmlWriter`'s: the
+    options and the namespace bindings in scope (the pieces go to a
+    caller's list). An `XmlReader` keeps its bindings and a crowd's
+    duplicate check here too (it never reads `lvls`, `gen` or the
+    options). Every prefix, URI, element name (the writer's open
+    elements) and attribute key (`uri}local`) met is stored once, in
+    `names` at its index in `ids`, so a long stream stores no str per
+    element: `decls` stacks the bindings as prefix indexes with, in the
+    same places, `uris` the URI each binds, `lvls` the depth of its
+    element and `prev` the binding of the same prefix it hides; `top`
+    holds, per name, its innermost binding (-1 for none). `gen` is
+    scratch for the element being opened: the bindings added there, as
+    indexes into `decls`. `stamp` marks what the element numbered
+    `serial` used: an attribute key (a crowd's duplicate check) or a
+    prefix (which an attribute may not rebind) is in it when its stamp
+    is that number."""
+    indent: int
+    max_depth: int
+    names: List[str]
+    ids: Dict[str, int]
+    top: List[int]
+    stamp: List[int]
+    serial: int
+    decls: List[int]
+    uris: List[int]
+    lvls: List[int]
+    prev: List[int]
+    gen: List[int]
+
+    def _id(mut self, key: str) -> int:
+        """The index of `key` in `names`, added when new."""
+        if key in self.ids:
+            return self.ids[key]
+        i: int = len(self.names)
+        self.ids[key] = i
+        self.names.append(key)
+        self.top.append(-1)
+        self.stamp.append(-1)
+        return i
+
+    def _binding(self, prefix: str) -> int:
+        """The index in `decls` of `prefix`'s binding in scope, -1 for
+        none."""
+        if prefix in self.ids:
+            return self.top[self.ids[prefix]]
+        return -1
+
+    def _bound(self, prefix: str) -> str:
+        """The URI `prefix` is bound to in scope, "" for none."""
+        b: int = self._binding(prefix)
+        if b < 0:
+            return ""
+        return self.names[self.uris[b]]
+
+    def _bound_at(self, prefix: str, depth: int) -> bool:
+        """Whether the element at `depth` binds `prefix` itself."""
+        b: int = self._binding(prefix)
+        return b >= 0 and self.lvls[b] == depth
+
+    def _push(mut self, prefix: str, uri: str, depth: int) -> None:
+        """Bind `prefix` to `uri` on the element at `depth`."""
+        p: int = self._id(prefix)
+        u: int = self._id(uri)
+        self.prev.append(self.top[p])
+        self.top[p] = len(self.decls)
+        self.decls.append(p)
+        self.uris.append(u)
+        self.lvls.append(depth)
+        return None
+
+    def _need(mut self, prefix: str, uri: str, tag: str, depth: int,
+              attr: bool) -> None:
+        """Make `prefix` bound to `uri` on element `tag` at `depth`, for
+        the element's name or (`attr`) an attribute's: a declaration added
+        there unless one in scope binds it so. The prefix is stamped with
+        the element's `serial`, as used on it. FAULTS when the element
+        already binds the prefix elsewhere, an attribute would rebind a
+        prefix the element's name or an earlier attribute used, or the
+        binding is forbidden."""
+        pid: int = self._id(prefix)
+        used: bool = self.stamp[pid] == self.serial
+        self.stamp[pid] = self.serial
+        if self._bound(prefix) == uri:
+            return None
+        if prefix == "xml" and uri == XML_NS:
+            return None
+        if self._bound_at(prefix, depth) or (attr and used):
+            if prefix == "":
+                misuse(f"the default namespace bound twice on <{tag}>")
+            misuse(f"prefix '{prefix}' bound to two namespaces on <{tag}>")
+        check_binding(prefix, uri)
+        self._push(prefix, uri, depth)
+        self.gen.append(self.top[self.ids[prefix]])
+        return None
+
+    def _bind(mut self, tag: str, ns: str, attrs: List[Attr],
+              depth: int) -> None:
+        """Check element `tag` (in namespace `ns`) at `depth` and its
+        attributes, and bind what they need: its own declarations first,
+        then its name's prefix, then each attribute's (a missing
+        declaration goes to `gen`). FAULTS on an invalid attribute name, a
+        prefixed name without a namespace or an unprefixed attribute with
+        one, a forbidden or conflicting binding, and a duplicate."""
+        for a in attrs:
+            if not qname_ok(a.name):
+                misuse(f"invalid attribute name '{a.name}'")
+            if is_decl(a.name):
+                prefix: str = "" if a.name == "xmlns" else a.name[6:len(a.name)]
+                if self._bound_at(prefix, depth):
+                    misuse(f"duplicate attribute '{a.name}'")
+                check_binding(prefix, a.value)
+                self._push(prefix, a.value, depth)
+        p0: str = qname_prefix(tag)
+        if p0 != "" and ns == "":
+            misuse(f"element '{tag}' has a prefix but no namespace")
+        count: int = len(attrs)
+        self.serial += 1
+        self._need(p0, ns, tag, depth, False)
+        mut i: int = 0
+        while i < count:
+            an: str = attrs[i].name
+            ans: str = attrs[i].ns
+            if not is_decl(an):
+                p: str = qname_prefix(an)
+                if p == "":
+                    if ans != "":
+                        misuse(f"attribute '{an}' has a namespace but no prefix")
+                else:
+                    if ans == "":
+                        misuse(f"attribute '{an}' has a prefix but no namespace")
+                    self._need(p, ans, tag, depth, True)
+                mut dup: bool = False
+                if count > 16:
+                    key: int = self._id(ans + "}" + local_name(an))
+                    dup = self.stamp[key] == self.serial
+                    self.stamp[key] = self.serial
+                else:
+                    mut j: int = 0
+                    while j < i:
+                        if (attrs[j].ns == ans and not is_decl(attrs[j].name)
+                                and same_local(attrs[j].name, an)):
+                            dup = True
+                        j += 1
+                if dup:
+                    misuse(f"duplicate attribute '{an}'")
+            i += 1
+        return None
+
+    def _gen_decls(self, mut parts: List[str]) -> None:
+        """Append the declarations `gen` holds, as attributes."""
+        for b in self.gen:
+            prefix: str = self.names[self.decls[b]]
+            parts.append(" xmlns" if prefix == "" else " xmlns:" + prefix)
+            parts.append("=\"")
+            put(parts, self.names[self.uris[b]], 1)
+            parts.append("\"")
+        return None
+
+    def _unbind(mut self, mark: int) -> None:
+        """Drop the bindings made since `decls` held `mark` of them."""
+        while len(self.decls) > mark:
+            p: int = self.decls.pop()
+            self.top[p] = self.prev.pop()
+            self.uris.pop()
+            self.lvls.pop()
+        return None
+
+    def _element(mut self, mut parts: List[str], name: str, ns: str,
+                 attrs: List[Attr], kids: List[Xml], depth: int,
+                 pretty: bool) -> None:
+        """Append element `name` at `depth` (the root is 1) with its
+        attributes and children; `pretty` lays out element content on
+        indented lines."""
+        if depth > self.max_depth:
+            misuse(f"render nested deeper than max_depth ({self.max_depth})")
+        if not qname_ok(name):
+            misuse(f"invalid element name '{name}'")
+        mark: int = len(self.decls)
+        self.gen.clear()
+        self._bind(name, ns, attrs, depth)
+        parts.append("<" + name)
+        for a in attrs:
+            parts.append(" " + a.name + "=\"")
+            put(parts, a.value, 1)
+            parts.append("\"")
+        self._gen_decls(parts)
+        if len(kids) == 0:
+            parts.append("/>")
+        else:
+            parts.append(">")
+            if (pretty and element_only(kids) and not preserves(attrs)):
+                pad: str = " " * (depth * self.indent)
+                for c in kids:
+                    match c:
+                        case Text(_, _):
+                            pass
+                        case _:
+                            parts.append("\n" + pad)
+                            self._node(parts, c, depth + 1, True)
+                parts.append("\n" + " " * ((depth - 1) * self.indent))
+            else:
+                for c in kids:
+                    self._node(parts, c, depth + 1, False)
+            parts.append("</" + name + ">")
+        self._unbind(mark)
+        return None
+
+    def _node(mut self, mut parts: List[str], n: Xml, depth: int,
+              pretty: bool) -> None:
+        """Append node `n`, an element at `depth`."""
+        match n:
+            case Element(name, ns, attrs, kids):
+                self._element(parts, name, ns, attrs, kids, depth, pretty)
+            case Text(v, cd):
+                if cd and "\r" not in v:
+                    parts.append("<![CDATA[")
+                    put(parts, v.replace("]]>", "]]]]><![CDATA[>"), 2)
+                    parts.append("]]>")
+                else:
+                    put(parts, v, 0)
+            case Comment(v):
+                why: str = comment_problem(v)
+                if why != "":
+                    misuse(why)
+                parts.append("<!--")
+                put(parts, v, 2)
+                parts.append("-->")
+            case Pi(t, d):
+                why2: str = pi_problem(t, d)
+                if why2 != "":
+                    misuse(why2)
+                parts.append("<?" + t)
+                if d != "":
+                    parts.append(" ")
+                    put(parts, d, 2)
+                parts.append("?>")
+        return None
+
+

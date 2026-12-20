@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# the `image` module's AI bundle read side (gitea #67,
+# docs/ai-container-design.md AIC1, DEC-AIC-2 (d), -4 (a), -5 (a)). The
+# fixtures under tests/fixtures/png/bundle*.png were written by
+# tools/make_bundle_fixtures.py (Pillow's PNGs with `veLY` layer chunks and a
+# `caBX` store spliced in, and the bad bundles); the fixture directory is the
+# first argument. Pinned ABSOLUTELY by
+# tests/unit/test_lang_codegen_image_png.c on both backends: one C core
+# reads the chunks for both, so parity alone cannot see a wrong answer they
+# share. The pixel goldens are numpy's, printed by the fixture script.
+
+# @case bundle_read
+"""A bundle of three layers decoded whole and one layer at a time, its
+`bundle_info`, a layer before IDAT, a layer of a format this velo does not
+read (skipped, listed), a `caBX` store kept as `provenance`, and a plain
+PNG read as a bundle of no layers."""
+import fs
+import image
+import sys
+
+task total8(px: Tensor[U8, [_, _, _]]) -> int:
+    """The sum of every sample."""
+    mut s = 0
+    for y in range(len(px)):
+        for x in range(len(px[0])):
+            for c in range(len(px[0, 0])):
+                s = s + int(px[y, x, c])
+    return s
+
+task total16(px: Tensor[U16, [_, _, _]]) -> int:
+    """The sum of every sample."""
+    mut s = 0
+    for y in range(len(px)):
+        for x in range(len(px[0])):
+            for c in range(len(px[0, 0])):
+                s = s + int(px[y, x, c])
+    return s
+
+task line(name: str, img: image.AnyImage) -> str:
+    """One image's golden line: size, channels, space, sum, first sample,
+    text entries."""
+    mut out = f"{name} a float image"
+    match img:
+        case image.Image(px, ch, sp, meta):
+            out = (f"{name} {len(px[0])}x{len(px)} {int(ch)} {int(sp)} "
+                   + f"{total8(px)} {px[0, 0, 0]} {len(meta)}")
+        case image.Image16(px, ch, sp, meta):
+            out = (f"{name} {len(px[0])}x{len(px)} {int(ch)} {int(sp)} "
+                   + f"{total16(px)} {px[0, 0, 0]} {len(meta)} 16-bit")
+        case image.ImageF32(_, _, _, _):
+            pass
+    return out
+
+task meta_of(img: image.AnyImage) -> Dict[str, str]:
+    """The `meta` of any image."""
+    mut out: Dict[str, str] = {}
+    match img:
+        case image.Image(_, _, _, m):
+            out = m
+        case image.Image16(_, _, _, m):
+            out = m
+        case image.ImageF32(_, _, _, m):
+            out = m
+    return out
+
+task read(dir: str, name: str) -> bytes ! IoError:
+    """The bytes of one fixture."""
+    text = fs.read_file(dir + "/" + name + ".png", 0) !
+    return text.encode()
+
+task show(dir: str, name: str) -> None ! image.ImageError | IoError:
+    """One bundle: main, text, layers in name order, provenance."""
+    b = image.decode_bundle(read(dir, name) !) !
+    print(line(name, b.main), sorted(b.meta.keys()), len(b.provenance))
+    for k in sorted(b.layers.keys()):
+        print(" ", line(k, b.layers[k]), sorted(meta_of(b.layers[k]).keys()))
+    return None
+
+task run(dir: str) -> int ! image.ImageError | IoError:
+    """Each bundle, then the info, one layer and the main image alone."""
+    for n in ["bundle3", "bundle_before", "bundle_unknown", "bundle_cabx",
+              "rgb"]:
+        show(dir, n) !
+    b = image.decode_bundle(read(dir, "bundle3") !) !
+    print(b.meta["velo:prompt"], b.meta["velo:seed"])
+    c = image.decode_bundle(read(dir, "bundle_cabx") !) !
+    print(len(c.provenance), c.provenance.hex())
+    i = image.bundle_info(read(dir, "bundle3") !) !
+    print(i.main.width, i.main.height, len(i.main.meta))
+    for l in i.layers:
+        print(" ", l.name, l.width, l.height, l.depth, int(l.channels),
+              int(l.space), l.format)
+    u = image.bundle_info(read(dir, "bundle_unknown") !) !
+    for l in u.layers:
+        print(" ", l.name, l.width, l.height, l.depth, int(l.channels),
+              int(l.space), l.format)
+    print(line("depth", image.decode_layer(read(dir, "bundle3") !,
+                                           "depth") !))
+    print(line("main", image.decode_png(read(dir, "bundle3") !) !))
+    return 0
+
+task main() -> int:
+    """The read side, or the error that stopped it."""
+    match run(sys.args()[0]):
+        case image.ImageError(m, code, off):
+            print("ImageError", code, off, m)
+        case IoError(m, code):
+            print("IoError", code, m)
+        case _:
+            pass
+    return 0
+
+# @case bundle_errors
+"""Every bound of the bundle read: a duplicate name, a layer holding a
+layer or a store, two stores, a bad header (version, flags, space, name, no
+NUL), a layer flood past max_layers, the total pixel budget, a truncated
+nested PNG (its offset moved into the outer file), a nested IDAT bomb, the
+text count and bytes shared across the bundle, a missing layer, and a layer
+of a format this velo does not read."""
+import fs
+import image
+import sys
+
+task read(dir: str, name: str) -> bytes ! IoError:
+    """The bytes of one fixture."""
+    text = fs.read_file(dir + "/" + name + ".png", 0) !
+    return text.encode()
+
+task try_bundle(dir: str, name: str, max_total: int, max_layers: int) -> None:
+    """One decode's outcome."""
+    match read(dir, name):
+        case IoError(m, code):
+            print(name, "IoError", code)
+        case data:
+            match image.decode_bundle(data, max_total_pixels=max_total,
+                                      max_layers=max_layers):
+                case image.ImageError(m, code, off):
+                    print(name, code, off, m)
+                case b:
+                    print(name, "decoded", len(b.layers))
+
+task try_layer(dir: str, name: str, layer: str) -> None:
+    """One decode_layer's outcome."""
+    match read(dir, name):
+        case IoError(m, code):
+            print(name, "IoError", code)
+        case data:
+            match image.decode_layer(data, layer):
+                case image.ImageError(m, code, off):
+                    print(name, layer, code, off, m)
+                case _:
+                    print(name, layer, "decoded")
+
+task main() -> int:
+    """Each refusal in turn."""
+    dir = sys.args()[0]
+    t = image.default_max_total_pixels
+    l = image.default_max_layers
+    for n in ["bundle_dup", "bundle_nested", "bundle_nested_cabx",
+              "bundle_two_cabx", "bundle_bad_version", "bundle_bad_flags",
+              "bundle_bad_space", "bundle_bad_name", "bundle_no_nul",
+              "bundle_flood", "bundle_truncated", "bundle_bomb",
+              "bundle_text_total", "bundle_text_dup", "bundle_text_flood"]:
+        try_bundle(dir, n, t, l)
+    try_bundle(dir, "bundle_flood", t, 65)
+    try_bundle(dir, "bundle_flood", t, 0)
+    try_bundle(dir, "bundle3", 35 + 35 + 35 + 12, l)
+    try_bundle(dir, "bundle3", 35 + 35 + 35 + 11, l)
+    try_bundle(dir, "bundle3", 0, l)
+    try_layer(dir, "bundle3", "nothing")
+    try_layer(dir, "bundle_unknown", "flow")
+    try_layer(dir, "bundle_flood", "m3")
+    try_layer(dir, "bundle_truncated", "mask")
+    return 0
+
+# @case bundle_write
+"""`encode_bundle` of a main image and a layer per sample format, channel
+model and colour space (24), decoded back equal (pixels, channels, space,
+text); the length and CRC-32 of the file (golden bytes: layers in name
+order); `provenance` never written; the main image's text joined with the
+bundle's; and the refusals: a float layer, a conflicting key, a bad layer
+name. Then `save_bundle` and `load_bundle` of a relative path."""
+import image
+import zlib
+
+task pattern8(w: int, h: int, ch: image.Channels,
+              sp: image.ColorSpace) -> image.Image:
+    """A deterministic 8-bit image."""
+    mut im = image.new(w, h, channels=ch, space=sp)
+    for y in range(h):
+        for x in range(w):
+            for c in range(int(ch)):
+                im.pixels[y, x, c] = (y * 31 + x * 17 + c * 101) % 256
+    return im
+
+task pattern16(w: int, h: int, ch: image.Channels,
+               sp: image.ColorSpace) -> image.Image16:
+    """A deterministic 16-bit image."""
+    mut im = image.new16(w, h, channels=ch, space=sp)
+    for y in range(h):
+        for x in range(w):
+            for c in range(int(ch)):
+                im.pixels[y, x, c] = (y * 7919 + x * 4099 + c * 30011) % 65536
+    return im
+
+task sig(img: image.AnyImage) -> str:
+    """What must survive a round trip: format, size, channels, space, every
+    sample, the text."""
+    mut out = "float"
+    match img:
+        case image.Image(px, ch, sp, meta):
+            mut s = 0
+            for y in range(len(px)):
+                for x in range(len(px[0])):
+                    for c in range(len(px[0, 0])):
+                        s = s * 31 % 1000000007 + int(px[y, x, c])
+            out = (f"u8 {len(px[0])}x{len(px)} {int(ch)} {int(sp)} {s} "
+                   + f"{sorted(meta.keys())}")
+        case image.Image16(px, ch, sp, meta):
+            mut s = 0
+            for y in range(len(px)):
+                for x in range(len(px[0])):
+                    for c in range(len(px[0, 0])):
+                        s = s * 31 % 1000000007 + int(px[y, x, c])
+            out = (f"u16 {len(px[0])}x{len(px)} {int(ch)} {int(sp)} {s} "
+                   + f"{sorted(meta.keys())}")
+        case image.ImageF32(_, _, _, _):
+            pass
+    return out
+
+task sample() -> image.Bundle:
+    """The bundle every check starts from."""
+    mut main = pattern8(5, 3, image.Channels.RGB, image.ColorSpace.SRGB)
+    main.meta["velo:seed"] = "67"
+    mut layers: Dict[str, image.AnyImage] = {}
+    chans = [image.Channels.GRAY, image.Channels.GRAY_ALPHA,
+             image.Channels.RGB, image.Channels.RGBA]
+    spaces = [image.ColorSpace.SRGB, image.ColorSpace.LINEAR,
+              image.ColorSpace.DATA]
+    for ch in chans:
+        for sp in spaces:
+            mut l8 = pattern8(4, 2, ch, sp)
+            l8.meta["k"] = f"{int(ch)}{int(sp)}"
+            layers[f"u8 {int(ch)} {int(sp)}"] = l8
+            layers[f"u16 {int(ch)} {int(sp)}"] = pattern16(3, 2, ch, sp)
+    return image.Bundle(main, layers, {"velo:prompt": "a cube"}, b"store")
+
+task run() -> int ! image.ImageError | IoError:
+    """The round trip, the goldens, the refusals, the file."""
+    b = sample()
+    data = image.encode_bundle(b) !
+    print(len(data), zlib.crc32(data))
+    back = image.decode_bundle(data) !
+    print(sig(back.main), sorted(back.meta.keys()), len(back.provenance),
+          len(back.layers))
+    mut same = 0
+    for k in sorted(b.layers.keys()):
+        if sig(back.layers[k]) == sig(b.layers[k]):
+            same = same + 1
+        else:
+            print("differs:", k, sig(back.layers[k]), "/", sig(b.layers[k]))
+    print("layers equal:", same)
+    print(sig(image.decode_png(data) !))
+    again = image.encode_bundle(back) !
+    print("fixed point:", again == data)
+    mut f = sample()
+    f.layers["depth"] = image.new_f32(2, 2)
+    match image.encode_bundle(f):
+        case image.ImageError(m, code, off):
+            print("float", code, off, m)
+        case _:
+            print("float encoded")
+    mut c = sample()
+    c.meta["velo:seed"] = "68"
+    match image.encode_bundle(c):
+        case image.ImageError(m, code, off):
+            print("conflict", code, off, m)
+        case _:
+            print("conflict encoded")
+    mut n = sample()
+    n.layers[" lead"] = image.new(1, 1)
+    match image.encode_bundle(n):
+        case image.ImageError(m, code, off):
+            print("name", code, off, m)
+        case _:
+            print("name encoded")
+    mut t = sample()
+    mut many = image.new(1, 1)
+    for i in range(57):
+        many.meta[f"k{i}"] = "v"
+    t.layers["many"] = many
+    mut tm = image.new(1, 1)
+    for i in range(200):
+        tm.meta[f"m{i}"] = "v"
+    t.main = tm
+    match image.encode_bundle(t):
+        case image.ImageError(m, code, off):
+            print("text", code, off, m)
+        case _:
+            print("text encoded")
+    image.save_bundle(b, "velo_bundle_save.png") !
+    l = image.load_bundle("velo_bundle_save.png") !
+    print("saved", len(l.layers), sig(l.layers["u16 4 2"]))
+    return 0
+
+task main() -> int:
+    """The write side, or the error that stopped it."""
+    match run():
+        case image.ImageError(m, code, off):
+            print("ImageError", code, off, m)
+        case IoError(m, code):
+            print("IoError", code, m)
+        case _:
+            pass
+    return 0
+
+# @case bundle_a1111
+"""The `velo:` keys and AUTOMATIC1111's `parameters` text both ways: the
+IM2 fixture's line, A1111's real three-line form with a negative prompt
+and a quoted value, the model hash cut to A1111's 10 digits, a field
+with no key of its own kept as `velo:a1111:<field>`, and a round trip."""
+import fs
+import image
+import sys
+
+task show(m: Dict[str, str]) -> None:
+    """Every key and value, sorted."""
+    for k in sorted(m.keys()):
+        print(f"  {k} = {m[k]}")
+    return None
+
+task run(dir: str) -> int ! image.ImageError | IoError:
+    """Parse, write, parse again."""
+    a = image.load_png8(dir + "/a1111.png") !
+    show(image.parse_a1111(a.meta["parameters"]))
+    text = ("a red cube, studio light\nsecond line\n"
+            + "Negative prompt: blurry, lowres\n"
+            + "Steps: 30, Sampler: DPM++ 2M, Schedule type: Karras, "
+            + "CFG scale: 6.5, Seed: 67, Size: 512x512, "
+            + "Model hash: 0123456789, Model: sdxl_base, "
+            + "Lora hashes: \"cube: 3ff, light: \\\"x\\\"\", Version: v1.10")
+    p = image.parse_a1111(text)
+    show(p)
+    back = image.a1111_parameters(p)
+    print(back)
+    print("same keys:", image.parse_a1111(back) == p)
+    mut m: Dict[str, str] = {}
+    m[image.key_prompt] = "a cat"
+    m[image.key_seed] = "1"
+    m[image.key_steps] = "20"
+    m[image.key_sampler] = "Euler"
+    m[image.key_model_hash] = "ab" * 32
+    m[image.key_generator] = "velo"
+    m["velo:a1111:Odd, name"] = "dropped"
+    m["velo:a1111:Note"] = "5\" tall\ttab é"
+    m["velo:a1111:Lead"] = " \"abc\""
+    m["velo:a1111:Ctl"] = "a\x08b\x0cc"
+    print(image.a1111_parameters(m))
+    show(image.parse_a1111(image.a1111_parameters(m)))
+    mut q: Dict[str, str] = {}
+    q[image.key_seed] = "1"
+    q[image.key_steps] = "2"
+    q[image.key_cfg_scale] = "3"
+    print(image.a1111_parameters(q) == "Steps: 2, CFG scale: 3, Seed: 1",
+          image.parse_a1111(image.a1111_parameters(q)) == q)
+    for t in ["p\nSteps: 20, Seed: 7, Sampler: x\n",
+              "Steps: 5",
+              "text about Steps: 5 and more",
+              "a\r\nNegative prompt:x\r\nSteps: 1, Seed: 2, Sampler: s",
+              "", "  \n ",
+              "Note: 5\" tall, Seed: 7, Sampler: x",
+              "Lora: \"abc, Seed: 5, Sampler: y, Steps: 3",
+              "Esc: \"a\\tb\\u00e9\\ud83d\\ude00, c\", Seed:7, Steps: 1",
+              "Bad: \"\\ud800\", Seed: 1, Steps: 2",
+              "Seed: 1, Seed: 2, Steps: 3, ",
+              "Negative prompt: only\nSteps: 1, Seed: 2, Sampler: s",
+              "Note: \"a\" \"b\", Seed: 1, Steps: 2",
+              "Note: \"a\" b, Seed: 1, Steps: 2",
+              "Note: \"a\tb\", Seed: 1, Steps: 2",
+              "é: x, Seed: 1, Steps: 2",
+              "Empty: , Seed: 1, Steps: 2"]:
+        print("<<" + t.replace("\r", "\\r").replace("\n", "\\n") + ">>")
+        show(image.parse_a1111(t))
+    big = "\"" + "a, b" * 262144 + "\""
+    pb = image.parse_a1111("x\nNote: " + big + ", Seed: 1, Steps: 2")
+    print(len(pb["velo:a1111:Note"]), pb[image.key_seed])
+    print(image.key_prompt, image.key_negative_prompt, image.key_model,
+          image.key_model_hash, image.key_seed, image.key_steps,
+          image.key_cfg_scale, image.key_sampler, image.key_scheduler,
+          image.key_denoise, image.key_generator)
+    return 0
+
+task main() -> int:
+    """The schema, or the error that stopped it."""
+    match run(sys.args()[0]):
+        case image.ImageError(m, code, off):
+            print("ImageError", code, off, m)
+        case IoError(m, code):
+            print("IoError", code, m)
+        case _:
+            pass
+    return 0

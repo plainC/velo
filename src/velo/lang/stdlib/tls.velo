@@ -1,0 +1,416 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `tls` standard-library module: TLS over an accepted TCP connection.
+#
+# This is a BINDING of OpenSSL, but NOT a direct one, and the difference is the
+# whole design (gitea #126, DEC-CLS-4(c)). `sqlite3`/`pq` bind their library's
+# own symbols because every argument they pass is already a velo boundary
+# type. OpenSSL is not like that: `SSL_set_fd` wants the fd behind a velo
+# `Socket` and `SSL_read` wants a WRITABLE buffer. So `tls` binds a small
+# velo-side C shim -- `velo_tls_*` host symbols in `velo/tls.h`, as any
+# host-symbol `@extern` -- and that shim owns the OpenSSL handle triple, the non-blocking mode and the
+# record layer.
+#
+# `velo --link-libs` prints `-lssl -lcrypto` for a program that BINDS something
+# here -- and, since gitea #166 (DEC-LOAD-1), for no other program. It used to
+# print them for anything that merely IMPORTED this module or `http` (which
+# imports it), named or not: the loader merges a whole module's DECLARATIONS
+# rather than only the names a program reaches, so an unreached declaration
+# still attributed its link line. Measured on `examples/http_hello.velo`, a
+# plaintext program: 35 `tls` references in its emitted C and `-lssl -lcrypto`
+# on the link line, for TLS it never touches. Reachability pruning
+# (docs/loader-pruning-design.md) fixed it at the root -- that example now
+# emits ZERO `tls` references and no link libraries, while a program that
+# really does bind this module still gets both -- so the TLS twins can stay in
+# `http`, where the design wants them, at no cost to a plaintext consumer.
+#
+# The capability this module needed and now has (G16): an `Array[U8]` is an
+# `@extern` boundary type whose storage the callee may WRITE, which is what
+# `SSL_read(buf, cap)` needs. (The second, C15's `sock_fd(s)`, is GONE -- C16
+# ruled the Socket's fd stays hidden and moved the operations that need it
+# inside C.)
+#
+# TWO LAYERS, AND THE PARKING ONE IS THE SURFACE TO USE. The `@extern` rows
+# below are the shim spelled one-for-one: every step is NON-PARKING, answering
+# `Step.WANT_READ` / `Step.WANT_WRITE` and leaving the waiting to the caller.
+# They stay because the parking operations are built ON them and because a
+# caller that wants to drive a session by hand can. What a program should
+# normally call is the `@native` PARKING group at the bottom of this file
+# (gitea #127 / C16): `accept_tls` / `handshake_tls` / `read_tls` / `write_tls`,
+# which park the task on the fd instead of spinning. The velo-level surface
+# over those -- `http.read_request_tls` and friends -- is gitea #128 (C17).
+#
+# SERVER SIDE IN v1. `client_context`/`connect_begin` exist so a test can shake
+# hands with the server without a network or an `openssl s_client` subprocess,
+# and they are marked test-only in velo/tls.h rather than being a lax path:
+# they demand a trust file and a hostname to verify against.
+"""tls: wrap an accepted TCP connection in a TLS session (server side).
+
+@author Velo"""
+
+# --- the error value --------------------------------------------------------
+# A REAL `error struct` declared here, not an ambient builtin error (`IoError`,
+# `ValueError`). The parking operations below carry it in their own `! TlsError`
+# return, so the checker takes the union from the declaration and both backends
+# read the error's shape from THIS decl -- which is why it is exactly two `str`
+# fields and why the checker refuses a parking declaration whose error half is
+# anything else (`check_native_park_signature`): the VM mints a two-field struct
+# and the emitted C calls a two-argument constructor, and neither consults the
+# field list.
+
+error struct TlsError:
+    """A TLS failure: a bad certificate, a failed handshake, a peer that broke
+    the connection, or a session that was never established. `msg` names the
+    operation that failed; `detail` is the backend's own message where there is
+    one (the same text `error_string()` returns)."""
+    msg: str
+    detail: str
+
+# --- the step vocabulary ----------------------------------------------------
+# An ENUM, not ALL_CAPS consts, for the reason sqlite3.velo's ResultCode is
+# one: a closed vocabulary is what an enum is for (naming.md R4). The values
+# mirror velo/tls.h's `velo_tls_step_t` and are PINNED against it by a
+# _Static_assert in tests/unit/test_tls_shim.c, so a value that ever drifts
+# fails the build rather than misreading a handshake at run time.
+#
+# Every step below returns a bare `int`, compared against `int(Step.DONE)` --
+# the same shape `sqlite3.step` takes, and for the same reason: an `@extern`
+# returns a C int, and an enum is not a boundary type.
+
+enum Step:
+    """What a resumable TLS step wants next."""
+    DONE = 0
+    WANT_READ = 1
+    WANT_WRITE = 2
+    ERROR = 3
+
+# --- the opaque C types -----------------------------------------------------
+# Each `name=` spells a POINTER type, which is what an @extern handle must be:
+# velo passes it as an opaque pointer and never dereferences it.
+
+# An opaque handle to a TLS configuration -- a certificate chain and its
+# private key on the server side, a trust file on the client side. One context
+# serves every connection; mint it once, before the accept loop. Every context,
+# server and client, speaks TLS 1.2 or later and REFUSES renegotiation either
+# way (docs/dos-census.md row T2): a server's request is answered with a
+# no_renegotiation alert (an OpenSSL server then ends the session).
+@extern[header="velo/tls.h", name="velo_tls_ctx_t *"]
+struct TlsContext
+
+# An opaque handle to one TLS session riding one socket fd. The fd stays the
+# Socket's -- closing the session does not close it.
+@extern[header="velo/tls.h", name="velo_tls_conn_t *"]
+struct TlsConn
+
+# --- the shim ---------------------------------------------------------------
+
+# Whether this velo was built with a TLS backend at all. Test this rather than
+# assuming: a build on a box with no TLS library compiles the shim's
+# not-supported arm, and every call below then answers `Step.ERROR` or None.
+@extern[header="velo/tls.h", name="velo_tls_available"]
+task available() -> bool
+
+# A SERVER context holding a PEM certificate chain and its PEM private key.
+# One context serves every connection; mint it once, before the accept loop,
+# and release it with `close_context`. None on failure -- a missing file, an
+# unreadable key, a key that does not match the certificate -- with
+# `error_string()` saying which. The paths belong on the command line
+# (DEC-CLS-4(b)), never compiled in.
+@extern[header="velo/tls.h", name="velo_tls_server_ctx_new"]
+task server_context(cert_path: str, key_path: str) -> TlsContext
+
+# A CLIENT context that verifies the peer against the PEM certificate(s) in
+# `ca_path`. TEST-ONLY in v1 (DEC-CLS-4(a) puts the client side, with its own
+# trust-policy surface, outside this epic) -- it exists so a round trip needs
+# no network and no external `openssl s_client`. Not a lax path: there is no
+# "verify nothing" argument, and `connect_begin` demands a hostname to check
+# the certificate's name against. None on failure.
+@extern[header="velo/tls.h", name="velo_tls_client_ctx_new"]
+task client_context(ca_path: str) -> TlsContext
+
+# A CLIENT context that verifies against the operating system's root store
+# (gitea #129 S4): on Windows the `ROOT` certificate store; None everywhere
+# else (POSIX trust is a PEM bundle -- pass it to `client_context`) and None
+# when the store is empty or unreadable, with `error_string()` saying which.
+# Same posture as `client_context`: the peer is always verified.
+@extern[header="velo/tls.h", name="velo_tls_client_ctx_system_new"]
+task system_roots_context() -> TlsContext
+
+# Release a context. Sessions minted from it stay valid, but releasing the
+# context last is the clearer order. None-safe.
+#
+# OWNERSHIP (gitea #460, DEC-460-1 (b)). A task parameter this frees -- here
+# or through another task that does -- OWNS its context: passing a context
+# to it MOVES the caller's variable (a later use is a compile error), so a
+# context is freed once, by its last owner (`http.serve_tls` is one: give it
+# the context and do not close it yourself). A parameter that only READS the
+# context (`accept_tls`/`connect_tls`'s first argument, a `== None` test, or
+# a reading parameter of another task) BORROWS it -- and a borrowed context
+# may cross to a task placed on another core under `--cores N`, provided
+# the spawner neither frees, moves nor aliases it inside the `with Domain`
+# block that joins that task.
+@extern[header="velo/tls.h", name="velo_tls_ctx_free"]
+task close_context(ctx: TlsContext) -> None
+
+# `velo_tls_accept_begin` / `velo_tls_connect_begin` are deliberately NOT bound
+# here. They take an `int` fd, and after C16's ruling velo has no way to name
+# one: the two operations that need a descriptor (`accept_tls`/`connect_tls`,
+# below) read it inside C from the `Socket` itself. C15 bound them as private
+# `_accept_begin`/`_connect_begin` over `sock_fd(s)`; both are gone with it.
+
+# Drive the handshake ONE step. `Step.DONE` once the session is established
+# (idempotent after that), a `Step.WANT_READ`/`WANT_WRITE` to be retried when
+# the fd is readable/writable, or `Step.ERROR`. Never blocks and never parks:
+# waiting is the caller's, which is what keeps a slow or hostile peer from
+# stalling a whole scheduler thread. gitea #127 turns the WANT_* answers into
+# a cooperative park.
+@extern[header="velo/tls.h", name="velo_tls_handshake_step"]
+task handshake_step(c: TlsConn) -> int
+
+# The ONE counted parameter per declaration (array_len=): `cap`/`n` is the
+# buffer's own element count, auto-supplied, so the declaration omits it. Pass
+# a SLICE to offer the callee less than the whole buffer -- `buf[0:k]` is a
+# rank-1 contiguous view and crosses as those k bytes.
+@extern[header="velo/tls.h", name="velo_tls_read_step", array_len="cap"]
+task read_step(c: TlsConn, buf: Array[U8]) -> int
+
+# Encrypt and send `buf`'s bytes, ONE step, with the same WANT_* vocabulary.
+# A PARTIAL write is a `Step.DONE` whose `bytes_transferred` is less than the
+# buffer -- loop on the remainder with a slice.
+@extern[header="velo/tls.h", name="velo_tls_write_step", array_len="n"]
+task write_step(c: TlsConn, buf: Array[U8]) -> int
+
+# Plaintext bytes moved by the LAST `read_step`/`write_step` on `c`. Every
+# step resets it before doing any work, so a WANT_* or an ERROR reads back 0
+# rather than a stale count. It is an accessor rather than an out-parameter so
+# C and velo share one spelling of the operation (velo/tls.h carries the
+# argument).
+@extern[header="velo/tls.h", name="velo_tls_bytes_transferred"]
+task bytes_transferred(c: TlsConn) -> int
+
+# Send `close_notify`, ONE step. `Step.DONE` once ours is out; it does NOT
+# wait for the peer's, because waiting for that turns a close into a hang.
+@extern[header="velo/tls.h", name="velo_tls_shutdown"]
+task shutdown(c: TlsConn) -> int
+
+# Send nothing and release the session: the fd stays the Socket's, and so do
+# its descriptor flags (the session set O_NONBLOCK for itself; this puts the
+# original mode back, so the owner's next framed `sock_send` is unaffected).
+# The one exception: a session begun BEFORE its Socket moved into a spawn
+# leaves the descriptor non-blocking (the fd is the child's by then, and may
+# already be closed and its number reused). What has already arrived from the
+# peer is read and dropped first, so the Socket's close is no reset that could
+# lose the peer's unread bytes (what is still in flight is not waited for). Call `shutdown` first if the peer should see a
+# `close_notify`. None-safe.
+#
+# `close_conn`, not `close`: the bare name is the BUILTIN that closes a Socket
+# or a File, and importing a module task over it shadows the builtin for the
+# whole importing file -- measured the first time this module was used
+# ("argument 'c' of 'close' expects TlsConn, got Socket" on an ordinary
+# `close(sock)`). A session and its socket are closed in that order, so both
+# names have to be reachable in one scope. It pairs with `close_context`.
+@extern[header="velo/tls.h", name="velo_tls_conn_free"]
+task close_conn(c: TlsConn) -> None
+
+# The last TLS failure on THIS task's thread, as a human-readable string
+# (`""` when nothing has failed yet). Overwritten by the next failure, so read
+# it immediately after the None or the `Step.ERROR` it explains.
+@extern[header="velo/tls.h", name="velo_tls_error_string"]
+task error_string() -> str
+
+# Whether that last failure was the PEER GOING AWAY -- a `close_notify` arriving
+# mid-operation, a TCP close with none at all, or a reset/broken pipe from the
+# socket underneath -- rather than anything else. False for every other failure
+# and for a thread that has not failed yet.
+#
+# It exists so that a caller which must answer a peer-close DIFFERENTLY has one
+# structured bit to key on instead of the prose in `error_string()`: a message
+# is not an interface. `http.read_request_tls` is the consumer -- a peer that
+# disappears mid-request is HTTP's 400, every other TLS failure its 500 -- and
+# without this the 400 arm was documented but unreachable (C17 review). Read it
+# in the same place `error_string()` is read: immediately inside the `TlsError`
+# arm it explains, and READ IT BEFORE THIS TASK PARKS AGAIN -- a park can resume
+# the task on a DIFFERENT scheduler thread, where this is a different variable
+# belonging to a different connection's failure. A step that SUCCEEDS does not
+# clear it: the pairing is with the last failure, as the name says.
+@extern[header="velo/tls.h", name="velo_tls_last_error_is_peer_close"]
+task last_error_is_peer_close() -> bool
+
+# Whether the last TIMED `read_tls`/`write_tls`/`handshake_tls` call on THIS
+# thread ended
+# because its DEADLINE passed, rather than a genuine failure (gitea
+# #253/#330) -- the timeout twin of `last_error_is_peer_close` just above,
+# for the identical reason: a message is not an interface, so a caller that
+# must answer a timeout DIFFERENTLY (`http.read_request_tls`'s own `408`)
+# gets a structured bit instead of a reason to match `error_string()`'s
+# prose (which would read the FIXED "operation timed out" text here, never
+# anything OpenSSL produced -- nothing failed inside it when a deadline
+# merely passes). Read it the same place and for the same reason:
+# immediately inside the `TlsError` arm it explains, and before this task
+# parks again. False for every genuine failure, for a thread that has not
+# timed out yet, and -- unlike `last_error_is_peer_close` -- cleared
+# automatically before every read/write/handshake step runs, so it can never
+# outlive the call it describes.
+@extern[header="velo/tls.h", name="velo_tls_last_error_is_timeout"]
+task last_error_is_timeout() -> bool
+
+# --- the PARKING operations (gitea #127 / C16) -------------------------------
+#
+# `@native`, NOT `@extern`, and the difference is what this slice is about. An
+# `@extern` call is synchronous: a handshake or a read that must wait for the
+# peer would block the whole scheduler thread, which is unacceptable for a
+# server. These five are BUILTIN rows instead -- velo's own C, bound through
+# `@native` exactly as `bits.popcount` is -- so the two that wait can PARK the
+# calling task on the fd (`velo_io_wait`), the same cooperative park `sock_read`
+# and `accept` already do. The VM reaches them through one dedicated opcode and
+# the C backend through one emitted state machine; both read the SAME direction
+# rule from `velo_tlslang_step_events`, and neither holds an opinion of its own.
+#
+# THE SOCKET'S fd IS NEVER NAMED HERE, and that is the ruling this slice was
+# built to. C15 shipped a velo-level `sock_fd(s)` accessor for the two `_begin`
+# wrappers that used to live at the bottom of this file; it is RETIRED. The
+# descriptor is read inside the native, handed to the shim or to `velo_io_wait`,
+# and discarded -- so nothing in velo can hold a stale fd, and opening the fd
+# later stays an additive change while hiding it after exposing it would not
+# have been.
+#
+# A CANCELLED PARK CLOSES THE SESSION IF YOU `defer` THE CLOSE (gitea #154,
+# which settled the cancel half of #99; DEC-C16-3 in
+# docs/classifier-app-design.md stands). A task cancelled while parked inside
+# `handshake_tls`/`read_tls`/`write_tls` -- by a Domain deadline or `d.cancel()`
+# -- runs its armed `defer:` blocks before it settles, so a
+# `defer: close_conn(c)` / `defer: close_context(ctx)` runs and the `SSL*`
+# handle is freed. This is the DEC-C16-3 "orphans nothing" property read both
+# ways: nothing is left DANGLING, and the RESOURCE is reclaimed -- PROVIDED the
+# program armed the close as a `defer` before the park. A close written as a
+# plain trailing statement after the park is skipped by a cancel, as by any
+# early exit -- and so is every `defer` by a FAULT. Neither leaks the session
+# any more (gitea #489): a session is OWNED by the Socket it rides, so the
+# task's pool, which closes the Socket on every exit, frees the session first.
+# What a missing close still costs is TIMING: the session (and its peer's
+# connection) lives until the Socket's owner ends, not until the park. Two
+# consequences. A TlsConn may not LEAVE the task owning its Socket -- a
+# spawned task cannot return one and a channel cannot carry one (checker
+# errors) -- since the receiver would hold a freed session; it still crosses
+# DOWN as a spawn argument. A CALL is no such exit: a result that can hold a
+# TlsConn takes the callee's sessions and their Sockets to the caller, also
+# where a parking callee is a task of its own natively
+# (velo/lang/handle_move.h). And a Socket MOVED into a spawned task leaves its
+# session with the SPAWNER (which may still name it): the spawner's pool frees
+# it if nobody closes it, the child's never does. A LONG-RUNNING ACCEPTOR must
+# therefore BEGIN TLS INSIDE THE HANDLER (as the stdlib HTTPS server does) or
+# have the handler `close_conn` the session it is handed: a session an
+# acceptor began and the handler left unclosed lives until the acceptor ends,
+# for a serve loop never. (A
+# `close_conn` is a synchronous native, so it is legal in a defer body; a
+# `defer` body may not WAIT.)
+#
+# EVERY ONE IS FALLIBLE AS A VALUE (`! TlsError`), never a fault: these exist to
+# talk to an UNTRUSTED peer, so a bad certificate, a broken connection or a
+# protocol violation is an ordinary `match` arm. The one fault left is a
+# programmer error in the same class `sock_read`'s is -- a non-positive `max`.
+#
+# THE `_tls` SUFFIX IS DELIBERATE, for two independent reasons. It keeps these
+# names off the builtins (`read`, `write` and `accept` are all taken, and
+# importing a module task over a builtin shadows it for the whole importing
+# file -- measured with `close_conn` when this module was first used), and it is
+# what lets the C backend recognise a call to one of them by NAME in the three
+# recursive "does this subtree park" walkers, which have no way to resolve a
+# declaration. A bare `read` could not safely be either.
+
+# Begin a SERVER-side session over an already-accepted TCP connection: takes the
+# `Socket` itself and reads its descriptor INSIDE C (the fd never reaches velo).
+# The handshake has NOT run yet -- drive it with `handshake_tls`. `TlsError` on a
+# NULL context or a closed Socket as well as on a real failure, so one arm covers
+# every way a session can fail to start. Close the session first, then the
+# Socket: the fd -- and its descriptor mode -- stay the Socket's.
+@native[module="tls", name="accept_tls"]
+task accept_tls(ctx: TlsContext, s: Socket) -> TlsConn ! TlsError
+
+# Begin a CLIENT-side session over a connected TCP `Socket`, verifying the peer's
+# certificate against the context's trust file AND against `hostname` (also sent
+# as SNI). TEST-ONLY in v1, for the reason `client_context` gives. `TlsError` on
+# failure.
+@native[module="tls", name="connect_tls"]
+task connect_tls(ctx: TlsContext, s: Socket, hostname: str) -> TlsConn ! TlsError
+
+# Run the TLS handshake to completion, PARKING the task on the fd -- on the
+# direction each step NAMES, which is not always the one the operation suggests
+# (a handshake can want to write). True once the session is established, and
+# idempotent after that; `TlsError` on a rejected certificate, a name mismatch, a
+# peer that walked away, or no session at all.
+#
+# `handshake_tls(c, timeout=<duration>)` (gitea #481): the same optional
+# `timeout` keyword `read_tls`/`write_tls` take, with the same posture -- ONE
+# absolute deadline bounds the whole handshake whichever direction each step
+# waits on, and expiry is the EXPECTED `TlsError` half with `detail =
+# "operation timed out"` and `last_error_is_timeout()` True afterwards. A
+# client facing a server that accepts TCP and never answers the ClientHello
+# (or a server facing a client that never sends one) bounds it with this
+# rather than a Domain deadline.
+@native[module="tls", name="handshake_tls"]
+task handshake_tls(c: TlsConn) -> bool ! TlsError
+
+# Up to `max` plaintext bytes from an established session, PARKING until they
+# arrive. A partial read is NORMAL; `""` means the peer closed the session
+# cleanly (end of stream, not an error). `TlsError` on a broken session.
+# A `max` of zero or less is a FAULT, not a value, and it faults BEFORE the
+# session is stepped -- `sock_read`'s posture and its reason: a request that can
+# never succeed must not wait on a peer for an answer about it.
+#
+# `read_tls(c, max, timeout=<duration>)` (gitea #253): an OPTIONAL `timeout`
+# KEYWORD argument, the TLS twin of `sock_read`'s own (gitea #193) -- `timeout`
+# cannot be a real parameter name here (it is a hard-reserved token), so a
+# timed call is recognised by a bespoke typecheck.c/compiler.c arm rather than
+# ordinary parameter binding (see typecheck.c's read_tls/write_tls comment for
+# the full argument). ONE absolute deadline bounds the WHOLE call regardless of
+# which direction a given re-entry's step actually waits on (WANT_READ or
+# WANT_WRITE can alternate across re-entries, a TLS 1.3 key update say) -- a
+# deadline that passes before the step reaches `Step.DONE` is the SAME EXPECTED
+# half a genuine failure is, carrying `detail = "operation timed out"` rather
+# than the backend's own message, never a fault: a slow/stalled peer is an
+# ordinary event a server handles.
+@native[module="tls", name="read_tls"]
+task read_tls(c: TlsConn, max: int) -> str ! TlsError
+
+# Encrypt and send `data`, PARKING while the record layer waits -- on WANT_WRITE
+# normally, and on WANT_READ when the record layer must read first (a TLS 1.3
+# key update), which is why the direction
+# comes from the step and not from this operation's name. Returns the plaintext
+# byte count written, which may be LESS than `data` -- since gitea #172 a
+# write over one TLS record (16 KiB) ALWAYS comes back short, so the
+# remainder loop is mandatory -- loop on the remainder,
+# UNLIKE `sock_write`, which writes all of it or fails (`ipc_write_all` is
+# all-or-nothing). `TlsError` on a broken session.
+#
+# `write_tls(c, data, timeout=<duration>)` (gitea #330): the write twin of
+# `read_tls`'s own optional `timeout` keyword just above -- same bespoke
+# recognition, same one-deadline-bounds-both-directions posture, same
+# `detail = "operation timed out"` on expiry. Unlike a read, a write is never
+# unbounded by accident: without `timeout=` it runs under a 30 s deadline, and
+# `timeout=None` means none, `timeout=0` polls (sock_write's own posture).
+@native[module="tls", name="write_tls"]
+task write_tls(c: TlsConn, data: str) -> int ! TlsError
+
+# `read_tls_bytes(c, max[, timeout=<duration>]) -> bytes ! TlsError` (gitea
+# #356 S4, DEC-B-7): the BYTE-typed twin of `read_tls` -- the same parking
+# read over the SAME registry row, delivering exactly the bytes received
+# (NULs and \xff included) as a `bytes` rather than a `str`. A read cannot be
+# overloaded on its result type, so the twin is a new name; everything else is
+# `read_tls`'s: a partial read is normal, `b""` is the peer's clean close, a
+# non-positive `max` FAULTS before the session is stepped, the same optional
+# `timeout=` with the same `detail = "operation timed out"` expected half and
+# `last_error_is_timeout()` afterwards.
+@native[module="tls", name="read_tls"]
+task read_tls_bytes(c: TlsConn, max: int) -> bytes ! TlsError
+
+# `write_tls_bytes(c, data[, timeout=<duration>]) -> int ! TlsError` (gitea
+# #356 S4, DEC-B-7): the BYTE-typed twin of `write_tls`, sending every byte of
+# `data` (embedded NULs included) over the SAME registry row. Returns the
+# plaintext byte count written, which may be LESS than `len(data)` -- loop on
+# the remainder, exactly as for `write_tls`; the same optional `timeout=`, the
+# same 30 s default and the same timeout posture. `str` and `bytes` never
+# convert implicitly, so
+# `write_tls_bytes(c, "text")` is a type error (use `"text".encode()`).
+@native[module="tls", name="write_tls"]
+task write_tls_bytes(c: TlsConn, data: bytes) -> int ! TlsError

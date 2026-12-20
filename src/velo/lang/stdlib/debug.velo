@@ -1,0 +1,695 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `debug` standard-library module: the debugger core's surface, as velo.
+#
+# D0 slice 1 (docs/debugger-core.md §7) — the TASK-ENUMERATION half. `ps`, the
+# debug REPL (D2) and a DAP server (D3) all want the same three verbs over the
+# same noun: enumerate tasks with their scalar state, control one task, inspect
+# a stopped one. ENUMERATE is the piece all three need identically, and it is
+# already built in C (the scheduler report protocol). This module is that piece
+# reached from velo.
+#
+# IT IS NAMED FOR THE DEBUGGER, NOT FOR `ps`. The columns `ps` prints are a
+# subset of what a thread list wants, so shaping the surface around one
+# command's output is exactly the mistake that waiting for D0 avoided. The
+# first consumer happens to be `ps` (modules/ps/ps.velo); the second will be
+# D2's debuggee picker, and the rows it reads are the same rows.
+#
+# A CURSOR, NOT A LIST, and the reason is a hard one rather than a taste: a
+# native cannot return an array of structs, and the report protocol's records
+# are exactly that. So `tasks_request(sid)` LATCHES one scheduler's answer in
+# thread-local storage and returns how many rows it holds; the column
+# accessors then index that latch. The same idiom carries into D0 slice 4 for a
+# stopped frame's locals (DEC-D0-VALUE (b)), which is the second reason to
+# spell it this way once.
+#
+# EVERY ROW BINDS TO velo/lang/debuglang.h, which is ALSO the C symbol the code
+# generator emits a direct call to — so the VM and native backends run the same
+# cursor and a disagreement between them is not expressible. That is also why a
+# codegen-parity case cannot catch a wrong answer here (the `bits` module's
+# lesson): the pin is a controlled task set with an absolute expectation.
+#
+# NO NAME COLUMN, and it is a ruling rather than an omission: DEC-D0-ENUM chose
+# (c) — a task's name is a LATER per-id request through the existing
+# velo_task_request_info path, not a seventh report column. A name would mean
+# calling a task's own run_fn during a sweep, from inside the report protocol,
+# whose entire safety argument is "six scalars and no pointer".
+"""The debugger core: enumerate a scheduler's tasks and their scalar state.
+
+@author Velo"""
+
+# --- the cluster being enumerated -------------------------------------------
+
+# HOW MANY SCHEDULERS THIS COMMAND IS ABOUT — not how many exist.
+#
+# For a velo-written shell command this is the `num_schedulers` argument the
+# dispatcher handed the handler, installed on this thread for the duration of
+# the run and restored afterwards (velo/lang/command_ctx.h), exactly the way
+# the stream `print` writes to is installed. Counting live scheduler slots
+# instead would answer a DIFFERENT question and change what `ps` prints: the
+# shell's integration tests pass 1 against processes with several live
+# schedulers.
+#
+# 0 outside a shell command — a program nothing dispatched has no cluster to
+# enumerate, so a standalone run prints headers and no rows.
+@native[module="debug", name="num_schedulers"]
+task num_schedulers() -> int
+
+# Nanoseconds since `velo_init` recorded this runtime generation's start —
+# VELO'S OWN uptime, for the shell's `uptime` command (gitea #57). CORE OWNS
+# THE TIMESTAMP (velo/engine.h's velo_engine_uptime_ns, stamped at velo_init
+# when it runs, or CLAIMED LAZILY on first read otherwise — gitea #252, since
+# a natively compiled program's entry never calls velo_init); this row
+# reaches it through the same debug-surface wrapper (velo/debug.h's
+# velo_debug_uptime_ns) that scheduler_ready_count above reaches the
+# scheduler through.
+#
+# NANOSECONDS, matching tasks_cpu_ns's unit — the caller divides for a
+# coarser display, as `ps` already does for CPU time, rather than this row
+# picking a display unit for every consumer. MONOTONIC on both backends: a
+# second call always reads >= a first one, whether the epoch came from
+# velo_init (the VM) or from the first-ever call (a native program).
+@native[module="debug", name="uptime_ns"]
+task uptime_ns() -> int
+
+# One TCP connect to `host`:`port` that BLOCKS the calling thread, closed at
+# once; True when the peer answered. For a shell command, whose synchronous
+# handler has no engine to park on (`ping`). Everything else uses `connect`.
+@native[module="debug", name="connect_blocking"]
+task connect_blocking(host: str, port: str) -> bool
+
+# Scheduler `sid`'s ready-queue depth, or -1 if there is no such scheduler.
+#
+# SIGNED because an absent id and an idle one are different things and a depth
+# of 0 cannot say which: ids are not dense while a cluster is starting or
+# shutting down, so an enumerating caller SKIPS a -1 and reports a 0-or-more.
+# The depth is the owner's published count, never a walk of its queue.
+@native[module="debug", name="scheduler_ready_count"]
+task scheduler_ready_count(sid: int) -> int
+
+# --- the task cursor ---------------------------------------------------------
+
+# Enumerate scheduler `sid`'s tasks into this thread's latch; returns how many
+# rows were latched, or -1 if the scheduler did not answer.
+#
+# The scheduler answers ON ITS OWN THREAD at its next slice boundary — where no
+# task body is on the stack, so what it copies is coherent by construction —
+# and asking about the CALLER's own scheduler collects inline, which is
+# required rather than an optimisation (a task waiting for its own scheduler's
+# next boundary waits for something that cannot happen until it returns).
+#
+# -1 COVERS EVERY WAY OF NOT ANSWERING at once: no such scheduler, one with no
+# driver, another requester already holding the one request slot, or the
+# deadline expiring. A caller that must tell "absent" from "wedged" asks
+# scheduler_ready_count() first — which is precisely what `ps` does, to skip an
+# empty id silently and NAME a wedged one.
+#
+# A -1 EMPTIES THE LATCH. The accessors below then report nothing rather than
+# the previous request's rows, which is the one failure this shape could have
+# and the one a caller could not detect from outside.
+@native[module="debug", name="tasks_request"]
+task tasks_request(sid: int) -> int
+
+# Tasks the last answer could NOT fit, over tasks_capacity(). A count, never a
+# silent drop — "and 12 more" is an answer.
+@native[module="debug", name="tasks_truncated"]
+task tasks_truncated() -> int
+
+# Row `i`'s task id: THE REGISTRY INDEX, the number `proc <id>`
+# accepts — and therefore the one a debugger's "pause this one"
+# will accept. The raw composite id packs the owning scheduler into its high
+# bits and names a task nobody can act on, so it is not what this reports; the
+# scheduler is implied by which request was filled.
+#
+# Every accessor here is TOTAL: an out-of-range `i` reads 0, never past the
+# latch, so a caller may pass an unvalidated index.
+@native[module="debug", name="tasks_id"]
+task tasks_id(i: int) -> int
+
+enum TaskState:
+    """Which of a scheduler's five task sources holds a task, in precedence
+    order (velo_task_report_state_t's values): ready (dispatchable), parked
+    awaiting a message, on fd readiness, awaiting a future, on a timer
+    alone."""
+    READY = 0
+    MAILBOX = 1
+    IO = 2
+    FUTURE = 3
+    TIMER = 4
+
+@native[module="debug", name="tasks_state"]
+task _tasks_state(i: int) -> int
+
+task tasks_state(i: int) -> TaskState:
+    """Row `i`'s park state. A task in two sources at once (every `*_timeout`
+    park is) is reported once, under the first in TaskState's order."""
+    match TaskState.of(_tasks_state(i)):
+        case ValueError(_, _):
+            return TaskState.READY
+        case st:
+            return st
+
+# Row `i`'s accumulated on-CPU nanoseconds, as charged by the scheduler at each
+# slice boundary.
+@native[module="debug", name="tasks_cpu_ns"]
+task tasks_cpu_ns(i: int) -> int
+
+# Row `i`'s bytes held on its Domain memory budget (`with Domain(memory=...)`),
+# 0 for a task under none. The budget counts arena chunks, so this is
+# approximate and differs per backend: the VM counts only the kinds it keeps in
+# arena chunks (dicts, sets, list cells, structs), native counts every arena.
+@native[module="debug", name="tasks_memory_bytes"]
+task tasks_memory_bytes(i: int) -> int
+
+# Row `i`'s task-type byte. Printable ASCII for the runtime's own job types
+# ('J' for a lisp eval job, 'N' for a nursery job); the caller decides what an
+# unprintable one looks like.
+@native[module="debug", name="tasks_type"]
+task tasks_type(i: int) -> int
+
+# Row `i`'s scheduling band, DECODED — i.e. a `velo.core.TaskPriority` member's
+# value, from CRITICAL (-4) to DEFERRED (3). The record carries an encoded
+# word; decoding it here means a consumer never applies a C bit rule of its
+# own.
+@native[module="debug", name="tasks_priority"]
+task tasks_priority(i: int) -> int
+
+# Row `i`'s saturating slice-overrun count: how often the cooperative watchdog
+# saw this task hold its slice past the budget. Detection only — nothing in the
+# runtime can preempt a task.
+@native[module="debug", name="tasks_overruns"]
+task tasks_overruns(i: int) -> int
+
+# --- the policy numbers ------------------------------------------------------
+#
+# ONE HOME, READ BY BOTH LANGUAGES. These three are `#define`s in
+# include/velo/debug.h that C's `proc` command reads directly and velo reads
+# through these rows — the same bridge `velo.version()` is, for the same
+# reason: a velo program cannot read a C macro. They lived in
+# src/velo/apps/builtins.c until `ps` was written in velo, at which point
+# leaving them there would have forked three numbers across two languages.
+#
+# They are the SHELL's and this module's choice, not the report protocol's: the
+# C surface takes a capacity and a deadline as parameters precisely so a
+# profiler or a latency probe can choose differently.
+
+# How many task rows one tasks_request() can latch per scheduler.
+@native[module="debug", name="tasks_capacity"]
+task tasks_capacity() -> int
+
+# How long tasks_request() waits for one scheduler to answer, in milliseconds.
+@native[module="debug", name="tasks_timeout_ms"]
+task tasks_timeout_ms() -> int
+
+# How many unanswered schedulers a report NAMES before the rest are counted.
+@native[module="debug", name="unanswered_shown"]
+task unanswered_shown() -> int
+
+# --- the debug REPL's surface (D2 slice 1) -----------------------------------
+#
+# DEC-D2-BINDING (c): ordinary `@native` rows over the process-global SESSION
+# (velo/lang/vmdebug.h), exactly like the cursor above. The fence D0's slices
+# 2-4 held was keyed on the wrong axis — what is VM-only is the DEBUGGEE, not
+# the debugger, and none of these rows asks about a backend. A natively
+# compiled `dbg` asking a VM session where it stopped has a real answer.
+#
+# EVERY ROW IS TOTAL: a detached session, no outstanding stop, and an
+# out-of-range frame / slot / byte index all read as the neutral value, so a
+# caller may pass a number it read a moment ago without re-checking it.
+#
+# NO ROW RETURNS A `str`, and that is a measured limit rather than a style: a
+# `@native` row's C function receives no arena, so a str-returning row could
+# only hand back storage it owns — and the VM's arm returns a pooled copy, so
+# the two backends would ALIAS differently. Names, module paths and string
+# values are therefore read a byte at a time and assembled in velo
+# (modules/dbg/dbg.velo). velo/lang/debuglang.h carries the full argument.
+
+# Is a debug session attached to this process? Everything below answers as if
+# nothing were stopped when this is False.
+@native[module="debug", name="attached"]
+task attached() -> bool
+
+# Set a breakpoint at the first statement at or after a line of the ARMED
+# program, and report where it actually landed.
+#
+# ONE `str` ARGUMENT, not (path, line): a native registry row carries ONE
+# argument constraint for all its parameters, so a mixed (str, int) signature
+# is not expressible. Taking the verb's own spelling as one string is the shape
+# that falls out of it — and it keeps the parse in one place for both backends.
+#
+# `spec` is "<line>" or "<path>:<line>" (the LAST colon splits, so a Windows
+# drive letter is safe); blanks around it are ignored. Returns the line it
+# resolved to — always >= the one asked for, which is the standard "breakpoint
+# moved to line N" behaviour — or a negative code: -1 no code at or after that
+# line, -2 the line is in a body that cannot suspend (a generator or a dunder),
+# -3 the table is full, -4 that site already holds a breakpoint, -5 no session,
+# -6 the spec is not a line (or a path and a line).
+@native[module="debug", name="break_set"]
+task break_set(spec: str) -> int
+
+# Forget every breakpoint, restoring the displaced instructions. False —
+# changing nothing — while a task is STOPPED: a paused task tells "stop again"
+# from "run through" by the pc it recorded, and un-patching under it would
+# swallow its next stop. Resume first, then clear.
+@native[module="debug", name="break_clear_all"]
+task break_clear_all() -> bool
+
+# How many breakpoints are installed.
+@native[module="debug", name="break_count"]
+task break_count() -> int
+
+# --- the breakpoint surface DAP's replace-set needs (D3-S2) ------------------
+#
+# DAP's setBreakpoints REPLACES a source's whole breakpoint set at any time,
+# stopped included. Building that on the core needs two things break_set /
+# break_clear_all / break_count did not give: to READ the current set, and to
+# CLEAR while stopped without touching the paused task's own active site.
+
+# The 1-based source line of installed breakpoint `i`, dense over break_count()
+# in slot order; 0 out of range. THE ENUMERATION half — a client reads the set
+# before replacing it.
+@native[module="debug", name="break_line"]
+task break_line(i: int) -> int
+
+# The module path of installed breakpoint `i`, or "" for the FILE BEING COMPILED
+# (a single-file program's every breakpoint) and out of range. An ordinary `str`
+# row like frame_path.
+@native[module="debug", name="break_path"]
+task break_path(i: int) -> str
+
+# Clear every breakpoint EXCEPT the stopped task's own ACTIVE site, and return
+# how many remain (0 or 1). Unlike break_clear_all() this NEVER refuses while
+# stopped: the swallowed-stop hazard is the single site a paused task resumes
+# THROUGH, so this leaves exactly that one patched and clears all the rest —
+# which is what lets a replace-while-stopped proceed. With nothing stopped it
+# clears everything and returns 0.
+@native[module="debug", name="break_clear_others"]
+task break_clear_others() -> int
+
+# Stop the running debuggee at its next statement — the DAP `pause`. The step
+# machinery's patch-all with no depth filter, armed from a running state; the
+# stop it produces has reason `StopReason.PAUSE` (see stop_reason()). It only
+# PATCHES sites, never un-patches, so arming it while the target runs is safe.
+# NO ID: a v1 session controls one target, so this stops the debuggee (a DAP
+# adapter answers a non-target thread's pause success:false before ever
+# calling it). Returns 0 armed, 1 a task is already stopped (no-op — resume
+# or step instead), 2 a pause is already outstanding (no-op), 3 no session,
+# 4 the statement sites could not be armed.
+@native[module="debug", name="interrupt"]
+task interrupt() -> int
+
+# --- the outstanding stop ----------------------------------------------------
+
+# Is a task paused at a breakpoint or a step right now? Only one task stops at
+# a time (DEC-D0-SCOPE taken literally), so this is a single event, not a queue.
+@native[module="debug", name="stopped"]
+task stopped() -> bool
+
+# The stopped task's REGISTRY INDEX — the id `kill`, `proc` and `info` accept.
+# 0 when nothing is stopped.
+@native[module="debug", name="stop_task_id"]
+task stop_task_id() -> int
+
+# 1-based source line of the stopped statement, or 0.
+@native[module="debug", name="stop_line"]
+task stop_line() -> int
+
+# 1-based source column, or 0.
+@native[module="debug", name="stop_col"]
+task stop_col() -> int
+
+# Call depth at the stop: 1 is the entry task's own body. 0 when nothing is
+# stopped. Frame indices run 0 .. stop_nframes() - 1, outermost first, so the
+# frame the task stopped IN is stop_nframes() - 1.
+@native[module="debug", name="stop_nframes"]
+task stop_nframes() -> int
+
+enum StopReason:
+    """Why a task stopped (velo_lang_debug_stop_reason_t's values): a
+    breakpoint, a step landed here, an interrupt (the DAP pause) landed
+    here."""
+    BREAKPOINT = 0
+    STEP = 1
+    PAUSE = 2
+
+@native[module="debug", name="stop_reason"]
+task _stop_reason() -> int
+
+task stop_reason() -> StopReason:
+    """Why the stopped task stopped; BREAKPOINT when nothing is stopped. A
+    breakpoint outranks a step or a pause when both wanted the same
+    instruction: it is the thing the user asked for by name."""
+    match StopReason.of(_stop_reason()):
+        case ValueError(_, _):
+            return StopReason.BREAKPOINT
+        case r:
+            return r
+
+# Bytes in the stopped module's path, or 0 — which is also the answer for the
+# FILE BEING COMPILED, whose path the stop event reports as absent. That is
+# every stop of a single-file program.
+@native[module="debug", name="stop_path_len"]
+task stop_path_len() -> int
+
+# Byte `i` of that path, or 0 out of range.
+@native[module="debug", name="stop_path_byte"]
+task stop_path_byte(i: int) -> int
+
+# Breakpoints reached where nothing could stop: inside a generator or dunder
+# body (or an ordinary helper CALLED from one, which the set-time fence cannot
+# see), or while another task was already stopped. The only thing that tells
+# "your breakpoint was reached somewhere it cannot pause" from "your line never
+# ran". Monotonic for the life of the session.
+@native[module="debug", name="unpausable_hits"]
+task unpausable_hits() -> int
+
+# --- a stopped frame's locals ------------------------------------------------
+#
+# Read these only while a task is stopped. A frame's slot table is FLAT and
+# function-wide — the compiler never pops a slot — so a variable declared at the
+# bottom of a body exists as an unset slot from the frame's first instruction;
+# local_defined() is what tells a reached binding from one the execution has not
+# got to yet.
+
+# How many local slots frame `frame` has, temporaries included: the compiler
+# allocates anonymous slots for a `match` subject, a comprehension collector and
+# so on. local_name_len() is 0 for those, which is how they are told apart.
+@native[module="debug", name="frame_locals"]
+task frame_locals(frame: int) -> int
+
+# Has the slot been bound yet at the frame's position? False is NOT "no such
+# slot": an out-of-range index answers False too. Ask frame_locals() for the
+# difference.
+@native[module="debug", name="local_defined"]
+task local_defined(frame: int, index: int) -> bool
+
+enum ValueKind:
+    """A VM slot's runtime tag (velo_lang_value_kind_t's values)."""
+    NONE = 0
+    INT = 1
+    FLOAT = 2
+    BOOL = 3
+    LIST = 4
+    FUTURE = 5
+    STRUCT = 6
+    STR = 7
+    DICT = 8
+    SET = 9
+    CHAN = 10
+    RANGE = 11
+    FILE = 12
+    SOCKET = 13
+    FUNC = 14
+    EXTERN = 15
+    ARRAY = 16
+    GEN = 17
+
+@native[module="debug", name="local_kind"]
+task _local_kind(frame: int, index: int) -> int
+
+task local_kind(frame: int, index: int) -> ValueKind:
+    """The slot's runtime tag. NONE is also what an as-yet-unassigned slot
+    reads as: frame locals are zeroed at entry."""
+    match ValueKind.of(_local_kind(frame, index)):
+        case ValueError(_, _):
+            return ValueKind.NONE
+        case k:
+            return k
+
+# The slot as an int / float / bool. Each answers a zero value unless the tag
+# says so, so a caller reads local_kind() first.
+@native[module="debug", name="local_int"]
+task local_int(frame: int, index: int) -> int
+
+# The slot as a float. 0.0 unless local_kind() says the slot IS a float.
+@native[module="debug", name="local_float"]
+task local_float(frame: int, index: int) -> float
+
+# The slot as a bool. False unless local_kind() says the slot IS a bool.
+@native[module="debug", name="local_bool"]
+task local_bool(frame: int, index: int) -> bool
+
+# Bytes in the slot's SOURCE NAME, or 0 for a compiler temporary and for a slot
+# that does not exist.
+@native[module="debug", name="local_name_len"]
+task local_name_len(frame: int, index: int) -> int
+
+# Byte `i` of that name, or 0 out of range.
+@native[module="debug", name="local_name_byte"]
+task local_name_byte(frame: int, index: int, i: int) -> int
+
+# The slot's FULL string length in bytes, or 0 when it is not a string. It may
+# exceed what local_str_byte() will read, which is how a caller knows to say
+# that it truncated.
+@native[module="debug", name="local_str_len"]
+task local_str_len(frame: int, index: int) -> int
+
+# Byte `i` of that string, or 0 out of range. The bytes are COPIED out of the
+# paused task's pool, never aliased.
+@native[module="debug", name="local_str_byte"]
+task local_str_byte(frame: int, index: int, i: int) -> int
+
+# How many bytes local_str_byte() will read. ONE HOME, READ BY BOTH LANGUAGES —
+# the same arrangement tasks_capacity() has, and for the same reason: a bound
+# spelled once in C and once in velo drifts the moment either moves.
+@native[module="debug", name="local_str_cap"]
+task local_str_cap() -> int
+
+# --- which function each frame is, and where (D2 slice 3) --------------------
+#
+# Without these a frame is ANONYMOUS: a debugger could list frame k's slots but
+# not say which function or line it was at, so `bt` was not expressible and
+# `frame 2` was a bare number. Both are one accessor over data the chunk already
+# carries — the program's function table and the position table every compile
+# records — which is what DEC-D2-FRAMES ruled forward from D3.
+#
+# THE FIRST str RETURNS IN THIS MODULE. Every other name here is read a byte at
+# a time because a `@native` row's C function used to get no arena; it gets one
+# now for exactly the str-returning rows, so these mint a string on both
+# backends instead of aliasing a buffer the next call would clobber.
+
+# The source name of the function that frame is running, or "" when the program
+# table cannot name it (a chunk run with no program behind it). A METHOD REPORTS
+# ITS BARE NAME — `area`, not `Circle.area`.
+@native[module="debug", name="frame_name"]
+task frame_name(frame: int) -> str
+
+# The module path that frame's position is in, or "" — which is also what the
+# FILE BEING COMPILED reports, i.e. every frame of a single-file program.
+@native[module="debug", name="frame_path"]
+task frame_path(frame: int) -> str
+
+# The 1-based line and column the frame is AT, or 0. An OUTER frame reports the
+# line of its CALL: a frame's saved position is where it RESUMES, so the
+# accessor steps back to the call itself (velo/lang/vmdebug.h carries why that
+# is the structurally right lookup and why it is inert over today's emitter).
+@native[module="debug", name="frame_line"]
+task frame_line(frame: int) -> int
+
+# The column companion to frame_line(): the 1-based column the frame is AT
+# (or the call's, for an outer frame), or 0.
+@native[module="debug", name="frame_col"]
+task frame_col(frame: int) -> int
+
+# --- what an Array/Tensor local contains (D2 slice 4) ------------------------
+#
+# DEC-D2-STATS (a): count, min, max, mean, nan_count — beside the dtype and the
+# shape that say what was reduced. A local of a compound kind otherwise reports
+# its kind and nothing else (no accessor hands back a pointer into the paused
+# task's pools), and an Array is the one compound with a fixed-size summary
+# worth crossing that boundary as a value.
+#
+# ONE REQUEST, THEN COLUMNS. array_request() walks the storage ONCE — a strided
+# ODOMETER over the shape and strides, so a VIEW reports its own elements and
+# not its base's — and latches what it found; the eight accessors below read
+# the latch. Nine independent walks would be nine chances for min and max to
+# describe different objects, and O(9n) on a block with no bound.
+#
+# THE HISTOGRAM IS NOT HERE, deliberately: it is presentation over a bucket
+# accessor and belongs in velo, which is the split that keeps data in C.
+
+# Walk slot `index` of frame `frame` and latch it. Returns 0 latched; 1 nothing
+# is stopped (or no session); 2 no such slot in that frame; 3 the slot's
+# binding has not been reached; 4 the slot is not an Array/Tensor. EVERY
+# NON-ZERO ANSWER EMPTIES THE LATCH, so a column can never serve the previous
+# request's numbers as this one's. 3 outranks 4 for an unset slot, which is
+# both: "not bound yet" is the more informative of two true answers.
+@native[module="debug", name="array_request"]
+task array_request(frame: int, index: int) -> int
+
+# Elements the latched view spans.
+@native[module="debug", name="array_count"]
+task array_count() -> int
+
+# NaN elements — ALWAYS 0 for an integer-class format, which is a statement
+# about the encoding rather than about the data.
+@native[module="debug", name="array_nan_count"]
+task array_nan_count() -> int
+
+# The smallest and largest NON-NaN element, and the mean of the non-NaN ones.
+# NaNs are EXCLUDED and counted beside instead, because a range that goes NaN
+# the moment one element does answers nothing about the other million — which
+# is the question `inspect` exists for. All three are NaN when every element is
+# a NaN, and when nothing is latched. An INFINITY is not excluded: it is an
+# ordering extreme, so it is honestly the min or the max.
+@native[module="debug", name="array_min"]
+task array_min() -> float
+
+# The array_min() companion: the largest non-NaN element (see array_min()'s
+# doc above for the NaN and empty-latch rules, which are shared by all
+# three).
+@native[module="debug", name="array_max"]
+task array_max() -> float
+
+# The array_min() companion: the mean of the non-NaN elements.
+@native[module="debug", name="array_mean"]
+task array_mean() -> float
+
+# The latched array's rank, and the extent of one axis (0 out of range). THE
+# SHAPE IS THE OBJECT'S, not the annotation's, so a view reports its own and a
+# dynamic `Array[F32]` reports the length it actually has.
+@native[module="debug", name="array_ndim"]
+task array_ndim() -> int
+
+# The extent of axis `axis` (0-based) of the latched array, or 0 out of
+# range.
+@native[module="debug", name="array_dim"]
+task array_dim(axis: int) -> int
+
+# The element format's surface spelling ("F32", "BF16", ...), or "" with
+# nothing latched. An ordinary `str` row: a format name is a static string of
+# bounded length, so it has neither of the two properties that keep
+# local_str_* a length/byte pair.
+@native[module="debug", name="array_dtype"]
+task array_dtype() -> str
+
+# --- the REPL's own state ----------------------------------------------------
+#
+# A velo command is a FRESH TASK PER LINE, so anything the REPL must remember
+# between lines lives in the C session and is read back through a row: what the
+# user asked the driver to do (slice 1), and which frame is selected (slice 3).
+
+# Select frame `n` of the stopped task, which locals and print then read by
+# default. False — changing nothing — when nothing is stopped or `n` names no
+# frame. EVERY RESUME CLEARS THE SELECTION, which is gdb's rule: a new stop
+# selects the innermost frame.
+@native[module="debug", name="set_frame"]
+task set_frame(n: int) -> bool
+
+# The selected frame, or the INNERMOST one when none has been selected at this
+# stop; -1 when nothing is stopped.
+@native[module="debug", name="frame"]
+task frame() -> int
+
+# Resume the stopped task, if any, and leave the prompt so the debuggee runs.
+# ONE row for both halves because they are one act: a bare `resume` beside a
+# separate prompt latch would be the same condition written twice. It is also
+# what makes the FIRST prompt work — before the program has run nothing is
+# stopped, and `continue` there means only "start it", which is the moment a
+# user sets their breakpoints. Returns 1 if a stopped task was resumed, else 0.
+@native[module="debug", name="repl_continue"]
+task repl_continue() -> int
+
+# Ask to end the session: kill the debuggee, then detach (DEC-D2-ABANDON-POLICY
+# (c)). Returns 0 accepted, 1 REFUSED because the stopped task is one the
+# program spawned — abandoning that is an open defect in the core
+# (DEC-D0-ABANDON, unruled), so the REPL routes around it and says so — or 2 if
+# no session is attached.
+@native[module="debug", name="repl_quit"]
+task repl_quit() -> int
+
+# --- stepping (D2 slice 2) ---------------------------------------------------
+#
+# THREE ROWS, NOT ONE TAKING A KIND. A kind argument would fork
+# velo_lang_debug_step_kind_t's three numbers into velo as constants a reader
+# has to look up — the same fork modules/dbg/dbg.velo refuses for the VALUE
+# enum — where three named rows say what they do. They share one C core
+# (velo/lang/debuglang.c), so the three cannot drift apart.
+#
+# EACH IS A RESUME WITH A LANDING CONDITION, so each also leaves the prompt
+# exactly as repl_continue() does — and only when it is accepted. A refusal
+# keeps the prompt up, which is what makes `step` at the PRE-RUN prompt a
+# question rather than an accidental "start the program".
+#
+# Every one of them returns 0 accepted, 1 no task is stopped, 2 no session, 3
+# the step sites could not be armed. THE PROGRAM MAY SIMPLY FINISH instead of
+# stopping again: an `out` at the entry depth has no shallower frame to land in,
+# and neither does a `return` from the entry frame under any kind. That is not
+# an error — the row still answers 0 and the driver notices the debuggee is
+# gone, exactly as it does after a `continue`.
+#
+# A BREAKPOINT OUTRANKS A COINCIDENT STEP: when both wanted the same statement
+# there is one stop, the step is consumed, and stop_reason() reports the
+# breakpoint.
+
+# Stop at the next statement ANYWHERE — into a call, or out of a return.
+@native[module="debug", name="repl_step_into"]
+task repl_step_into() -> int
+
+# Stop at the next statement AT THIS DEPTH OR SHALLOWER: a call runs through.
+@native[module="debug", name="repl_step_over"]
+task repl_step_over() -> int
+
+# Stop at the next statement STRICTLY SHALLOWER: run to the caller.
+@native[module="debug", name="repl_step_out"]
+task repl_step_out() -> int
+
+# --- the debuggee picker (D2 slice 5) ----------------------------------------
+#
+# WHICH TASK A BREAKPOINT STOPS. The default is the ENTRY task alone — never
+# "every task", because a breakpoint is per-PROGRAM (one chunk is shared by
+# every task running that function), so an unfiltered stop would fire in
+# whichever child happened to reach the line first.
+#
+# THE ENUMERATION HALF ADDS NO ROW. `tasks` is the D0 slice-1 cursor at the top
+# of this file — tasks_request(sid) and its columns — reused unchanged. The one
+# thing that cursor cannot supply is the SCHEDULER to ask: num_schedulers()
+# reports the count a shell DISPATCHER installed and is 0 inside a `velo --debug`
+# line, and sweeping ids from 0 would enumerate whatever else the process is
+# running. Hence the first row below.
+
+# The scheduler the debuggee runs on, or -1 with no session and before the
+# program starts (a pre-run prompt has no engine yet, so it has no cluster to
+# enumerate). The id to hand tasks_request().
+@native[module="debug", name="debuggee_scheduler"]
+task debuggee_scheduler() -> int
+
+# Make `id` the ONLY task a breakpoint stops, replacing whatever was set.
+#
+# ONE ID, where the C surface takes a SET, and that is the verb's shape rather
+# than a gap: a v1 session stops ONE task, and a second target reaching a
+# breakpoint while one is stopped runs straight through and lands in
+# unpausable_hits() under a message about something else. The C set stays a set
+# for the v2 Domain/nursery subtree pause it exists for.
+#
+# Returns 0 installed, 1 no session, 2 the id is not one any task can have (0 or
+# negative, or past the registry). A RANGE check and deliberately not a LIVENESS
+# one: the debuggee's other tasks keep running while the prompt is up, so an id
+# that was live when `tasks` printed it can be gone by the next line — and a
+# child does not exist at all at the PRE-RUN prompt, which is the only moment at
+# which a target can be set before that child reaches its breakpoint.
+@native[module="debug", name="targets_set"]
+task targets_set(id: int) -> int
+
+# Restore the default: the entry task alone. Returns 0, or 1 with no session.
+@native[module="debug", name="targets_default"]
+task targets_default() -> int
+
+# How many ids are installed. 0 means the DEFAULT — the entry task alone — and
+# never "nothing stops"; targets_has() is what answers about one id without a
+# caller having to know that rule.
+@native[module="debug", name="targets_count"]
+task targets_count() -> int
+
+# Installed target `i`'s registry index — the same number tasks_id() and
+# stop_task_id() report. 0 out of range.
+@native[module="debug", name="targets_id"]
+task targets_id(i: int) -> int
+
+# Would a breakpoint reached by task `id` stop it? THE ONE COPY OF THE RULE: it
+# is the same predicate the VM's break arm consults, so a caller never has to
+# re-derive the empty-set default. It answers about the target FILTER alone — a
+# target can still fail to stop in a context that cannot park, or while another
+# task is already stopped.
+@native[module="debug", name="targets_has"]
+task targets_has(id: int) -> bool

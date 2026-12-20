@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# SmallBank through transaction blocks (gitea #68; docs/smallbank-dream.md's
+# "today" program as a bench row). One `shared Dict[int, int]` holds the
+# bank, three keys per customer (c * 3 + table): savings, checking and a
+# LEDGER, the net money that customer's transactions moved in. T terminals
+# run the OLTP-Bench mix (15% each of Balance, DepositChecking,
+# TransactSavings, Amalgamate and WriteCheck, 25% SendPayment) over a hotspot:
+# hot_pct percent of the picks fall on the first `hot` customers.
+# Arguments: terminals txs n hot hot_pct (txs per terminal; n customers).
+#
+# The invariants are exact and checked here; a violation exits 1:
+#   conservation  the starting total plus every deposit, savings change and
+#                 check written (the terminals' own tallies) is the final
+#                 total, and the ledgers sum to those same tallies;
+#   write check   inside its block, savings + checking after the write is
+#                 the sum it read minus the debit (the debit is v, or v + 1
+#                 when that sum was below v), so savings re-read in the block
+#                 must not have moved;
+#   balance       inside its block, savings + checking is 2 * START + the
+#                 ledger, the three read from one snapshot (every other
+#                 transaction updates the ledger with the balances, so a
+#                 torn read shows);
+#   every customer ends on the ledger identity too.
+# The checks are per customer plus totals at the end: a transfer between two
+# customers split over two blocks is not caught (that needs a mid-run auditor
+# over every customer).
+# The last line is `smallbank ok` when all hold. The SMB rows give the
+# committed transactions and the rollbacks per type and the phase's wall
+# time. How often a body re-ran is not visible to a velo program.
+"""SmallBank over one shared Dict, transaction blocks, exact invariants."""
+
+import random
+import sys
+from datetime import monotonic_ns
+from bench_common import arg_int
+
+const SAV: int = 0
+const CHK: int = 1
+const LED: int = 2
+const START: int = 10000
+const NTYPES: int = 6
+
+error struct Rollback:
+    code: int
+
+
+task key(c: int, table: int) -> int:
+    """The composite key (customer, table) packed into one int."""
+    return c * 3 + table
+
+
+task balance(bank: shared Dict[int, int], c: int) -> int:
+    """Read-only: 1 when savings + checking is not 2 * START + the ledger,
+    all three read in one block."""
+    with bank.transaction():
+        total = bank[key(c, SAV)] + bank[key(c, CHK)]
+        led = bank[key(c, LED)]
+        mut bad = 0
+        if total != 2 * START + led:
+            bad = 1
+    return bad
+
+
+task deposit_checking(bank: shared Dict[int, int], c: int,
+                      v: int) -> int ! Rollback:
+    """Adds v to checking; a negative v rolls back."""
+    if v < 0:
+        fail Rollback(1)
+    with bank.transaction():
+        bank[key(c, CHK)] += v
+        bank[key(c, LED)] += v
+    return v
+
+
+task transact_savings(bank: shared Dict[int, int], c: int,
+                      v: int) -> int ! Rollback:
+    """Adds v (either sign) to savings; a negative result rolls back."""
+    with bank.transaction():
+        s = bank[key(c, SAV)]
+        if s + v < 0:
+            fail Rollback(2)
+        bank[key(c, SAV)] = s + v
+        bank[key(c, LED)] += v
+    return v
+
+
+task amalgamate(bank: shared Dict[int, int], a: int, b: int) -> int:
+    """Moves all of a's money into b's checking."""
+    with bank.transaction():
+        total = bank[key(a, SAV)] + bank[key(a, CHK)]
+        bank[key(a, SAV)] = 0
+        bank[key(a, CHK)] = 0
+        bank[key(a, LED)] -= total
+        bank[key(b, CHK)] += total
+        bank[key(b, LED)] += total
+    return 0
+
+
+task write_check(bank: shared Dict[int, int], c: int, v: int) -> int:
+    """Debits checking by v, plus 1 when savings + checking < v. Answers
+    debit * 2 + 1 when the block saw the rule broken (see the header)."""
+    with bank.transaction():
+        k = bank[key(c, CHK)]
+        snap = bank[key(c, SAV)] + k
+        mut debit = v
+        mut bad = 0
+        if snap < v:
+            debit = v + 1
+        bank[key(c, CHK)] = k - debit
+        bank[key(c, LED)] -= debit
+        if bank[key(c, SAV)] + bank[key(c, CHK)] != snap - debit:
+            bad = 1
+    return debit * 2 + bad
+
+
+task send_payment(bank: shared Dict[int, int], a: int, b: int,
+                  v: int) -> int ! Rollback:
+    """Moves v from a's checking to b's; short funds roll back."""
+    with bank.transaction():
+        x = bank[key(a, CHK)]
+        if x < v:
+            fail Rollback(3)
+        bank[key(a, CHK)] = x - v
+        bank[key(a, LED)] -= v
+        bank[key(b, CHK)] += v
+        bank[key(b, LED)] += v
+    return 0
+
+
+task pick(mut r: random.Random, n: int, hot: int, hot_pct: int) -> int:
+    """A customer: from the hotspot with probability hot_pct."""
+    if r.randint(0, 99) < hot_pct:
+        return r.randint(0, hot - 1)
+    return r.randint(0, n - 1)
+
+
+task terminal(bank: shared Dict[int, int], tally: shared Dict[int, int],
+              seed: int, txs: int, n: int, hot: int, hot_pct: int) -> int:
+    """txs transactions of the mix; adds its money delta, its counts per
+    type (tally keys 10 + type committed, 20 + type rolled back) and the
+    invariant violations it saw (key 2 balance, key 3 write check)."""
+    mut r = random.seeded(seed)
+    mut delta = 0
+    mut bad_bal = 0
+    mut bad_wc = 0
+    mut done: List[int] = [0, 0, 0, 0, 0, 0]
+    mut back: List[int] = [0, 0, 0, 0, 0, 0]
+    coop for t in range(txs):
+        roll = r.randint(0, 99)
+        a = pick(r, n, hot, hot_pct)
+        mut b = pick(r, n, hot, hot_pct)
+        if b == a:
+            b = (a + 1) % n
+        v = r.randint(1, 500)
+        if roll < 15:
+            bad_bal += balance(bank, a)
+            done[0] += 1
+        elif roll < 30:
+            match deposit_checking(bank, a, v):
+                case Rollback(code):
+                    back[1] += 1
+                case d:
+                    delta += d
+                    done[1] += 1
+        elif roll < 45:
+            match transact_savings(bank, a, v - 250):
+                case Rollback(code):
+                    back[2] += 1
+                case d:
+                    delta += d
+                    done[2] += 1
+        elif roll < 60:
+            amalgamate(bank, a, b)
+            done[3] += 1
+        elif roll < 75:
+            e = write_check(bank, a, v)
+            delta -= e // 2
+            bad_wc += e % 2
+            done[4] += 1
+        else:
+            match send_payment(bank, a, b, v):
+                case Rollback(code):
+                    back[5] += 1
+                case d:
+                    done[5] += 1
+    tally[0] += delta
+    tally[2] += bad_bal
+    tally[3] += bad_wc
+    for i in range(NTYPES):
+        tally[10 + i] += done[i]
+        tally[20 + i] += back[i]
+    return 0
+
+
+task type_name(i: int) -> str:
+    """The transaction type's row name."""
+    if i == 0:
+        return "balance"
+    if i == 1:
+        return "deposit_checking"
+    if i == 2:
+        return "transact_savings"
+    if i == 3:
+        return "amalgamate"
+    if i == 4:
+        return "write_check"
+    return "send_payment"
+
+
+task row(name: str, terminals: int, done: int, back: int, ns: int) -> int:
+    """The SMB row: committed and rolled-back transactions over the wall
+    time of the phase, ktxn/s of the committed."""
+    mut k: int = 0
+    if ns > 0:
+        k = (done * 1000000) // ns
+    print("SMB", "type=" + name, "terminals=" + str(terminals),
+          "done=" + str(done), "rolled_back=" + str(back),
+          "ns=" + str(ns), "ktps=" + str(k))
+    return k
+
+
+task main() -> int:
+    """Loads the bank, runs the terminals, checks every invariant."""
+    a: List[str] = sys.args()
+    terminals: int = arg_int(a, 0, 4)
+    txs: int = arg_int(a, 1, 1000)
+    n: int = arg_int(a, 2, 1000)
+    hot: int = arg_int(a, 3, 10)
+    hot_pct: int = arg_int(a, 4, 90)
+    if terminals < 1 or txs < 1 or n < 2 or hot < 2 or hot > n:
+        print("usage: bench_smallbank.velo terminals txs n hot hot_pct")
+        return 2
+    bank: shared Dict[int, int] = {}
+    for c in range(n):
+        bank[key(c, SAV)] = START
+        bank[key(c, CHK)] = START
+        bank[key(c, LED)] = 0
+    tally: shared Dict[int, int] = {}
+    tally[0] = 0
+    tally[2] = 0
+    tally[3] = 0
+    for i in range(NTYPES):
+        tally[10 + i] = 0
+        tally[20 + i] = 0
+    t0: int = monotonic_ns()
+    with Domain() as g:
+        for i in range(terminals):
+            spawn terminal(bank, tally, 1 + i, txs, n, hot, hot_pct) inside g
+    ns: int = monotonic_ns() - t0
+    mut all_done = 0
+    mut all_back = 0
+    for i in range(NTYPES):
+        all_done += tally[10 + i]
+        all_back += tally[20 + i]
+        row(type_name(i), terminals, tally[10 + i], tally[20 + i], ns)
+    row("total", terminals, all_done, all_back, ns)
+    mut total = 0
+    mut ledgers = 0
+    mut broken = 0
+    for c in range(n):
+        s = bank[key(c, SAV)] + bank[key(c, CHK)]
+        total += s
+        ledgers += bank[key(c, LED)]
+        if s != 2 * START + bank[key(c, LED)]:
+            broken += 1
+    mut ok = True
+    if total != 2 * START * n + tally[0]:
+        print("smallbank FAIL: conservation", total, 2 * START * n + tally[0])
+        ok = False
+    if ledgers != tally[0]:
+        print("smallbank FAIL: ledgers", ledgers, tally[0])
+        ok = False
+    if broken > 0:
+        print("smallbank FAIL: customers off their ledger", broken)
+        ok = False
+    if tally[2] > 0:
+        print("smallbank FAIL: balance blocks off the ledger", tally[2])
+        ok = False
+    if tally[3] > 0:
+        print("smallbank FAIL: write-check blocks off the rule", tally[3])
+        ok = False
+    if all_done != terminals * txs - all_back:
+        print("smallbank FAIL: counts", all_done, all_back)
+        ok = False
+    if not ok:
+        return 1
+    print("smallbank ok")
+    return 0

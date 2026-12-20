@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The shell's `ping` builtin, WRITTEN IN VELO (gitea #57, PING slice). Its C
+# body -- the handler in src/velo/apps/builtins.c -- is a thunk into
+# velo_apps_module_command_run("ping", "main", ...), exactly like `date`,
+# `uptime`, `echo` and `ps`; the behaviour below is the whole implementation.
+#
+# WHAT "PING" MEANS HERE, and it is narrower than the ICMP tool of the same
+# name: a TCP CONNECT PROBE. A census of the language's socket surface found
+# exactly connect/listen/accept/sock_send/sock_recv over AF_UNIX or AF_INET
+# TCP (the runtime transport is src/velo/core/ipc.c). There is no raw socket (ICMP needs CAP_NET_RAW
+# and nothing here reaches it) and no process-spawn surface to shell out to
+# `/bin/ping` (a census of the language and stdlib found no exec/fork/
+# subprocess/popen builtin anywhere). So `ping <host> <port>` opens and
+# immediately closes a TCP connection and reports how long that took, in the
+# spirit of `nc -z <host> <port>` rather than ICMP echo -- the honest thing
+# this runtime can do without a capability it does not have.
+#
+# THE CLOCK IS debug.uptime_ns() (velo/debug.h's velo_debug_uptime_ns), the
+# same monotonic engine-uptime reader `uptime` (modules/uptime/uptime.velo)
+# already wraps -- the right property for a round-trip timer: immune to a
+# wall-clock step (unlike datetime.now()), and already the one reader this
+# codebase exposes to velo for measuring an elapsed interval.
+#
+# THE PROBE BLOCKS: debug.connect_blocking, a plain blocking connect(2), not the
+# language's parking `connect`. A shell command's synchronous handler has no
+# engine to resume a parked task (module_command.c's guard refuses one), so a
+# refused or unreachable peer blocks the calling thread for the duration of
+# the OS-level attempt, precisely as real ping blocks the calling process
+# while it waits.
+#
+# THE OUTPUT IS TIME-DEPENDENT BY CONSTRUCTION, so unlike `echo`/`version`
+# there is no byte-exact pin anywhere for it: check_gen_fresh.sh diffs the
+# deterministic EMITTED C (no timestamp reaches codegen -- only calls to
+# debug.uptime_ns() and debug.connect_blocking()), never this program's stdout. The
+# system-runner pins the SHAPE for a connection that fails deterministically
+# (an unused localhost port refuses immediately) and the USAGE line (no
+# args, or a bad port); a real successful round trip against a live peer was
+# hand-verified and is recorded in the slice's report rather than automated,
+# for the same reason `date`/`uptime` do not pin their digits either.
+#
+# Run it:        velo modules/ping/ping.velo <host> <port>
+# Regenerate:    velo --emit-module modules/ping/ping.velo \
+#                    > modules/ping/ping.gen.c
+
+# `@abi[prefix="pingcmd"]` -- see pwd.velo's own header for the full story:
+# `debug`'s declarations are merged WHOLLY into every unit that imports it,
+# so without a distinct prefix this unit's copy of its velo-written helpers
+# (tasks_state, stop_reason, ...) collides with dbg.velo's at link time
+# inside velo_apps.
+@abi[prefix="pingcmd"]
+"""The shell's `ping`: a TCP connect probe (open, time it, close).
+
+@author Velo"""
+
+from debug import connect_blocking, uptime_ns
+
+# `ping_parse_port`, not `parse_port`: every modules/<name>/<name>.gen.c is
+# linked into ONE binary (velo_apps) with no module namespacing on a plain
+# task's emitted C symbol (it becomes a global `velo_user_<name>`), so a name
+# already used by a sibling module's checked-in unit -- dbg.velo's
+# `parse_index`, ps.velo's `rjust`/`ljust` -- would collide at link time.
+# Prefixing by module is the cheap way to keep every checked-in unit's helper
+# names unique; see docs/modules.md.
+task ping_parse_port(s: str) -> int:
+    """`s` as a 1..65535 decimal port, or -1 if it is not one.
+
+    HAND-ROLLED rather than `int(s)`, which is fallible (`int ! ValueError`):
+    a `ping` argument is user input, and the honest answer to "that is not a
+    port" is a usage line, not a task fault -- a module command latches a
+    fault and still returns SUCCESS, so a faulting parse would print a
+    truncated reply and no diagnostic at all (the same reasoning dbg.velo's
+    parse_index gives)."""
+    if len(s) == 0:
+        return -1
+    v: int = 0
+    i: int = 0
+    while i < len(s):
+        d: int = ord(s[i:i + 1]) - 48
+        if d < 0 or d > 9:
+            return -1
+        v = v * 10 + d
+        if v > 65535:
+            return -1
+        i = i + 1
+    if v < 1:
+        return -1
+    return v
+
+task main(args: str) -> int:
+    """`ping <host> <port>`: connect, time it, print the round trip in ms.
+
+    A bare `ping`, a host with no port, or a port that does not parse all
+    print the same usage line rather than faulting -- the same latch-and-
+    report shape dbg.velo's verbs use for a bad argument -- and now (gitea
+    #271: a shell tool's exit status reaches whoever runs it) return 1
+    rather than 0, same as a failed connection; a successful connect still
+    returns 0."""
+    line: str = args.strip()
+    sp: int = line.find(" ")
+    if len(line) == 0 or sp < 0:
+        print("ping: usage: ping <host> <port>")
+        return 1
+    host: str = line[0:sp]
+    port_s: str = line[sp:len(line)].strip()
+    port: int = ping_parse_port(port_s)
+    if len(host) == 0 or port < 0:
+        print("ping: usage: ping <host> <port>")
+        return 1
+    before: int = uptime_ns()
+    if not connect_blocking(host, str(port)):
+        print("ping: " + host + ":" + str(port) + ": connection failed (1500)")
+        return 1
+    after: int = uptime_ns()
+    ms: int = (after - before) // 1000000
+    print("ping: " + host + ":" + str(port) + ": connected in " + str(ms) + " ms")
+    return 0

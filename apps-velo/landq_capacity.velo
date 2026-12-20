@@ -1,0 +1,333 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# landq_capacity: the capacity model over `measure.tsv` (gitea #1569 L6,
+# docs/landq-design.md section 9.4). A module of apps-velo/landq.velo, read
+# by the loop board too (apps-velo/loopboard_landq.velo), so the board and
+# `landq capacity` show the same numbers from one copy of the model.
+#
+# Everything here reads rows that were already parsed, so the board can
+# feed it the rows tools/board_scan.sh printed and landq the files
+# themselves; only `capacity_answer` reads and writes the state directory.
+"""landq_capacity: capacity, demand, utilisation, waits and lanes."""
+
+import fs
+from landq_lease import Box, Held, kinds, load_boxes, load_requests
+from landq_store import Answer, Entry, field, flat, int_of, iso, load, now_s, percentile, read_or_empty, utc_s
+
+# The model's window: the last day of measure.tsv.
+const window_s: int = 86400
+# Utilisation and the p90 wait past which the queue is over capacity
+# (section 9.4).
+const over_util: float = 0.8
+const over_wait_s: int = 1800
+# The kinds whose waits are the queue's own: a nightly, bench or proof job
+# waits for its `--after` by design.
+const queue_kinds: List[str] = ["landing", "lane"]
+
+
+struct Row:
+    """One `measure.tsv` row (section 9.1): when it ended (epoch seconds),
+    the job, its kind, the executor (a box id, `-` never granted), the
+    tier, who, the batch size (-1 for a lease), the wait, the slot and
+    ladder seconds (-1 unknown) and the result."""
+    at: int
+    job: str
+    kind: str
+    executor: str
+    tier: str
+    who: str
+    batch_size: int
+    wait_s: int
+    slot_s: int
+    ladder_s: int
+    result: str
+
+
+struct KindWait:
+    """The waits of one kind over the window: how many, p50 and p90."""
+    kind: str
+    n: int
+    p50: int
+    p90: int
+
+
+struct Capacity:
+    """The model of one executor ("all" for every one together) over the
+    window: its slots, the rows, the mean slot seconds (-1 none), capacity
+    and demand in jobs an hour, the landings' share of the demand,
+    utilisation, the waits of every kind, of the queue's own kinds
+    (landings and lanes) and per kind, the lane ladders an hour of one
+    lane, and the sustainable lane count; a number below 0 is unknown."""
+    executor: str
+    slots: int
+    rows: int
+    mean_slot_s: int
+    capacity: float
+    demand: float
+    landing_demand: float
+    utilisation: float
+    wait_p50: int
+    wait_p90: int
+    queue_p90: int
+    waits: List[KindWait]
+    lane_rate: float
+    sustainable: float
+
+
+struct Flag:
+    """A flag file of `DIR/flags/` (section 9.3): its name, rule, id and
+    the line that says what it is."""
+    name: str
+    rule: str
+    id: str
+    what: str
+
+
+task row_of(cells: List[str]) -> Row:
+    """A `measure.tsv` row from its cells; `at` -1 when it is not one."""
+    if len(cells) < 16:
+        return Row(-1, "", "", "", "", "", -1, -1, -1, -1, "")
+    return Row(utc_s(cells[0]), cells[1], cells[2], cells[3], cells[4], cells[5], int_of(cells[7]),
+               int_of(cells[10]), int_of(cells[11]), int_of(cells[12]), cells[15])
+
+
+task rows_of(text: str, since: int) -> List[Row]:
+    """The rows of `measure.tsv` text that ended at or after `since`."""
+    mut out: List[Row] = []
+    for line in text.split("\n"):
+        r: Row = row_of(line.split("\t"))
+        if r.at >= 0 and r.at >= since:
+            out.append(r)
+    return out
+
+
+task box_slots(boxes: List[Box], id: str) -> int:
+    """The slots of box `id`, 1 for a box the registry does not hold."""
+    for b in boxes:
+        if b.id == id:
+            return b.slots
+    return 1
+
+
+task executors(boxes: List[Box], rows: List[Row]) -> List[str]:
+    """The registry's boxes, then any other executor a row names (not `-`)."""
+    mut out: List[str] = []
+    for b in boxes:
+        out.append(b.id)
+    for r in rows:
+        if r.executor != "-" and r.executor != "" and r.executor not in out:
+            out.append(r.executor)
+    return out
+
+
+task lane_rate(rows: List[Row]) -> float:
+    """The lane ladders an hour of one lane: per `who`, its lane rows over
+    the hours from its first request to its last end (at least one), the
+    mean over the lanes; -1 without a lane row."""
+    mut whos: List[str] = []
+    mut counts: List[int] = []
+    mut firsts: List[int] = []
+    mut lasts: List[int] = []
+    for r in rows:
+        if r.kind == "lane":
+            start: int = r.at - max(0, r.slot_s) - max(0, r.wait_s)
+            mut i: int = 0
+            while i < len(whos) and whos[i] != r.who:
+                i += 1
+            if i == len(whos):
+                whos.append(r.who)
+                counts.append(0)
+                firsts.append(start)
+                lasts.append(r.at)
+            counts[i] += 1
+            firsts[i] = min(firsts[i], start)
+            lasts[i] = max(lasts[i], r.at)
+    if len(whos) == 0:
+        return -1.0
+    mut sum: float = 0.0
+    for i in range(len(whos)):
+        hours: float = max(1.0, (lasts[i] - firsts[i]) / 3600.0)
+        sum += counts[i] / hours
+    return sum / len(whos)
+
+
+task model(rows: List[Row], boxes: List[Box], executor: str, now: int) -> Capacity:
+    """The model of `executor` ("all": every row, the slots of every box
+    the rows or the registry name) over the window ending `now`."""
+    return model_over(rows, boxes, executor, now - window_s, now)
+
+
+task model_over(rows: List[Row], boxes: List[Box], executor: str, start: int, end: int) -> Capacity:
+    """`model` over the rows that ended from `start` to `end` (the weekly
+    report's week)."""
+    mut rs: List[Row] = []
+    for r in rows:
+        if r.at >= start and r.at <= end and (executor == "all" or r.executor == executor):
+            rs.append(r)
+    mut slots: int = 0
+    if executor == "all":
+        for e in executors(boxes, rs):
+            slots += box_slots(boxes, e)
+    else:
+        slots = box_slots(boxes, executor)
+    mut busy: List[int] = []
+    mut waits: List[int] = []
+    mut queue_waits: List[int] = []
+    mut landings: int = 0
+    for r in rs:
+        if r.slot_s > 0:
+            busy.append(r.slot_s)
+        if r.wait_s >= 0:
+            waits.append(r.wait_s)
+            if r.kind in queue_kinds:
+                queue_waits.append(r.wait_s)
+        if r.kind == "landing":
+            landings += 1
+    mut mean: int = -1
+    if len(busy) > 0:
+        mut total: int = 0
+        for x in busy:
+            total += x
+        mean = total // len(busy)
+    hours: float = max(1, end - start) / 3600.0
+    capacity: float = slots * 3600.0 / mean if mean > 0 and slots > 0 else -1.0
+    demand: float = len(rs) / hours
+    landing_demand: float = landings / hours
+    util: float = demand / capacity if capacity > 0.0 else -1.0
+    mut by_kind: List[KindWait] = []
+    for k in kinds:
+        mut ws: List[int] = []
+        for r in rs:
+            if r.kind == k and r.wait_s >= 0:
+                ws.append(r.wait_s)
+        if len(ws) > 0:
+            by_kind.append(KindWait(k, len(ws), percentile(ws, 50), percentile(ws, 90)))
+    rate: float = lane_rate(rs)
+    # Known, it is never below 0: landings alone past capacity leave no lane.
+    sustainable: float = max(0.0, (capacity - landing_demand) / rate) if capacity > 0.0 and rate > 0.0 else -1.0
+    return Capacity(executor, slots, len(rs), mean, capacity, demand, landing_demand, util,
+                    percentile(waits, 50), percentile(waits, 90), percentile(queue_waits, 90), by_kind, rate, sustainable)
+
+
+task models(rows: List[Row], boxes: List[Box], now: int) -> List[Capacity]:
+    """The model of every executor, then of all of them together."""
+    mut out: List[Capacity] = []
+    for e in executors(boxes, rows):
+        out.append(model(rows, boxes, e, now))
+    out.append(model(rows, boxes, "all", now))
+    return out
+
+
+task over(c: Capacity) -> bool:
+    """Utilisation past 0.8 or the queue's p90 wait (landings and lanes)
+    past 30 minutes (section 9.4)."""
+    return c.utilisation > over_util or c.queue_p90 > over_wait_s
+
+
+task span(s: int) -> str:
+    """Seconds as `N s`, `N min` or `N.N h`; `-` for unknown."""
+    if s < 0:
+        return "-"
+    if s < 120:
+        return f"{s} s"
+    if s < 7200:
+        return f"{(s + 30) // 60} min"
+    return f"{s / 3600.0:.1f} h"
+
+
+task num(x: float) -> str:
+    """A rate or count to one decimal, `-` for unknown."""
+    return f"{x:.1f}" if x >= 0.0 else "-"
+
+
+task capacity_line(c: Capacity) -> str:
+    """One executor's model on one line, as `landq capacity` and the board
+    print it."""
+    util: str = f"{c.utilisation * 100.0:.0f}%" if c.utilisation >= 0.0 else "-"
+    mut parts: List[str] = []
+    for k in c.waits:
+        parts.append(f"{k.kind} {span(k.p50)}/{span(k.p90)}")
+    by_kind: str = " (" + ", ".join(parts) + ")" if len(parts) > 0 else ""
+    return (f"{c.executor}: slots {c.slots}, capacity {num(c.capacity)} jobs/h, demand {num(c.demand)} jobs/h"
+            + f" (landing {num(c.landing_demand)}), utilisation {util}, wait p50 {span(c.wait_p50)} p90 {span(c.wait_p90)}"
+            + by_kind + f", sustainable lanes {num(c.sustainable)}" + (", OVER CAPACITY" if over(c) else ""))
+
+
+task flag_of(name: str, text: str) -> Flag:
+    """A flag file's flag; `rule` "" when it is not one."""
+    return Flag(name, field(text, "rule"), field(text, "id"), field(text, "what"))
+
+
+task read_flags(dir: str) -> List[Flag]:
+    """The flags of `DIR/flags/` the orchestrator has not acted on (not in
+    `flags/done/`), oldest first."""
+    mut names: List[str] = []
+    match fs.list_dir(dir + "/flags"):
+        case IoError(ep, code):
+            return []
+        case es:
+            for e in es:
+                if e.kind == fs.FileType.FILE and not e.name.startswith("."):
+                    names.append(e.name)
+    names.sort()
+    mut out: List[Flag] = []
+    for n in names:
+        f: Flag = flag_of(n, read_or_empty(dir + "/flags/" + n))
+        if f.rule != "":
+            out.append(f)
+    return out
+
+
+task queued_tickets(entries: List[Entry]) -> int:
+    """The tickets waiting to be taken."""
+    mut n: int = 0
+    for e in entries:
+        if e.state.state == "queued":
+            n += 1
+    return n
+
+
+task waiting_requests(held: List[Held]) -> int:
+    """The requests waiting for a lease."""
+    mut n: int = 0
+    for h in held:
+        if h.st.state == "waiting":
+            n += 1
+    return n
+
+
+task capacity_file(cs: List[Capacity], queued: int, waiting: int, now: int) -> str:
+    """`DIR/capacity` (section 9.4): the total's numbers as `key value`
+    lines, the orchestrator's lane cap among them, then one `executor`
+    line per box."""
+    t: Capacity = cs[len(cs) - 1]
+    util: str = f"{t.utilisation:.2f}" if t.utilisation >= 0.0 else "-"
+    mut out: str = (f"at {iso(now)}\nsustainable_lanes {num(t.sustainable)}\nutilisation {util}\n"
+                    + f"capacity {num(t.capacity)}\ndemand {num(t.demand)}\nwait_p50_s {t.wait_p50}\n"
+                    + f"wait_p90_s {t.wait_p90}\nqueued {queued}\nwaiting {waiting}\n"
+                    + "over " + ("yes" if over(t) else "no") + "\n")
+    for c in cs[0:len(cs) - 1]:
+        out += f"executor {c.executor} slots {c.slots} capacity {num(c.capacity)} demand {num(c.demand)} sustainable {num(c.sustainable)}\n"
+    return out
+
+
+task capacity_answer(dir: str, default_box: str) -> Answer:
+    """`landq capacity`: the model of every executor and in total, the
+    queue, the flags; writes `DIR/capacity`."""
+    now: int = now_s()
+    boxes: List[Box] = load_boxes(dir, default_box)
+    cs: List[Capacity] = models(rows_of(read_or_empty(dir + "/measure.tsv"), now - window_s), boxes, now)
+    queued: int = queued_tickets(load(dir))
+    waiting: int = waiting_requests(load_requests(dir))
+    mut lines: List[str] = []
+    for c in cs:
+        lines.append(capacity_line(c))
+    lines.append(f"queue: tickets queued {queued}, requests waiting {waiting}")
+    for f in read_flags(dir):
+        lines.append(f"flag {f.rule} {f.id}: {flat(f.what)}")
+    match fs.write_file(dir + "/capacity", capacity_file(cs, queued, waiting, now)):
+        case IoError(ep, code):
+            return Answer(1, f"landq: cannot write {dir}/capacity: code {code}")
+        case ok:
+            pass
+    return Answer(0, "\n".join(lines))

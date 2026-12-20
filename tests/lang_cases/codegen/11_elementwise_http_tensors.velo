@@ -1,0 +1,5362 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: `@elementwise`, raw
+# sockets, the first native HTTP cases, fallible natives, cross-region
+# arrays and dynamic/row tensors.
+
+# ---------------------------------------------------------------------------
+# Tensor macro epic TM-S1 (gitea #50, docs/tensor-macro-design.md): the
+# `@elementwise` stdlib macro -- a user-written fused elementwise kernel over
+# a flat `reshape[n]()` view, for an operation outside the compiler's closed
+# automatic-fusion kernel set (`exp`/`tanh`/a tensor-scalar broadcast/
+# division). It is the FIRST tree-REWRITING macro (every earlier one only
+# matched or spliced verbatim): `_elementwise_subst` walks the caller's
+# `body` Expr recursively and structurally substitutes each placeholder
+# `Ident` for a flat-view read at the loop's own index.
+# ---------------------------------------------------------------------------
+
+# @case elementwise_sigmoid_parity
+"""TM-S1 DEC-TM-10(1): VM==native parity on a REPRESENTATIVE kernel outside
+the closed auto-fusion set -- `sigmoid(z) = 1 / (1 + exp(-z))`, which needs
+`exp` (not in the kernel set) and is exactly the shape
+`docs/tensor-macro-design.md` §4.1 gives. Encoding (bit set on FAILURE, so a
+clean run returns exactly 1): 2/4/8 = the three elements wrong (sigmoid(0) =
+0.5; sigmoid(-500) underflows to 0.0 without ever tripping anything, since
+@elementwise stores only the FINAL value; sigmoid(500) saturates to 1.0)."""
+from elementwise import elementwise
+from math import exp
+
+task sigmoid_into(mut out: Tensor[F32, [1, 3]], z: Tensor[F32, [1, 3]]):
+    """out = 1 / (1 + exp(-z)), one fused pass."""
+    @elementwise(3, out, [z], [x], 1.0 / (1.0 + exp(0.0 - x)))
+
+task main() -> int:
+    """m"""
+    mut z = Tensor[F32, [1, 3]]()
+    z[0, 0] = 0.0
+    z[0, 1] = -500.0
+    z[0, 2] = 500.0
+    mut s = Tensor[F32, [1, 3]]()
+    sigmoid_into(s, z)
+    mut bad: int = 0
+    if s[0, 0] != 0.5:
+        bad = bad + 2
+    if s[0, 1] != 0.0:
+        bad = bad + 4
+    if s[0, 2] != 1.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case elementwise_sgd_step_parity
+"""TM-S1 DEC-TM-10(1): VM==native parity on the corpus's own missing op --
+`w = w - lr * g`, the exact shape `examples/grad_descent.velo` hand-wrote
+before this macro existed (docs/tensor-macro-design.md §4.1's second
+example). `out` (`w`) also appears among `inputs`, exercising the aliasing
+property (each `k` reads both flat views, THEN writes `out`'s, since
+`Assign`'s value is evaluated before the store) that lets a caller write
+`w` on both sides exactly as the hand-written per-element loop did.
+Encoding: 2/4/8/16 = element 0..3 wrong."""
+from elementwise import elementwise
+
+task main() -> int:
+    """w - lr*g at w=[1,2,3,4], g=[0.1,0.2,0.3,0.4], lr=10 -> all zero."""
+    mut w = Tensor[F32, [1, 4]]()
+    w[0, 0] = 1.0
+    w[0, 1] = 2.0
+    w[0, 2] = 3.0
+    w[0, 3] = 4.0
+    mut g = Tensor[F32, [1, 4]]()
+    g[0, 0] = 0.1
+    g[0, 1] = 0.2
+    g[0, 2] = 0.3
+    g[0, 3] = 0.4
+    lr: float = 10.0
+    @elementwise(4, w, [w, g], [wi, gi], wi - lr * gi)
+    mut bad: int = 0
+    if w[0, 0] < -0.001 or w[0, 0] > 0.001:
+        bad = bad + 2
+    if w[0, 1] < -0.001 or w[0, 1] > 0.001:
+        bad = bad + 4
+    if w[0, 2] < -0.001 or w[0, 2] > 0.001:
+        bad = bad + 8
+    if w[0, 3] < -0.001 or w[0, 3] > 0.001:
+        bad = bad + 16
+    if bad == 0:
+        return 1
+    return bad
+
+# @case elementwise_exact_vs_builtin
+"""TM-S1 DEC-TM-10(2): EXACT equality against the builtin chain, for a body
+the closed auto-fusion kernel set CAN also express -- `x * y + z` via
+`@elementwise` compared, element by element, to `a * b + c` via the
+ordinary tensor `*`/`+` operators (which the compiler auto-fuses,
+`lower_fused_bind`, T5). Same inputs, same F32 storage, no tolerance: for
+THIS DATA (every literal below is exactly representable in binary32, and
+so is every intermediate product/sum), the two independent lowering paths
+compute the IDENTICAL floating-point value. NOT a general claim (review-
+caught, TM-S1): `@elementwise` computes through `velo_cgarray_get_f64`/
+`_set_f64` (double intermediates) while the automatic-fusion pass uses
+`velo_dtype_load_f32`/`_store_f32` directly, so a chain whose product is
+NOT exactly representable in F32 can genuinely round differently on the
+two paths -- a real, PRE-EXISTING backend divergence this pin's own data
+was deliberately chosen not to exercise (reported, not this slice's to
+fix: see the TM-S1 slice report for the reproduction). Encoding: bit
+`1 << i` set when element `i` differs."""
+from elementwise import elementwise
+
+task main() -> int:
+    """m"""
+    mut a = Tensor[F32, [1, 3]]()
+    a[0, 0] = 1.0
+    a[0, 1] = 2.0
+    a[0, 2] = 3.0
+    mut b = Tensor[F32, [1, 3]]()
+    b[0, 0] = 4.0
+    b[0, 1] = 5.0
+    b[0, 2] = 6.0
+    mut c = Tensor[F32, [1, 3]]()
+    c[0, 0] = 0.5
+    c[0, 1] = 1.5
+    c[0, 2] = 2.5
+
+    builtin = a * b + c
+
+    mut viae = Tensor[F32, [1, 3]]()
+    @elementwise(3, viae, [a, b, c], [x, y, z], x * y + z)
+
+    mut bad: int = 0
+    if builtin[0, 0] != viae[0, 0]:
+        bad = bad + 1
+    if builtin[0, 1] != viae[0, 1]:
+        bad = bad + 2
+    if builtin[0, 2] != viae[0, 2]:
+        bad = bad + 4
+    if bad == 0:
+        return 1
+    return bad
+
+# @case elementwise_structural_fusion
+"""TM-S1 DEC-TM-10(3), the T5 STRUCTURAL pin ("a value assertion cannot see
+fusion", N3): this case's own numbers are checked here too, but the load-
+bearing assertion is in `test_codegen_elementwise_structural_fusion`
+(test_lang_codegen.c), which greps the EMITTED C for the property no VM==
+native/value pin can see -- that the expansion produced exactly ONE loop and
+NEVER calls `velo_cgtensor_binop`/`_relu`/`_sum`/`_matmul` (the automatic-
+fusion kernel funnel, `codegen_architecture_audit`'s "every park emitter
+flows through one walker" sibling for tensors): `@elementwise` always lowers
+to a hand-rolled loop over `velo_cgarray_get_f64`/`_set_f64`, never through
+the kernel-call machinery, regardless of whether the body COULD have used a
+builtin op instead. A body that a value-only pin cannot tell apart from an
+unfused three-kernel-call chain (`x * 2.0 + 1.0`, value-identical either
+way) is deliberately chosen so the C-level assertion is the only evidence
+this property holds."""
+from elementwise import elementwise
+
+task main() -> int:
+    """m"""
+    mut a = Tensor[F32, [1, 3]]()
+    a[0, 0] = 1.0
+    a[0, 1] = 2.0
+    a[0, 2] = 3.0
+    mut o = Tensor[F32, [1, 3]]()
+    @elementwise(3, o, [a], [x], x * 2.0 + 1.0)
+    mut bad: int = 0
+    if o[0, 0] != 3.0:
+        bad = bad + 2
+    if o[0, 1] != 5.0:
+        bad = bad + 4
+    if o[0, 2] != 7.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case elementwise_hygiene_placeholder_eq_input_name
+"""TM-S1 DEC-TM-3's hygiene pin: a placeholder name that is IDENTICAL to
+one of the tensor arguments' own names (`w`/`g` as both the `out`/input
+Idents AND the placeholder Idents in `names`) -- "a placeholder that
+shadows a caller local is the caller's own choice" (the design doc's own
+wording): the substitution matches by NAME against `names`, so this is
+unambiguous and correct, not a collision. Encoding: 2/4/8/16 = element
+0..3 wrong (w - g at w=[1,2,3,4], g=[0.5]*4)."""
+from elementwise import elementwise
+
+task main() -> int:
+    """m"""
+    mut w = Tensor[F32, [1, 4]]()
+    w[0, 0] = 1.0
+    w[0, 1] = 2.0
+    w[0, 2] = 3.0
+    w[0, 3] = 4.0
+    mut g = Tensor[F32, [1, 4]]()
+    g[0, 0] = 0.5
+    g[0, 1] = 0.5
+    g[0, 2] = 0.5
+    g[0, 3] = 0.5
+    @elementwise(4, w, [w, g], [w, g], w - g)
+    mut bad: int = 0
+    if w[0, 0] != 0.5:
+        bad = bad + 2
+    if w[0, 1] != 1.5:
+        bad = bad + 4
+    if w[0, 2] != 2.5:
+        bad = bad + 8
+    if w[0, 3] != 3.5:
+        bad = bad + 16
+    if bad == 0:
+        return 1
+    return bad
+
+# @case elementwise_hygiene_two_invocations
+"""TM-S1 DEC-TM-3's hygiene pin: TWO `@elementwise` invocations in one
+scope get DISTINCT hygienic binders (DEC-MACRO-5's program-wide expansion
+counter) -- pinned two ways: this case's own VALUES (each invocation must
+compute its own correct answer, not clobber or alias the other's flat
+views/loop variable) and, in test_lang_codegen.c
+(test_codegen_elementwise_hygiene_two_invocations), an ABSOLUTE check that
+the emitted C contains two DIFFERENT `ew_fo___X___<n>` suffixes. Encoding:
+2/4/8 = b[i] wrong, 16/32/64 = c[i] wrong."""
+from elementwise import elementwise
+
+task main() -> int:
+    """b = a*2, c = a+1, from the same source tensor a=[1,2,3]."""
+    mut a = Tensor[F32, [1, 3]]()
+    a[0, 0] = 1.0
+    a[0, 1] = 2.0
+    a[0, 2] = 3.0
+    mut b = Tensor[F32, [1, 3]]()
+    @elementwise(3, b, [a], [x], x * 2.0)
+    mut c = Tensor[F32, [1, 3]]()
+    @elementwise(3, c, [a], [y], y + 1.0)
+    mut bad: int = 0
+    if b[0, 0] != 2.0:
+        bad = bad + 2
+    if b[0, 1] != 4.0:
+        bad = bad + 4
+    if b[0, 2] != 6.0:
+        bad = bad + 8
+    if c[0, 0] != 2.0:
+        bad = bad + 16
+    if c[0, 1] != 3.0:
+        bad = bad + 32
+    if c[0, 2] != 4.0:
+        bad = bad + 64
+    if bad == 0:
+        return 1
+    return bad
+
+# @case elementwise_guard_stores_final_only
+"""TM-S1 DEC-TM-4: the loop stores only the FINAL value of `body` per
+element, so an ARMED numerical guard never observes an intermediate a
+multi-statement (unfused) form of the SAME computation would have stored
+and trapped on. `1.0 / (1.0 + exp(0.0 - x))` at `x = -500.0` computes
+`exp(500)`, which overflows to `+Inf` in F32/F64 -- but that Inf is never
+itself STORED anywhere the guard watches (it lives only in a C local across
+one expression), and the final sigmoid value is finite (underflows cleanly
+to 0.0), so BOTH backends return success with the guard armed. This is the
+EXPLICIT-form counterpart to the T5 armed-guard rule (which runs the
+UNFUSED arm precisely so an intermediate IS observable there): here there
+is no unfused form to fall back to, by construction, and the property holds
+identically on both backends because both execute the same source loop
+(the T5 armed-guard rule's own reason for existing, restated the other
+way). Encoding: 2/4 = the two elements wrong."""
+from elementwise import elementwise
+from math import exp
+from velo.core import set_trap_numeric_enabled
+
+task main() -> int:
+    """m"""
+    mut z = Tensor[F32, [1, 2]]()
+    z[0, 0] = -500.0
+    z[0, 1] = 0.0
+    mut out = Tensor[F32, [1, 2]]()
+    set_trap_numeric_enabled(True)
+    @elementwise(2, out, [z], [x], 1.0 / (1.0 + exp(0.0 - x)))
+    set_trap_numeric_enabled(False)
+    mut bad: int = 0
+    if out[0, 0] != 0.0:
+        bad = bad + 2
+    if out[0, 1] != 0.5:
+        bad = bad + 4
+    if bad == 0:
+        return 1
+    return bad
+
+# ---------------------------------------------------------------------------
+# DEC-TM-15 (gitea #120, classifier epic slice C10): `@elementwise`'s own
+# "n must be an Int literal" check is GONE -- `n` rides through verbatim into
+# `reshape[n]()`/`range(n)` exactly as before, and gitea #112 already taught
+# `reshape` to accept a run-time extent there, so lifting the macro's own
+# stricter, redundant gate is the whole fix. "The count comes from the
+# tensor itself" is something the CALLER now writes (`len(t)`,
+# `len(t) * len(t[0])`, or a row view's own `len()`), never something
+# `elementwise` derives on its own behalf -- see the module's own header.
+# ---------------------------------------------------------------------------
+
+# @case elementwise_dynamic_count_rank1_array
+"""DEC-TM-15: a RUNTIME-LENGTH rank-1 `Array[F32]` operand (gitea #112's
+`Array[F32](n)` shape) -- `n = len(w)` is not a literal and does not fold,
+so before this slice `elementwise` refused it outright ('n must be an
+integer literal'); now it is an ordinary run-time `reshape[n]()` bracket,
+identical to a hand-written one. Encoding: 1 << i set when element i is
+wrong (w[i] * 2 at w = [0, 1, 2, 3])."""
+from elementwise import elementwise
+
+task main() -> int:
+    """m"""
+    n = 4
+    mut w = Array[F32](n)
+    mut i = 0
+    while i < n:
+        w[i] = float(i)
+        i = i + 1
+    mut out = Array[F32](n)
+    @elementwise(len(w), out, [w], [x], x * 2.0)
+    mut bad: int = 0
+    mut k = 0
+    while k < n:
+        if out[k] != float(k) * 2.0:
+            bad = bad + (1 << k)
+        k = k + 1
+    if bad == 0:
+        return 1
+    return bad
+
+# @case elementwise_dynamic_count_rank2_tensor
+"""DEC-TM-15: a DYNAMICALLY SHAPED rank-2 `Tensor[F32]` operand (gitea #112's
+`Tensor[F32](rows, cols)` shape, the classifier dream's own combination).
+The count is neither axis alone -- `len(t) * len(t[0])` (axis 0 times axis
+1, both run-time) is the product the flat `reshape[n]()` view needs, exactly
+the idiom the item's own note names ('with G2 the count should come from
+the tensor itself'). Encoding: 1 << k set when the k-th flat element (row-
+major) is wrong (t[i, j] + 1.0 at t[i, j] = i*cols + j, rows=2, cols=3)."""
+from elementwise import elementwise
+
+task main() -> int:
+    """m"""
+    rows = 2
+    cols = 3
+    mut t = Tensor[F32](rows, cols)
+    mut i = 0
+    while i < rows:
+        mut j = 0
+        while j < cols:
+            t[i, j] = float(i * cols + j)
+            j = j + 1
+        i = i + 1
+    mut o = Tensor[F32](rows, cols)
+    n = len(t) * len(t[0])
+    @elementwise(n, o, [t], [x], x + 1.0)
+    mut bad: int = 0
+    mut k = 0
+    while k < rows * cols:
+        row = k // cols
+        col = k - row * cols
+        if o[row, col] != float(k) + 1.0:
+            bad = bad + (1 << k)
+        k = k + 1
+    if bad == 0:
+        return 1
+    return bad
+
+# @case elementwise_dynamic_count_row_view
+"""DEC-TM-15 x gitea #119 (C6): a RUN-TIME ROW VIEW (`t[k]`, a rank-reducing
+view of a dynamically shaped tensor) as an `@elementwise` operand, its own
+`len()` supplying the count -- the row view is itself a plain `Array[F32]`
+of a run-time length, so this is `elementwise_dynamic_count_rank1_array`'s
+shape reached through a view instead of a fresh array, proving the flat
+`reshape[n]()` the macro builds composes with an existing view rather than
+requiring a freshly allocated operand. Encoding: 1 << i for element i wrong
+(row 1 of a 2x3 tensor, +10.0 each: [13, 14, 15])."""
+from elementwise import elementwise
+
+task main() -> int:
+    """m"""
+    rows = 2
+    cols = 3
+    mut t = Tensor[F32](rows, cols)
+    mut i = 0
+    while i < rows:
+        mut j = 0
+        while j < cols:
+            t[i, j] = float(i * cols + j)
+            j = j + 1
+        i = i + 1
+    k = 1
+    r = t[k]
+    mut o = Array[F32](cols)
+    @elementwise(len(r), o, [r], [x], x + 10.0)
+    mut bad: int = 0
+    mut m = 0
+    while m < cols:
+        if o[m] != float(cols + m) + 10.0:
+            bad = bad + (1 << m)
+        m = m + 1
+    if bad == 0:
+        return 1
+    return bad
+
+# @case elementwise_dynamic_count_transcendental_broadcast
+"""DEC-TM-15's cross-oracle (TM-S1's own term, DEC-TM-10): a fused kernel
+combining a SCALAR BROADCAST (gitea #116, `lr` -- a free reference resolved
+in the caller's scope, never a placeholder) and a TRANSCENDENTAL (gitea
+#117's `exp`, via `math.exp` as TM-S1 always used it) over a RUNTIME
+element count, compared BIT-FOR-BIT against `reference` -- an unfused,
+hand-written per-element loop computing the IDENTICAL expression through
+the SAME F32<->float64 storage round-trip (an ordinary `Array[F32]` element
+read/write, exactly like the macro's own flat-view get/set). Both paths
+therefore compute in the same arithmetic, so equality is exact, not a
+tolerance -- the property `elementwise_exact_vs_builtin` established for
+the closed kernel set now holds for the escape hatch's own runtime-sized
+form too. Encoding: 1 << i set when element i disagrees."""
+from elementwise import elementwise
+from math import exp
+
+task reference(w: Array[F32], g: Array[F32], lr: float, n: int) -> Array[F32]:
+    """The unfused per-element reference: sigmoid(w - lr*g), one element at
+    a time, no macro involved."""
+    mut out = Array[F32](n)
+    mut i = 0
+    while i < n:
+        wi = w[i]
+        gi = g[i]
+        out[i] = 1.0 / (1.0 + exp(0.0 - (wi - lr * gi)))
+        i = i + 1
+    return out
+
+task main() -> int:
+    """m"""
+    n = 5
+    mut w = Array[F32](n)
+    mut g = Array[F32](n)
+    mut i = 0
+    while i < n:
+        w[i] = float(i) - 2.0
+        g[i] = 0.1 * float(i)
+        i = i + 1
+    lr: float = 0.5
+    mut out = Array[F32](n)
+    @elementwise(len(w), out, [w, g], [wi, gi],
+                1.0 / (1.0 + exp(0.0 - (wi - lr * gi))))
+    ref = reference(w, g, lr, n)
+    mut bad: int = 0
+    mut k = 0
+    while k < n:
+        if out[k] != ref[k]:
+            bad = bad + (1 << k)
+        k = k + 1
+    if bad == 0:
+        return 1
+    return bad
+
+# @case elementwise_dynamic_count_mismatch_faults
+"""DEC-TM-15: TWO tensor operands whose actual run-time lengths DISAGREE.
+No separate agreement check exists in `elementwise` (none was ever needed):
+each operand builds its OWN `reshape[n]()` against the SAME `n`, so `b`
+(length 3) disagrees with `n = len(a)` (4) at ITS OWN reshape, exactly as a
+hand-written second `b.reshape[n]()` would -- the pre-existing run-time
+reshape agreement (gitea #112) is the whole enforcement, unchanged and
+un-special-cased by this slice. A positioned fault on both backends
+(`assert_fault_position`), never a wrong element read past the shorter
+array's own storage."""
+from elementwise import elementwise
+
+task main() -> int:
+    """m"""
+    mut a = Array[F32](4)
+    mut b = Array[F32](3)
+    n = len(a)
+    @elementwise(n, a, [a, b], [x, y], x + y)
+    return 0
+
+# @case elementwise_count_evaluated_once
+"""DEC-TM-15's evaluation-once addendum (independent review, Should-fix):
+`n` used to be spliced VERBATIM into k+2 sites -- `out`'s `reshape[n]()`,
+each input's `reshape[n]()`, and `range(n)` -- so a SIDE-EFFECTING `n` (a
+call, not merely a name or a literal) ran k+2 times instead of once, unlike
+an ordinary call's argument (always evaluated exactly once). `count_calls`
+increments `counter[0]` and returns 4; with ONE input (`k=1`, so k+2=3
+sites) the pre-fix expansion called it 3 times. The fix binds `n` to a
+single hidden `ew_n` local up front and references THAT everywhere else,
+so `counter[0]` is 1 -- an ABSOLUTE count, not merely 'ran without
+crashing'."""
+from elementwise import elementwise
+
+task count_calls(mut counter: List[int]) -> int:
+    """Returns 4 (four elements' worth), counting its own invocations into
+    counter[0] -- the observable side effect a verbatim splice would
+    multiply and a single hoisted binding will not."""
+    counter[0] = counter[0] + 1
+    return 4
+
+task main() -> int:
+    """m"""
+    mut counter: List[int] = [0]
+    mut w = Tensor[F32, [1, 4]]()
+    w[0, 0] = 1.0
+    w[0, 1] = 2.0
+    w[0, 2] = 3.0
+    w[0, 3] = 4.0
+    mut out = Tensor[F32, [1, 4]]()
+    @elementwise(count_calls(counter), out, [w], [x], x * 2.0)
+    return counter[0]
+
+# @case macro_type_tensor_reflects_dtype_and_extents
+"""Tensor macro TM-S4 (docs/tensor-macro-design.md DEC-TM-6): the REFLECT
+direction of the new `Type.extents: List[Expr]` field. Before this slice,
+`reflect_type` walked a `Tensor[F32, [2, 3]]` bracket's shape-list argument
+the same way it walks a nested type -- reading the LIST node's own (empty)
+name and its digit-text children as if they were more `Type`s
+(`Type("", [Type("2", []), Type("3", [])])`): present, but not a concrete,
+readable extent value. `describe_tensor` reflects the decorated task's one
+`Tensor[F32, [2, 3]]` parameter, reads the dtype's NAME LENGTH out of
+`t.args` (proving `args` still holds only the dtype, not the shape) and
+folds `t.extents` -- each element matched as a curated `Int` and parsed back
+to a number -- into a single digit-weighted integer (proving `extents` holds
+concrete, ORDER-preserving `Expr` values, not an opaque or lossy stand-in).
+`F32` (length 3) and extents `[2, 3]` (weighted 2*10+3=23) fold to
+3 * 1000 + 23 = 3023; a lossy encoding (t.extents empty, or reading digits
+out of `args` instead) would either fail to compile or read 0. VM==native."""
+from ast import *
+
+@macro
+task describe_tensor(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut sig: int = 0
+    for p in td.params:
+        t: Type = p.type_ann
+        mut dtype_len: int = 0
+        for a in t.args:
+            dtype_len = len(a.name)
+        mut weighted: int = 0
+        for e in t.extents:
+            match e:
+                case Int(text, pos):
+                    weighted = weighted * 10 + (ord(text) - ord("0"))
+                case _:
+                    pass
+        sig = dtype_len * 1000 + weighted
+    body: List[Stmt] = [Return(True, Int(str(sig)))]
+    sib: TaskDecl = TaskDecl(td.name + "_shape", [], True, Type("int", []),
+                             body)
+    return [sib]
+
+@describe_tensor
+task uses_tensor_shape(w: Tensor[F32, [2, 3]]) -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """F32 (len 3) * 1000 + weighted([2, 3]) = 23 -> 3023."""
+    return uses_tensor_shape_shape()
+
+# @case macro_type_tensor_builds_and_round_trips
+"""Tensor macro TM-S4 (DEC-TM-6): the BUILD/REIFY direction, and the ROUND
+TRIP -- reflect the decorated task's `Tensor[F32, [2, 3]]` parameter type,
+then immediately reconstruct a `Type` from the very `name`/`args`/`extents`
+fields just read (mirroring the shipped `MultiIndex` round-trip case's
+shape exactly) and give the injected sibling a parameter of that
+RECONSTRUCTED type. `reify_type`'s new `extents` arm must re-wrap them in a
+fresh `[...]` list for the checker to accept this as the SAME
+`Tensor[F32, [2, 3]]` the caller passes -- a wrong shape (an extra/missing
+extent, a swapped dtype) would be a compile-time argument-type mismatch at
+the call site below, not a wrong number, exactly as
+`built_tensor_fn`'s probe already confirmed by hand. `uses_tensor_rt`
+(original) returns 7; the round-tripped sibling accepts the SAME real
+`Tensor[F32, [2, 3]]` value and returns 42 -- 7*10+42=112 pins both landed,
+not just that the call type-checked. VM==native; also run through
+`tools/parity-asan.sh`."""
+from ast import *
+
+@macro
+task retype(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut new_params: List[Param] = []
+    for p in td.params:
+        t: Type = p.type_ann
+        rebuilt: Type = Type(t.name, t.args, t.extents)
+        new_params.append(Param(p.name, rebuilt))
+    body: List[Stmt] = [Return(True, Int("42"))]
+    sib: TaskDecl = TaskDecl(td.name + "_retyped", new_params, True,
+                             Type("int", []), body)
+    return [sib]
+
+@retype
+task uses_tensor_rt(w: Tensor[F32, [2, 3]]) -> int:
+    """d"""
+    return 7
+
+task main() -> int:
+    """d"""
+    mut w: Tensor[F32, [2, 3]] = Tensor[F32, [2, 3]]()
+    return uses_tensor_rt(w) * 10 + uses_tensor_rt_retyped(w)
+
+# @case macro_type_plain_additive
+"""Tensor macro TM-S4 (DEC-TM-6), ADDITIVITY: the pre-existing two-argument
+`Type(name, args)` constructor -- every item-macro case already in this
+tree uses exactly this shape -- must still compile and reify correctly now
+that `Type` carries a third, defaulted `extents` field. `make_plain` builds
+a plain `int` parameter type the OLD way (no `extents` argument at all) and
+the injected sibling both accepts and forwards it -- if the new field broke
+the two-argument constructor, or if a present-but-unused `extents` leaked a
+spurious bracket item into the reified annotation, this would be a compile
+error, not a wrong number. VM==native."""
+from ast import *
+
+@macro
+task make_plain(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    t: Type = Type("int", [])
+    body: List[Stmt] = [Return(True, Ident("x"))]
+    sib: TaskDecl = TaskDecl(td.name + "_plain", [Param("x", t)], True,
+                             Type("int", []), body)
+    return [sib]
+
+@make_plain
+task anchor_plain() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    return anchor_plain_plain(5)
+
+# @case macro_type_tensor_distinct_shapes
+"""Tensor macro TM-S4 (DEC-TM-6): a rank-1 `Tensor[F32, [4]]` and a
+differently-shaped, differently-typed `Tensor[I32, [2, 2]]` must reflect
+DISTINCTLY -- not a hardcoded or collapsed shape (extent ORDER itself is
+pinned separately, by `macro_type_tensor_reflects_dtype_and_extents`'s
+`[2, 3]` -> 23, since this case's own `[2, 2]` is order-symmetric).
+`shape_signature` folds each decorated task's one Tensor parameter into
+`dtype_len * 100000 + rank * 10000 + weighted(extents)`. `Tensor[F32,
+[4]]`: dtype F32 (len 3) -> 300000, rank 1 -> +10000, extents [4] -> +4 =
+310004. `Tensor[I32, [2, 2]]`: dtype I32 (len 3) -> 300000, rank 2 ->
++20000, extents [2, 2] -> +22 = 320022. A rank-1 shape reflecting with a
+one-element `extents` (never folded into `args`, and never confused with
+the bracket-less `Array[F32, N]` spelling) is exactly what keeps 310004
+from collapsing onto some rank-independent constant. VM==native."""
+from ast import *
+
+@macro
+task shape_signature(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut sig: int = 0
+    for p in td.params:
+        t: Type = p.type_ann
+        mut dtype_len: int = 0
+        for a in t.args:
+            dtype_len = len(a.name)
+        mut rank: int = 0
+        mut weighted: int = 0
+        for e in t.extents:
+            rank = rank + 1
+            match e:
+                case Int(text, pos):
+                    weighted = weighted * 10 + (ord(text) - ord("0"))
+                case _:
+                    pass
+        sig = dtype_len * 100000 + rank * 10000 + weighted
+    body: List[Stmt] = [Return(True, Int(str(sig)))]
+    sib: TaskDecl = TaskDecl(td.name + "_sig", [], True, Type("int", []),
+                             body)
+    return [sib]
+
+@shape_signature
+task rank1_tensor(w: Tensor[F32, [4]]) -> int:
+    """d"""
+    return 0
+
+@shape_signature
+task rank2_tensor(w: Tensor[I32, [2, 2]]) -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """310004 and 320022, distinct and combined as
+    rank1*1000000 + rank2 = 310004000000 + 320022 = 310004320022."""
+    return rank1_tensor_sig() * 1000000 + rank2_tensor_sig()
+
+# @case autograd_cross_elementwise_exact
+"""RETIRED-BUILTIN EDITION (gitea #50 TM-S7, DEC-TM-9): this case used to
+decorate the SAME body twice, once `@grad` (the C builtin) and once
+`@autograd` (the velo MACRO), and cross-check the two siblings' gradients
+for EXACT equality -- the oracle DEC-TM-10(3) names, the one no builtin
+ever had. TM-S7 retired the C builtin once that cross-check (and its
+siblings below) had already PROVEN the macro bit-exact against it, and
+handed the `@grad` NAME to the macro -- so there is no longer a second
+side to cross-check against. What remains is the hand-exact half alone,
+UNCHANGED: `L(w) = ((w0^2 - w0) + (w1^2 - w1))^2` (tensor `*`/`-`, two
+rank-1 index reads, scalar `+`/`*`) at w = [3, -2] -> loss = 144, grad =
+[120, -120], every intermediate a small F32 integer so the comparison is
+EXACT -- the GOLDEN values this case's own dual-decorated predecessor
+already confirmed the C builtin produced, now asserted directly against
+`@grad`'s only remaining implementation, the macro. REVIEW-CAUGHT NOTE
+(unchanged from the dual-decorated version): this body's own two products
+(`y = w * w`, `result = c * c`) are both SELF-multiplies, so a MUL adjoint
+that swaps which operand scales which contribution is INVISIBLE to this
+case's numbers alone -- `autograd_cross_ops_exact`'s isolated MUL case
+(`a * b`, distinct operands) is what actually catches that class; this
+case still catches every OTHER wrong VJP its own op mix reaches (alias,
+tensor `-`, index, and a self-MUL that changes the wrong operand's shape).
+
+Encoding (each bit set on FAILURE): 2 = wrong loss, 4 = wrong grad[0],
+8 = wrong grad[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = ((w0^2 - w0) + (w1^2 - w1))^2."""
+    y = w * w
+    z = y - w
+    a = z[0]
+    b = z[1]
+    c = a + b
+    result = c * c
+    return result
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 3.0
+    w[1] = -2.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 144.0:
+        bad = bad + 2
+    if g[0] != 120.0:
+        bad = bad + 4
+    if g[1] != -120.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case autograd_fd
+"""The FD-oracle half of DEC-TM-10 re-pointed at `@autograd`: the EXACT
+same body, same non-tidy values, and same tolerance as `grad_elementwise_fd`
+above -- a central-difference numerical gradient computed by calling the
+UNCHANGED, ordinary `loss` task (an `@autograd`-decorated task stays fully
+callable, exactly like `@grad`'s) at `w +/- eps`, sharing not one line with
+the macro it checks. Encoding (set on FAILURE): 16 = grad[0] outside
+tolerance, 32 = grad[1]."""
+from autograd import grad
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = ((w0^2 - w0) + (w1^2 - w1))^2."""
+    y = w * w
+    z = y - w
+    a = z[0]
+    b = z[1]
+    c = a + b
+    result = c * c
+    return result
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 1.3
+    w[1] = 0.7
+    mut g = Tensor[F32, [2]]()
+    loss_grad(w, g)
+    mut eps: float = 0.01
+    mut bad = 0
+
+    mut wp0 = Tensor[F32, [2]]()
+    wp0[0] = w[0] + eps
+    wp0[1] = w[1]
+    mut wm0 = Tensor[F32, [2]]()
+    wm0[0] = w[0] - eps
+    wm0[1] = w[1]
+    fd0 = (loss(wp0) - loss(wm0)) / (2.0 * eps)
+    if abs(g[0] - fd0) > 0.05:
+        bad = bad + 16
+
+    mut wp1 = Tensor[F32, [2]]()
+    wp1[0] = w[0]
+    wp1[1] = w[1] + eps
+    mut wm1 = Tensor[F32, [2]]()
+    wm1[0] = w[0]
+    wm1[1] = w[1] - eps
+    fd1 = (loss(wp1) - loss(wm1)) / (2.0 * eps)
+    if abs(g[1] - fd1) > 0.05:
+        bad = bad + 32
+
+    if bad == 0:
+        return 1
+    return bad
+
+# @case autograd_cross_ops_exact
+"""RETIRED-BUILTIN EDITION (gitea #50 TM-S7, DEC-TM-9): this case used to
+pair `@grad`/`@autograd` on ALIAS, `+`, `-`, `*`, the rank-1 tensor INDEX
+read, and one MULTI-INSTRUCTION CHAIN (`s = a + b; d = s - c; p = d * a;
+q = p` -- the shape most likely to expose a reachability
+(`_ag_mark_needed`) or accumulation-order bug a single-op case cannot),
+cross-checking each pair's gradients binary32-EXACT (DEC-TM-10(3)) -- the
+oracle no builtin ever had, and the whole reason this shape existed: this
+case's own DUAL-decorated predecessor carried NO hand-computed literal
+goldens at all, unlike every `grad_*_exact` case. TM-S7 retired the C
+builtin once that cross-check had already proven the macro bit-exact
+against it, so BEFORE deleting it this case's goldens were CAPTURED by
+running the then-current (pre-retirement) `@grad` builtin on this exact
+w = [2, 3, 5] and recording its output (see the tensor macro epic's TM-S7
+commit for the capture method): alias -> loss=2, grad=[1,0,0]; add ->
+loss=5, grad=[1,1,0]; sub -> loss=-1, grad=[1,-1,0]; mul -> loss=6,
+grad=[3,2,0]; index -> loss=5, grad=[0,0,1]; chain -> loss=0,
+grad=[2,2,-2]. Every comparison stays binary32-EXACT (no tolerance -- the
+macro runs the identical sequence of F32 operations the builtin did, so
+there is nothing to round differently). Encoding (set on FAILURE): 1 =
+alias, 2 = add, 4 = sub, 8 = mul, 16 = index, 32 = chain."""
+from autograd import grad
+
+
+@grad
+task alias_t(w: Tensor[F32, [3]]) -> float:
+    """c = a (alias)."""
+    a = w[0]
+    c = a
+    return c
+
+@grad
+task add_t(w: Tensor[F32, [3]]) -> float:
+    """c = a + b."""
+    a = w[0]
+    b = w[1]
+    c = a + b
+    return c
+
+@grad
+task sub_t(w: Tensor[F32, [3]]) -> float:
+    """c = a - b."""
+    a = w[0]
+    b = w[1]
+    c = a - b
+    return c
+
+@grad
+task mul_t(w: Tensor[F32, [3]]) -> float:
+    """c = a * b."""
+    a = w[0]
+    b = w[1]
+    c = a * b
+    return c
+
+@grad
+task index_t(w: Tensor[F32, [3]]) -> float:
+    """d = w[2] alone."""
+    d = w[2]
+    return d
+
+@grad
+task chain_t(w: Tensor[F32, [3]]) -> float:
+    """a = w[0]; b = w[1]; c = w[2]; s = a+b; d = s-c; p = d*a; q = p."""
+    a = w[0]
+    b = w[1]
+    c = w[2]
+    s = a + b
+    d = s - c
+    p = d * a
+    q = p
+    return q
+
+task main() -> int:
+    """See the case's own docstring for the captured goldens and encoding."""
+    mut w = Tensor[F32, [3]]()
+    w[0] = 2.0
+    w[1] = 3.0
+    w[2] = 5.0
+    mut bad = 0
+
+    mut g1 = Tensor[F32, [3]]()
+    l1 = alias_t_grad(w, g1)
+    if l1 != 2.0 or g1[0] != 1.0 or g1[1] != 0.0 or g1[2] != 0.0:
+        bad = bad + 1
+
+    mut g2 = Tensor[F32, [3]]()
+    l2 = add_t_grad(w, g2)
+    if l2 != 5.0 or g2[0] != 1.0 or g2[1] != 1.0 or g2[2] != 0.0:
+        bad = bad + 2
+
+    mut g3 = Tensor[F32, [3]]()
+    l3 = sub_t_grad(w, g3)
+    if l3 != -1.0 or g3[0] != 1.0 or g3[1] != -1.0 or g3[2] != 0.0:
+        bad = bad + 4
+
+    mut g4 = Tensor[F32, [3]]()
+    l4 = mul_t_grad(w, g4)
+    if l4 != 6.0 or g4[0] != 3.0 or g4[1] != 2.0 or g4[2] != 0.0:
+        bad = bad + 8
+
+    mut g5 = Tensor[F32, [3]]()
+    l5 = index_t_grad(w, g5)
+    if l5 != 5.0 or g5[0] != 0.0 or g5[1] != 0.0 or g5[2] != 1.0:
+        bad = bad + 16
+
+    mut g6 = Tensor[F32, [3]]()
+    l6 = chain_t_grad(w, g6)
+    if l6 != 0.0 or g6[0] != 2.0 or g6[1] != 2.0 or g6[2] != -2.0:
+        bad = bad + 32
+
+    if bad == 0:
+        return 1
+    return bad
+
+# @case autograd_const_tensor_exact
+"""`@autograd` admits non-differentiated Tensor CONSTANT parameters beside
+the one it differentiates (the fence DEC-TM-8(a) carries over unchanged
+from the builtin, even though v1's op set has no `matmul` to motivate it
+the way T7-2 did) -- `c = w + k` where `k` is a Tensor CONSTANT: `k` rides
+the forward pass unchanged and NEVER receives a gradient (`_ag_find_
+adjoint` returns "" for it, exactly mirroring `grad_target_adjoint`'s
+"untracked" arm), while `w` still gets one. w = [2, 5], k = [10, 10]:
+c = w + k = [12, 15]; d = c[0]; e = c[1]; loss = d + e = 27;
+dloss/dw = [1, 1] (k contributes nothing, correctly)."""
+from autograd import grad
+
+# gitea #114 (classifier C8): EVERY Tensor parameter is differentiated
+# now, so 'k' is marked CONSTANT here -- which is what it always was,
+# said out loud. The oracle, the numbers and the sibling's arity are
+# unchanged; before #114 the same program got 'k' held constant with
+# no way to ask for its gradient and no diagnostic saying so.
+@grad[constants=[k]]
+task loss(w: Tensor[F32, [2]], k: Tensor[F32, [2]]) -> float:
+    """c = w + k (k a constant); loss = c[0] + c[1]."""
+    c = w + k
+    d = c[0]
+    e = c[1]
+    total = d + e
+    return total
+
+task main() -> int:
+    """See the case's own docstring."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 2.0
+    w[1] = 5.0
+    mut k = Tensor[F32, [2]]()
+    k[0] = 10.0
+    k[1] = 10.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, k, g)
+    mut bad = 0
+    if loss_val != 27.0:
+        bad = bad + 2
+    if g[0] != 1.0:
+        bad = bad + 4
+    if g[1] != 1.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case autograd_unreached_instr_no_adjoint
+"""`_ag_mark_needed`'s backward-reachability walk (mirrors `grad_mark_
+needed`): an instruction that never feeds the returned value gets no
+adjoint contribution at all, even though it reads the differentiated
+parameter. `dead = w[1]` is bound but never used; only `a = w[0]` feeds
+the return. If reachability were broken (every instruction marked
+needed, or the dead one's read wrongly contributing), `dead`'s own
+non-existent gradient could not corrupt anything observable here BUT a
+broken sweep order or a wrongly-skipped LIVE instruction would show up as
+grad[0] != 1.0 -- this case exists to make the walk explicit and pin
+grad[1] stays exactly 0.0 (never touched, not merely small)."""
+from autograd import grad
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """dead = w[1] is bound but never reaches the return."""
+    a = w[0]
+    dead = w[1]
+    return a
+
+task main() -> int:
+    """grad = [1, 0] exactly."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 7.0
+    w[1] = 9.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 7.0:
+        bad = bad + 2
+    if g[0] != 1.0:
+        bad = bad + 4
+    if g[1] != 0.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case autograd_alias_tensoradd_exact
+"""RETIRED-BUILTIN EDITION (gitea #50 TM-S7, DEC-TM-9): a bare IDENT ALIAS
+and a tensor-tensor ADD where BOTH operands are the SAME tracked tensor
+(so `w`'s adjoint accumulates TWO separate contributions, one through each
+path) -- a shape neither `grad_elementwise_exact`/`autograd_cross_ops_exact`
+(whose ADD case has only ONE tracked operand) nor `autograd_const_tensor_
+exact` (whose `+` operand is an untracked CONSTANT) exercises. Formerly
+run BOTH ways (`@grad`, the C builtin, and `@autograd`, the macro) and
+cross-checked binary32-EXACT; TM-S7 retired the C builtin once that
+cross-check had already proven the macro bit-exact against it, so only the
+hand-derived half remains, UNCHANGED (w = [3, -2]: loss = 2, grad =
+[2, 2] -- see `grad_alias_tensoradd_exact` above for the full derivation).
+Encoding (set on FAILURE): 2 = wrong loss, 4 = wrong grad[0], 8 = wrong
+grad[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = (alias(w) + w)[0] + (alias(w) + w)[1]."""
+    y = w
+    z = y + w
+    a = z[0]
+    b = z[1]
+    c = a + b
+    return c
+
+task main() -> int:
+    """See the case's own docstring for the derivation and encoding."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 3.0
+    w[1] = -2.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 2.0:
+        bad = bad + 2
+    if g[0] != 2.0:
+        bad = bad + 4
+    if g[1] != 2.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case autograd_cross_relu_exact
+"""RETIRED-BUILTIN EDITION (gitea #50 TM-S7, DEC-TM-9): the per-KERNEL
+cross-oracle for `relu()` used to decorate this body once `@grad` (the C
+builtin) and once `@autograd` (the macro), comparing both against the
+hand-exact numbers AND against each other, element by element, bit-exact
+-- TM-S7 retired the C builtin once that comparison had already proven the
+macro bit-exact against it, so only the hand-exact half remains,
+UNCHANGED.
+
+w = [3, -2, 0]: relu(w) = [3, 0, 0], loss = 3, mask = [1, 0, 0] (w[2] is
+exactly 0, so its mask is 0 under relu's strict '> 0.0' convention) ->
+grad = [1, 0, 0]. Encoding (set on FAILURE): 2 = wrong loss, 4/8/16 = wrong
+grad[0]/[1]/[2]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [3]]) -> float:
+    """L(w) = relu(w)[0] + relu(w)[1] + relu(w)[2]."""
+    y = w.relu()
+    a = y[0]
+    b = y[1]
+    c = y[2]
+    d = a + b
+    e = d + c
+    return e
+
+task main() -> int:
+    """See the case's own docstring for the derivation and encoding."""
+    mut w = Tensor[F32, [3]]()
+    w[0] = 3.0
+    w[1] = -2.0
+    w[2] = 0.0
+    mut g = Tensor[F32, [3]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 3.0:
+        bad = bad + 2
+    if g[0] != 1.0:
+        bad = bad + 4
+    if g[1] != 0.0:
+        bad = bad + 8
+    if g[2] != 0.0:
+        bad = bad + 16
+    if bad == 0:
+        return 1
+    return bad
+
+# @case autograd_cross_sum_exact
+"""RETIRED-BUILTIN EDITION (gitea #50 TM-S7, DEC-TM-9): the per-KERNEL
+cross-oracle for `sum()` (a full reduction's adjoint broadcasts the scalar
+seed into every element; no mask to read here, unlike relu) used to
+decorate this body once `@grad` and once `@autograd` and compare both
+against the hand-exact numbers and against each other; TM-S7 retired the
+C builtin once that comparison had already proven the macro bit-exact
+against it, so only the hand-exact half remains, UNCHANGED.
+
+L(w) = sum(w * w). w = [3, -2]: y = w*w = [9, 4], loss = sum(y) = 13,
+grad = [6, -4]. Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong
+grad[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = sum(w * w)."""
+    y = w * w
+    s = y.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the derivation and encoding."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 3.0
+    w[1] = -2.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 13.0:
+        bad = bad + 2
+    if g[0] != 6.0:
+        bad = bad + 4
+    if g[1] != -4.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case autograd_cross_matmul_exact
+"""RETIRED-BUILTIN EDITION (gitea #50 TM-S7, DEC-TM-9): the per-KERNEL
+cross-oracle for `matmul()`, deliberately NON-square (`p` is [2, 3], `q`
+is [3, 2] -- `grad_matmul_nonsquare_exact` above has the review rationale:
+square operands cannot distinguish a swapped result-shape or a
+transposed-wrong-side adjoint, since [2, 2] @ [2, 2] -> [2, 2] either way)
+used to decorate this body once `@grad` and once `@autograd` and compare
+both against the hand-exact numbers and against each other; TM-S7 retired
+the C builtin once that comparison had already proven the macro bit-exact
+against it, so only the hand-exact half remains, UNCHANGED.
+
+p = [[1, 2, 3], [4, 5, 6]], q = [[1, 2], [3, 4], [5, 6]]: c = p @ q =
+[[22, 28], [49, 64]], loss = sum(c) = 163; dp = dc @ q^T with dc all-ones,
+q^T = [[1, 3, 5], [2, 4, 6]], so dp = [[3, 7, 11], [3, 7, 11]] -- `p`'s OWN
+shape ([2, 3]), not `c`'s ([2, 2]). Encoding (set on FAILURE): 2 = wrong
+loss, 4/8/16/32/64/128 = wrong grad[0,0]/[0,1]/[0,2]/[1,0]/[1,1]/[1,2]."""
+from autograd import grad
+
+
+# gitea #114 (classifier C8): EVERY Tensor parameter is differentiated
+# now, so 'q' is marked CONSTANT here -- which is what it always was,
+# said out loud. The oracle, the numbers and the sibling's arity are
+# unchanged; before #114 the same program got 'q' held constant with
+# no way to ask for its gradient and no diagnostic saying so.
+@grad[constants=[q]]
+task loss(p: Tensor[F32, [2, 3]], q: Tensor[F32, [3, 2]]) -> float:
+    """L(p, q) = sum(p.matmul(q))."""
+    c = p.matmul(q)
+    s = c.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the derivation and encoding."""
+    mut p = Tensor[F32, [2, 3]]()
+    p[0, 0] = 1.0
+    p[0, 1] = 2.0
+    p[0, 2] = 3.0
+    p[1, 0] = 4.0
+    p[1, 1] = 5.0
+    p[1, 2] = 6.0
+    mut q = Tensor[F32, [3, 2]]()
+    q[0, 0] = 1.0
+    q[0, 1] = 2.0
+    q[1, 0] = 3.0
+    q[1, 1] = 4.0
+    q[2, 0] = 5.0
+    q[2, 1] = 6.0
+    mut g = Tensor[F32, [2, 3]]()
+    loss_val = loss_grad(p, q, g)
+    mut bad = 0
+    if loss_val != 163.0:
+        bad = bad + 2
+    if g[0, 0] != 3.0:
+        bad = bad + 4
+    if g[0, 1] != 7.0:
+        bad = bad + 8
+    if g[0, 2] != 11.0:
+        bad = bad + 16
+    if g[1, 0] != 3.0:
+        bad = bad + 32
+    if g[1, 1] != 7.0:
+        bad = bad + 64
+    if g[1, 2] != 11.0:
+        bad = bad + 128
+    if bad == 0:
+        return 1
+    return bad
+
+# @case raw_socket_get_prefix_round_trip
+"""m"""
+task server(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    reqr = sock_read(c, 256)
+    mut req_ok: bool = False
+    match reqr:
+        case IoError(p, code):
+            return 0
+        case rv:
+            req_ok = rv == "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    wr = sock_write(c, "HTTP/1.1 200 OK\r\n\r\nhi")
+    mut wr_ok: bool = False
+    match wr:
+        case IoError(p, code):
+            return 0
+        case wv:
+            wr_ok = wv == 21
+    close(c)
+    close(s)
+    if req_ok and wr_ok:
+        return 1
+    return 0
+
+task client(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    rdy: int = recv(ready)
+    c: Socket = connect("127.0.0.1", rdy) !
+    wr = sock_write(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    mut wr_ok: bool = False
+    match wr:
+        case IoError(p, code):
+            return 0
+        case xv:
+            wr_ok = xv == 27
+    reqr = sock_read(c, 256)
+    mut req_ok: bool = False
+    match reqr:
+        case IoError(p, code):
+            return 0
+        case yv:
+            req_ok = yv == "HTTP/1.1 200 OK\r\n\r\nhi"
+    close(c)
+    if wr_ok and req_ok:
+        return 1
+    return 0
+
+task main() -> int:
+    """A loopback TCP round trip whose payload begins with "GET " -- the
+    four bytes a length-prefixed framed reader (sock_recv) would misread as
+    a huge length. Both sides sock_read/sock_write raw bytes; each side
+    verifies its own exchange internally and reports 1 only on a full,
+    byte-exact match -- so a divergence anywhere fails loudly rather than
+    being buried in arithmetic (gitea #55 slice S1)."""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut server_ok: bool = False
+    mut client_ok: bool = False
+    with Domain() as d:
+        srv = spawn server(port, ready) inside d
+        cli = spawn client(port, ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(p, c):
+                client_ok = False
+            case v:
+                client_ok = v == 1
+        rs = await srv
+        match rs:
+            case IoError(p, c):
+                server_ok = False
+            case v:
+                server_ok = v == 1
+    if server_ok and client_ok:
+        return 1
+    return 0
+
+# @case raw_socket_partial_read_loop
+"""m"""
+task server(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    mut acc: str = ""
+    mut go: bool = True
+    mut had_error: bool = False
+    while go:
+        chunkr = sock_read(c, 4)
+        match chunkr:
+            case IoError(p, code):
+                had_error = True
+                go = False
+            case cv:
+                if len(cv) == 0:
+                    go = False
+                else:
+                    acc = acc + cv
+                    if len(acc) >= 12:
+                        go = False
+    close(c)
+    close(s)
+    if had_error:
+        return 0
+    if acc == "AAAABBBBCCCC":
+        return 1
+    return 0
+
+task client(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    rdy: int = recv(ready)
+    c: Socket = connect("127.0.0.1", rdy) !
+    w1 = sock_write(c, "AAAABBBB")
+    mut ok: bool = False
+    match w1:
+        case IoError(p, code):
+            ok = False
+        case v:
+            ok = v == 8
+    time.sleep(10ms)
+    w2 = sock_write(c, "CCCC")
+    match w2:
+        case IoError(p, code):
+            ok = False
+        case v:
+            ok = ok and v == 4
+    close(c)
+    if ok:
+        return 1
+    return 0
+
+task main() -> int:
+    """A partial-read accumulation loop: sock_read's `max` (4) is smaller
+    than each write (8 then 4 bytes, sent as two separate sock_writes with
+    a gap between them), so the server must call sock_read repeatedly and
+    concatenate until it has accumulated the whole 12-byte message --
+    pinning that a raw read returns only what is CURRENTLY available, never
+    more than `max`, and never blocks for a full message (gitea #55 slice
+    S1)."""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut server_ok: bool = False
+    mut client_ok: bool = False
+    with Domain() as d:
+        srv = spawn server(port, ready) inside d
+        cli = spawn client(port, ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(p, c):
+                client_ok = False
+            case v:
+                client_ok = v == 1
+        rs = await srv
+        match rs:
+            case IoError(p, c):
+                server_ok = False
+            case v:
+                server_ok = v == 1
+    if server_ok and client_ok:
+        return 1
+    return 0
+import time
+# @case raw_socket_clean_eof
+"""m"""
+task server(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    close(c)
+    close(s)
+    return 1
+
+task client(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    rdy: int = recv(ready)
+    c: Socket = connect("127.0.0.1", rdy) !
+    reqr = sock_read(c, 64)
+    mut ok: bool = False
+    match reqr:
+        case IoError(p, code):
+            ok = False
+        case v:
+            ok = len(v) == 0
+    close(c)
+    if ok:
+        return 1
+    return 0
+
+task main() -> int:
+    """A clean peer close: the server accepts and closes without writing
+    anything. The client's sock_read must return an EMPTY str as SUCCESS
+    (not an IoError) -- pinning the EOF convention (gitea #55 slice S1)."""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut ok: bool = False
+    with Domain() as d:
+        srv = spawn server(port, ready) inside d
+        cli = spawn client(port, ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(p, c):
+                ok = False
+            case v:
+                ok = v == 1
+        rs = await srv
+    if ok:
+        return 1
+    return 0
+
+# @case raw_socket_write_after_peer_close_ioerror
+"""m"""
+task server(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    close(c)
+    close(s)
+    return 1
+
+task client(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    rdy: int = recv(ready)
+    c: Socket = connect("127.0.0.1", rdy) !
+    w1 = sock_write(c, "first-message-bytes-enough-to-notice")
+    time.sleep(150ms)
+    w2 = sock_write(c, "second-message-bytes-should-fail-now")
+    mut got_error: bool = False
+    match w2:
+        case IoError(p, code):
+            got_error = True
+        case v:
+            got_error = False
+    close(c)
+    if got_error:
+        return 1
+    return 0
+
+task main() -> int:
+    """A genuine peer failure: the server closes its end right after
+    accepting. The client's SECOND raw write (after the RST has had time
+    to arrive) must come back as an IoError VALUE -- the EXPECTED half of
+    `int ! IoError` -- not a fault; pinning that a real fd/peer failure on
+    sock_write is checked, unlike sock_send's fault-only contract (gitea
+    #55 slice S1)."""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut ok: bool = False
+    with Domain() as d:
+        srv = spawn server(port, ready) inside d
+        cli = spawn client(port, ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(p, c):
+                ok = False
+            case v:
+                ok = v == 1
+        rs = await srv
+    if ok:
+        return 1
+    return 0
+import time
+# @case raw_socket_closed_arg_faults_native
+"""m"""
+task main() -> int:
+    """A closed Socket used for a raw write FAULTS on both backends (never
+    an IoError value) -- the same "bad argument" posture sock_send's own
+    fd check uses; a backend that wrapped it as an IoError value would
+    diff (the fault outcome differs from a returned/matched value; gitea
+    #55 slice S1)."""
+    match listen(0):
+        case IoError(p, c):
+            return 0
+        case s:
+            close(s)
+            r = sock_write(s, "x")
+            return 1
+
+# @case native_http_parse_get_two_headers
+"""m"""
+import http
+task main() -> int:
+    """A well-formed GET request line + two headers, no body -- gitea #55
+    S3. Checksum: 3 (path len 5, "/a/b") wait -- see body: method="GET"(3),
+    path="/a/b"(4), version="HTTP/1.1"(8), 2 headers, body "" (0).
+    3*100000 + 4*10000 + 8*1000 + 2*100 + 0 = 348200."""
+    raw = ("GET /a/b HTTP/1.1\r\nHost: example.com\r\n" +
+           "User-Agent: velo\r\n\r\n")
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, _):
+            return -1
+        case http.Incomplete(why):
+            return -1
+        case req:
+            return (len(req.method) * 100000 + len(req.path) * 10000 +
+                    len(req.version) * 1000 + len(req.headers) * 100 +
+                    len(req.body))
+
+# @case native_http_parse_post_content_length_body
+"""m"""
+import http
+task main() -> int:
+    """A POST with a Content-Length body -- the body is read exactly, no
+    more, no less, even though `raw` has trailing bytes past it (a
+    pipelined byte an HTTP/1.1 keep-alive peer might already have sent;
+    v1 does not pipeline, but the SLICE must still stop at the boundary).
+    Checksum checks CONTENT, not just lengths -- a same-LENGTH,
+    shifted-by-one body slice must still be caught (a length-only
+    checksum's own teeth-check finding, gitea #55 S3): header[0]=host/x,
+    header[1]=content-length/5, body=="hello" EXACTLY.
+    100000 (host name) + 10000 (host value) + 1000 (content-length name)
+    + 100 (content-length value) + 10 (body exact) + 4 (method len) =
+    111114."""
+    raw = ("POST /submit HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n" +
+           "helloEXTRA")
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, _):
+            return -1
+        case http.Incomplete(why):
+            return -1
+        case req:
+            mut score: int = 0
+            if len(req.headers) == 2:
+                if req.headers[0].name == "host" and req.headers[0].value == "x":
+                    score = score + 100000 + 10000
+                if (req.headers[1].name == "content-length" and
+                        req.headers[1].value == "5"):
+                    score = score + 1000 + 100
+            if req.body == "hello":
+                score = score + 10
+            return score + len(req.method)
+
+# @case native_http_parse_missing_version
+"""m"""
+import http
+task main() -> int:
+    """A request line missing the HTTP version token entirely (only two
+    space-separated tokens) is a 400, not a fault -- checksum encodes
+    which reject fired (400 vs some other status) as well as the msg
+    class."""
+    raw = "GET /only-two-tokens\r\n\r\n"
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, _):
+            return status
+        case http.Incomplete(why):
+            return 0
+        case req:
+            return -1
+
+# @case native_http_parse_bad_http_version
+"""m"""
+import http
+task main() -> int:
+    """A request line with three well-formed tokens but a version that is
+    neither `HTTP/1.1` nor `HTTP/1.0` is a 505, NOT a 400 (gitea #308 --
+    RFC 9110 section 15.6.6, "HTTP Version Not Supported": the token IS a
+    syntactically valid `HTTP/<digits>.<digits>` version, this module
+    simply does not speak it). `HTTP/2.0` (never `HTTP/1.0`, gitea #195
+    DEC-195-4: `parse_request` now accepts THAT one -- see
+    `native_http_keepalive_http10_closes`'s own pin for its accepted,
+    close-by-default connection semantics). The MALFORMED-token shape
+    (not well-formed at all, still a 400) is
+    `native_http_parse_malformed_http_version`'s own pin."""
+    raw = "GET / HTTP/2.0\r\n\r\n"
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, _):
+            return status
+        case http.Incomplete(why):
+            return 0
+        case req:
+            return -1
+
+# @case native_http_parse_malformed_http_version
+"""m"""
+import http
+task main() -> int:
+    """A version token that is not even well-formed `HTTP/<digits>.
+    <digits>` (gitea #308) stays a 400 -- distinct from `native_http_
+    parse_bad_http_version`'s well-formed-but-unsupported 505. Checksum
+    folds three shapes together: no minor at all (`HTTP/1`), a non-digit
+    major (`HTTPS/1.1` -- note the name itself is wrong, not just the
+    digits), and a non-digit minor (`HTTP/1.x`)."""
+    raw1 = "GET / HTTP/1\r\nHost: x\r\n\r\n"
+    raw2 = "GET / HTTPS/1.1\r\nHost: x\r\n\r\n"
+    raw3 = "GET / HTTP/1.x\r\nHost: x\r\n\r\n"
+    mut a: int = -1
+    mut b: int = -1
+    mut c: int = -1
+    match http.parse_request(raw1):
+        case http.HttpError(msg, status, _):
+            a = status
+        case http.Incomplete(why):
+            a = 0
+        case req:
+            a = -1
+    match http.parse_request(raw2):
+        case http.HttpError(msg, status, _):
+            b = status
+        case http.Incomplete(why):
+            b = 0
+        case req:
+            b = -1
+    match http.parse_request(raw3):
+        case http.HttpError(msg, status, _):
+            c = status
+        case http.Incomplete(why):
+            c = 0
+        case req:
+            c = -1
+    return a * 1000000 + b * 1000 + c
+
+# @case native_http_parse_header_no_colon
+"""m"""
+import http
+task main() -> int:
+    """A header line with no ':' is a 400."""
+    raw = "GET / HTTP/1.1\r\nThisHasNoColon\r\n\r\n"
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, _):
+            return status
+        case http.Incomplete(why):
+            return 0
+        case req:
+            return -1
+
+# @case native_http_parse_bad_content_length
+"""m"""
+import http
+task main() -> int:
+    """A non-integer Content-Length is a 400 (checksum folds in a second,
+    negative-looking Content-Length probed the same way, since the
+    hand-rolled digit scanner refuses a leading '-' identically to any
+    other non-digit). Both carry `Host` (gitea #305) so the 400 this case
+    checks for is unambiguously the Content-Length reject, not the newer
+    missing-Host one (which would also be 400 and leave the checksum
+    unchanged, but would no longer be testing what this case's own name
+    says it tests)."""
+    raw1 = "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: notanumber\r\n\r\n"
+    raw2 = "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: -5\r\n\r\n"
+    mut a: int = -1
+    mut b: int = -1
+    match http.parse_request(raw1):
+        case http.HttpError(msg, status, _):
+            a = status
+        case http.Incomplete(why):
+            a = 0
+        case req:
+            a = -1
+    match http.parse_request(raw2):
+        case http.HttpError(msg, status, _):
+            b = status
+        case http.Incomplete(why):
+            b = 0
+        case req:
+            b = -1
+    return a * 1000 + b
+
+# @case native_http_parse_incomplete_body
+"""m"""
+import http
+task main() -> int:
+    """A Content-Length longer than the bytes actually present is
+    `Incomplete` (not an `HttpError`) -- the accumulation loop's own
+    signal to read on, gitea #55 S3, #1133. A SECOND probe with no blank
+    line seen at all (headers themselves incomplete) is `Incomplete` too,
+    via a different site in parse_request; each says what is missing.
+    Both carry `Host` (gitea #305): the Host check fires as soon as the
+    header block itself is complete, so raw1 -- headers complete, body
+    still short -- would otherwise earn a 400 for the wrong reason before
+    ever reaching the incomplete-body check this case exists to pin."""
+    raw1 = "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 20\r\n\r\nonly9byte"
+    raw2 = "GET / HTTP/1.1\r\nHost: x"
+    mut a: int = -1
+    mut b: int = -1
+    match http.parse_request(raw1):
+        case http.HttpError(msg, status, _):
+            a = status
+        case http.Incomplete(why):
+            print(why)
+            a = 7
+        case req:
+            a = -1
+    match http.parse_request(raw2):
+        case http.HttpError(msg, status, _):
+            b = status
+        case http.Incomplete(why):
+            print(why)
+            b = 7
+        case req:
+            b = -1
+    return 1000000 + a * 1000 + b
+
+# @case native_http_parse_oversize_header_block
+"""m"""
+import http
+task main() -> int:
+    """A header block over `max_header_bytes` is a 431 (gitea #308 --
+    RFC 6585 section 5's "Request Header Fields Too Large", replacing the
+    pre-#308 413), checked with the blank line PRESENT (so the size check,
+    not "incomplete", is what fires) -- gitea #55 S3/DEC-HTTP-9."""
+    mut pad: str = ""
+    mut i: int = 0
+    while i < 8200:
+        pad = pad + "x"
+        i += 1
+    raw = "GET / HTTP/1.1\r\nX-Pad: " + pad + "\r\n\r\n"
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, _):
+            return status
+        case http.Incomplete(why):
+            return 0
+        case req:
+            return -1
+
+# @case native_http_parse_request_target_at_limit
+"""m"""
+import http
+task main() -> int:
+    """A request-target of exactly `max_request_target_bytes` (2048)
+    bytes is ACCEPTED -- the boundary gitea #308 requires: returns
+    `len(req.path)` (2048) so the pin distinguishes "accepted" from any
+    other int a regression might return by accident."""
+    mut path: str = "/"
+    mut i: int = 0
+    while i < 2047:
+        path = path + "x"
+        i += 1
+    raw = "GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n"
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, _):
+            return -1
+        case http.Incomplete(why):
+            return -1
+        case req:
+            return len(req.path)
+
+# @case native_http_parse_request_target_too_long
+"""m"""
+import http
+task main() -> int:
+    """A request-target one byte OVER `max_request_target_bytes` (2049
+    bytes) is a 414 -- the OTHER half of gitea #308's boundary, one byte
+    past `native_http_parse_request_target_at_limit`'s accepted case."""
+    mut path: str = "/"
+    mut i: int = 0
+    while i < 2048:
+        path = path + "x"
+        i += 1
+    raw = "GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n"
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, _):
+            return status
+        case http.Incomplete(why):
+            return 0
+        case req:
+            return -1
+
+# @case native_http_read_request_loopback
+"""m"""
+from http import HttpError, Request, Header, read_request
+task server(port: int, ready: Chan[int]) -> int ! IoError:
+    """Listen, accept one client, read a full request via read_request,
+    split across two writes by the client below (G2/G6's partial-read
+    accumulation) -- PROMOTED TO NATIVE (gitea #110): read_request's
+    `Request ! HttpError` result crossing a spawn/await boundary closed
+    under #107; what kept THIS case VM-only afterward was the SEPARATE
+    Socket-argument fence (`spawn read_request(c, ...) inside d2` moves
+    `c`), closed here. `c` is therefore NOT closed again below --
+    ownership transferred to the spawned `read_request` at the `spawn`
+    statement, so that task's own teardown closes it (a post-join
+    `close(c)` would now be a checker error, "used after it was moved");
+    only the listener `s`, never passed to a spawn, is still closed
+    explicitly. Registered natively via
+    test_codegen_http_read_request_loopback_native
+    (assert_codegen_loaded_pure + assert_case_vm_int), replacing the old
+    VM-only test_codegen_http_read_request_loopback_vm.
+
+    `read_timeout`'s argument is OMITTED here again (gitea #251 fix):
+    `read_request`'s trailing default (`read_timeout: int =
+    default_read_timeout_ms`) used to need naming explicitly at every
+    spawn site (gitea #193 -- a spawn's native lowering required every
+    parameter of its callee supplied in the AST regardless of any
+    default), which is exactly the gap #251 closes -- the spawn's own
+    bind now fills an omitted trailing default the same way an ordinary
+    call's does."""
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    mut ok: bool = False
+    with Domain() as d2:
+        h = spawn read_request(c) inside d2
+        rr = await h
+        match rr:
+            case HttpError(msg, status, _):
+                ok = False
+            case req:
+                ok = (req.method == "POST" and req.path == "/submit" and
+                      req.body == "hello world" and len(req.headers) == 2)
+    close(s)
+    if ok:
+        return 1
+    return 0
+
+task client(port: int, ready: Chan[int]) -> int ! IoError:
+    """Connect and write a request in two chunks, split mid-header."""
+    rdy: int = recv(ready)
+    c: Socket = connect("127.0.0.1", rdy) !
+    part1: str = "POST /submit HTTP/1.1\r\nHost: x\r\nContent-Len"
+    part2: str = "gth: 11\r\n\r\nhello world"
+    wr1 = sock_write(c, part1)
+    mut ok1: bool = False
+    match wr1:
+        case IoError(path, code):
+            ok1 = False
+        case n:
+            ok1 = True
+    time.sleep(20ms)
+    wr2 = sock_write(c, part2)
+    mut ok2: bool = False
+    match wr2:
+        case IoError(path, code):
+            ok2 = False
+        case n:
+            ok2 = True
+    close(c)
+    if ok1 and ok2:
+        return 1
+    return 0
+
+task main() -> int:
+    """Spawn both sides under one Domain; succeed only if both agree."""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut server_ok: bool = False
+    mut client_ok: bool = False
+    with Domain() as d:
+        srv = spawn server(port, ready) inside d
+        cli = spawn client(port, ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                client_ok = False
+            case v:
+                client_ok = v == 1
+        rs = await srv
+        match rs:
+            case IoError(q, code):
+                server_ok = False
+            case v:
+                server_ok = v == 1
+    if server_ok and client_ok:
+        return 1
+    return 0
+import time
+# gitea #193: sock_read(s, n, timeout=<duration>) -- a deadline park on an fd,
+# in both backends, closing the http server's slow-client gap (G6/G9). See
+# docs/http-server-design.md's S1b-AS-LANDED section for the design; naming.md
+# R52 for the `timeout`/`read_timeout` naming. Five pins, (a)-(e) below,
+# mirroring the issue's own checklist; (f) lives in typecheck.velo
+# (error_sock_read_timeout_requires_duration /
+# error_sock_write_rejects_timeout_keyword).
+#
+# @case native_sock_read_timeout_completes_before_deadline
+"""pin (a): a read that completes before its deadline returns the data
+VALUE, not the timeout error -- the ordinary case, proving the keyword's
+presence changes nothing when the peer is not actually slow."""
+task reader(port: int, ready: Chan[int]) -> str ! IoError:
+    """d"""
+    match listen(port):
+        case IoError(p, code):
+            return "listen failed"
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            r = sock_read(c, 16, timeout=5000)
+            match r:
+                case IoError(path, code):
+                    return "IoError"
+                case data:
+                    return data
+    return "unreachable"
+
+task client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    sock_write(c, "hi there")!
+    close(c)
+    return 0
+
+task main() -> int ! IoError:
+    """d"""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: str = ""
+    with Domain() as d:
+        rd = spawn reader(port, ready) inside d
+        rdy: int = recv(ready)
+        _ = spawn client(rdy) inside d
+        r = (await rd) !
+    if r == "hi there":
+        return 1
+    return 0
+
+# @case native_sock_read_timeout_fires_bounded
+"""pin (b): a read whose peer sends NOTHING gets the timeout error value
+(`IoError(_, 1504)`, `VELO_ERROR_SOCKET_READ_TIMEOUT`), on both backends,
+and the deadline fires NEITHER too early NOR never -- bounded WITHOUT a
+wall-clock read. (`debug.uptime_ns()` used to need `velo_init`, which
+native's generated `main` never calls; gitea #252 gave it a lazy epoch so
+it now works on both backends, but an order proof stays simpler and exact
+where a threshold read would need slack.) The LOWER bound is proven by
+ORDER, not time: `marker` sleeps 50ms, well inside
+`reader`'s own 200ms deadline, and a `select` races the two futures --
+if `reader` had already finished (fired too early, before 50ms), its own
+case would win the race instead. The UPPER bound is the ordinary
+"eventually produces the timeout value" proof once the race is settled.
+Teeth (gitea #193's own review-anticipated failure mode, the #241
+lesson): with the deadline NEVER ARMED (a neutered fix), `reader` would
+park on `accept`'s fd forever and this whole case would hang the ctest
+worker -- so it is wrapped in an OUTER `Domain(3000ms)`, generous next to
+the 200ms/50ms inner numbers, so a regression here is a FAST, NAMED
+deadline fault (server's own future breaks, `assert_codegen_value`'s
+absolute check fails) rather than a hung suite."""
+task reader(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    match listen(port):
+        case IoError(p, code):
+            return -2
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            r = sock_read(c, 16, timeout=200)
+            match r:
+                case IoError(path, code):
+                    return code
+                case data:
+                    return -1
+    return -3
+
+task client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    time.sleep(1000ms)
+    close(c)
+    return 0
+
+task marker() -> int:
+    """d"""
+    time.sleep(50ms)
+    return 1
+
+task main() -> int ! IoError:
+    """d"""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut lower_ok: bool = False
+    mut got_code: int = 0
+    with Domain(3000ms) as guard:
+        rd = spawn reader(port, ready) inside guard
+        rdy: int = recv(ready)
+        _ = spawn client(rdy) inside guard
+        em = spawn marker() inside guard
+        select:
+            case v = await rd:
+                lower_ok = False
+                got_code = v !
+            case m = await em:
+                lower_ok = True
+                rv: int = (await rd) !
+                got_code = rv
+    if lower_ok and got_code == 1504:
+        return 1
+    return 0
+import time
+# @case native_sock_read_timeout_isolate_siblings_unaffected
+"""pin (c): a timed read inside a `with Domain(isolate=True)` handler that
+times out and returns NORMALLY (a value, never a fault -- DEC-193-2: a
+slow client is an ordinary event, not a bug) leaves an unrelated SIBLING
+connection under the SAME isolate=True Domain untouched. Two listeners
+(not one, to keep accept ORDER unambiguous between the two clients) so
+each connection's own handler is independent; `r_slow` must read the
+timeout code and `r_fast` the real payload, proving neither result
+leaked into or blocked the other."""
+task handler(c: Socket) -> int:
+    """d"""
+    r = sock_read(c, 16, timeout=150)
+    match r:
+        case IoError(path, code):
+            close(c)
+            return code
+        case data:
+            close(c)
+            if data == "fast-data":
+                return 1
+            return -1
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """d"""
+    l1: Socket = listen(0) !
+    l2: Socket = listen(0) !
+    send(ready, sock_port(l1))
+    send(ready, sock_port(l2))
+    mut r_slow: int = 0
+    mut r_fast: int = 0
+    with Domain(isolate=True) as d:
+        c1: Socket = accept(l1)!
+        h1 = spawn handler(c1) inside d
+        c2: Socket = accept(l2)!
+        h2 = spawn handler(c2) inside d
+        r_slow = await h1
+        r_fast = await h2
+    close(l1)
+    close(l2)
+    if r_slow == 1504 and r_fast == 1:
+        return 1
+    return 0
+
+task slow_client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    time.sleep(1000ms)
+    close(c)
+    return 0
+
+task fast_client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    sock_write(c, "fast-data")!
+    close(c)
+    return 0
+
+task main() -> int:
+    """d"""
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(ready) inside d
+        port_slow: int = recv(ready)
+        port_fast: int = recv(ready)
+        _ = spawn slow_client(port_slow) inside d
+        _ = spawn fast_client(port_fast) inside d
+        rs = await srv
+        match rs:
+            case IoError(p, code):
+                r = 0
+            case v:
+                r = v
+    return r
+import time
+# @case native_sock_read_timeout_cancel_not_timeout
+"""pin (d): a timed sock_read CANCELLED well before its own (long) deadline
+is CANCELLED, not timed out -- `d.cancel()` reaches the parked reader
+through the SAME termination path every other park uses
+(`velo_task_apply_signal`'s unconditional io+timer cancel set, CLAUDE.md's
+Termination Cleanup Invariant), so no new wiring was needed for this to
+work, and this pin is what proves it actually does: no leaked timer or io
+waiter (checked by the ASan tier over this same case, gitea #193's own
+ASan mandate) and a PROMPT return -- `reader`'s own deadline is 5000ms,
+the client outlives it at 3000ms, and `d.cancel()` fires at 100ms, so the
+inner Domain's join can only complete this fast if cancellation actually
+interrupted the park rather than waiting either duration out. The
+`with Domain() as d:` block is never explicitly `await`ed after
+`d.cancel()` (that raises, `native_domain_cancel_await_raises`'s own
+shape) -- its own scope exit drains the cancelled child silently, which
+is what lets this be an ABSOLUTE value pin rather than a crash-parity
+one. Teeth (the same #241-lesson net as pin (b)): an OUTER `Domain(2000ms)`
+guards against a cancellation regression reverting to "wait out the
+sock_read's own 5000ms deadline" -- which would blow the outer bound and
+fault instead of hanging."""
+task reader(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    match listen(port):
+        case IoError(p, code):
+            return -2
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            r = sock_read(c, 16, timeout=5000)
+            match r:
+                case IoError(path, code):
+                    return code
+                case data:
+                    return -1
+    return -3
+
+task client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    time.sleep(3000ms)
+    close(c)
+    return 0
+
+task main() -> int:
+    """d"""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut cancelled_promptly: bool = False
+    with Domain(2000ms) as guard:
+        with Domain() as d:
+            _ = spawn reader(port, ready) inside d
+            rdy: int = recv(ready)
+            _ = spawn client(rdy) inside d
+            time.sleep(100ms)
+            d.cancel()
+        cancelled_promptly = True
+    if cancelled_promptly:
+        return 1
+    return 0
+import time
+# @case native_http_serve_slow_client_408_then_healthy
+"""pin (e): `http.serve` closes G6/G9 end to end. A SLOW client connects
+and sends nothing; `_handle_conn`'s own `sock_read(..., timeout=
+read_timeout)` (threaded here as an EXPLICIT 200ms override --
+`serve_ready`'s own fence-lift finding: a spawn's native lowering needs
+every parameter of its callee named, default or not) fires, and
+`_handle_conn` answers `response_error(408)` before `close`ing -- so the
+slow client's own read (parked, no data of its own to send) receives that
+408 without this test having to guess when the server gave up. `serve`
+then accepts a SECOND, ordinary connection and answers 200 normally,
+proving one slow peer never blocks the accept loop (G6's whole point);
+`max_conns=2` ends the loop and `serve_ready`'s own return is the
+ACCEPTED count, checked absolutely alongside both clients' own readings."""
+from http import Handler, Request, Response, response, serve_ready
+
+struct SlowEchoHandler:
+    """d"""
+    def handle(self, req: Request) -> Response:
+        """d"""
+        return response(200, "ok")
+
+task slow_client(port: int) -> int:
+    """d"""
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            return 0
+        case c:
+            resp = sock_read(c, 4096, timeout=2000)
+            close(c)
+            match resp:
+                case IoError(ep2, code2):
+                    return 0
+                case body:
+                    if body.find(" 408 ") >= 0:
+                        return 1
+                    return 0
+
+task healthy_client(port: int) -> int:
+    """d"""
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            return 0
+        case c:
+            _ = sock_write(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            resp = sock_read(c, 4096, timeout=2000)
+            close(c)
+            match resp:
+                case IoError(ep2, code2):
+                    return 0
+                case body:
+                    if body.find(" 200 ") >= 0:
+                        return 1
+                    return 0
+
+task main() -> int:
+    """d"""
+    port = 0
+    h = SlowEchoHandler()
+    ready: Chan[int] = Chan()
+    mut r1: int = 0
+    mut r2: int = 0
+    mut srv_n: int = 0
+    with Domain(10000ms) as guard:
+        srv = spawn serve_ready(port, h, ready, 2, 200) inside guard
+        rdy: int = recv(ready)
+        c1 = spawn slow_client(rdy) inside guard
+        r1 = await c1
+        c2 = spawn healthy_client(rdy) inside guard
+        r2 = await c2
+        rs = await srv
+        match rs:
+            case IoError(a, b):
+                srv_n = 0
+            case n:
+                srv_n = n
+    if srv_n == 2 and r1 == 1 and r2 == 1:
+        return 1
+    return 0
+
+# gitea #306: sock_write(s, data, timeout=<duration>) -- the write twin of
+# #193's sock_read timeout above, a deadline park on writability in both
+# backends. Pins (a)-(e) mirror #193's own five one for one; none of these
+# five import a module, so assert_codegen_value (no loader) is the right
+# shape, same as the read side.
+
+# @case native_sock_write_timeout_completes_before_deadline
+"""pin (a): a write that completes before its deadline returns the byte
+count VALUE, not the timeout error -- the ordinary case, proving the
+keyword's presence changes nothing when the peer keeps draining its
+receive window."""
+task writer(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    match listen(port):
+        case IoError(p, code):
+            return -2
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            n = sock_write(c, "hi there", timeout=5000)
+            close(c)
+            match n:
+                case IoError(path, code):
+                    return -1
+                case count:
+                    return count
+    return -3
+
+task client(port: int) -> str:
+    """d"""
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            return ""
+        case c:
+            r = sock_read(c, 16, timeout=5000)
+            close(c)
+            match r:
+                case IoError(p, code):
+                    return ""
+                case data:
+                    return data
+
+task main() -> int ! IoError:
+    """d"""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut w: int = 0
+    mut got: str = ""
+    with Domain() as d:
+        wr = spawn writer(port, ready) inside d
+        rdy: int = recv(ready)
+        cl = spawn client(rdy) inside d
+        w = (await wr) !
+        got = await cl
+    if w == 8 and got == "hi there":
+        return 1
+    return 0
+
+# @case native_sock_write_timeout_fires_bounded
+"""pin (b): a write whose peer never reads gets the timeout error value
+(`IoError(_, 1505)`, `VELO_ERROR_SOCKET_WRITE_TIMEOUT`), on both backends,
+and the deadline fires NEITHER too early NOR never -- bounded WITHOUT a
+wall-clock read, the same order-vs-a-marker technique #193's own
+`native_sock_read_timeout_fires_bounded` uses. `_big_payload` (gitea #306's
+own helper, ~512 KiB, built by DOUBLING a 1-byte string 19 times -- O(n)
+total work, not the O(n^2) a naive `s = s + "x"` loop would cost) is well
+over a Linux loopback socket's default send/receive buffer, so `writer`'s
+writes cannot all complete against a peer that never drains it; the LOWER bound is proven by ORDER (`marker` sleeps 50ms, well
+inside `writer`'s own 200ms deadline, and a `select` races the two
+futures -- if `writer` had already finished, its own case would win the
+race instead), the UPPER bound is the ordinary "eventually produces the
+timeout value" proof once the race is settled. Teeth (the same #241-lesson
+net #193's pin (b) documents): with the deadline never armed, `writer`
+would park on the fd forever and this whole case would hang the ctest
+worker -- so it is wrapped in an OUTER `Domain(3000ms)`, generous next to
+the 200ms/50ms inner numbers, so a regression here is a FAST, NAMED
+deadline fault rather than a hung suite. `payload: str = _big_payload()` is
+bound to a LOCAL before the timed `sock_write` call, never passed as
+`sock_write(c, _big_payload(), timeout=200)` directly: the C backend's
+sockarg/dataarg/timeoutarg operands are RE-EVALUATED from source on every
+re-entry (the emitter's own doc comment), so an impure/expensive
+expression there is recomputed on every not-yet-writable/partial-write
+re-entry -- harmless here VALUE-wise (`_big_payload` is deterministic) but
+wasteful, and it is the same discipline every real `sock_write` call in
+`http.velo` already follows (`data: str = serialize_response(...)` always
+binds first). The writer repeats the write, at most 8 times, until one
+parks: a send buffer may take the first writes whole whatever their size
+(Windows takes two into an empty one), and only a write that waits can time
+out."""
+task _big_payload() -> str:
+    """d"""
+    mut chunk: str = "x"
+    mut i: int = 0
+    while i < 23:
+        chunk = chunk + chunk
+        i += 1
+    return chunk
+
+task writer(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    match listen(port):
+        case IoError(p, code):
+            return -2
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            payload: str = _big_payload()
+            mut writes: int = 0
+            while writes < 8:
+                n = sock_write(c, payload, timeout=200)
+                match n:
+                    case IoError(path, code):
+                        return code
+                    case count:
+                        writes += 1
+            return -1
+    return -3
+
+task client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    time.sleep(1000ms)
+    close(c)
+    return 0
+
+task marker() -> int:
+    """d"""
+    time.sleep(50ms)
+    return 1
+
+task main() -> int ! IoError:
+    """d"""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut lower_ok: bool = False
+    mut got_code: int = 0
+    with Domain(3000ms) as guard:
+        wr = spawn writer(port, ready) inside guard
+        rdy: int = recv(ready)
+        _ = spawn client(rdy) inside guard
+        em = spawn marker() inside guard
+        select:
+            case v = await wr:
+                lower_ok = False
+                got_code = v !
+            case m = await em:
+                lower_ok = True
+                rv: int = (await wr) !
+                got_code = rv
+    if lower_ok and got_code == 1505:
+        return 1
+    return 0
+import time
+# @case native_sock_write_timeout_isolate_siblings_unaffected
+"""pin (c): a timed write inside a `with Domain(isolate=True)` handler that
+times out and returns NORMALLY (a value, never a fault -- the write twin of
+DEC-193-2: a stalled peer is an ordinary event, not a bug) leaves an
+unrelated SIBLING connection under the SAME isolate=True Domain untouched.
+Two listeners (not one, to keep accept ORDER unambiguous between the two
+clients), mirroring #193's own `native_sock_read_timeout_isolate_siblings_
+unaffected`; `r_slow` must read the timeout code and `r_fast` the full byte
+count, proving neither result leaked into or blocked the other. The FAST
+client actively drains `_big_payload()` (rather than a tiny literal, unlike
+the read-side pin's "fast-data") because this pin's OWN mechanism needs the
+payload large enough to force `r_slow`'s write to park at all; 300ms (not
+150ms) gives the fast side a little extra margin to shuttle it back under
+load, and an OUTER `Domain(5000ms)` guards the whole case (the read-side
+pin has no outer guard; this one's data-transfer step is new enough
+mechanism to warrant the extra net). Each `@case` in this file is its own
+isolated program (`velo_case`'s own doc comment, tests/test_velo_case.h):
+`_big_payload` is therefore redefined LOCALLY in every one of pins
+(b)-(e) that needs it, never shared across case boundaries."""
+task _big_payload() -> str:
+    """d"""
+    mut chunk: str = "x"
+    mut i: int = 0
+    while i < 23:
+        chunk = chunk + chunk
+        i += 1
+    return chunk
+
+task handler(c: Socket, payload: str) -> int:
+    """`payload` three times: the code of the write that timed out, or the
+    bytes written. Three, because a send buffer may take the first writes
+    whole whatever their size (Windows takes two into an empty one)."""
+    mut total: int = 0
+    mut writes: int = 0
+    while writes < 3:
+        n = sock_write(c, payload, timeout=300)
+        match n:
+            case IoError(path, code):
+                close(c)
+                return code
+            case count:
+                total = total + count
+                writes += 1
+    close(c)
+    return total
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """d"""
+    l1: Socket = listen(0) !
+    l2: Socket = listen(0) !
+    payload: str = _big_payload()
+    send(ready, sock_port(l1))
+    send(ready, sock_port(l2))
+    mut r_slow: int = 0
+    mut r_fast: int = 0
+    with Domain(isolate=True) as d:
+        c1: Socket = accept(l1)!
+        h1 = spawn handler(c1, payload) inside d
+        c2: Socket = accept(l2)!
+        h2 = spawn handler(c2, payload) inside d
+        r_slow = await h1
+        r_fast = await h2
+    close(l1)
+    close(l2)
+    if r_slow == 1505 and r_fast == 3 * len(payload):
+        return 1
+    return 0
+
+task slow_client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    time.sleep(1000ms)
+    close(c)
+    return 0
+
+task fast_client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    mut done: bool = False
+    while not done:
+        r = sock_read(c, 65536, timeout=2000)
+        match r:
+            case IoError(p, code):
+                done = True
+            case data:
+                if data == "":
+                    done = True
+    close(c)
+    return 0
+
+task main() -> int:
+    """d"""
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain(5000ms) as guard:
+        srv = spawn server(ready) inside guard
+        port_slow: int = recv(ready)
+        port_fast: int = recv(ready)
+        _ = spawn slow_client(port_slow) inside guard
+        _ = spawn fast_client(port_fast) inside guard
+        rs = await srv
+        match rs:
+            case IoError(p, code):
+                r = 0
+            case v:
+                r = v
+    return r
+import time
+# @case native_sock_write_timeout_cancel_not_timeout
+"""pin (d): a timed sock_write CANCELLED well before its own (long) deadline
+is CANCELLED, not timed out -- the write twin of #193's own `native_sock_
+read_timeout_cancel_not_timeout`, proving `d.cancel()` reaches the parked
+writer through the SAME termination path every other park uses
+(`velo_task_apply_signal`'s unconditional io+timer cancel set, CLAUDE.md's
+Termination Cleanup Invariant) -- no new wiring was needed for this to
+work, and this pin is what proves it actually does: no leaked timer or io
+waiter (checked by the ASan tier over this same case) and a PROMPT return
+-- `writer`'s own deadline is 5000ms, the client outlives it at 3000ms, and
+`d.cancel()` fires at 100ms, so the inner Domain's join can only complete
+this fast if cancellation actually interrupted the park rather than
+waiting either duration out. `writer` writes `_big_payload()` against a
+peer that never reads, so it is genuinely parked (not merely about to
+return) the instant `d.cancel()` fires. Teeth (the same #241-lesson net as
+pin (b)): an OUTER `Domain(2000ms)` guards against a cancellation
+regression reverting to "wait out the sock_write's own 5000ms deadline" --
+which would blow the outer bound and fault instead of hanging."""
+task _big_payload() -> str:
+    """d"""
+    mut chunk: str = "x"
+    mut i: int = 0
+    while i < 23:
+        chunk = chunk + chunk
+        i += 1
+    return chunk
+
+task writer(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    match listen(port):
+        case IoError(p, code):
+            return -2
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            payload: str = _big_payload()
+            n = sock_write(c, payload, timeout=5000)
+            match n:
+                case IoError(path, code):
+                    return code
+                case count:
+                    return -1
+    return -3
+
+task client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    time.sleep(3000ms)
+    close(c)
+    return 0
+
+task main() -> int:
+    """d"""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut cancelled_promptly: bool = False
+    with Domain(2000ms) as guard:
+        with Domain() as d:
+            _ = spawn writer(port, ready) inside d
+            rdy: int = recv(ready)
+            _ = spawn client(rdy) inside d
+            time.sleep(100ms)
+            d.cancel()
+        cancelled_promptly = True
+    if cancelled_promptly:
+        return 1
+    return 0
+import time
+# @case native_http_serve_slow_write_client_closed_then_healthy
+"""pin (e): `http.serve` closes G6/G9's WRITE half end to end -- the write
+twin of #193's own `native_http_serve_slow_client_408_then_healthy`. A
+client connects, sends three pipelined requests, then reads NOTHING off the
+response -- so the server's own `_write_response_conn` (threaded here with
+an EXPLICIT `write_timeout=200` override, gitea #251's "a spawn's native
+lowering fills an omitted trailing default" closing the arity wall so
+every OTHER parameter here stays at its default) parks on writability,
+gets no cooperation from the stalled peer, and times out; `_handle_conn`
+now forces `conn_open = False` on that outcome (gitea #306 review
+Should-fix S1 -- the pre-fix code left `conn_open = persist`, and this
+request is plain HTTP/1.1 with no `Connection: close`, so `persist` is
+actually TRUE here: the connection would otherwise have looped back into
+another `sock_read` against a peer that never proved it was gone, only
+that it stopped reading).
+
+REVIEW TEETH (S2): the ORIGINAL form of this pin sequenced `r1 = await
+c1` BEFORE spawning the healthy client at all, so the healthy client
+never started until the STALLED client's own 1500ms sleep-then-close had
+already ended the connection on ITS OWN, independent of whatever
+`write_timeout` was passed -- changing `write_timeout` from 200 to 60000
+left the pin GREEN either way (measured in review). This form instead
+races `await srv` against a `marker` that fires at 1500ms -- well after
+the 200ms `write_timeout` but well before the stalled client's own
+3000ms sleep -- so `srv_first` can only be true if the SERVER'S OWN
+timeout, not the peer's eventual close, is what freed the accept loop to
+reach `max_conns`."""
+from http import Handler, Request, Response, response, serve_ready
+import time
+task _big_payload() -> str:
+    """d"""
+    mut chunk: str = "x"
+    mut i: int = 0
+    while i < 23:
+        chunk = chunk + chunk
+        i += 1
+    return chunk
+
+struct SlowHandler:
+    """d"""
+    def handle(self, req: Request) -> Response:
+        """d"""
+        return response(200, _big_payload())
+
+task stalled_client(port: int) -> int:
+    """d"""
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            return 0
+        case c:
+            # Three pipelined requests, so three responses: a send buffer may
+            # take the first writes whole whatever their size (Windows takes
+            # two into an empty one), and only a write that waits times out.
+            req: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+            n = sock_write(c, req + req + req, timeout=2000)
+            match n:
+                case IoError(p2, code2):
+                    close(c)
+                    return 0
+                case count:
+                    pass
+            # NEVER reads the response -- deliberately, like every other
+            # write-timeout pin's own stalled client (b)/(c)/(d): reading
+            # even once would drain part of the response and help the
+            # server's write make progress, which is exactly the
+            # backpressure this pin needs to NOT happen. 3000ms, well
+            # past both the server's 200ms write_timeout AND the 1500ms
+            # marker below, so a pass can only come from the SERVER'S own
+            # timeout ending the connection, never from this peer closing
+            # first.
+            time.sleep(3000ms)
+            close(c)
+            return 1
+
+task healthy_client(port: int) -> int:
+    """d"""
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            return 0
+        case c:
+            _ = sock_write(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            resp = sock_read(c, 4096, timeout=2000)
+            close(c)
+            match resp:
+                case IoError(ep2, code2):
+                    return 0
+                case body:
+                    if body.find(" 200 ") >= 0:
+                        return 1
+                    return 0
+
+task marker() -> int:
+    """d"""
+    time.sleep(1500ms)
+    return 1
+
+task main() -> int:
+    """d"""
+    port = 0
+    h = SlowHandler()
+    ready: Chan[int] = Chan()
+    mut r2: int = 0
+    mut srv_n: int = 0
+    mut srv_first: bool = False
+    with Domain(10000ms) as guard:
+        srv = spawn serve_ready(port, h, ready, 2, 5000, 200) inside guard
+        rdy: int = recv(ready)
+        spawn stalled_client(rdy) inside guard
+        time.sleep(100ms)
+        c2 = spawn healthy_client(rdy) inside guard
+        r2 = await c2
+        em = spawn marker() inside guard
+        select:
+            case rs = await srv:
+                srv_first = True
+                match rs:
+                    case IoError(a, b):
+                        srv_n = 0
+                    case n:
+                        srv_n = n
+            case m = await em:
+                srv_first = False
+                rs2 = await srv
+                match rs2:
+                    case IoError(a2, b2):
+                        srv_n = 0
+                    case n2:
+                        srv_n = n2
+    if srv_first and srv_n == 2 and r2 == 1:
+        return 1
+    return 0
+
+# @case native_http_response_200_with_header
+"""m"""
+import http
+task main() -> int:
+    """A 200 with a body and one caller-set header -- exact serialized
+    bytes, gitea #55 S4. Header names render lowercase (`Header`'s own
+    convention, reused verbatim from the request side); Content-Length/
+    Connection are ALWAYS appended after the caller's own headers
+    (DEC-HTTP-5). `Date` (gitea #305) is stripped before the exact-bytes
+    compare -- its own VALUE is non-deterministic (the current time); its
+    FORMAT is pinned separately by native_http_response_date_header_
+    format. Every other exact-bytes case in this file strips it the same
+    way, for the same reason."""
+    mut r: http.Response = http.response(200, "hi")
+    http.response_set_header(r, "X-Request-Id", "abc123")
+    raw: str = http.serialize_response(r)
+    d_start: int = raw.find("Date: ")
+    d_end: int = raw.find("GMT\r\n") + 5
+    got: str = raw[0:d_start] + raw[d_end:len(raw)]
+    want: str = ("HTTP/1.1 200 OK\r\n" +
+                 "content-type: text/plain; charset=utf-8\r\n" +
+                 "x-request-id: abc123\r\n" +
+                 "Content-Length: 2\r\n" +
+                 "Connection: close\r\n" +
+                 "\r\n" +
+                 "hi")
+    if got == want:
+        return 1
+    return 0
+
+# @case native_http_response_204_empty_body
+"""m"""
+import http
+task main() -> int:
+    """204 with an empty body -- Content-Length: 0 is still present,
+    never omitted for an empty body. `Date` stripped (gitea #305) --
+    see native_http_response_200_with_header's own docstring."""
+    r: http.Response = http.response(204, "")
+    raw: str = http.serialize_response(r)
+    d_start: int = raw.find("Date: ")
+    d_end: int = raw.find("GMT\r\n") + 5
+    got: str = raw[0:d_start] + raw[d_end:len(raw)]
+    want: str = ("HTTP/1.1 204 No Content\r\n" +
+                 "content-type: text/plain; charset=utf-8\r\n" +
+                 "Content-Length: 0\r\n" +
+                 "Connection: close\r\n" +
+                 "\r\n")
+    if got == want:
+        return 1
+    return 0
+
+# @case native_http_response_error_404
+"""m"""
+import http
+task main() -> int:
+    """response_error's short plain-text body names the status. `Date`
+    stripped (gitea #305) -- see native_http_response_200_with_header's
+    own docstring."""
+    r: http.Response = http.response_error(404)
+    raw: str = http.serialize_response(r)
+    d_start: int = raw.find("Date: ")
+    d_end: int = raw.find("GMT\r\n") + 5
+    got: str = raw[0:d_start] + raw[d_end:len(raw)]
+    want: str = ("HTTP/1.1 404 Not Found\r\n" +
+                 "content-type: text/plain; charset=utf-8\r\n" +
+                 "Content-Length: 13\r\n" +
+                 "Connection: close\r\n" +
+                 "\r\n" +
+                 "404 Not Found")
+    if got == want:
+        return 1
+    return 0
+
+# @case native_http_response_content_length_replaced
+"""m"""
+import http
+task main() -> int:
+    """A caller-set Content-Length is REPLACED, never duplicated
+    (DEC-HTTP-5) -- response_set_header stores it like any other header,
+    but serialize_response always drops any existing content-length/
+    connection entry and recomputes both at the end. `Date` stripped
+    (gitea #305) -- see native_http_response_200_with_header's own
+    docstring."""
+    mut r: http.Response = http.response(200, "hello")
+    http.response_set_header(r, "Content-Length", "999")
+    raw: str = http.serialize_response(r)
+    d_start: int = raw.find("Date: ")
+    d_end: int = raw.find("GMT\r\n") + 5
+    got: str = raw[0:d_start] + raw[d_end:len(raw)]
+    want: str = ("HTTP/1.1 200 OK\r\n" +
+                 "content-type: text/plain; charset=utf-8\r\n" +
+                 "Content-Length: 5\r\n" +
+                 "Connection: close\r\n" +
+                 "\r\n" +
+                 "hello")
+    if got == want:
+        return 1
+    return 0
+
+# @case native_http_response_set_header_replace_vs_append
+"""m"""
+import http
+task main() -> int:
+    """response_set_header REPLACES an existing header in place (order
+    preserved) and APPENDS a genuinely new one at the end -- both in one
+    Response, checked via the exact serialized header block: x-a stays
+    at its ORIGINAL position (value updated 1 -> 3), x-b stays after it,
+    neither duplicated. `Date` stripped (gitea #305) -- see native_http_
+    response_200_with_header's own docstring."""
+    mut r: http.Response = http.response(200, "ok")
+    http.response_set_header(r, "X-A", "1")
+    http.response_set_header(r, "X-B", "2")
+    http.response_set_header(r, "X-A", "3")
+    raw: str = http.serialize_response(r)
+    d_start: int = raw.find("Date: ")
+    d_end: int = raw.find("GMT\r\n") + 5
+    got: str = raw[0:d_start] + raw[d_end:len(raw)]
+    want: str = ("HTTP/1.1 200 OK\r\n" +
+                 "content-type: text/plain; charset=utf-8\r\n" +
+                 "x-a: 3\r\n" +
+                 "x-b: 2\r\n" +
+                 "Content-Length: 2\r\n" +
+                 "Connection: close\r\n" +
+                 "\r\n" +
+                 "ok")
+    if got == want:
+        return 1
+    return 0
+
+# @case native_http_response_unknown_status_reason
+"""m"""
+import http
+task main() -> int:
+    """A status in the v1 set's gaps (299) still serializes with a
+    GENERIC reason phrase, never a fault -- reason_phrase's own posture
+    for an unlisted but in-range status. `Date` stripped (gitea #305) --
+    see native_http_response_200_with_header's own docstring."""
+    r: http.Response = http.response(299, "")
+    raw: str = http.serialize_response(r)
+    d_start: int = raw.find("Date: ")
+    d_end: int = raw.find("GMT\r\n") + 5
+    got: str = raw[0:d_start] + raw[d_end:len(raw)]
+    want: str = ("HTTP/1.1 299 Unknown Status\r\n" +
+                 "content-type: text/plain; charset=utf-8\r\n" +
+                 "Content-Length: 0\r\n" +
+                 "Connection: close\r\n" +
+                 "\r\n")
+    if got == want:
+        return 1
+    return 0
+
+# @case native_http_response_status_out_of_range_faults
+"""m"""
+import http
+task main() -> int:
+    """A status outside 100-599 is not a real HTTP status at all -- a
+    PROGRAMMING error (DEC-HTTP-9's bound) -- and FAULTS rather than
+    producing a wire response. Built BY HAND with a non-empty `reason`
+    (bypassing reason_phrase's own check) so the fault proves
+    serialize_response's OWN, independent bound check, not merely the
+    one reason_phrase's constructors already inherit."""
+    r: http.Response = http.Response(700, "Whatever", [], http.Text("x"))
+    unused: str = http.serialize_response(r)
+    return 0
+
+# @case native_http_response_write_loopback
+"""m"""
+import http
+task server(port: int, ready: Chan[int]) -> int ! IoError:
+    """Listen, accept one client, write_response an ordinary 200 -- a
+    plain synchronous call (sock_write never parks, S1's own note), so
+    unlike S3's read_request loopback this crosses NO task boundary at
+    all and needed no VM-only carve-out; write_response's OK half is a
+    plain int, squarely inside the crossing's scalar/str whitelist."""
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    r: http.Response = http.response(200, "ok")
+    n: int = http.write_response(c, r) !
+    close(c)
+    close(s)
+    return n
+
+task client(port: int, ready: Chan[int]) -> int ! IoError:
+    """Connect, read the whole response, check the exact bytes (minus
+    `Date`, gitea #305 -- see native_http_response_200_with_header's own
+    docstring)."""
+    rdy: int = recv(ready)
+    c: Socket = connect("127.0.0.1", rdy) !
+    mut buf: str = ""
+    mut done: bool = False
+    while not done:
+        chunk = sock_read(c, 4096)
+        match chunk:
+            case IoError(path, code):
+                done = True
+            case data:
+                if data == "":
+                    done = True
+                else:
+                    buf = buf + data
+    close(c)
+    d_start: int = buf.find("Date: ")
+    d_end: int = buf.find("GMT\r\n") + 5
+    got: str = buf[0:d_start] + buf[d_end:len(buf)]
+    want: str = ("HTTP/1.1 200 OK\r\n" +
+                 "content-type: text/plain; charset=utf-8\r\n" +
+                 "Content-Length: 2\r\n" +
+                 "Connection: close\r\n" +
+                 "\r\n" +
+                 "ok")
+    if got == want:
+        return 1
+    return 0
+
+task main() -> int:
+    """Spawn both sides under one Domain; succeed only if both agree."""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut server_ok: bool = False
+    mut client_ok: bool = False
+    with Domain() as d:
+        srv = spawn server(port, ready) inside d
+        cli = spawn client(port, ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                client_ok = False
+            case v:
+                client_ok = v == 1
+        rs = await srv
+        match rs:
+            case IoError(q, code):
+                server_ok = False
+            case v:
+                server_ok = v > 0
+    if server_ok and client_ok:
+        return 1
+    return 0
+
+# @case native_http_response_mixed_case_headers_replaced
+"""m"""
+import http
+task main() -> int:
+    """Review finding: a hand-built Response with a MIXED-CASE
+    Content-Length AND a mixed-case Connection header must still have
+    BOTH replaced, not duplicated -- serialize_response's own drop check
+    must lowercase before comparing, since a hand-built Header bypasses
+    response_set_header's own lowercasing entirely. `Date` stripped
+    (gitea #305) -- see native_http_response_200_with_header's own
+    docstring."""
+    r: http.Response = http.Response(200, "OK",
+        [http.Header("Content-Type", "text/plain"),
+         http.Header("Content-Length", "999"),
+         http.Header("CONNECTION", "keep-alive"),
+         http.Header("Transfer-Encoding", "chunked")], http.Text("hello"))
+    raw: str = http.serialize_response(r)
+    d_start: int = raw.find("Date: ")
+    d_end: int = raw.find("GMT\r\n") + 5
+    got: str = raw[0:d_start] + raw[d_end:len(raw)]
+    want: str = ("HTTP/1.1 200 OK\r\n" +
+                 "Content-Type: text/plain\r\n" +
+                 "Content-Length: 5\r\n" +
+                 "Connection: close\r\n" +
+                 "\r\n" +
+                 "hello")
+    if got == want:
+        return 1
+    return 0
+
+# @case native_http_response_header_value_crlf_faults
+"""m"""
+import http
+task main() -> int:
+    """Review finding: a header VALUE containing a raw CRLF is response
+    splitting -- forging a second header line -- and FAULTS rather than
+    silently passing the bytes through onto the wire (DEC-HTTP-9's
+    posture)."""
+    mut r: http.Response = http.response(200, "ok")
+    http.response_set_header(r, "X-Evil", "abc\r\nX-Injected: yes")
+    return 0
+
+# @case native_http_response_header_name_crlf_faults
+"""m"""
+import http
+task main() -> int:
+    """Review finding: a header NAME containing a raw LF is nonsensical
+    whatever produced it, and FAULTS the same as an injected VALUE
+    does."""
+    mut r: http.Response = http.response(200, "ok")
+    http.response_set_header(r, "X-Evil\n", "abc")
+    return 0
+
+# gitea #107: a fallible task whose OK half is a STRUCT (not a scalar/str)
+# now crosses a spawn/await, a sync-call-to-async, and a `select` -- the
+# eu_cname_buf whitelist (codegen_gate.c / codegen.c) widened to admit a
+# boundary-copyable struct, keyed on the SAME predicate
+# (struct_decl_crosses_boundary_ok) a plain (non-fallible) struct spawn
+# result already uses. Six cases below pin the crossing itself; the
+# fence-lift also found and fixed two GENUINELY PRE-EXISTING gaps this
+# widening was the first thing to reach: (1) a `return f() !` inside an
+# ASYNC (non-main) task literally `return`ed the union instead of storing
+# it + `goto velo__terminate` (codegen.c's RETURN/TRYPROP arm never checked
+# `in_native_main_task`, unlike every sibling arm), and (2) a sync-call-to-
+# async root wrapped in a TRYPROP (`r: T = f() !`) was invisible to BOTH
+# `task_has_async_call_root` and the task-top statement walk's `call_root`
+# (both inlined `call_to_async_ok(cg, mod, st->b)` directly, and
+# call_to_async_ok's own shape test requires a bare CALL, so a TRYPROP-
+# wrapped root never became an implicit owner and the statement walk
+# declined the whole task with "an async-callee call outside the admitted
+# root position") -- closed by one shared predicate (stmt_is_async_call_root)
+# and new emitter machinery (inline_tryprop_union_name's hidden persisted
+# union temp, since the await straddles a park the sync TRYPROP hoist's
+# plain stack `velo__euK` cannot survive). Neither gap is struct-specific:
+# both are pinned here with the identical scalar-ok-half shape reachable for
+# the first time by this same widening, one call frame away from the
+# boundary the gates actually widen.
+#
+# The Socket-ARG crossing restriction noted here at #107 landing time
+# (native_spawn_ok's arg fence: "a Socket/File handle is owned by the
+# minting task's own pool ... so exclude it") is CLOSED, gitea #110: a
+# Socket/File spawn argument is now MOVED into the child (the checker's
+# move rule + the emitter's pool-slot transfer), so `native_http_
+# read_request_loopback` above is PROMOTED to an ordinary native pin
+# rather than staying VM-only -- `read_request`'s struct-ok-half result
+# (this #107 widening) and its `s: Socket` parameter (that #110 widening)
+# now BOTH cross, and the case exercises both at once. `call_to_async_ok`
+# (the sync-call-to-async form) deliberately KEEPS its own Socket/File
+# exclusion unchanged: that callee is spawned and immediately joined in
+# the same statement, so there is no later statement for a move to protect
+# against, and moving a handle into a task that is about to be torn down
+# before the caller's very next statement buys nothing a plain share does
+# not already give the VM -- see docs/lang/README.md's "moving a handle
+# into a spawned task" section for the full argument.
+# @case native_fallible_struct_spawn_await_ok
+"""spawn/await of a fallible task whose ok half is a struct -- ok path"""
+import http
+import time
+task parse(raw: str) -> http.Request ! http.HttpError:
+    """`http.parse_request`, a request still short of its end a 400."""
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, pos):
+            fail http.HttpError(msg, status, pos)
+        case http.Incomplete(why):
+            fail http.HttpError(why, 400, len(raw))
+        case req:
+            return req
+    return http.Request("", "", "", [], "")
+
+task get_request(raw: str) -> http.Request ! http.HttpError:
+    """async (sleep) + fallible struct-ok-half, str arg only -- avoids the
+    separate, pre-existing Socket-arg-crossing restriction"""
+    time.sleep(1ms)
+    return parse(raw)!
+
+task main() -> int:
+    """spawn + await; the received Request crosses by deep copy"""
+    with Domain() as d:
+        f = spawn get_request("GET / HTTP/1.1\r\nHost: x\r\n\r\n") inside d
+        r = await f
+        match r:
+            case http.HttpError(msg, status, _):
+                print(msg)
+            case req:
+                print(req.method)
+    return 0
+
+# @case native_fallible_struct_spawn_await_err
+"""spawn/await of a fallible task whose ok half is a struct -- err path,
+propagated through the child's own `!` and read back as the union's error
+half"""
+import http
+import time
+task parse(raw: str) -> http.Request ! http.HttpError:
+    """`http.parse_request`, a request still short of its end a 400."""
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, pos):
+            fail http.HttpError(msg, status, pos)
+        case http.Incomplete(why):
+            fail http.HttpError(why, 400, len(raw))
+        case req:
+            return req
+    return http.Request("", "", "", [], "")
+
+task get_request(raw: str) -> http.Request ! http.HttpError:
+    """async (sleep) + fallible struct-ok-half"""
+    time.sleep(1ms)
+    return parse(raw)!
+
+task main() -> int:
+    """spawn + await a malformed request; the error half crosses too"""
+    with Domain() as d:
+        f = spawn get_request("garbage no request line here") inside d
+        r = await f
+        match r:
+            case http.HttpError(msg, status, _):
+                print(msg)
+                print(status)
+            case req:
+                print(req.method)
+    return 0
+
+# @case native_fallible_struct_sync_call_to_async_ok
+"""sync-call-to-async of a fallible task whose ok half is a struct -- ok
+path. `caller` is NOT itself syntactically async; it becomes an implicit
+owner via the sync-call-to-async ruling because it calls the async
+`get_request`, and its own `r: http.Request = get_request(raw) !` is the
+TRYPROP-wrapped root gap this slice's fence-lift found and fixed."""
+import http
+import time
+task parse(raw: str) -> http.Request ! http.HttpError:
+    """`http.parse_request`, a request still short of its end a 400."""
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, pos):
+            fail http.HttpError(msg, status, pos)
+        case http.Incomplete(why):
+            fail http.HttpError(why, 400, len(raw))
+        case req:
+            return req
+    return http.Request("", "", "", [], "")
+
+task get_request(raw: str) -> http.Request ! http.HttpError:
+    """the async (sleep) + fallible callee -- the sync-call-to-async
+    TARGET"""
+    time.sleep(1ms)
+    return parse(raw)!
+
+task caller(raw: str) -> http.Request ! http.HttpError:
+    """sync-call-to-async root over a TRYPROP"""
+    r: http.Request = get_request(raw)!
+    return r
+
+task main() -> int:
+    """caller's own union result crosses main's sync call to it too"""
+    r = caller("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    match r:
+        case http.HttpError(msg, status, _):
+            print(msg)
+        case req:
+            print(req.method)
+    return 0
+
+# @case native_fallible_struct_sync_call_to_async_err
+"""sync-call-to-async of a fallible task whose ok half is a struct -- err
+path: the error must propagate as the union through caller's own `!`, then
+read back identically to the VM"""
+import http
+import time
+task parse(raw: str) -> http.Request ! http.HttpError:
+    """`http.parse_request`, a request still short of its end a 400."""
+    match http.parse_request(raw):
+        case http.HttpError(msg, status, pos):
+            fail http.HttpError(msg, status, pos)
+        case http.Incomplete(why):
+            fail http.HttpError(why, 400, len(raw))
+        case req:
+            return req
+    return http.Request("", "", "", [], "")
+
+task get_request(raw: str) -> http.Request ! http.HttpError:
+    """the async (sleep) + fallible callee"""
+    time.sleep(1ms)
+    return parse(raw)!
+
+task caller(raw: str) -> http.Request ! http.HttpError:
+    """sync-call-to-async root over a TRYPROP"""
+    r: http.Request = get_request(raw)!
+    return r
+
+task main() -> int:
+    """a malformed request propagates as HttpError through caller's `!`"""
+    r = caller("garbage no request line here")
+    match r:
+        case http.HttpError(msg, status, _):
+            print(msg)
+            print(status)
+        case req:
+            print(req.method)
+    return 0
+
+# @case native_fallible_struct_boundary_copy
+"""a struct OK half with a List field AND a nested struct field, crossing a
+spawn/await boundary and then mutated on the receiving side through BOTH
+the container field and the nested-struct field -- VM semantics are
+copy-on-cross, so the mutation lands cleanly on an owner-private region
+rather than a dangling alias into the child's already-freed arena; a wrong
+(shallow/aliased) crossing would diverge from the VM here or fail under
+ASan (tools/parity-asan.sh), never silently pass parity alone"""
+struct Inner:
+    """nested struct field"""
+    tag: str
+
+struct Bag:
+    """struct with a by-ref (List) field and a nested-struct field"""
+    items: List[str]
+    inner: Inner
+
+error struct BagErr:
+    """e"""
+    msg: str
+
+task make_bag(tag: str) -> Bag ! BagErr:
+    """async (sleep) + fallible struct-with-container ok half"""
+    time.sleep(1ms)
+    if tag == "":
+        fail BagErr("empty tag")
+    return Bag(["a", "b"], Inner(tag))
+
+task main() -> int:
+    """spawn/await, then mutate the received copy through both fields"""
+    with Domain() as d:
+        f = spawn make_bag("t0") inside d
+        mut r = await f
+        match r:
+            case BagErr(msg):
+                print(msg)
+            case bag:
+                mut b: Bag = bag
+                b.items.append("c")
+                b.inner.tag = "mutated"
+                print(len(b.items))
+                print(b.items[2])
+                print(b.inner.tag)
+    return 0
+import time
+# @case native_fallible_struct_nonparking_spawn
+"""a struct OK half returned by a NON-PARKING (fully synchronous) fallible
+task, crossing an ordinary spawn/await -- the crossing machinery (the
+union's deep-copied ok/err halves) is exercised regardless of whether the
+CHILD itself ever suspends"""
+struct Pt:
+    """p"""
+    x: int
+    y: int
+
+error struct PtErr:
+    """e"""
+    msg: str
+
+task make_pt(s: str) -> Pt ! PtErr:
+    """SYNC (no park at all) fallible struct-ok-half child"""
+    if s == "":
+        fail PtErr("empty")
+    return Pt(1, 2)
+
+task main() -> int:
+    """spawn a non-parking fallible-struct child; still crosses at await"""
+    with Domain() as d:
+        f = spawn make_pt("hi") inside d
+        r = await f
+        match r:
+            case PtErr(msg):
+                print(msg)
+            case pt:
+                print(pt.x + pt.y)
+    return 0
+
+# @case native_fallible_struct_select
+"""a `select` case capturing a fallible task's struct-ok-half future --
+the same eu_cname_buf admission the spawn/await gates read, so a struct ok
+half crosses a `select` capture exactly as it does an `await`"""
+struct Pt:
+    """p"""
+    x: int
+    y: int
+
+error struct PtErr:
+    """e"""
+    msg: str
+
+task make_pt(s: str) -> Pt ! PtErr:
+    """async (sleep) + fallible struct-ok-half"""
+    time.sleep(1ms)
+    if s == "":
+        fail PtErr("empty")
+    return Pt(1, 2)
+
+task main() -> int:
+    """select over the fallible-struct future"""
+    with Domain() as d:
+        f = spawn make_pt("hi") inside d
+        select:
+            case r = await f:
+                match r:
+                    case PtErr(msg):
+                        print(msg)
+                    case pt:
+                        print(pt.x + pt.y)
+    return 0
+
+# gitea #254: a fallible task returning a heterogeneous TUPLE (`->
+# Tuple[...] ! E`) -- the companion widening to #107's struct-ok-half
+# crossing. Root cause: ctype_of_type's VELO_LT_ERRUNION arm never listed
+# CT_TUPLE, so a Tuple ok half's ctype fell to CT_OTHER and the task's own
+# top-level gate declined with "the return type is not a native ctype"
+# regardless of any boundary crossing -- a PLAIN sync `-> Tuple[...] ! E`
+# task declined just as a spawned/awaited one would have. Fixed at the
+# root, in both the gate and the emitter:
+#   - ctype_of_type's ERRUNION arm gained a CT_TUPLE case (by value, like
+#     the CT_SUM/CT_PROTOCOL and CT_ARRAY arms beside it -- the "scalar or
+#     one pointer" framing there is the common case, not a ceiling);
+#   - ct_token_buf gained a CT_TUPLE arm (delegating to tup_cname_buf, so
+#     the SAME per-position token table both namers already share never
+#     drifts into a second encoding), and emit_ct_token gained a streamed
+#     CT_TUPLE fallback (via emit_tup_cname) for a position the buffered
+#     table cannot token (a bare sum/protocol) -- so an in-task tuple ok
+#     half with such a position still lowers, while eu_cname_buf's
+#     boundary-crossing whitelist (which calls only the buffered table)
+#     correctly keeps declining the CROSSING for it, same split the bare
+#     CT_SUM/CT_PROTOCOL ok-half admission already documents;
+#   - eu_cname_buf's ok-half whitelist gained CT_TUPLE, admitting the
+#     spawn/await and sync-call-to-async crossings;
+#   - lower_child_future_fulfill's eu-result arm gained a CT_TUPLE branch
+#     that deep-copies the ok half through the tuple's OWN per-shape
+#     `_copy` helper -- the same helper a bare (non-fallible) tuple
+#     result's crossing already calls, not a second copy of the logic;
+#   - that per-shape `_copy` helper itself gained a STRUCT-position deep
+#     copy (velo_cguser_<S>___I___copy, with a forward declaration emitted
+#     alongside it -- this whole per-program tuple-typedef block runs
+#     BEFORE the struct defs, let alone the struct COPY FUNCTIONS, so the
+#     call needs its own prototype). This closes a genuinely PRE-EXISTING
+#     gap, not new to this widening: gitea #107 taught ct_token_buf a
+#     struct token so a fallible struct-ok-half could name its own eu
+#     typedef, and tup_cname_buf shares that exact table for a TUPLE
+#     POSITION -- so a PLAIN, non-fallible `-> Tuple[Struct, int]` task's
+#     spawn/await crossing was already NAMEABLE from that commit onward,
+#     with no matching deep copy: a live heap-use-after-free (ASan-
+#     measured, see native_tuple_struct_boundary_copy below), invisible to
+#     an ordinary differential because the freed child arena's bytes
+#     happened to still read right;
+#   - eu_emits_same_typedef gained a CT_TUPLE arm to its "compare by TYPE,
+#     not by ctype" set (the four nominal arms it already had): ctype_of_
+#     type collapses EVERY heterogeneous-tuple SHAPE onto one CT_TUPLE,
+#     so two structurally different shapes (`Tuple[str, int]` vs
+#     `Tuple[Header, int]`) previously compared equal and collapsed onto
+#     ONE typedef NAME with two different bodies -- `--emit-c` exiting 0
+#     over C that does not compile, the exact "DECLINE turned into a
+#     MISLOWERING" shape the function's own comment already warns its
+#     dedup can produce for an under-compared ctype. Caught building
+#     examples/fallible_tuple.velo, which two of these cases mirror.
+#
+# Both the struct-in-tuple UAF and the eu_emits_same_typedef collision were
+# ASan/compile-time findings from fence-lifting into a real multi-shape
+# program, not from reasoning alone -- tools/parity-asan.sh on every shape
+# below (plus examples/fallible_tuple.velo) is what actually caught the
+# first, and `--emit-c` compiling the SECOND generated program is what
+# caught the second.
+
+import time
+# @case native_fallible_tuple_sync_ok
+"""a sync fallible task returning a tuple -- the ok half read by index, via postfix `!`"""
+error struct PErr:
+    """d"""
+    msg: str
+
+task parse2(s: str) -> Tuple[str, int] ! PErr:
+    """d"""
+    if len(s) < 3:
+        fail PErr("too short")
+    return (s[0:3], 3)
+
+task extract2(s: str) -> int ! PErr:
+    """d"""
+    r = parse2(s) !
+    return len(r[0]) * 100 + r[1]
+
+task main() -> int:
+    """303"""
+    match extract2("hello"):
+        case PErr(msg):
+            return -1
+        case n:
+            return n
+
+
+# @case native_fallible_tuple_sync_err
+"""the err half of a fallible-tuple return, matched"""
+error struct PErr:
+    """d"""
+    msg: str
+
+task parse2(s: str) -> Tuple[str, int] ! PErr:
+    """d"""
+    if len(s) < 3:
+        fail PErr("too short")
+    return (s[0:3], 3)
+
+task main() -> int:
+    """len('too short') = 9"""
+    match parse2("hi"):
+        case PErr(msg):
+            return len(msg)
+        case ok:
+            return -1
+
+
+# @case native_fallible_tuple_spawn_await_ok
+"""a fallible-tuple return crossing a spawn/await boundary -- the ok half"""
+error struct PErr:
+    """d"""
+    msg: str
+
+task parse2(s: str) -> Tuple[str, int] ! PErr:
+    """d"""
+    if len(s) < 3:
+        fail PErr("too short")
+    return (s[0:3], 3)
+
+task main() -> int:
+    """303"""
+    mut result: int = -2
+    with Domain() as d:
+        h = spawn parse2("hello") inside d
+        r = await h
+        match r:
+            case PErr(msg):
+                result = -1
+            case ok:
+                result = len(ok[0]) * 100 + ok[1]
+    return result
+
+
+# @case native_fallible_tuple_spawn_await_err
+"""a fallible-tuple return crossing a spawn/await boundary -- the err half"""
+error struct PErr:
+    """d"""
+    msg: str
+
+task parse2(s: str) -> Tuple[str, int] ! PErr:
+    """d"""
+    if len(s) < 3:
+        fail PErr("too short")
+    return (s[0:3], 3)
+
+task main() -> int:
+    """9"""
+    mut result: int = -2
+    with Domain() as d:
+        h = spawn parse2("hi") inside d
+        r = await h
+        match r:
+            case PErr(msg):
+                result = len(msg)
+            case ok:
+                result = -1
+    return result
+
+
+# @case native_fallible_tuple_sync_call_to_async_ok
+"""a fallible-tuple return crossing a sync-call-to-async boundary (an async
+callee called plainly, no spawn/await -- gitea #107's other crossing shape)
+-- the ok half"""
+error struct PErr:
+    """d"""
+    msg: str
+
+task parse2_async(s: str) -> Tuple[str, int] ! PErr:
+    """d"""
+    time.sleep(1ms)
+    if len(s) < 3:
+        fail PErr("too short")
+    return (s[0:3], 3)
+
+task main() -> int:
+    """303"""
+    match parse2_async("hello"):
+        case PErr(msg):
+            return -1
+        case ok:
+            return len(ok[0]) * 100 + ok[1]
+
+import time
+# @case native_fallible_tuple_sync_call_to_async_err
+"""the same sync-call-to-async crossing, err half"""
+error struct PErr:
+    """d"""
+    msg: str
+
+task parse2_async(s: str) -> Tuple[str, int] ! PErr:
+    """d"""
+    time.sleep(1ms)
+    if len(s) < 3:
+        fail PErr("too short")
+    return (s[0:3], 3)
+
+task main() -> int:
+    """9"""
+    match parse2_async("hi"):
+        case PErr(msg):
+            return len(msg)
+        case ok:
+            return -1
+
+import time
+# @case native_fallible_tuple_struct_ok_half
+"""a fallible-tuple return whose ok half holds a STRUCT, crossing a spawn/
+await boundary -- the ok path. The struct crosses by its own boundary deep
+copy (gitea #107), which the tuple's per-shape `_copy` helper now calls."""
+error struct PErr:
+    """d"""
+    msg: str
+
+struct Header2:
+    """d"""
+    name: str
+    hlen: int
+
+task parse_hdr(s: str) -> Tuple[Header2, int] ! PErr:
+    """d"""
+    if len(s) < 3:
+        fail PErr("too short")
+    return (Header2(s[0:3], 3), len(s))
+
+task main() -> int:
+    """3*100 + 3 + 5 = 308"""
+    mut result: int = -2
+    with Domain() as d:
+        h = spawn parse_hdr("hello") inside d
+        r = await h
+        match r:
+            case PErr(msg):
+                result = -1
+            case ok:
+                result = len(ok[0].name) * 100 + ok[0].hlen + ok[1]
+    return result
+
+
+# @case native_fallible_tuple_struct_ok_half_err
+"""the same struct-in-tuple ok-half shape, err path"""
+error struct PErr:
+    """d"""
+    msg: str
+
+struct Header2:
+    """d"""
+    name: str
+    hlen: int
+
+task parse_hdr(s: str) -> Tuple[Header2, int] ! PErr:
+    """d"""
+    if len(s) < 3:
+        fail PErr("too short")
+    return (Header2(s[0:3], 3), len(s))
+
+task main() -> int:
+    """9"""
+    mut result: int = -2
+    with Domain() as d:
+        h = spawn parse_hdr("hi") inside d
+        r = await h
+        match r:
+            case PErr(msg):
+                result = len(msg)
+            case ok:
+                result = -1
+    return result
+
+
+# @case native_tuple_struct_boundary_copy
+"""a PLAIN (non-fallible) tuple holding a struct, crossing a spawn/await
+boundary -- pre-existing but latent: gitea #107's ct_token_buf CT_STRUCT
+arm quietly made this shape NAMEABLE (tup_cname_buf shares the same
+per-position token table) with no matching deep copy in the tuple's own
+`_copy` helper, a shallow-pointer-copy use-after-free unrelated to error
+unions. ASan-measured (heap-use-after-free in the field read below,
+reproduced and fixed alongside the #254 widening -- see the tuple `_copy`
+helper's own comment)."""
+struct Header2:
+    """d"""
+    name: str
+    hlen: int
+
+task make_pair2(n: int) -> Tuple[Header2, int]:
+    """d"""
+    return (Header2("p" + str(n), n), n * 2)
+
+task main() -> int:
+    """len('p7')=2, + 7*10 + 14 = 86"""
+    mut result: int = -2
+    with Domain() as d:
+        h = spawn make_pair2(7) inside d
+        r = await h
+        result = len(r[0].name) + r[0].hlen * 10 + r[1]
+    return result
+
+
+# @case native_fallible_tuple_method
+"""a struct METHOD (not a free task) returning a fallible tuple"""
+error struct PErr:
+    """d"""
+    msg: str
+
+struct Parser2:
+    """d"""
+    prefix_len: int
+    def parse(self, s: str) -> Tuple[str, int] ! PErr:
+        """d"""
+        if len(s) < self.prefix_len:
+            fail PErr("too short")
+        return (s[0:self.prefix_len], self.prefix_len)
+
+task main() -> int:
+    """303"""
+    p = Parser2(3)
+    match p.parse("hello"):
+        case PErr(msg):
+            return -1
+        case ok:
+            return len(ok[0]) * 100 + ok[1]
+
+
+# @case native_fallible_tuple_container_ok_half_lowers
+"""a tuple ok half holding a CONTAINER position: it used to decline with a
+named reason (List[int] was not in ctype_of_type's tuple-position
+whitelist); since gitea #686 a leaf-element container position is native,
+so the sync `T ! E` lowers and both backends print the shared list."""
+error struct PErr:
+    """d"""
+    msg: str
+
+task make_listy(n: int) -> Tuple[List[int], int] ! PErr:
+    """d"""
+    if n < 0:
+        fail PErr("bad")
+    xs: List[int] = [n, n + 1]
+    return (xs, n)
+
+task main() -> int:
+    """3"""
+    match make_listy(3):
+        case PErr(msg):
+            return -1
+        case ok:
+            print(ok)
+            return ok[1]
+
+
+# gitea #254 review (velo-reviewer, two Blockers found on the first commit
+# above, both fixed in the same slice -- see the fix's own comments beside
+# tuple_pos_struct_copy_emitted, tuple_crosses_boundary_ok, and their call
+# sites for the full argument):
+#
+#   Blocker 1: the tuple `_copy` helper's new STRUCT-position deep copy
+#   (and its forward declaration) was emitted for EVERY struct position of
+#   EVERY collected tuple shape, but the struct's own velo_cguser_<S>___I___copy
+#   is only ever DEFINED for a struct_decl_boundary_copyable one -- so a
+#   struct position that is merely a legal IN-TASK tuple position (never
+#   reaching any real crossing) still got a call to a symbol nothing
+#   defines, an "used but never defined" hard compile error under this
+#   project's cflags regardless of whether the call is ever reached at
+#   runtime. Fixed with tuple_pos_struct_copy_emitted, one predicate read
+#   by both the forward-declare loop and the call site.
+#
+#   Blocker 2: a tuple crossing (spawn/await, sync-call-to-async, select
+#   capture, channel element) deep-copies each struct/sum/protocol
+#   position with its OWN independent call -- no src->copy map threaded
+#   ACROSS positions the way a single struct's own graph-node worker
+#   threads one through its fields. A shape with two or more such
+#   positions that reach a SHARED object (Tuple[H, G] where G's own field
+#   is the SAME H as position 0) would each get an independent, private
+#   copy: an OBSERVABLE divergence from the VM, which shares the awaited
+#   object -- not a use-after-free, so no sanitizer catches it either.
+#   Pre-existing for the BARE (non-fallible) form too (a struct position
+#   was already nameable since gitea #107 widened ct_token_buf, just with
+#   no deep copy at all -- the review's own Blocker 1 finding on THIS same
+#   fix traded that shape's use-after-free for this silent divergence).
+#   Fixed by declining the crossing outright for any tuple shape with more
+#   than one aliasable position (tuple_crosses_boundary_ok), at every
+#   crossing gate that admits a tuple: domain_await_ok (bare), eu_cname_buf
+#   (fallible), native_select_ok's capture arm, and chan_elem_crosses_
+#   boundary_ok's channel-element arm.
+
+# @case native_tuple_struct_pos_not_boundary_copyable_lowers
+"""a tuple position struct that is NOT boundary-copyable (holds a
+function value -- a Chan[int] field until gitea #207 S2 made a Chan field
+shared by pointer, i.e. copyable), used in-task only -- no crossing at
+all; must still lower (Blocker 1's own repro)."""
+struct H3:
+    """d"""
+    c: (int) -> int
+    n: int
+
+task mk3(n: int) -> Tuple[H3, int]:
+    """d"""
+    return (H3(lambda x: x + 1, n), n * 2)
+
+task main() -> int:
+    """7*2=14, plus n=7 -> 21"""
+    t = mk3(7)
+    return t[0].n + t[1]
+
+
+# @case native_fallible_tuple_aliasing_declines
+"""a fallible tuple ok half with two ALIASABLE positions, one of which
+reaches the other (Tuple[H, G] where G.h IS H) -- must DECLINE the
+crossing (Blocker 2's own repro), never diverge from the VM's shared
+object."""
+error struct AliasErr:
+    """d"""
+    msg: str
+
+struct AH:
+    """d"""
+    n: int
+
+struct AG:
+    """d"""
+    h: AH
+
+task mk_alias(n: int) -> Tuple[AH, AG] ! AliasErr:
+    """d"""
+    h = AH(n)
+    return (h, AG(h))
+
+task main() -> int:
+    """the VM shares position 0 and position 1's field; mutating the
+    received position 0 through a local must be visible through position
+    1 -- 77."""
+    with Domain() as d:
+        h = spawn mk_alias(5) inside d
+        mut u = await h
+        match u:
+            case AliasErr(msg):
+                return -1
+            case ok:
+                mut b = ok[0]
+                b.n = 77
+                return ok[1].h.n
+
+
+# @case native_tuple_aliasing_declines
+"""the same aliasing shape, BARE (non-fallible) -- Blocker 2's own repro
+for the form gitea #107 had already made nameable (with no deep copy at
+all, a use-after-free) before this commit's struct-copy fix traded that
+for a silent divergence; must decline, same as the fallible form above."""
+struct BH:
+    """d"""
+    n: int
+
+struct BG:
+    """d"""
+    h: BH
+
+task mk_alias2(n: int) -> Tuple[BH, BG]:
+    """d"""
+    h = BH(n)
+    return (h, BG(h))
+
+task main() -> int:
+    """77, same reasoning as the fallible form."""
+    with Domain() as d:
+        h = spawn mk_alias2(5) inside d
+        mut u = await h
+        mut b = u[0]
+        b.n = 77
+        return u[1].h.n
+
+# @case native_spawn_arg_tuple_aliasing_declines
+"""the aliasing shape as a SPAWN ARGUMENT (gitea #254 second review):
+native_spawn_ok's tuple arm crossed it through the same per-position
+_copy, so the child saw two objects where the VM shares one (native 5,
+VM 77). Must decline, like the await/select/channel/fallible forms."""
+struct CH:
+    """d"""
+    n: int
+
+struct CG:
+    """d"""
+    h: CH
+
+task child3(mut t: Tuple[CH, CG]) -> int:
+    """mutate position 0 through a local; read it back via position 1."""
+    mut b = t[0]
+    b.n = 77
+    return t[1].h.n
+
+task main() -> int:
+    """77 on the VM (positions share one CH)."""
+    h0 = CH(5)
+    with Domain() as d:
+        f = spawn child3((h0, CG(h0))) inside d
+        r = await f
+    return r
+
+# THE T3 CROSSING SLICE (gitea #111). Every case below crosses an
+# `Array`/`Tensor` at a position the v1 fence refused, and every one MUTATES on
+# the receiving side or reads a value only a real copy could produce -- because
+# the failure this slice is about is not a wrong answer, it is a SHARED pointer
+# into an arena that is about to be freed, which prints the right number right
+# up until it does not. The absolute expectations in test_lang_codegen.c are
+# what make that observable; parity alone would agree with itself.
+
+# @case array_cross_struct_field
+"""m"""
+
+struct Weights:
+    """an Array field beside a scalar one -- the `struct Model` shape"""
+    w: Array[F32, 4]
+    n: int
+
+
+task bump(mut h: Weights) -> int:
+    """Mutate the RECEIVED struct's array. The parent's must not change: the
+    crossing is a deep copy, not a shared pointer."""
+    h.w[0] = 90.0
+    return int(h.w[0]) + h.n
+
+
+task main() -> int:
+    """Cross a struct with an Array field and mutate on the receiving side."""
+    mut a = Array[F32, 4]()
+    a[0] = 3.0
+    a[3] = 4.0
+    h = Weights(a, 7)
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn bump(h) inside d
+        r = await f
+    return r * 100 + int(h.w[0]) * 10 + int(h.w[3])
+
+# @case array_cross_spawn_arg
+"""m"""
+
+task bump(mut a: Array[F32, 4]) -> int:
+    """Mutate the received buffer; the parent keeps its own."""
+    a[1] = 60.0
+    return int(a[1])
+
+
+task main() -> int:
+    """A bare Array spawn ARGUMENT is snapshotted, so the child's write is
+    private -- the same call-by-value rule a List argument follows."""
+    mut a = Array[F32, 4]()
+    a[1] = 2.0
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn bump(a) inside d
+        r = await f
+    return r * 10 + int(a[1])
+
+# @case array_cross_spawn_result
+"""m"""
+
+task mk(k: int) -> Array[F32, 4]:
+    """Build a block in the child; it crosses back through the future."""
+    mut a = Array[F32, 4]()
+    a[2] = float(k)
+    return a
+
+
+task main() -> int:
+    """The awaited Array is the OWNER's, so mutating it after the join is
+    legal -- it is a copy in the owner's region, not the dead child's arena."""
+    mut b = Array[F32, 4]()
+    with Domain() as d:
+        f = spawn mk(5) inside d
+        b = await f
+    b[3] = 9.0
+    return int(b[2]) * 10 + int(b[3])
+
+# @case tensor_cross_all_positions
+"""m"""
+
+struct Model:
+    """a shaped Tensor as a field"""
+    w: Tensor[F32, [2, 3]]
+
+
+task read_it(t: Tensor[F32, [2, 3]]) -> int:
+    """read one element of the received tensor"""
+    return int(t[1, 2])
+
+
+task make_it() -> Tensor[F32, [2, 3]]:
+    """build one in the child"""
+    mut t = Tensor[F32, [2, 3]]()
+    t[0, 1] = 6.0
+    return t
+
+
+task main() -> int:
+    """A rank-2 Tensor in all three admitted crossing positions -- the shape
+    travels with the block, so the receiving side indexes it the same way."""
+    mut t = Tensor[F32, [2, 3]]()
+    t[1, 2] = 4.0
+    m = Model(t)
+    mut a: int = 0
+    mut b = Tensor[F32, [2, 3]]()
+    with Domain() as d:
+        f = spawn read_it(t) inside d
+        a = await f
+        g = spawn make_it() inside d
+        b = await g
+    return a * 100 + int(m.w[1, 2]) * 10 + int(b[0, 1])
+
+# @case array_cross_half_formats
+"""m"""
+
+struct Halves:
+    """two array fields of DIFFERENT formats in one struct"""
+    a: Array[F16, 4]
+    b: Array[BF16, 4]
+
+
+task make() -> Halves:
+    """1.1 rounds differently in the two formats, which is what proves each
+    field is copied in ITS OWN storage format rather than through a double."""
+    mut x = Array[F16, 4]()
+    mut y = Array[BF16, 4]()
+    x[0] = 1.1
+    y[0] = 1.1
+    return Halves(x, y)
+
+
+task main() -> int:
+    """Cross a struct whose two Array fields have different element sizes."""
+    mut h = Halves(Array[F16, 4](), Array[BF16, 4]())
+    with Domain() as d:
+        f = spawn make() inside d
+        h = await f
+    return int(h.a[0] * 1024.0) * 1000 + int(h.b[0] * 128.0)
+
+# @case array_cross_model_shaped
+"""m"""
+
+error struct LoadError:
+    """a model that could not be loaded"""
+    msg: str
+
+
+struct Model:
+    """weights, a bias and a vocabulary -- the classifier's own shape"""
+    weights: Array[F32, 4]
+    bias: float
+    vocab: List[str]
+
+
+task load_model(n: int) -> Model ! LoadError:
+    """A fallible loader whose OK half is a struct holding an Array."""
+    if n < 0:
+        fail LoadError("no such model")
+    mut w = Array[F32, 4]()
+    w[0] = float(n)
+    w[3] = 2.0
+    mut v: List[str] = []
+    v.append("spam")
+    v.append("ham")
+    return Model(w, 0.5, v)
+
+
+task main() -> int:
+    """Spawn the loader, take the `!` ok half, and read every field back --
+    the array, the scalar and the list all survive the one crossing."""
+    mut acc: int = 0
+    with Domain() as d:
+        f = spawn load_model(3) inside d
+        r = await f
+        match r:
+            case LoadError(msg):
+                acc = len(msg)
+            case m:
+                acc = int(m.weights[0]) * 1000 + int(m.weights[3]) * 100 + int(m.bias * 2.0) * 10 + len(m.vocab)
+    return acc
+
+# @case tensor_cross_view_materialized
+"""m"""
+
+task read_it(t: Tensor[F32, [3, 2]]) -> int:
+    """The received value is a COMPACT block: the transposed view it was made
+    from is materialized at the crossing, since a view borrows a block owned
+    by the arena that dies with the sender."""
+    return int(t[2, 1]) * 10 + int(t[0, 1])
+
+
+task main() -> int:
+    """Cross a TRANSPOSED view of a tensor."""
+    mut t = Tensor[F32, [2, 3]]()
+    t[1, 2] = 7.0
+    t[1, 0] = 4.0
+    v = t.transpose()
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn read_it(v) inside d
+        r = await f
+    return r
+
+# @case array_cross_select_capture
+"""m"""
+import time
+task slow() -> Array[F32, 4]:
+    """the losing arm -- its region is minted and never adopted"""
+    time.sleep(50ms)
+    mut a = Array[F32, 4]()
+    a[0] = 1.0
+    return a
+
+
+task fast() -> Array[F32, 4]:
+    """the winner"""
+    mut a = Array[F32, 4]()
+    a[0] = 2.0
+    return a
+
+
+task main() -> int:
+    """A `select` capture of an Array future rides the SAME child fulfill an
+    `await` does, so it is admitted by the same predicate."""
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn slow() inside d
+        g = spawn fast() inside d
+        select:
+            case a = await f:
+                r = int(a[0])
+            case b = await g:
+                r = int(b[0]) * 10
+    return r
+
+# @case array_in_struct_over_chan
+"""m"""
+
+struct W:
+    """a storage block behind a struct, sent over a channel"""
+    w: Array[F32, 4]
+
+
+task producer(ch: Chan[W]) -> int:
+    """Send a struct carrying an Array, then return so the parent can JOIN
+    before it reads."""
+    mut a = Array[F32, 4]()
+    a[0] = 37.0
+    send(ch, W(a))
+    return 0
+
+
+task main() -> int:
+    """A bare `Chan[Array[...]]` element is still fenced; a struct that HOLDS
+    one is an ordinary by-reference element, admitted transitively by the
+    struct-field lift -- and it crosses on a DIFFERENT transport from every
+    other case here: a heap envelope over standalone holder pools, not the
+    result future's region. The block the receiver reads is the one that
+    envelope owns, which is what makes the seventh value pool load-bearing
+    (vm.c's chan_holder_t). The producer is AWAITED before the recv, so the
+    block is readable only because it lives in the envelope's holder pool and
+    not in the dead sender's -- "the pool outlives the sender", which is the
+    property that comment actually claims.
+
+    The recv is INSIDE the Domain because reading a channel after its Domain
+    join is a separate, pre-existing native decline -- nothing to do with the
+    element type."""
+    ch: Chan[W] = Chan()
+    mut got: int = 0
+    with Domain() as d:
+        f = spawn producer(ch) inside d
+        z: int = await f  # the SENDER is fully joined here
+        w = recv(ch)
+        got = int(w.w[0]) + z
+    return got
+
+# @case array_in_struct_container_routes
+"""m"""
+
+struct W:
+    """a storage block behind a struct"""
+    w: Array[F32, 4]
+
+
+task take_list(xs: List[W]) -> int:
+    """a List of Array-carrying structs crosses a spawn"""
+    mut s: int = 0
+    for e in xs:
+        s = s + int(e.w[0])
+    return s
+
+
+task take_dict(m: Dict[str, W]) -> int:
+    """a Dict VALUE of the same"""
+    return int(m["k"].w[0])
+
+
+task main() -> int:
+    """Lifting the struct-field fence admits an Array wherever a STRUCT may
+    go. These routes each use a different element copy helper, so they are
+    pinned rather than assumed: a list of structs goes through the generated
+    <pfx><S>__rec worker, a dict value through its own."""
+    mut a = Array[F32, 4]()
+    a[0] = 5.0
+    mut b = Array[F32, 4]()
+    b[0] = 2.0
+    mut xs: List[W] = []
+    xs.append(W(a))
+    xs.append(W(b))
+    mut m: Dict[str, W] = {}
+    m["k"] = W(a)
+    mut l: int = 0
+    mut dd: int = 0
+    with Domain() as d:
+        f = spawn take_list(xs) inside d
+        l = await f
+        g = spawn take_dict(m) inside d
+        dd = await g
+    return l * 10 + dd
+
+# @case tensor_crossed_view_reshapes
+"""m"""
+
+task take(t: Tensor[F32, [3, 2]]) -> int:
+    """The received value is a fresh COMPACT base, so reshape accepts it."""
+    f = t.reshape[6]()
+    return int(f[1])
+
+
+task main() -> int:
+    """THE ONE OBSERVABLE CONSEQUENCE of materializing a view at a crossing
+    (gitea #111): a transposed view cannot be reshaped where it is built --
+    reshape needs a contiguous source -- but the copy that crosses IS
+    contiguous. Both backends agree, so this is a property of the copy rather
+    than a divergence; it is pinned because docs/lang/README.md now promises
+    it."""
+    mut t = Tensor[F32, [2, 3]]()
+    t[1, 0] = 7.0
+    v = t.transpose()
+    mut r: int = 0
+    with Domain() as d:
+        g = spawn take(v) inside d
+        r = await g
+    return r
+
+# @case native_socket_move_accept_loop
+"""gitea #110: the REAL HTTP-S5 shape this epic exists for -- ONE
+long-lived Domain wrapping a `while` accept loop, a bare `spawn
+handle(conn) inside d` per connection (no individual await: each handler
+joins implicitly when the Domain closes after the loop). This is exactly
+`server`'s shape here: `with Domain() as d: while i < 3: c: Socket =
+accept(s); spawn handle(c) inside d; i += 1`.
+
+This shape needed a SECOND fix beside the move itself (gitea #110 review
+Should-fix): `domain_branch_ok` (codegen_gate_spawn.c) had no arm for a bare
+socket-park LET/ASSIGN (`c: Socket = accept(s)`) as a Domain-body
+statement -- only its sibling `async_branch_ok` (an `if`/loop branch
+elsewhere) admitted that shape, even though BOTH are lowered by the same
+shared walker (emit_async_branch's socket-park arm, codegen_async_branch.c) with
+no in_domain guard at all. Without the missing arm, `accept` directly
+inside a `with Domain()` body declined with "a park buried inside this
+statement has no walker arm in a Domain body" -- so every earlier draft
+of this case had to accept its 3 connections OUTSIDE the Domain first,
+which is not the real S5 idiom (a server that must know its connection
+count up front is not an accept LOOP). Returns 3 (server) + 1 + 1 + 1
+(clients) = 6."""
+task handle(conn: Socket) -> int:
+    """Read one raw request, write a reply; this task's own teardown
+    closes `conn` (moved in at the spawn statement)."""
+    reqr = sock_read(conn, 256)
+    match reqr:
+        case IoError(path, code):
+            return 0
+        case req:
+            wr = sock_write(conn, "ok")
+            match wr:
+                case IoError(path, code):
+                    return 0
+                case n:
+                    return 1
+
+task client(ready: Chan[int]) -> int:
+    """Connect once, exchange a byte, close."""
+    port: int = recv(ready)
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            r = 0
+        case c:
+            _ = sock_write(c, "hi")
+            resp = sock_read(c, 256)
+            close(c)
+            r = 1
+    return r
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """ONE Domain, a while accept loop, a bare spawn per connection --
+    joined implicitly when the Domain closes, no individual awaits. Sends
+    the ready signal 3 TIMES -- once per client this case spawns -- since
+    a channel is a FIFO, not a broadcast; each of the 3 clients below
+    consumes exactly one."""
+    mut total: int = 0
+    match listen(0):
+        case IoError(path, code):
+            total = 0
+        case s:
+            send(ready, sock_port(s))
+            send(ready, sock_port(s))
+            send(ready, sock_port(s))
+            with Domain() as d:
+                mut i: int = 0
+                while i < 3:
+                    c: Socket = accept(s)!
+                    spawn handle(c) inside d
+                    i += 1
+            close(s)
+            total = 3
+    return total
+
+task main() -> int ! IoError:
+    """3 (server) + 1 + 1 + 1 (clients) = 6."""
+    ready: Chan[int] = Chan()
+    mut a: int = 0
+    mut r1: int = 0
+    mut r2: int = 0
+    mut r3: int = 0
+    with Domain() as d:
+        srv = spawn server(ready) inside d
+        c1 = spawn client(ready) inside d
+        c2 = spawn client(ready) inside d
+        c3 = spawn client(ready) inside d
+        a = (await srv) !
+        r1 = await c1
+        r2 = await c2
+        r3 = await c3
+    return a + r1 + r2 + r3
+
+# @case native_socket_move_child_outlives_parent_statement
+"""gitea #110: the child's transferred Socket stays live and independently
+owned for as long as the CHILD needs it, regardless of what the parent
+does in the meantime -- proof that the transfer happens EAGERLY at the
+`spawn` statement, not lazily at the join. `handle` sleeps BEFORE
+touching its socket; the parent spawns it and then immediately does
+unrelated work (accepts and spawns a SECOND handler) rather than awaiting
+the first right away. If the Socket had merely been SHARED (the pre-#110
+model, impossible to admit safely under two independent per-task pools)
+this would be a double-close race; under the move it is not, because the
+parent's own pool slot for `slow` is gone the instant the spawn statement
+ran. Returns 4 (server's own 1+1, plus the two clients' own 1 each)."""
+task handle(conn: Socket) -> int:
+    """Sleep first (so the parent has time to move on to other work before
+    this task ever touches its own, already-transferred socket), then
+    read/reply."""
+    time.sleep(30ms)
+    reqr = sock_read(conn, 256)
+    match reqr:
+        case IoError(path, code):
+            return 0
+        case req:
+            wr = sock_write(conn, "ok")
+            match wr:
+                case IoError(path, code):
+                    return 0
+                case n:
+                    return 1
+
+task client(ready: Chan[int]) -> int:
+    """Connect once, exchange a byte, close."""
+    port: int = recv(ready)
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            r = 0
+        case c:
+            _ = sock_write(c, "hi")
+            resp = sock_read(c, 256)
+            close(c)
+            r = 1
+    return r
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """Spawn a slow handler for the first connection, then accept and spawn
+    a second BEFORE awaiting the first -- the first child's fd must still
+    be perfectly usable once its own sleep elapses, long after the parent
+    moved on. Sends the ready signal TWICE -- once per client below."""
+    mut total: int = 0
+    match listen(0):
+        case IoError(path, code):
+            total = 0
+        case s:
+            send(ready, sock_port(s))
+            send(ready, sock_port(s))
+            slow: Socket = accept(s)!
+            fast: Socket = accept(s)!
+            with Domain() as d:
+                hslow = spawn handle(slow) inside d
+                hfast = spawn handle(fast) inside d
+                r1: int = await hfast
+                r2: int = await hslow
+                total = r1 + r2
+            close(s)
+    return total
+
+task main() -> int ! IoError:
+    """4."""
+    ready: Chan[int] = Chan()
+    mut a: int = 0
+    mut r1: int = 0
+    mut r2: int = 0
+    with Domain() as d:
+        srv = spawn server(ready) inside d
+        c1 = spawn client(ready) inside d
+        c2 = spawn client(ready) inside d
+        a = (await srv) !
+        r1 = await c1
+        r2 = await c2
+    return a + r1 + r2
+import time
+# @case native_file_move_spawn_writer
+"""gitea #110: the same move rule for File -- a spawn argument transfers
+ownership of an open write handle to the child, whose own teardown closes
+(and flushes) it. Returns 2 (both print() calls ran, no early error)."""
+task writer(out: File) -> int:
+    """Write two lines; this task's own teardown closes `out` (moved in)."""
+    print("alpha", file=out)
+    print("beta", file=out)
+    return 2
+
+task main() -> int:
+    """2."""
+    mut n: int = 0
+    match open("native_file_move_spawn_writer_report.txt", "w"):
+        case IoError(path, code):
+            n = 0
+        case out:
+            with Domain() as d:
+                h = spawn writer(out) inside d
+                n = await h
+    return n
+
+# THE C1b HALF OF THE CROSSING SLICE (gitea #111). The two positions C1a left
+# fenced: the OK HALF of a bare `-> Array[F32] ! E`, and a CONTAINER ELEMENT
+# (a List element, a Dict value -- including one reached through a struct
+# FIELD). Same discipline as the C1a block above: every case MUTATES on the
+# receiving side or reads a value only a real per-element copy could produce,
+# because a shared block agrees with itself until the arena is reused.
+
+# @case array_cross_eu_ok_half
+"""m"""
+import time
+error struct LoadError:
+    """the error half"""
+    code: int
+
+
+task load(k: int) -> Array[F32, 4] ! LoadError:
+    """async + fallible with a BARE Array ok half -- the shape C1a's struct
+    ok half (gitea #107) could not reach"""
+    time.sleep(1ms)
+    if k < 0:
+        fail LoadError(7)
+    mut a = Array[F32, 4]()
+    a[0] = float(k)
+    a[1] = 2.0
+    return a
+
+
+task main() -> int:
+    """The ok half's block is deep-copied into the region the owner adopts, so
+    WRITING it after the Domain is legal -- a shared pointer would be writing
+    the dead child's arena."""
+    mut out = Array[F32, 4]()
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn load(5) inside d
+        mut v = await f
+        match v:
+            case LoadError(code):
+                r = code
+            case a:
+                out = a
+                r = 1
+    out[3] = 9.0
+    return r * 1000 + int(out[0]) * 100 + int(out[1]) * 10 + int(out[3])
+
+# @case array_cross_eu_err_half
+"""m"""
+import time
+error struct LoadError:
+    """the error half"""
+    code: int
+
+
+task load(k: int) -> Array[F32, 4] ! LoadError:
+    """the same fallible child, taking its failure edge"""
+    time.sleep(1ms)
+    if k < 0:
+        fail LoadError(7)
+    mut a = Array[F32, 4]()
+    a[0] = float(k)
+    return a
+
+
+task main() -> int:
+    """The error half still crosses through velo_cgproto_copy while the ZEROED
+    ok half must never be walked -- the copy sits under the `is_err` guard, so
+    this case is what proves the guard is on the right side."""
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn load(-1) inside d
+        v = await f
+        match v:
+            case LoadError(code):
+                r = code * 10
+            case a:
+                r = int(a[0])
+    return r
+
+# @case array_cross_eu_sync_call
+"""m"""
+import time
+error struct LoadError:
+    """the error half"""
+    code: int
+
+
+task load(k: int) -> Array[F32, 4] ! LoadError:
+    """the async fallible callee"""
+    time.sleep(1ms)
+    if k < 0:
+        fail LoadError(3)
+    mut a = Array[F32, 4]()
+    a[2] = float(k)
+    return a
+
+
+task caller(k: int) -> Array[F32, 4] ! LoadError:
+    """a sync-call-to-async root over a TRYPROP -- `caller` is not itself
+    syntactically async and becomes an implicit owner"""
+    a: Array[F32, 4] = load(k)!
+    return a
+
+
+task main() -> int:
+    """Both halves cross main's own SYNC call to caller, which is a different
+    admission (call_to_async_ok) from the spawn/await one above."""
+    mut r: int = 0
+    ok = caller(6)
+    match ok:
+        case LoadError(code):
+            r = code
+        case a:
+            r = int(a[2]) * 10
+    bad = caller(-1)
+    match bad:
+        case LoadError(code2):
+            r = r + code2
+        case b:
+            r = r + int(b[2])
+    return r
+
+# @case array_cross_eu_bang_unwrap
+"""m"""
+import time
+error struct LoadError:
+    """the error half"""
+    code: int
+
+
+task load(k: int) -> Array[F32, 4] ! LoadError:
+    """the async fallible callee"""
+    time.sleep(1ms)
+    if k < 0:
+        fail LoadError(3)
+    mut a = Array[F32, 4]()
+    a[1] = float(k)
+    return a
+
+
+task use(k: int) -> int ! LoadError:
+    """`!` propagates the error half and UNWRAPS the array ok half; the
+    unwrapped block is this task's own, so it is written after the join"""
+    mut a: Array[F32, 4] = load(k)!
+    a[2] = 8.0
+    return int(a[1]) * 10 + int(a[2])
+
+
+task main() -> int:
+    """Read both outcomes of the unwrap."""
+    mut r: int = 0
+    good = use(4)
+    match good:
+        case LoadError(code):
+            r = code
+        case n:
+            r = n
+    bad = use(-1)
+    match bad:
+        case LoadError(code2):
+            r = r * 10 + code2
+        case n2:
+            r = r + n2
+    return r
+
+# @case list_of_array_cross_both_ways
+"""m"""
+
+task bump(mut xs: List[Array[F32, 2]]) -> List[Array[F32, 2]]:
+    """Mutate the RECEIVED elements in place and hand the list back."""
+    xs[0][0] = 90.0
+    xs[1][1] = 80.0
+    return xs
+
+
+task main() -> int:
+    """The parent's own blocks must be untouched, which only a PER-ELEMENT
+    deep copy gives: velo_cglist_i64_dup copies the slots RAW, so with it the
+    child's writes land in the parent's blocks and the last two digits change.
+    The returned list is then written after the join, which is legal only
+    because its elements are the owner's."""
+    mut a = Array[F32, 2]()
+    a[0] = 3.0
+    mut b = Array[F32, 2]()
+    b[1] = 4.0
+    mut xs: List[Array[F32, 2]] = []
+    xs.append(a)
+    xs.append(b)
+    mut back: List[Array[F32, 2]] = []
+    with Domain() as d:
+        f = spawn bump(xs) inside d
+        back = await f
+    back[0][1] = 7.0
+    child = int(back[0][0]) * 100 + int(back[1][1])
+    mine = int(xs[0][0]) * 10 + int(xs[1][1])
+    return child * 100 + mine
+
+# @case dict_of_tensor_cross
+"""m"""
+
+task bump(mut m: Dict[str, Tensor[F32, [4]]]) -> Dict[str, Tensor[F32, [4]]]:
+    """Mutate the received VALUES; the sender's dict must not change."""
+    m["p"][0] = 90.0
+    return m
+
+
+task main() -> int:
+    """A dict VALUE is by reference, so its crossing needs a per-value copy --
+    velo_cgdict_si_dup copies the value SLOTS raw, which is faithful for a
+    scalar and shares the block for an Array. Iteration over the crossed dict
+    is included so the copy's KEYS are exercised too."""
+    mut t = Tensor[F32, [4]]()
+    t[0] = 3.0
+    mut m: Dict[str, Tensor[F32, [4]]] = {}
+    m["p"] = t
+    mut back: Dict[str, Tensor[F32, [4]]] = {}
+    mut n: int = 0
+    with Domain() as d:
+        f = spawn bump(m) inside d
+        back = await f
+    for k in back:
+        n = n + 1
+    return int(back["p"][0]) * 100 + int(m["p"][0]) * 10 + n
+
+# @case list_of_array_struct_field
+"""m"""
+
+struct Batch:
+    """a list of blocks beside a scalar"""
+    rows: List[Array[F32, 2]]
+    n: int
+
+
+task bump(mut g: Batch) -> int:
+    """Mutate an element of the received struct's list field."""
+    g.rows[0][1] = 90.0
+    return int(g.rows[0][1]) + g.n
+
+
+task main() -> int:
+    """The generated velo_cguser_<S>___I___copy walks the field with the SAME
+    per-element dup a bare container crossing uses (container_dup_fn), so
+    there is no second copy of the rule to drift -- and the sender's block is
+    untouched."""
+    mut a = Array[F32, 2]()
+    a[1] = 5.0
+    mut rows: List[Array[F32, 2]] = []
+    rows.append(a)
+    g = Batch(rows, 6)
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn bump(g) inside d
+        r = await f
+    return r * 10 + int(g.rows[0][1])
+
+# @case list_of_array_half_format
+"""m"""
+
+task bump(mut xs: List[Array[F16, 2]]) -> int:
+    """Read the half-format block the crossing packed BYTE-for-byte."""
+    xs[0][0] = 4.0
+    return int(xs[0][0]) * 10 + int(xs[0][1])
+
+
+task main() -> int:
+    """The per-element copy goes through velo_tensor_pack, which moves the
+    STORED BITS rather than widening through a compute scalar -- so an F16
+    element round-trips exactly, and the element WIDTH (2 bytes, not 8) is
+    what the slot contract never has to know about."""
+    mut a = Array[F16, 2]()
+    a[0] = 2.0
+    a[1] = 3.0
+    mut xs: List[Array[F16, 2]] = []
+    xs.append(a)
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn bump(xs) inside d
+        r = await f
+    return r * 10 + int(xs[0][0])
+
+# @case tensor_dynamic_shape_build_and_read
+"""m"""
+task main() -> int:
+    """A DYNAMICALLY SHAPED rank-2 tensor (gitea #112), end to end: the extents
+    come off run-time locals at the constructor, every element is written and
+    read back through `t[i, j]`, and the reduce agrees with the hand-summed
+    total. `len()` reads axis 0 from the descriptor rather than from the type.
+
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    rows = 3
+    cols = 4
+    mut t = Tensor[F32](rows, cols)
+    mut i = 0
+    while i < rows:
+        mut j = 0
+        while j < cols:
+            t[i, j] = float(i * cols + j)
+            j = j + 1
+        i = i + 1
+    mut hand = 0.0
+    i = 0
+    while i < rows:
+        mut j = 0
+        while j < cols:
+            hand = hand + t[i, j]
+            j = j + 1
+        i = i + 1
+    mut bad = 0
+    if t.sum() != hand:
+        bad = bad + 1
+    if t[2, 3] != 11.0:
+        bad = bad + 2
+    if t[-1, -1] != 11.0:
+        bad = bad + 4
+    if len(t) != rows:
+        bad = bad + 8
+    print(t.sum())
+    print(t[1, 2])
+    print(len(t))
+    return bad
+
+# @case tensor_dynamic_index_out_of_range_faults
+"""m"""
+task main() -> int:
+    """THE RUN-TIME HALF OF #44's DEC-4-FAULT-SEAM at rank 2 (gitea #112): the
+    extent is not a compile-time fact, so an index past it is a POSITIONED
+    fault on both backends rather than a compile error or a wild read. The
+    static half is unchanged — `tensor_static_index_ok` still refuses a folded
+    index against a fixed extent."""
+    rows = 2
+    cols = 2
+    mut t = Tensor[F32](rows, cols)
+    q = t[5, 0]
+    return int(q)
+
+# @case tensor_dynamic_shape_disagreement_faults
+"""m"""
+task main() -> int:
+    """THE SHAPE DISAGREEMENT THE COMPILER CANNOT SEE, at rank 2 (gitea #112 —
+    `tensor_dynamic_length_disagreement_faults` is its rank-1 twin). Two
+    `Tensor[F32]` operands are ONE type, so `a + b` type-checks; their extents
+    come from the constructor, so the agreement is the kernel's own run-time
+    comparison on both backends."""
+    n = 2
+    m = 3
+    mut a = Tensor[F32](n, 2)
+    mut b = Tensor[F32](m, 2)
+    c = a + b
+    return len(c)
+
+# @case tensor_dynamic_matmul_inner_mismatch_faults
+"""m"""
+task main() -> int:
+    """matmul's INNER DIMENSION on two dynamic operands (gitea #112): the
+    checker's static comparison skips an extent it cannot see, so the agreement
+    is the kernel's, at the same statement granularity as every other tensor
+    fault."""
+    n = 2
+    mut a = Tensor[F32](n, 3)
+    mut b = Tensor[F32](4, 2)
+    c = a.matmul(b)
+    return len(c)
+
+# @case tensor_dynamic_reshape_count_mismatch_faults
+"""m"""
+task main() -> int:
+    """reshape's ELEMENT-COUNT AGREEMENT, moved to run time (gitea #112). Until
+    a target extent could be a run-time value this was static and unreachable;
+    now `velo_lang_array_reshape` / `velo_cgarray_reshape` refuse it, and the
+    VM names it apart from the contiguity refusal that used to be the only
+    thing their NULL could mean."""
+    r = 2
+    c = 4
+    mut a = Array[F32](6)
+    t = a.reshape[r, c]()
+    return len(t)
+
+# @case tensor_dynamic_static_agreement
+"""m"""
+task main() -> int:
+    """A STATIC x DYNAMIC PAIR agrees at RUN time and MEETS at compile time
+    (gitea #112). The elementwise result keeps the fixed operand's extents —
+    which is what lets `t[1, 2]` below keep its static bound and the matmul
+    below keep its static inner-dimension check — and a static x static pair is
+    still a compile error, pinned in typecheck.velo.
+
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    n = 2
+    mut a = Tensor[F32](n, 3)
+    mut b = Tensor[F32, [2, 3]]()
+    mut i = 0
+    while i < 2:
+        mut j = 0
+        while j < 3:
+            a[i, j] = float(i + j)
+            b[i, j] = float(i * 3 + j)
+            j = j + 1
+        i = i + 1
+    c = a + b
+    mut w = Tensor[F32, [3, 2]]()
+    w[0, 0] = 1.0
+    w[1, 1] = 2.0
+    w[2, 0] = 3.0
+    p = a.matmul(w)
+    mut bad = 0
+    if c[1, 2] != 8.0:
+        bad = bad + 1
+    if c.sum() != 24.0:
+        bad = bad + 2
+    if p.sum() != 22.0:
+        bad = bad + 4
+    print(c.sum())
+    print(p.sum())
+    return bad
+
+# @case tensor_dynamic_crosses_boundary
+"""m"""
+struct Model:
+    w: Tensor[F32]
+
+task total(t: Tensor[F32]) -> float:
+    """Read the block a spawn handed across a region boundary — through its
+    SHAPE, not only its bytes. `sum()` walks the element count and would agree
+    with a block whose extents were lost, so the reduce alone cannot see the
+    defect this case exists for: the rank-2 index and the axis-0 length are
+    what require the descriptor's extents to have crossed. MEASURED — a
+    crossing neutered to hand over a FLAT block of the same count leaves a
+    sum-only reader green."""
+    return t.sum() + t[2, 1] * 100.0 + float(len(t)) * 1000.0
+
+task main() -> int:
+    """A DYNAMICALLY SHAPED tensor crosses exactly as gitea #111 admits: the
+    descriptor carries its extents, so the aligned deep copy that a struct
+    field, a spawn argument and an awaited result each perform brings the SHAPE
+    with the bytes. A crossing that copied the block and not the shape would
+    read the child's uninitialised `ndim`/`shape` — the class C1a's own
+    partial-fill finding names — so the child's reduce, not merely its
+    survival, is what this asserts.
+
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    rows = 3
+    mut t = Tensor[F32](rows, 2)
+    mut i = 0
+    while i < rows:
+        mut j = 0
+        while j < 2:
+            t[i, j] = float(i * 2 + j)
+            j = j + 1
+        i = i + 1
+    m = Model(t)
+    mut bad = 0
+    if m.w.sum() != 15.0:
+        bad = bad + 1
+    if m.w[2, 1] != 5.0:
+        bad = bad + 2
+    if len(m.w) != 3:
+        bad = bad + 4
+    with Domain() as d:
+        f = spawn total(t) inside d
+        got: float = await f
+        if got != 3515.0:
+            bad = bad + 8
+        print(got)
+    print(m.w.sum())
+    return bad
+
+# @case tensor_dynamic_fused_matches_unfused
+"""m"""
+task unfused(a: Tensor[F32], b: Tensor[F32], rows: int, cols: int) -> float:
+    """The same arithmetic, one element at a time, in the SAME program — the
+    cross-oracle shape TM-S6 used. A per-element loop is never fused (the chain
+    is scalar), so this is the reference the fused chain must match BIT for
+    bit.
+
+    IT STORES INTO AN F32 TENSOR rather than accumulating in a `float`: the
+    fused chain narrows to the storage format exactly ONCE per element, at the
+    store, and a reference that stayed in double for the whole reduce would be
+    comparing against a THIRD rounding strategy — it disagreed on the first
+    run, and the disagreement was the reference's, not fusion's."""
+    mut out = Tensor[F32](rows, cols)
+    mut i = 0
+    while i < rows:
+        mut j = 0
+        while j < cols:
+            x = a[i, j]
+            y = b[i, j]
+            mut v = x + y * x
+            if v < 0.0:
+                v = 0.0
+            out[i, j] = v
+            j = j + 1
+        i = i + 1
+    return out.sum()
+
+task main() -> int:
+    """AUTOMATIC ELEMENTWISE FUSION OVER A RUN-TIME EXTENT (gitea #112).
+    `velo_ast_fuse_node_ok` reads TYPES and never extents, so it admits a
+    dynamic shape with no edit; what makes that safe is that the fused loop
+    takes its trip count from the DESCRIPTOR and the operands' agreement from
+    `velo_cgtensor_fuse_ok` / `velo_lang_array_fuse_operand_ok` at run time,
+    exactly as a dynamic `Array[F32]` pair already did.
+
+    The values are deliberately NOT exact in float32: fusion narrows once and
+    the unfused chain narrows at every step, so a chain that rounded exactly
+    could not tell the two strategies apart (`tensor_fusion_rounding_exact`'s
+    own finding). `assert_codegen` pins VM == native; this comparison pins the
+    fused answer against a reference computed inside the same program.
+
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    rows = 3
+    cols = 5
+    mut a = Tensor[F32](rows, cols)
+    mut b = Tensor[F32](rows, cols)
+    mut i = 0
+    while i < rows:
+        mut j = 0
+        while j < cols:
+            a[i, j] = 0.1 + float(i) * 0.3 + float(j) * 0.07
+            b[i, j] = 0.9 - float(i) * 0.11 - float(j) * 0.023
+            j = j + 1
+        i = i + 1
+    c = (a + b * a).relu()
+    mut bad = 0
+    if c.sum() != unfused(a, b, rows, cols):
+        bad = bad + 1
+    print(c.sum())
+    print(c[2, 4])
+    return bad
+
+# @case tensor_dynamic_reshape_and_transpose
+"""m"""
+task main() -> int:
+    """A dynamic source reshapes, and a reshape's own TARGET extents may be
+    run-time values too (gitea #112) — the emitters read the bracket at every
+    axis the checker left dynamic, because the recorded extent there is the -1
+    sentinel (which the fence lift measured reaching the emitted C as
+    `INT64_C(-1)`). transpose swaps run-time extents like static ones: the
+    rule was always written per axis.
+
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    r = 2
+    c = 3
+    mut a = Array[F32](6)
+    mut i = 0
+    while i < 6:
+        a[i] = float(i)
+        i = i + 1
+    t = a.reshape[r, c]()
+    s = a.reshape[3, 2]()
+    mut d = Tensor[F32](r, c)
+    d[0, 2] = 7.0
+    dt = d.transpose()
+    mut bad = 0
+    if t[1, 2] != 5.0:
+        bad = bad + 1
+    if s[2, 1] != 5.0:
+        bad = bad + 2
+    if len(t) != 2:
+        bad = bad + 4
+    if len(dt) != 3:
+        bad = bad + 8
+    if dt[2, 0] != 7.0:
+        bad = bad + 16
+    print(t[1, 2])
+    print(dt[2, 0])
+    print(len(dt))
+    return bad
+
+# @case tensor_dynamic_half_formats
+"""m"""
+task main() -> int:
+    """F16 and BF16 ONCE EACH at a run-time shape (gitea #112). The storage
+    format is orthogonal to whether an extent is static — the descriptor
+    carries both independently — but a shape read from the wrong field would
+    show up here as a wrong stride, so the two halves are pinned together.
+    Every value is exactly representable in both formats, so the two backends'
+    identical answers are the format's, not a tolerance's.
+
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    n = 2
+    mut h = Tensor[F16](n, 2)
+    mut b = Tensor[BF16](n, 2)
+    h[0, 0] = 1.5
+    h[1, 1] = 2.25
+    b[0, 1] = 0.5
+    b[1, 0] = 4.0
+    mut bad = 0
+    if h.sum() != 3.75:
+        bad = bad + 1
+    if b.sum() != 4.5:
+        bad = bad + 2
+    if h[1, 1] != 2.25:
+        bad = bad + 4
+    if b[1, 0] != 4.0:
+        bad = bad + 8
+    print(h.sum())
+    print(b.sum())
+    return bad
+
+
+# gitea #119 (classifier slice C6): RUN-TIME ROW VIEWS AND MINI-BATCHES. Two
+# spellings, one rule each, and both are VIEWS in T4's sense -- they alias,
+# they compose, and a region crossing MATERIALIZES them (gitea #111).
+#
+#   `t[i]`      -- FEWER indices than the rank names a position on the LEADING
+#                  axes and yields a view of rank `ndim - k` over the rest.
+#                  The index rule is the ELEMENT accessor's, because it is the
+#                  same function (`velo_tensor_offset`): negative counts from
+#                  the end of its own axis, out of range is the same
+#                  positioned fault at the same bound. So `t[i][j]` is in
+#                  range exactly when `t[i, j]` is.
+#   `t[lo:hi]`  -- `t.slice[lo, hi]()`'s run-time twin: rank-preserving, axis 0
+#                  DYNAMIC (C2's `_`), every other axis inherited, the range
+#                  refused by `velo_tensor_slice_ok` exactly as the bracketed
+#                  spelling's constants are.
+#
+# A partial index is a READ only -- `t[i] = row` keeps T4's rank error, pinned
+# in typecheck.velo beside the two refusals of this slice's own surface (an
+# omitted bound and a step).
+
+# @case tensor_row_view_reads_and_len
+"""m"""
+task main() -> int:
+    """`t[i]` AT A RUN-TIME INDEX IS A RANK-1 VIEW OF ROW i (gitea #119), and
+    `len()` of it is the BASE'S AXIS 1 -- which is how the classifier dream
+    reads a non-zero extent at all (`len(x[0])`, docs/classifier-app-design.md
+    D4). A negative row index counts from the end of axis 0, the same
+    convention an element index already had, because both go through
+    `velo_tensor_offset`.
+
+    Base is 3x4 holding i*10+j. Row 1 is [10, 11, 12, 13], so r[0]=10,
+    r[3]=13, len(r)=4 and len(t)=3; t[-1] is row 2, whose [0] is 20. The
+    return is 10*100000 + 13*10000 + 4*1000 + 3*100 + 20 == 1134320."""
+    mut t = Tensor[I32, [3, 4]]()
+    mut i = 0
+    while i < 3:
+        mut j = 0
+        while j < 4:
+            t[i, j] = i * 10 + j
+            j = j + 1
+        i = i + 1
+    k = 1
+    r = t[k]
+    last = t[-1]
+    return r[0] * 100000 + r[3] * 10000 + len(r) * 1000 + len(t) * 100 + last[0]
+
+# @case tensor_row_view_aliases_base
+"""m"""
+task main() -> int:
+    """A ROW VIEW ALIASES ITS BASE -- it is a view, not a copy, exactly as
+    `transpose()` and `slice[…]()` are (docs/tensor-design.md's T4 aliasing
+    rule). A write THROUGH the row must be visible through the base, which is
+    the property a copy-instead-of-alias regression breaks while leaving every
+    read-only case green.
+
+    Both spellings are exercised: a row bound to a name and written through,
+    and `t[k][j] = v` in one statement (whose target base is the view the
+    subscript yields). The base ends up holding 5 at [1, 0] and 7 at [1, 2],
+    so its sum is 12; the return is 5*100 + 7*10 + 12 == 582."""
+    mut t = Tensor[I32, [2, 3]]()
+    k = 1
+    mut r = t[k]
+    r[0] = 5
+    t[k][2] = 7
+    return t[1, 0] * 100 + t[1, 2] * 10 + t.sum()
+
+# @case tensor_row_view_dynamic_shape
+"""m"""
+task main() -> int:
+    """A ROW VIEW OF A DYNAMICALLY SHAPED TENSOR (gitea #112 x #119): the
+    extents come off the descriptor at run time, so the view's own length is
+    axis 1's run-time value and there is nothing static to fold. This is the
+    combination the classifier dream actually writes -- `Tensor[F32](n, d)`
+    from a corpus, then `len(x[0])` to recover `d`.
+
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    rows = 3
+    cols = 5
+    mut t = Tensor[F32](rows, cols)
+    mut i = 0
+    while i < rows:
+        mut j = 0
+        while j < cols:
+            t[i, j] = float(i * 10 + j)
+            j = j + 1
+        i = i + 1
+    k = 2
+    r = t[k]
+    mut bad = 0
+    if len(r) != cols:
+        bad = bad + 1
+    if len(t[0]) != cols:
+        bad = bad + 2
+    if r[4] != 24.0:
+        bad = bad + 4
+    if r.sum() != 110.0:
+        bad = bad + 8
+    print(r.sum())
+    print(len(r))
+    return bad
+
+# @case tensor_row_view_rank3
+"""m"""
+task main() -> int:
+    """ONE RULE AT EVERY RANK, not a row special case: `k` indices on a rank-n
+    tensor (k < n) yields a view of rank n - k. A rank-3 base is the smallest
+    shape where the two partial arities differ, so it is where a rule written
+    only for "drop the first axis" and one written for "drop the first k" stop
+    agreeing.
+
+    Base is 2x3x4 holding i*100 + j*10 + k. `t[1]` is the 3x4 plane at i=1,
+    `t[1, 2]` is the row [120, 121, 122, 123]. The return is
+    len(p)*100000 + len(r)*10000 + p[2, 3]*10 + r[1] == 3*100000 + 4*10000 +
+    1230 + 121 == 341351."""
+    mut t = Tensor[I32, [2, 3, 4]]()
+    mut i = 0
+    while i < 2:
+        mut j = 0
+        while j < 3:
+            mut k = 0
+            while k < 4:
+                t[i, j, k] = i * 100 + j * 10 + k
+                k = k + 1
+            j = j + 1
+        i = i + 1
+    a = 1
+    b = 2
+    p = t[a]
+    r = t[a, b]
+    return len(p) * 100000 + len(r) * 10000 + p[2, 3] * 10 + r[1]
+
+# @case tensor_row_view_of_transpose
+"""m"""
+task main() -> int:
+    """A ROW OF A TRANSPOSED VIEW IS A COLUMN OF THE BASE, and it is STRIDED
+    -- the remaining axes are inherited shape-and-stride TOGETHER, so nothing
+    here assumes a contiguous base. A row view that rebuilt row-major strides
+    instead of inheriting them would read the wrong elements exactly here and
+    nowhere else.
+
+    Base is 2x3 holding i*10+j; its transpose is 3x2. Row 1 of the transpose
+    is [base[0,1], base[1,1]] == [1, 11], with stride 3 over the base. The
+    return is 1*1000 + 11*100 + len(c)*10 + len(tt) == 1000 + 1100 + 20 + 3
+    == 2123."""
+    mut t = Tensor[I32, [2, 3]]()
+    mut i = 0
+    while i < 2:
+        mut j = 0
+        while j < 3:
+            t[i, j] = i * 10 + j
+            j = j + 1
+        i = i + 1
+    tt = t.transpose()
+    k = 1
+    c = tt[k]
+    return c[0] * 1000 + c[1] * 100 + len(c) * 10 + len(tt)
+
+# @case tensor_row_view_kernels_and_fusion
+"""m"""
+task reference(r: Array[F32], n: int) -> float:
+    """The same chain one element at a time, in the SAME program -- the
+    cross-oracle shape. A per-element loop is never fused, so this is what the
+    fused chain must match bit for bit."""
+    mut out = Array[F32](n)
+    mut i = 0
+    while i < n:
+        out[i] = r[i] + r[i] * 2.0
+        i = i + 1
+    return out.sum()
+
+task main() -> int:
+    """EVERY KERNEL WORKS ON A ROW VIEW UNCHANGED, and so does AUTOMATIC
+    FUSION. A row of a row-major base is CONTIGUOUS (shape [cols], strides
+    [1]), so `velo_cgtensor_fuse_ok` / `velo_lang_array_fuse_ok` admit it with
+    no edit -- the fused loop simply starts at the view's offset. The fused
+    chain is checked against a per-element reference computed in the same
+    program, which is the only thing that can tell a wrong fused answer from
+    two backends agreeing on it.
+
+    Base is 2x4 holding i*10+j+1; row 1 is [11, 12, 13, 14], summing to 50.
+    relu() of it is itself. `r + r * 2.0` is 3x the row, summing to 150.
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    mut t = Tensor[F32, [2, 4]]()
+    mut i = 0
+    while i < 2:
+        mut j = 0
+        while j < 4:
+            t[i, j] = float(i * 10 + j + 1)
+            j = j + 1
+        i = i + 1
+    k = 1
+    r = t[k]
+    s = r + r * 2.0
+    mut bad = 0
+    if r.sum() != 50.0:
+        bad = bad + 1
+    if r.relu().sum() != 50.0:
+        bad = bad + 2
+    if s.sum() != 150.0:
+        bad = bad + 4
+    if s.sum() != reference(r, len(r)):
+        bad = bad + 8
+    print(r.sum())
+    print(s.sum())
+    return bad
+
+# @case tensor_row_view_half_formats
+"""m"""
+task main() -> int:
+    """F16 AND BF16 ROW VIEWS. A view records no format of its own -- it
+    inherits the base's descriptor -- so a row of an F16 tensor reads through
+    the same accessor the base does. Every value is exactly representable in
+    both formats, so the answer is the format's and not a tolerance's.
+
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    mut h = Tensor[F16, [2, 2]]()
+    mut b = Tensor[BF16, [2, 2]]()
+    h[1, 0] = 1.5
+    h[1, 1] = 2.25
+    b[0, 0] = 0.5
+    b[0, 1] = 4.0
+    k = 1
+    hr = h[k]
+    br = b[0]
+    mut bad = 0
+    if hr.sum() != 3.75:
+        bad = bad + 1
+    if br.sum() != 4.5:
+        bad = bad + 2
+    if hr[1] != 2.25:
+        bad = bad + 4
+    if len(br) != 2:
+        bad = bad + 8
+    print(hr.sum())
+    print(br.sum())
+    return bad
+
+# @case tensor_row_view_index_evaluated_once
+"""m"""
+task bump(v: int) -> int:
+    """Print and return -- an index with an observable side effect."""
+    print("bump")
+    return v
+
+task main() -> int:
+    """A ROW VIEW'S INDEX IS EVALUATED ONCE, and the pin has to make the index
+    OBSERVABLE to decide that -- the same finding
+    `tensor_augmented_index_evaluated_once` records for the augmented store:
+    with a literal index, a double evaluation is unobservable and the case
+    that was supposed to pin it could not. An emitter that spilled the
+    receiver and the index into a temp on one backend and re-lowered them on
+    the other is a silent divergence, which is what this prints its way out
+    of.
+
+    Base is 2x2 holding i*10+j; row 1 is [10, 11], so the return is 11."""
+    mut t = Tensor[I32, [2, 2]]()
+    mut i = 0
+    while i < 2:
+        mut j = 0
+        while j < 2:
+            t[i, j] = i * 10 + j
+            j = j + 1
+        i = i + 1
+    r = t[bump(1)]
+    return r[1]
+
+# @case tensor_row_view_crosses_spawn
+"""m"""
+task total(r: Array[F32, 3]) -> float:
+    """Read the row a spawn handed across a region boundary."""
+    return r.sum() + r[2] * 100.0 + float(len(r)) * 1000.0
+
+task main() -> int:
+    """A ROW VIEW CROSSING A BOUNDARY IS MATERIALIZED, not aliased (gitea #111
+    -- `velo_lang_array_copy` / `velo_cgarray_copy` compact a view into a
+    fresh base, because a view borrows a block owned by the region that is
+    about to end). Nothing about that rule is new here; what is new is that a
+    row view is now a thing that can reach it, and the copy has to bring the
+    view's OWN shape rather than the base's -- a crossing that copied the
+    descriptor's base extents would hand the child a rank-2 block.
+
+    THE OWNER MUTATES THE BASE BETWEEN THE SPAWN AND THE JOIN, which is what
+    gives this case teeth: the argument is snapshotted AT THE SPAWN, so a
+    crossing that handed over the view instead of a copy would read the
+    mutated value and answer differently. Without the mutation the aliased and
+    the copied crossing produce identical numbers and the case cannot tell
+    them apart -- MEASURED, by neutering `velo_cgarray_copy` /
+    `velo_lang_array_copy` into a descriptor copy.
+
+    Row 1 of the 2x3 base is [3, 4, 5]: sum 12, [2] is 5, len 3, so the child
+    answers 12 + 500 + 3000 == 3512. The parent then writes 100.0 over [1, 0],
+    which the child must NOT see (it would answer 3609.0)."""
+    mut t = Tensor[F32, [2, 3]]()
+    mut i = 0
+    while i < 2:
+        mut j = 0
+        while j < 3:
+            t[i, j] = float(i * 3 + j)
+            j = j + 1
+        i = i + 1
+    k = 1
+    mut bad = 0
+    with Domain() as d:
+        f = spawn total(t[k]) inside d
+        t[1, 0] = 100.0
+        got: float = await f
+        if got != 3512.0:
+            bad = bad + 1
+        print(got)
+    return bad
+
+# @case tensor_row_view_out_of_range_faults
+"""m"""
+task main() -> int:
+    """AN OUT-OF-RANGE ROW IS THE ELEMENT ACCESS'S OWN FAULT, at the same
+    bound and the same position on both backends -- `velo_lang_array_row` and
+    `velo_cgarray_row` both bounds-check through `velo_tensor_offset`, so
+    there is no second copy of the rule for a row view to get wrong. Pinned
+    for its POSITION by assert_fault_position, not only for faulting."""
+    mut t = Tensor[F32, [2, 2]]()
+    k = 5
+    r = t[k]
+    return int(r[0])
+
+# @case tensor_row_range_batches
+"""m"""
+task main() -> int:
+    """`t[lo:hi]` AT RUN-TIME BOUNDS IS A MINI-BATCH (gitea #119) -- a
+    rank-preserving view of a contiguous row range, which is what a training
+    loop is written over. The LAST BATCH IS PARTIAL and the program clamps it
+    by hand: the range FAULTS outside axis 0 rather than clamping itself
+    (`velo_tensor_slice_ok`, the same rule the bracketed `slice[lo, hi]()`
+    obeys), so `hi` past the end is the program's error to avoid, not the
+    view's to absorb.
+
+    matmul over the batch proves the range is a real rank-2 operand: a row
+    range of a row-major base has strides[1] == 1 and strides[0] == the full
+    row, which is exactly the leading-dimension form the accel kernel takes,
+    and the pure core handles either way. Base is 5x2 holding i*10+j, `w` is
+    ones, so each row's product is 20*i + 1: the three batches contribute
+    (1+21) + (41+61) + 81 == 205 and 2 + 2 + 1 rows.
+
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    rows = 5
+    bs = 2
+    mut x = Tensor[F32, [5, 2]]()
+    mut w = Tensor[F32, [2, 1]]()
+    w[0, 0] = 1.0
+    w[1, 0] = 1.0
+    mut i = 0
+    while i < 5:
+        mut j = 0
+        while j < 2:
+            x[i, j] = float(i * 10 + j)
+            j = j + 1
+        i = i + 1
+    mut acc = 0.0
+    mut seen = 0
+    mut b = 0
+    while b < rows:
+        mut hi = b + bs
+        if hi > rows:
+            hi = rows
+        xb = x[b:hi]
+        o = xb.matmul(w)
+        acc = acc + o.sum()
+        seen = seen + len(xb)
+        b = b + bs
+    mut bad = 0
+    if acc != 205.0:
+        bad = bad + 1
+    if seen != 5:
+        bad = bad + 2
+    print(acc)
+    print(seen)
+    return bad
+
+# @case tensor_row_range_aliases_and_composes
+"""m"""
+task main() -> int:
+    """A ROW RANGE IS A VIEW TOO: a write through it lands in the base, and a
+    range OF a range composes by addition of offsets exactly as the bracketed
+    `slice` does (docs/tensor-design.md's T4 rule, now reachable at run-time
+    bounds). Axis 1 is inherited untouched, so the inner index still means
+    what it meant in the base.
+
+    Base is 4x2 holding i*10+j. `x[1:4]` is rows 1..3; `[1:3]` of THAT is rows
+    2..3 of the base, so u[0, 0] is base[2, 0] == 20. Writing 9 through u at
+    [1, 1] lands at base[3, 1] == 9. The return is 20*1000 + 9*100 +
+    len(u)*10 + len(s) == 20000 + 900 + 20 + 3 == 20923."""
+    mut x = Tensor[I32, [4, 2]]()
+    mut i = 0
+    while i < 4:
+        mut j = 0
+        while j < 2:
+            x[i, j] = i * 10 + j
+            j = j + 1
+        i = i + 1
+    lo = 1
+    hi = 4
+    s = x[lo:hi]
+    mut u = s[1:3]
+    u[1, 1] = 9
+    return u[0, 0] * 1000 + x[3, 1] * 100 + len(u) * 10 + len(s)
+
+# @case tensor_row_range_of_transpose
+"""m"""
+task main() -> int:
+    """A ROW RANGE OF A NON-CONTIGUOUS BASE IS ADMITTED, NOT REFUSED, and the
+    reason is that there is nothing to refuse: `lo` moves the OFFSET and never
+    the strides, so the range of a transposed view stays transposed and every
+    kernel takes the pure core's strided path (the accel gemm's own
+    leading-dimension guard already declines it and falls back). Refusing it
+    here would have given one operation two rules -- the bracketed
+    `slice[lo, hi]()` admits exactly this base today.
+
+    Base is 2x3 holding i*10+j; its transpose is 3x2 with rows [j, 10+j].
+    `[1:3]` of the transpose is [[1, 11], [2, 12]], summing to 26. The return
+    is 1*10000 + 12*100 + len(r)*10 + int(r.sum()) == 10000 + 1200 + 20 + 26
+    == 11246."""
+    mut t = Tensor[F32, [2, 3]]()
+    mut i = 0
+    while i < 2:
+        mut j = 0
+        while j < 3:
+            t[i, j] = float(i * 10 + j)
+            j = j + 1
+        i = i + 1
+    tt = t.transpose()
+    lo = 1
+    hi = 3
+    r = tt[lo:hi]
+    return int(r[0, 0]) * 10000 + int(r[1, 1]) * 100 + len(r) * 10 + int(r.sum())
+
+# @case tensor_row_range_dynamic_and_crosses
+"""m"""
+task total(t: Tensor[F32]) -> float:
+    """Read the batch a spawn handed across a region boundary, through its
+    SHAPE as well as its bytes."""
+    return t.sum() + t[1, 0] * 100.0 + float(len(t)) * 1000.0
+
+task main() -> int:
+    """A ROW RANGE OF A DYNAMICALLY SHAPED TENSOR, CROSSING A BOUNDARY. Axis 0
+    of the result is dynamic by construction -- it is `hi - lo` and the
+    checker folds neither -- so the child's parameter is the bare
+    `Tensor[F32]` spelling, and the crossing materializes the RANGE's own
+    extents rather than the base's.
+
+    Base is 4x2 holding i*10+j; rows 1..2 sum to (10+11)+(20+21) == 62, [1, 0]
+    is 20, len is 2, so the child answers 62 + 2000 + 2000 == 4062. The owner
+    then writes 100.0 over the base's [1, 0] between the spawn and the join,
+    which the child must NOT see -- the same teeth
+    `tensor_row_view_crosses_spawn` carries, for the same reason.
+
+    Returns the sum of the FAILED checks' bits (0 = every one passed)."""
+    rows = 4
+    mut x = Tensor[F32](rows, 2)
+    mut i = 0
+    while i < rows:
+        mut j = 0
+        while j < 2:
+            x[i, j] = float(i * 10 + j)
+            j = j + 1
+        i = i + 1
+    lo = 1
+    hi = 3
+    b = x[lo:hi]
+    mut bad = 0
+    if len(b) != 2:
+        bad = bad + 1
+    with Domain() as d:
+        f = spawn total(b) inside d
+        x[1, 0] = 100.0
+        got: float = await f
+        if got != 4062.0:
+            bad = bad + 2
+        print(got)
+    return bad
+
+# @case tensor_row_range_bad_range_faults
+"""m"""
+task main() -> int:
+    """A RANGE OUTSIDE AXIS 0 FAULTS, at the same position on both backends --
+    `velo_tensor_slice_ok` is the same predicate the bracketed
+    `slice[lo, hi]()` folds against at compile time, applied here to values
+    the compiler cannot see. Pinned for its POSITION, not only for faulting."""
+    mut t = Tensor[F32, [2, 2]]()
+    lo = 1
+    hi = 9
+    b = t[lo:hi]
+    return len(b)
+

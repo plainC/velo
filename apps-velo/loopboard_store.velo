@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_store: the loop board's SQLite access, its writers and the JSON
+# answer of a write (gitea #1350). A module of apps-velo/loopboard.velo, not a
+# program: no `task main` here. Every statement binds its parameters; only the
+# program's own constants are ever spliced into SQL text.
+"""loopboard_store: statements, writers and write answers of the loop board."""
+
+import json
+import sqlite3
+from hashlib import sha1_hex
+from http import Chunks, Response, Text, response_json, response_set_header
+from loopboard_records import Message
+
+
+struct Writer:
+    """Who a token belongs to; `id` "" is nobody."""
+    id: str
+    role: str
+
+
+task run(db: sqlite3.Db, sql: str, params: List[str]) -> bool:
+    """One statement with its parameters BOUND (never spliced); True when it
+    ran to completion."""
+    st: sqlite3.Stmt = sqlite3.prepare(db, sql)
+    if st == None:
+        return False
+    mut i: int = 1
+    for p in params:
+        sqlite3.bind_text(st, i, p)
+        i += 1
+    rc: int = sqlite3.step(st)
+    sqlite3.finalize(st)
+    return rc == int(sqlite3.ResultCode.DONE)
+
+
+task rows(db: sqlite3.Db, sql: str, params: List[str]) -> List[List[str]]:
+    """Every row of a query, each column as text."""
+    mut out: List[List[str]] = []
+    st: sqlite3.Stmt = sqlite3.prepare(db, sql)
+    if st == None:
+        return out
+    mut i: int = 1
+    for p in params:
+        sqlite3.bind_text(st, i, p)
+        i += 1
+    while sqlite3.step(st) == int(sqlite3.ResultCode.ROW):
+        mut row: List[str] = []
+        for c in range(sqlite3.column_count(st)):
+            row.append(sqlite3.column_text(st, c))
+        out.append(row)
+    sqlite3.finalize(st)
+    return out
+
+
+task add_column(db: sqlite3.Db, table: str, column: str, decl: str) -> bool:
+    """Adds `column` to a `table` made before it had one. The names are the
+    program's own constants, never input: an identifier cannot be bound."""
+    if len(rows(db, "SELECT 1 FROM pragma_table_info(?) WHERE name = ?", [table, column])) > 0:
+        return True
+    return run(db, f"ALTER TABLE {table} ADD COLUMN {column} {decl}", [])
+
+
+task token_hash(token: str) -> str:
+    """What the `writer` table stores for a token."""
+    return sha1_hex(token.encode())
+
+
+task writer_for(db: sqlite3.Db, token: str) -> Writer:
+    """The writer a token belongs to; id "" when none does."""
+    if token == "":
+        return Writer("", "")
+    found: List[List[str]] = rows(db, "SELECT id, role FROM writer WHERE token_hash = ?", [token_hash(token)])
+    if len(found) == 0:
+        return Writer("", "")
+    return Writer(found[0][0], found[0][1])
+
+
+task count_of(db: sqlite3.Db, table: str, where: str) -> int:
+    """How many rows of `table` match `where`; both are the program's own
+    constants, never input."""
+    return to_int(rows(db, "SELECT count(*) FROM " + table + " WHERE " + where, [])[0][0])
+
+
+# The rows a JSON read returns when it names no `limit`.
+const json_limit: int = 50
+
+
+task more_rows(db: sqlite3.Db, table: str, where: str, page: int, limit: int) -> bool:
+    """Whether the rows of `table` matching `where` reach past `page` of
+    `limit` rows."""
+    return (page - 1) * limit + limit < count_of(db, table, where)
+
+
+task to_int(s: str) -> int:
+    """`s` as an int, 0 when it is not one."""
+    match int(s):
+        case ValueError(m, c):
+            return 0
+        case n:
+            return n
+
+
+task to_float(s: str) -> float:
+    """`s` as a float, 0.0 when it is not one."""
+    match float(s):
+        case ValueError(m, c):
+            return 0.0
+        case x:
+            return x
+
+
+task answer(status: int, message: str) -> Response:
+    """A JSON `Message`; a 401 names the scheme it wants."""
+    mut r: Response = response_json(status, json.encode(Message(status < 300, message)))
+    if status == 401:
+        response_set_header(r, "www-authenticate", "Bearer")
+    return r
+
+
+task text_of(r: Response) -> str:
+    """`r`'s text body (a streamed one's pieces joined); "" for a binary or
+    pulled body, which the board never answers with."""
+    match r.body:
+        case Text(text):
+            return text
+        case Chunks(pieces):
+            return "".join(pieces)
+    return ""
+
+
+task or_empty(s: str | None) -> str:
+    """An optional text field as text, "" for None."""
+    if s == None:
+        return ""
+    return s
+
+
+task no_writer(token: str) -> str:
+    """Why a write with `token` has no writer: none given, or one matching no
+    writer. Never the token itself or its hash."""
+    return "a writer token is required" if token == "" else "unknown token"
+
+
+task refusal(w: Writer, token: str) -> Response:
+    """The refusal of a write only an orchestrator may make, for any other
+    `w`: 401 without a writer (`no_writer`), 403 for the user."""
+    if w.id == "":
+        return answer(401, no_writer(token))
+    return answer(403, "an orchestrator token is required")

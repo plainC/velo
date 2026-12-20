@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# --cores N (gitea #68 S2): STR KEYS ACROSS CORES. cores_shared.velo's shape
+# on str keys, each built by its child (distinct storage per call): sixteen
+# placed children race 2000 atomic `d[f"k{r % 4}"] += 1` each against reads,
+# str set adds and a store-then-delete of a key of their own (so removed keys
+# are released while other children compare against them); then 32 children
+# race `+= 1` on ONE str key. Checksum by hand: the four counters sum to
+# 16 * 2000 = 32000, the set holds 16 * 100 = 1600 strings, every read found
+# its key (32000), the hot phase adds 32 * 500 = 16000, and the deletes leave
+# six keys. Then str VALUES: sixteen children each rewrite four values of
+# their own 500 times while reading other children's, so released value
+# copies race readers; every read value (or the default an absent key reads)
+# names its key (16 * 500 * 4 = 32000 reads), and the last write of each key
+# stands (64 values "<k>:499", 374 bytes). The tsan_cores rung runs this at
+# 8 cores, VM and native.
+"""Atomic read-modify-writes on str keys from placed children."""
+
+task bump(d: shared Dict[str, int], s: shared Set[str], i: int) -> int:
+    """2000 atomic increments, a read, a set add and a churned key each."""
+    mut seen: int = 0
+    for r in range(2000):
+        d[f"k{r % 4}"] += 1
+        if f"k{r % 4}" in d:
+            seen += 1
+        s.add(f"{i}-{r % 100}")
+        d[f"t{i}"] = r
+        del d[f"t{i}"]
+    d["seen"] += seen
+    return seen
+
+task hot(d: shared Dict[str, int]) -> int:
+    """500 atomic increments of one key."""
+    for r in range(500):
+        d["hot"] += 1
+    return 0
+
+task values(v: shared Dict[int, str], t: shared Dict[str, int], i: int) -> int:
+    """500 rounds: rewrite this child's four values, read four others'."""
+    mut ok: int = 0
+    for r in range(500):
+        for j in range(4):
+            v[i * 4 + j] = f"{i * 4 + j}:{r}"
+        for j in range(4):
+            k: int = ((i + 1 + j) % 16) * 4 + j
+            got: str = v.get(k, f"{k}:none")
+            if got.startswith(f"{k}:"):
+                ok += 1
+    t["reads"] += ok
+    return ok
+
+task main() -> int:
+    """Prints the counters' sum, the set's size, the reads, the hot key and
+    the key count."""
+    d: shared Dict[str, int] = {}
+    s: shared Set[str] = {}
+    for k in range(4):
+        d[f"k{k}"] = 0
+    d["hot"] = 0
+    d["seen"] = 0
+    with Domain() as g:
+        for i in range(16):
+            spawn bump(d, s, i) inside g
+    with Domain() as g2:
+        for i in range(32):
+            spawn hot(d) inside g2
+    print(d["k0"] + d["k1"] + d["k2"] + d["k3"], len(s), d["seen"], d["hot"],
+          len(d))
+    v: shared Dict[int, str] = {}
+    d["reads"] = 0
+    with Domain() as g3:
+        for i in range(16):
+            spawn values(v, d, i) inside g3
+    mut size: int = 0
+    for k in range(64):
+        size += len(v[k])
+    print(d["reads"], len(v), size)
+    return 0

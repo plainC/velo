@@ -1,0 +1,3447 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `http` standard-library module. Its design notes (the request
+# parser, the response writer, the server driver, keep-alive, TLS and
+# the rulings each follows) are docs/http-module-notes.md.
+"""http: parse an HTTP/1.1 request off a raw byte stream, request-line
+through an optional Content-Length body.
+
+IMPORTING `http` COSTS A PLAINTEXT PROGRAM NOTHING for the TLS twins below
+-- not a line of emitted C, not a link flag (gitea #166, DEC-LOAD-1). See
+the "TLS twins" comment section above `read_request_tls` for what that used
+to cost and what fixed it.
+
+@author Velo"""
+
+from tls import TlsConn, TlsError, handshake_tls, read_tls, write_tls, write_tls_bytes
+from tls import last_error_is_peer_close, last_error_is_timeout
+from tls import TlsContext, accept_tls, close_conn, close_context
+from datetime import now, monotonic_ns
+from hashlib import sha1
+from base64 import b64encode, b64decode, Base64Error
+from _httpwire import Limits as _Limits, limits as _limits, check_rw as _check_rw
+from _httpwire import deadline_after as _deadline_after, due as _due, left as _left
+from _httpwire import wait_left as _wait_left, next_wait as _next_wait
+from _httpwire import headers_get as _headers_get, ChunkDecode as _ChunkDecode
+from _httpwire import ParsedPrefix as _ParsedPrefix, parse_headers as _parse_headers
+from _httpwire import parse_prefix as _parse_prefix
+import _httpaddr
+import _httpgzip
+import time
+
+# `os.fd_limit`'s row (a server reaches no `os` session code).
+@native[module="os", name="fd_limit"]
+task _fd_limit() -> int
+
+
+# One HTTP header: `name` LOWERCASED (HTTP header names are case-insensitive
+# by the spec; comparing/looking one up should never have to case-fold
+# twice), `value` exactly as sent (surrounding whitespace stripped, no other
+# transformation -- a header value's own internal structure, if any, is the
+# caller's to parse).
+struct Header:
+    """One `name: value` header line, `name` lowercased."""
+    name: str
+    value: str
+
+
+# A parsed request. See docs/http-module-notes.md for why `headers` is a `List`.
+struct Request:
+    """A parsed HTTP/1.1 request: the request line's three fields, the
+    header list in wire order, and the body (`""` when there is none).
+    `client` is the address of the peer the request came from, as
+    `sock_peer` gives it ("203.0.113.7", "2001:db8::1"; `""` when there is
+    none: from `read_request` / `read_request_tls` or a Request built by
+    hand): `serve` and `serve_tls` fill it in, untruncated (`truncate_ip`
+    shortens it for a log)."""
+    method: str
+    path: str
+    version: str
+    headers: List[Header]
+    body: str
+    client: str = ""
+
+
+error struct HttpError:
+    """A request that can never parse. `msg` says why; `status` is the HTTP
+    status code a server answers with (400 malformed, 431/414/413 oversize --
+    header block / request-target / body respectively, gitea #308 -- 505 an
+    unsupported-but-well-formed HTTP version, 501 an unsupported transfer
+    coding, 417 an unsupported expectation, 408/500 a read that timed out or
+    failed); `pos` is the 0-based BYTE offset into the request where the
+    problem was found: the offending line or token, the limit a size crossed,
+    or, for a read that failed, the bytes read so far."""
+    msg: str
+    status: int
+    pos: int
+
+
+error struct Incomplete:
+    """`parse_request`'s "not a complete request yet": the bytes in hand are
+    a valid PREFIX of a request, and more must be read. `msg` says what is
+    missing (the blank line ending the headers, body bytes, a chunk). Never
+    a reason to answer the client: `read_request` reads on."""
+    msg: str
+
+
+protocol ChunkSource:
+    """A PULLED body for a streamed `Response` (gitea #257,
+    docs/http-module-notes.md's "THE RESIDUE, CLOSED" paragraph): the
+    connection task calls
+    `next_chunk()` once per wire chunk and writes its answer to the client
+    BEFORE calling it again, until it answers `""` (the end of the body --
+    a zero-size chunk IS the wire's end marker). `next_chunk` may park
+    (`sleep`, `await`, IO), so a source that decodes one token per call
+    streams each token the moment it exists. It is never called again
+    once a write fails (the client went away) and never at all for a
+    `HEAD` request. Build the `Response` with `response_source`. `len` and
+    `send` on a `Chan` field of the source are fine anywhere; a
+    `next_chunk` that RECEIVES from a channel pins the server's connection
+    tasks to one core under `--cores N`, exactly as such a `Handler.handle`
+    does (`velo --why-pinned` names it), and `recv(self.<field>)` does not
+    lower natively yet (docs/http-server-design.md section 12's residue)."""
+    def next_chunk(mut self) -> str
+
+
+protocol BytesChunkSource:
+    """`ChunkSource` for a BINARY streamed body (gitea #257, the #363
+    twin): `next_chunk_bytes()` until it answers `b""`. Build the
+    `Response` with `response_source_bytes`."""
+    def next_chunk_bytes(mut self) -> bytes
+
+
+struct Text:
+    """A text body, sent under a `Content-Length` (`response`)."""
+    text: str
+
+
+struct Bytes:
+    """A binary body, sent under a `Content-Length` (`response_bytes`,
+    gitea #363)."""
+    data: bytes
+
+
+struct Chunks:
+    """A text body computed ahead as pieces, each sent as one wire chunk
+    under `Transfer-Encoding: chunked` (`response_stream`, gitea #196). An
+    empty piece is skipped: a zero-size chunk is the end marker."""
+    pieces: List[str]
+
+
+struct ChunksBytes:
+    """`Chunks` of `bytes` (`response_stream_bytes`, gitea #363)."""
+    pieces: List[bytes]
+
+
+struct Pulled:
+    """A text body pulled from `source` while it is written, one wire chunk
+    per `next_chunk()` (`response_source`, gitea #257): only the server's
+    connection tasks send one; every one-shot writer faults on it."""
+    source: ChunkSource
+
+
+struct PulledBytes:
+    """`Pulled` from a `BytesChunkSource` (`response_source_bytes`)."""
+    source: BytesChunkSource
+
+
+# A response body; the variant says how it goes on the wire.
+type Body = Text | Bytes | Chunks | ChunksBytes | Pulled | PulledBytes
+
+
+# A response to write back -- see docs/http-module-notes.md's "THE RESPONSE
+# WRITER (S4)" section. Built with `response`/`response_json`/
+# `response_error` in the common cases, not by hand.
+struct Response:
+    """The status line's two fields, a header list in wire order (`Header`
+    reused verbatim from the request side -- same lowercased-name
+    convention), and the body: a `Body`, whose variant says how it goes on
+    the wire (`Text`/`Bytes` under a `Content-Length`; `Chunks`/
+    `ChunksBytes` computed ahead and `Pulled`/`PulledBytes` pulled while
+    written, each under `Transfer-Encoding: chunked`). `serialize_response`
+    ALWAYS appends its own `Content-Length` or `Transfer-Encoding`, a `Date`
+    and a `Connection` header (`close` or `keep-alive`, gitea #195's
+    `keep_alive` parameter), dropping any caller-set entry of those first,
+    so none belongs in `headers`. A `Connection: close` a HANDLER sets here
+    is still honoured: `_handle_conn` reads it BEFORE rendering, as its own
+    opt-out of persistence (DEC-195-2). `reason` is normally filled in by
+    whichever constructor built this (`reason_phrase(status)`), but a
+    `Response` built by hand with `reason == ""` still serializes correctly:
+    the renderer derives it from `status` at render time too.
+
+    A chunked body answering an HTTP/1.0 request goes out CLOSE-DELIMITED
+    (gitea #485, RFC 9112 section 6.1): no `Content-Length`, no
+    `Transfer-Encoding`, `Connection: close`, the pieces written raw. The
+    connection tasks decide that (`_delimit_for`); it is not part of the
+    `Response`."""
+    status: int
+    reason: str
+    headers: List[Header]
+    body: Body
+
+
+struct _NoSource:
+    """The source a connection task holds for a body it does not pull: it
+    satisfies both source protocols and ends at once."""
+
+    def next_chunk(mut self) -> str:
+        """The end of the body: `""`."""
+        return ""
+
+    def next_chunk_bytes(mut self) -> bytes:
+        """The end of the body: `b""`."""
+        return b""
+
+
+task _is_chunked(b: Body) -> bool:
+    """True for a body sent as wire chunks: `Chunks`, `ChunksBytes`,
+    `Pulled`, `PulledBytes`."""
+    match b:
+        case Text(text):
+            return False
+        case Bytes(data):
+            return False
+    return True
+
+
+# The size-policy ceiling on a request's header block (everything up to
+# the blank line), in bytes. A header block over this is a 431 (gitea #308
+# -- RFC 6585 section 5's "Request Header Fields Too Large", not `413`,
+# which is RFC 9110's code for an oversize BODY), checked in
+# `parse_request` itself. See docs/http-module-notes.md's SIZE POLICY section.
+const max_header_bytes: int = 8192
+
+# The size-policy ceiling on a single request-target (the `path` token of
+# the request line -- query string included, since this module does not
+# split the two), in bytes. Over this is a 414 "URI Too Long" (gitea #308,
+# RFC 9110 section 15.5.15), checked in `_parse_headers` once the request
+# line itself is known to be well-formed. 2048 mirrors the long-standing
+# "a URL over ~2000 bytes is unsafe to assume any intermediary will carry"
+# convention (originally Internet Explorer's own ceiling, still the de
+# facto safe bound most proxies/caches assume) -- generous for an ordinary
+# REST path plus query string.
+#
+# DELIBERATELY FAR SMALLER THAN `max_header_bytes`, not merely "also a
+# sensible 8 KiB": `_parse_headers` can only ever reach the request-target
+# check once the FULL header block (request line + every header line) has
+# already been proven to fit within `max_header_bytes` -- finding the
+# blank-line terminator, and therefore knowing there IS a complete request
+# line to inspect, is unavoidably the very first thing `_parse_headers`
+# does (see its own body). A `max_request_target_bytes` anywhere near
+# `max_header_bytes` could therefore never actually produce a 414 on its
+# own -- the 431 header-block-too-large check above it would always win
+# first, since `GET ` + a path that long + ` HTTP/1.1` + even one header
+# line already overflows `max_header_bytes` by itself. Keeping this bound
+# well under `max_header_bytes` is what keeps 414 and 431 independently
+# reachable.
+const max_request_target_bytes: int = 2048
+
+# The size-policy ceiling on a request's `Content-Length` body, in bytes. A
+# declared Content-Length over this is a 413, checked in `_httpwire`'s `_content_length`.
+# See docs/http-module-notes.md's SIZE POLICY section.
+const max_body_bytes: int = 1048576
+
+# The per-read chunk size, SHARED by `read_request` (its `sock_read`) and
+# `read_request_tls` (its `read_tls`) -- one accumulation policy for both
+# transports, as with everything else the twins share.
+const _read_chunk: int = 4096
+
+# `read_request`'s default `read_timeout` (gitea #193, naming.md R52): the
+# slow-client bound (G6/G9) a caller gets for free unless it names a
+# different one. 30s, DEC-193-3 -- generous enough that an ordinary,
+# unhurried client (a slow mobile link, a human typing into a raw `nc`) is
+# never punished, while still bounding the "opens a connection and says
+# nothing" case `serve`'s own docstring names.
+const default_read_timeout_ms: int = 30000
+
+# `write_response`/`write_chunk`/`write_chunk_end`/`write_response_chunked`
+# and `serve`/`serve_ready`'s default `write_timeout` (gitea #306, this
+# module's WRITE TIMEOUT section) -- the write twin of
+# `default_read_timeout_ms` just above and the SAME 30s figure, but NOT the
+# same SHAPE of bound (review Should-fix S3): `read_timeout` re-arms on
+# every `sock_read` call, so it is effectively an IDLE bound (a client that
+# keeps sending, however slowly, never trips it); `write_timeout` bounds
+# the WHOLE `sock_write` call once, from first byte to last, with no
+# per-chunk reset -- see sock_write's own timeout doc in cgsock.h/
+# docs/lang/README.md. A response genuinely larger than this box's
+# bandwidth-times-30s, sent to an honestly slow (not stalled) peer, would
+# be cut off exactly like a stalled one; bounding the CALL rather than
+# idle time is what closes G6/G9's write-direction gap (a full receive
+# window with nobody draining it, which otherwise pins the connection's
+# task -- and, since a plain blocking `write(2)` on this fd was never
+# parked before this slice, the whole OS thread -- indefinitely), and
+# resetting per byte-of-progress instead is a real design alternative this
+# slice did not build: it would need its own ruling (a DoS trade-off, not
+# a bug) rather than assuming one silently. A caller serving very large
+# responses to honestly slow peers should pass an explicit, larger
+# `write_timeout`.
+const default_write_timeout_ms: int = 30000
+
+# `serve`/`serve_ready`'s default `drain_timeout` (gitea #307, GRACEFUL
+# STOP): how long, after `stop` is signalled, the accept loop waits for
+# in-flight connections to finish ON THEIR OWN before cooperatively ending
+# whatever is still outstanding -- see `_serve_loop`'s own docstring for the
+# full stop/drain contract (including that this wait is UNCONDITIONAL: a
+# graceful stop always costs this long, even with nothing in flight). 5s:
+# long enough for an ordinary request (bounded by `read_timeout`/
+# `write_timeout` already) to finish its current exchange, short enough
+# that an operator doing a rolling restart is not left waiting on a server
+# that claims to be stopping. A caller serving genuinely slower work should
+# pass an explicit, larger `drain_timeout`.
+const default_drain_timeout_ms: int = 5000
+
+# `_serve_loop`'s own accept-loop poll interval (gitea #307): how often a
+# timed `accept(listener, timeout=...)` wakes up on its own, with nobody
+# connecting, so the loop can re-check `stop` (a non-blocking `len(stop) >
+# 0`, checked once per loop iteration) -- see `_serve_loop`'s own docstring
+# for the full mechanism. Short enough that a stop request is noticed
+# promptly (worst case: this many ms after the signal, if a connection is
+# not already in flight) without busy-polling -- the native backend parks
+# on the fd for the WHOLE interval each time, same as any other timed
+# socket op, so a shorter value costs nothing but CPU-free wakeups, never a
+# spin loop. Module-private: no caller ever sees this number, since it
+# bounds responsiveness, not any observable behaviour.
+const _accept_poll_interval_ms: int = 200
+
+# The accept loops' back-off when an accept finds the process or the system
+# out of descriptors or buffers (`IoError` 1509): the pending peer stays in
+# the backlog, so accepting again at once would spin.
+# The wait starts at `_accept_backoff_ms` and doubles to
+# `_accept_backoff_max_ms` while failures repeat (DEC-DOS-1,
+# docs/dos-census.md); a successful accept resets it.
+const _accept_backoff_ms: int = 100
+const _accept_backoff_max_ms: int = 1000
+
+# `IoError.code` of a timed accept whose deadline passed with nobody
+# connecting (VELO_ERROR_SOCKET_ACCEPT_TIMEOUT): the poll tick, not a failure.
+const _accept_timeout_code: int = 1506
+
+# `max_open`'s default is half `os.fd_limit()`, clamped to these (DEC-DOS-2);
+# at the cap an accept loop re-checks every `_open_poll_ms`.
+const _max_open_floor: int = 16
+const _max_open_ceiling: int = 10000
+const _open_poll_ms: int = 10
+
+
+# `serve`'s default `request_timeout` (DEC-DOS-3): a request's whole head
+# and body, from its first byte (the first request's from accept), where
+# `read_timeout` bounds each read.
+const default_request_timeout_ms: int = 30000
+
+# `serve`'s default `idle_timeout` (DEC-DOS-4): the wait for a kept-alive
+# connection's next request (at most `read_timeout`), above the client
+# pool's 15 s `idle_ms` so the client closes first.
+const default_idle_timeout_ms: int = 20000
+
+# `serve`'s default `max_conn_requests`: a kept-alive connection closes after
+# this many responses, so what one connection holds between requests stays
+# bounded (Apache's MaxKeepAliveRequests default); the client reconnects.
+const default_max_conn_requests: int = 100
+
+task _default_max_open() -> int:
+    """`serve`'s default `max_open` (the comment above)."""
+    return min(max(_fd_limit() // 2, _max_open_floor), _max_open_ceiling)
+
+
+# The total bytes `_handle_conn`'s own error-then-close drain loop (gitea
+# #255) will read and discard off a peer's REMAINING request before
+# giving up and closing anyway -- see docs/http-module-notes.md's
+# ERROR-THEN-CLOSE WITHOUT AN RST section. 64 KiB: generous enough to
+# absorb an ordinary oversize-body mistake (the 413 case this exists for)
+# without reading forever against a peer that deliberately keeps
+# streaming.
+const _drain_max_bytes: int = 65536
+
+# The per-read timeout `_handle_conn`'s own drain loop (gitea #255) uses
+# for each `sock_read` while draining -- short and FIXED, unlike
+# `read_timeout` (a caller-tunable bound on ordinary REQUEST reads): a
+# peer whose remaining bytes are worth draining already has them in
+# flight (the same segment, or the very next one) rather than being
+# awaited indefinitely, so there is no caller policy to expose here.
+const _drain_read_timeout_ms: int = 2000
+
+
+task truncate_ip(addr: str) -> str:
+    """`addr`, a numeric IP address as `sock_peer` and `Request.client` give
+    it, cut to the network part a log may keep: an IPv4 address to its /24
+    ("203.0.113.7" -> "203.0.113.0") and an IPv6 one to its /48
+    ("2001:db8:1:2::5" -> "2001:db8:1::"); an IPv4-mapped IPv6 address is
+    cut as the IPv4 address it holds. Anything else (a name, a port, a zone
+    index, brackets, `""`) answers `""`, so nothing but an address prefix
+    ever comes out."""
+    return _httpaddr.truncate(addr)
+
+
+task header_get(req: Request, name: str) -> str:
+    """The value of `req`'s first header named `name` (case-insensitive),
+    or `""` if absent. Not a fault: a missing header is an ordinary "not
+    found", the same split `json.obj_get` documents -- match `req.headers`
+    directly if `""` is ambiguous with a genuinely empty header value."""
+    return _headers_get(req.headers, name)
+
+
+task request_body_bytes(req: Request) -> bytes:
+    """`req.body` as `bytes` (gitea #363, DEC-363-1): the SAME octets, never
+    a failure -- `Request.body` is filled byte-exactly off the wire (a NUL
+    or `\\xff` survives), and `encode()` is the identity. The spelling a
+    handler for a binary upload uses instead of knowing that."""
+    return req.body.encode()
+
+
+task _hex_byte(b: int) -> int:
+    """The value of the hex digit whose byte is `b`, or `-1` (the twin over a
+    byte of `_httpwire`'s `_hex_digit`)."""
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 87
+    if b >= 65 and b <= 70:
+        return b - 55
+    return -1
+
+
+task _pct_decode(s: str, plus: bool) -> str:
+    """`s` with each `%XX` replaced by its byte (and, when `plus`, each `+` by
+    a space), the bytes read as UTF-8. A malformed escape stays as written,
+    and so does the whole text (with its `+` unchanged) when the decoded bytes
+    are not valid UTF-8: it never fails."""
+    raw: bytes = s.encode()
+    mut out: List[int] = []
+    mut i: int = 0
+    n: int = len(raw)
+    while i < n:
+        b: int = raw[i]
+        if plus and b == 43:
+            out.append(32)
+            i += 1
+        elif b == 37 and i + 2 < n:
+            hi: int = _hex_byte(raw[i + 1])
+            lo: int = _hex_byte(raw[i + 2])
+            if hi >= 0 and lo >= 0:
+                out.append(hi * 16 + lo)
+                i += 3
+            else:
+                out.append(b)
+                i += 1
+        else:
+            out.append(b)
+            i += 1
+    match bytes(out).decode():
+        case ValueError(m, c):
+            return s
+        case t:
+            return t
+
+
+task url_decode(s: str) -> str:
+    """`s` percent-decoded: each `%XX` becomes its byte and the bytes are read
+    as UTF-8; a `+` stays a `+` (see `parse_query` for the form spelling). A
+    malformed escape stays as written, and `s` comes back unchanged when the
+    decoded bytes are not valid UTF-8: never a fault."""
+    return _pct_decode(s, False)
+
+
+task url_encode(s: str) -> str:
+    """`s` percent-encoded: every UTF-8 byte but the unreserved set
+    (`A-Z a-z 0-9 - . _ ~`) becomes `%XX` (uppercase hex), so a space is
+    `%20`."""
+    digits: str = "0123456789ABCDEF"
+    mut out: str = ""
+    for b in s.encode():
+        if ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or
+                (b >= 97 and b <= 122) or b == 45 or b == 46 or b == 95 or
+                b == 126):
+            out += chr(b)
+        else:
+            out += "%" + digits[b // 16] + digits[b % 16]
+    return out
+
+
+task _query_text(s: str) -> str:
+    """`s` without one leading `?`."""
+    if s.startswith("?"):
+        return s[1:]
+    return s
+
+
+task parse_query(s: str) -> Dict[str, str]:
+    """The `key=value` pairs of the urlencoded text `s`, decoded, as a Dict:
+    a URL query (`a=1&b=x%20y`, one leading `?` accepted) or an
+    `application/x-www-form-urlencoded` POST body (`req.body`). A `+` is a
+    space. The FIRST occurrence of a key wins (`parse_query_all` keeps every
+    one); a pair with no `=` has the value `""`; a pair with an empty key is
+    skipped. A malformed escape stays as written."""
+    mut out: Dict[str, str] = {}
+    for pair in _query_text(s).split("&"):
+        at: int = pair.find("=")
+        key: str = pair
+        mut value: str = ""
+        if at >= 0:
+            key = pair[0:at]
+            value = pair[at + 1:]
+        k: str = _pct_decode(key, True)
+        if k != "" and k not in out:
+            out[k] = _pct_decode(value, True)
+    return out
+
+
+task parse_query_all(s: str) -> Dict[str, List[str]]:
+    """`parse_query`'s multi-value form: every value of a key, in the order
+    written (`a=1&a=2` gives `{"a": ["1", "2"]}`)."""
+    mut out: Dict[str, List[str]] = {}
+    for pair in _query_text(s).split("&"):
+        at: int = pair.find("=")
+        key: str = pair
+        mut value: str = ""
+        if at >= 0:
+            key = pair[0:at]
+            value = pair[at + 1:]
+        k: str = _pct_decode(key, True)
+        if k != "":
+            if k not in out:
+                out[k] = []
+            out[k].append(_pct_decode(value, True))
+    return out
+
+
+task query_of(req: Request) -> Dict[str, str]:
+    """`parse_query` of the query part of `req.path` (the text after its first
+    `?`); empty when the path has none."""
+    at: int = req.path.find("?")
+    if at < 0:
+        return {}
+    return parse_query(req.path[at + 1:])
+
+
+task parse_request(raw: str) -> Request ! HttpError | Incomplete:
+    """Parse `raw` as a (possibly incomplete) HTTP/1.1 or HTTP/1.0
+    (gitea #195) request: the request line, headers up to the blank
+    line, and a body bounded by `Content-Length` (absent = no body) or
+    encoded `Transfer-Encoding: chunked` (gitea #196,
+    docs/http-module-notes.md's CHUNKED TRANSFER ENCODING section; a fresh
+    `_ChunkDecode`
+    per call, since this one-shot entry point has no retry to resume). A
+    valid prefix with too few bytes fails `Incomplete`, which
+    `read_request`'s accumulation loop reads on at; anything
+    that can never parse fails `HttpError`.
+    `_parse_prefix`'s own docstring carries the full reject-class list
+    (identical here -- this is that task's `req` half only, dropping the
+    `consumed` byte count `_parse_prefix`'s own callers use for
+    pipelining; see docs/http-module-notes.md's KEEP-ALIVE section). PUBLIC
+    signature and behaviour UNCHANGED by gitea #195 (DEC-195-3)."""
+    mut st: _ChunkDecode = _ChunkDecode(0, [], 0)
+    parsed: _ParsedPrefix = _parse_prefix(raw, st)!
+    return parsed.req
+
+
+task read_request(s: Socket, read_timeout: int | None = default_read_timeout_ms) -> Request ! HttpError:
+    """Accumulate raw bytes off `s` (`sock_read`, G2/G6) until
+    `parse_request` reports a complete request, enforcing the module's size
+    policy along the way (`parse_request'`s own 413 checks) and treating a
+    clean peer close BEFORE completion as a real error rather than a silent
+    truncated request. BOUNDED by `read_timeout` ms per `sock_read`
+    (gitea #193, closing G6/G9's slow-client gap): a peer that opens the
+    connection and never sends a byte no longer pins this call forever --
+    each individual `sock_read` gives up after `read_timeout` and this
+    loop reports that as a 408 (`code == 1504`,
+    `VELO_ERROR_SOCKET_READ_TIMEOUT` -- see types.h's own doc comment for
+    why the magic number: a socket's codes have no named kind in `.velo`
+    yet, as the file codes have in `fs.ErrorKind`).
+
+    WRITTEN AS THE NATURAL "`return` from inside the loop" SHAPE (gitea
+    #108): the C backend's native park-loop gate (`native_park_loop_ok`,
+    codegen_gate.c) used to refuse a `return` inside a loop whose body
+    parks (a socket read here), so this task carried a mutable-accumulator
+    workaround -- a `done` flag threaded through the loop purely to move
+    the `return` after it. #108 dropped that blanket refusal (the loop's
+    `return` is nothing but the ordinary async-body exit edge the walker
+    already lowers everywhere else), so the workaround's whole reason is
+    gone; this is the form an author would write first. See
+    docs/http-module-notes.md's "WHAT DOES NOT LOWER (YET)" section for the
+    SEPARATE,
+    already-closed finding this task's own RESULT hit when a caller
+    crosses a task boundary to it (#107).
+
+    EDIT IN LOCKSTEP WITH `read_request_tls` AND `_handle_conn`'s OWN
+    inlined copy of this loop (it cannot delegate here -- see its own
+    docstring): three accumulation loops, one policy. `read_request_tls`
+    does NOT gain a timeout in this slice -- see its own docstring for
+    why.
+
+    `Expect: 100-continue` (gitea #305, docs/http-module-notes.md's EXPECT:
+    100-CONTINUE section): the moment `_parse_headers(buf)` first
+    succeeds -- headers complete, independent of whether the body is --
+    `HTTP/1.1 100 Continue\\r\\n\\r\\n` is written to `s` if `head.
+    expect_continue`, exactly ONCE (`sent_continue`), before this loop
+    ever issues another `sock_read`; an unacceptable `Expect` value has
+    already made `_parse_headers` FAIL with 417 by that point, so this
+    write is never reached for one. The write's own result is discarded
+    (bare statement, no `!`/match) -- the same "nowhere left to report a
+    write failure to" posture `_write_response_conn` documents: if `s` is
+    already gone, the very next `sock_read` below reports that on its
+    own."""
+    mut buf: str = ""
+    mut st: _ChunkDecode = _ChunkDecode(0, [], 0)
+    mut sent_continue: bool = False
+    while True:
+        chunk = sock_read(s, _read_chunk, timeout=read_timeout)
+        match chunk:
+            case IoError(path, code):
+                if code == 1504:
+                    fail HttpError("read timed out", 408, len(buf))
+                fail HttpError("socket read failed", 500, len(buf))
+            case data:
+                if data == "":
+                    fail HttpError(
+                        "connection closed before a complete request", 400,
+                        len(buf))
+                buf = buf + data
+        if not sent_continue:
+            match _parse_headers(buf):
+                case HttpError(hmsg, hstatus, hpos):
+                    pass
+                case Incomplete(hwhy):
+                    pass
+                case head:
+                    if head.expect_continue:
+                        # A failed interim write surfaces as the next
+                        # read's failure.
+                        _ = sock_write(s, "HTTP/1.1 100 Continue\r\n\r\n")
+                    sent_continue = True
+        match _parse_prefix(buf, st):
+            case HttpError(msg, status, pos):
+                fail HttpError(msg, status, pos)
+            case Incomplete(why):
+                pass
+            case parsed:
+                return parsed.req
+    # Unreachable (the loop's only exits are the `return` above and the
+    # `fail`s throughout) but required: the checker does not treat
+    # `while True:` as an unconditional loop for return-coverage (same note
+    # as json.velo's `_parse_string_text`).
+    return Request("", "", "", [], "")
+
+
+# --- Response writer (gitea #55 S4) -----------------------------------
+# See docs/http-module-notes.md's "THE RESPONSE WRITER (S4)" section for the
+# whole design; everything below builds on `Response`/`Header` above.
+
+
+task _fault_bad_status(status: int):
+    """FAULTS: a status outside 100-599 is not a real HTTP status at all --
+    a programming error, not a rare-but-legal input -- the same "wrong kind
+    faults, never a silent zero" posture `json.velo`'s accessors take for a
+    different invariant. Called by this module's own bound checks
+    (`reason_phrase`, `serialize_response`); see docs/http-module-notes.md's
+    STATUS-RANGE BOUND section for why there is more than one."""
+    fault(f"http: status {status} is outside 100-599")
+
+
+task _fault_unsafe_header(name: str, why: str):
+    """FAULTS, the message naming the offending header and `why` it was
+    refused. See `_check_header_safe`, this helper's one caller family, and
+    docs/http-module-notes.md's HEADER-INJECTION BOUND section."""
+    fault(f"http: refusing header {name}: {why}")
+
+
+task _contains_crlf(s: str) -> bool:
+    """Whether `s` contains a raw CR or LF byte -- see
+    `_check_header_safe`."""
+    for c in s:
+        if c == "\r" or c == "\n":
+            return True
+    return False
+
+
+task _contains_bad_name_char(name: str) -> bool:
+    """Whether `name` contains `:` or whitespace -- never legal in an
+    HTTP header field-name (RFC 9110's `token` grammar); see
+    `_check_header_safe`."""
+    for c in name:
+        if c == ":" or c == " " or c == "\t":
+            return True
+    return False
+
+
+task _check_header_safe(name: str, value: str):
+    """FAULTS (via `_fault_unsafe_header`) if `name` or `value` could
+    forge extra header lines on the wire -- see docs/http-module-notes.md's
+    HEADER-INJECTION BOUND section: a `\\r`/`\\n` in `value` is the
+    classic "header splitting" attack, a `\\r`/`\\n` in `name` is
+    nonsensical whatever produced it, and a `name` containing `:` or
+    whitespace is never a legal HTTP header field-name at all. Called
+    from BOTH `response_set_header` and `serialize_response`, so a
+    hand-built `Header` bypassing `response_set_header` cannot skip the
+    check either. A programming error, DEC-HTTP-9's posture -- never a
+    silent pass-through, and never a checked `! Error` (the same class
+    `reason_phrase`'s status bound takes)."""
+    if _contains_crlf(value):
+        _fault_unsafe_header(name, "value contains a CR or LF")
+    if _contains_crlf(name):
+        _fault_unsafe_header(name, "name contains a CR or LF")
+    if _contains_bad_name_char(name):
+        _fault_unsafe_header(name, "name contains ':' or whitespace")
+
+
+task reason_phrase(status: int) -> str:
+    """The reason phrase for `status` (RFC 9110, except 431 which is RFC
+    6585 section 5 -- RFC 9110 never defines one), for every status the
+    IANA registry assigns (1xx-5xx, 418 included; the unassigned 306 and the
+    reserved gaps are not listed). Any OTHER value in 100-599 (a real, structurally-valid
+    HTTP status this set does not special-case) answers the generic
+    "Unknown Status" -- NEVER a fault, so a caller building a `Response`
+    with an unlisted-but-valid status still gets a usable wire response. A
+    `status` outside 100-599 altogether is not a real HTTP status -- see
+    `_fault_bad_status`. 417 (gitea #305, added the moment this module's
+    own logic started EMITTING it, matching the 501 entry's own precedent
+    above) is the reason `_parse_headers` -- and therefore `response_
+    error(417)` in `_handle_conn`'s error branch -- render for an
+    unacceptable `Expect` value; previously 417 was reachable only through
+    a hand-built `Response` and fell through to the generic phrase, same
+    as any other unlisted status. 414/431/505 (gitea #308, the same
+    precedent) are the reasons `_parse_headers` now renders for an
+    oversize request-target, an oversize header block, and a well-formed-
+    but-unsupported HTTP version respectively -- see `_http_version_well_
+    formed`'s own doc comment for the 400/505 split on the version token,
+    and docs/http-module-notes.md's SIZE POLICY section for the 414/431/413
+    split on size. 101/403/426 (gitea #206, the same precedent again) are
+    the WebSocket handshake's: the upgrade itself, the conventional
+    `WsHandler.accept` refusal, and the wrong-`Sec-WebSocket-Version`
+    answer. 303/401/409 are a form post's redirect, a missing credential and
+    a write that conflicts with the stored state."""
+    if status < 100 or status > 599:
+        _fault_bad_status(status)
+    if status == 100:
+        return "Continue"
+    if status == 101:
+        return "Switching Protocols"
+    if status == 102:
+        return "Processing"
+    if status == 103:
+        return "Early Hints"
+    if status == 200:
+        return "OK"
+    if status == 201:
+        return "Created"
+    if status == 202:
+        return "Accepted"
+    if status == 203:
+        return "Non-Authoritative Information"
+    if status == 204:
+        return "No Content"
+    if status == 205:
+        return "Reset Content"
+    if status == 206:
+        return "Partial Content"
+    if status == 207:
+        return "Multi-Status"
+    if status == 208:
+        return "Already Reported"
+    if status == 226:
+        return "IM Used"
+    if status == 300:
+        return "Multiple Choices"
+    if status == 301:
+        return "Moved Permanently"
+    if status == 302:
+        return "Found"
+    if status == 303:
+        return "See Other"
+    if status == 304:
+        return "Not Modified"
+    if status == 305:
+        return "Use Proxy"
+    if status == 307:
+        return "Temporary Redirect"
+    if status == 308:
+        return "Permanent Redirect"
+    if status == 400:
+        return "Bad Request"
+    if status == 401:
+        return "Unauthorized"
+    if status == 402:
+        return "Payment Required"
+    if status == 403:
+        return "Forbidden"
+    if status == 404:
+        return "Not Found"
+    if status == 405:
+        return "Method Not Allowed"
+    if status == 406:
+        return "Not Acceptable"
+    if status == 407:
+        return "Proxy Authentication Required"
+    if status == 408:
+        return "Request Timeout"
+    if status == 409:
+        return "Conflict"
+    if status == 410:
+        return "Gone"
+    if status == 411:
+        return "Length Required"
+    if status == 412:
+        return "Precondition Failed"
+    if status == 413:
+        return "Content Too Large"
+    if status == 414:
+        return "URI Too Long"
+    if status == 415:
+        return "Unsupported Media Type"
+    if status == 416:
+        return "Range Not Satisfiable"
+    if status == 417:
+        return "Expectation Failed"
+    if status == 418:
+        return "I'm a teapot"
+    if status == 421:
+        return "Misdirected Request"
+    if status == 422:
+        return "Unprocessable Content"
+    if status == 423:
+        return "Locked"
+    if status == 424:
+        return "Failed Dependency"
+    if status == 425:
+        return "Too Early"
+    if status == 426:
+        return "Upgrade Required"
+    if status == 428:
+        return "Precondition Required"
+    if status == 429:
+        return "Too Many Requests"
+    if status == 431:
+        return "Request Header Fields Too Large"
+    if status == 451:
+        return "Unavailable For Legal Reasons"
+    if status == 500:
+        return "Internal Server Error"
+    if status == 501:
+        return "Not Implemented"
+    if status == 502:
+        return "Bad Gateway"
+    if status == 503:
+        return "Service Unavailable"
+    if status == 504:
+        return "Gateway Timeout"
+    if status == 505:
+        return "HTTP Version Not Supported"
+    if status == 506:
+        return "Variant Also Negotiates"
+    if status == 507:
+        return "Insufficient Storage"
+    if status == 508:
+        return "Loop Detected"
+    if status == 510:
+        return "Not Extended"
+    if status == 511:
+        return "Network Authentication Required"
+    return "Unknown Status"
+
+
+task response(status: int, body: str) -> Response:
+    """A `Response` with `Content-Type: text/plain; charset=utf-8` and
+    `reason_phrase(status)` filled in -- the common case for a plain-text
+    handler. Add/replace a header afterwards with `response_set_header`.
+    A `Text` body -- see `response_stream` for a streamed one."""
+    return Response(status, reason_phrase(status),
+                     [Header("content-type", "text/plain; charset=utf-8")],
+                     Text(body))
+
+
+task response_json(status: int, body: str) -> Response:
+    """A `Response` with `Content-Type: application/json` -- `body` is the
+    caller's own already-serialized JSON text (this module does not import
+    `json` to build it; see `json.serialize`). A `Text` body -- see
+    `response_stream` for a streamed one."""
+    return Response(status, reason_phrase(status),
+                     [Header("content-type", "application/json")],
+                     Text(body))
+
+
+task response_html(status: int, body: str) -> Response:
+    """A `Response` with `Content-Type: text/html; charset=utf-8` -- `body`
+    is the caller's own HTML text (e.g. `html.render` or `html.document`).
+    A `Text` body -- see `response_stream` for a streamed one."""
+    return Response(status, reason_phrase(status),
+                     [Header("content-type", "text/html; charset=utf-8")],
+                     Text(body))
+
+
+task response_csv(status: int, body: str) -> Response:
+    """A `Response` with `Content-Type: text/csv; charset=utf-8` -- `body`
+    is the caller's CSV text (`csv.encode`, `csv.format_row`). A `Text`
+    body -- see `response_source` for rows written while they are made."""
+    return Response(status, reason_phrase(status),
+                     [Header("content-type", "text/csv; charset=utf-8")],
+                     Text(body))
+
+
+task response_error(status: int) -> Response:
+    """A `response(status, ...)` whose body is a short plain-text line
+    naming the status ("404 Not Found") -- the one-line answer for a
+    handler's own error paths, so it never has to spell out a reason
+    phrase by hand."""
+    return response(status, str(status) + " " + reason_phrase(status))
+
+
+task response_stream(status: int, chunks: List[str]) -> Response:
+    """A STREAMED (`Transfer-Encoding: chunked`) `Response` for a
+    `Handler`/`serve()`-reachable handler that wants to emit its body as
+    several pieces rather than one buffer -- `chunks` in order, each one
+    rendered as its own wire chunk by `serialize_response` (see
+    docs/http-module-notes.md's CHUNKED TRANSFER ENCODING / STREAMED RESPONSES
+    sections for
+    the full design: this is a PRE-COMPUTED list; a body produced WHILE
+    it is written is `response_source`, gitea #257). `Content-Type` defaults to
+    `text/plain; charset=utf-8`, same as `response` -- override it
+    afterwards with `response_set_header`, same as any other `Response`. A
+    caller with DIRECT `Socket` access (a hand-written accept loop, not
+    `Handler`/`serve()`) that wants REAL incremental writes uses
+    `write_response_chunked`/`write_chunk`/`write_chunk_end` instead of
+    this task -- see their own docstrings. An EMPTY entry in `chunks` is
+    skipped by `serialize_response` rather than framed: a zero-size wire
+    chunk IS the end-of-body terminator, so framing it would cut the
+    response short and hand the remaining pieces to the next response on
+    a keep-alive connection."""
+    return Response(status, reason_phrase(status),
+                     [Header("content-type", "text/plain; charset=utf-8")],
+                     Chunks(chunks))
+
+
+task response_bytes(status: int, body: bytes) -> Response:
+    """A BINARY `Response` (gitea #363, DEC-363-2): `body` is sent verbatim
+    under `Content-Length: len(body)`, with `Content-Type:
+    application/octet-stream` (override it with `response_set_header`, e.g.
+    `image/png`). The `bytes` twin of `response`; NOT streamed -- see
+    `response_stream_bytes`."""
+    return Response(status, reason_phrase(status),
+                     [Header("content-type", "application/octet-stream")],
+                     Bytes(body))
+
+
+task response_stream_bytes(status: int, chunks: List[bytes]) -> Response:
+    """A BINARY STREAMED (`Transfer-Encoding: chunked`) `Response` (gitea
+    #363): the `bytes` twin of `response_stream` -- every rule there holds
+    (pre-computed list, an EMPTY entry skipped rather than framed), with
+    `Content-Type: application/octet-stream` as `response_bytes` has."""
+    return Response(status, reason_phrase(status),
+                     [Header("content-type", "application/octet-stream")],
+                     ChunksBytes(chunks))
+
+
+task response_source(status: int, src: ChunkSource) -> Response:
+    """A STREAMED (`Transfer-Encoding: chunked`) `Response` whose body is
+    PULLED from `src` while it is being written (gitea #257): each
+    `src.next_chunk()` answer goes to the client as one wire chunk before
+    the next call, until `src` answers `""` -- see `ChunkSource` for the
+    whole contract (a failed write stops the pulls; a `HEAD` request never
+    pulls). The incremental sibling of `response_stream`, for a
+    `Handler.handle` served by `serve`/`serve_ready` (or `serve_tls`/
+    `serve_ready_tls`, gitea #460); every one-shot writer
+    (`serialize_response`, `write_response`, `write_response_tls`) FAULTS
+    on it -- see `write_response`'s docstring.
+    `Content-Type` defaults to `text/plain; charset=utf-8`, as for
+    `response`."""
+    return Response(status, reason_phrase(status),
+                     [Header("content-type", "text/plain; charset=utf-8")],
+                     Pulled(src))
+
+
+task response_source_bytes(status: int, src: BytesChunkSource) -> Response:
+    """`response_source` for a BINARY body (gitea #257, the #363 twin):
+    `src.next_chunk_bytes()` per wire chunk until `b""`, with
+    `Content-Type: application/octet-stream` as `response_bytes` has."""
+    return Response(status, reason_phrase(status),
+                     [Header("content-type", "application/octet-stream")],
+                     PulledBytes(src))
+
+
+task compress_response(req: Request, r: Response, *, level: int = 6,
+                       min_bytes: int = 1024) -> Response:
+    """A copy of `r`, gzipped (`Content-Encoding: gzip`, `Vary:
+    Accept-Encoding`) when `req`'s `Accept-Encoding` admits gzip, its
+    content type is text, JSON, XML, JavaScript, SVG or CSV, it carries no
+    coding yet and its body (a `Chunks` one joined) is at least
+    `min_bytes`; a pulled body (`response_source`) is gzipped as it is
+    pulled, each piece flushed (`min_bytes` does not apply). Never 1xx, 204
+    or 304, nor a range (206, `Content-Range`); a strong ETag becomes weak;
+    HEAD gets GET's headers. Opt-in per response: gzip beside a secret leaks
+    it by length (BREACH). FAULTS on a `level` outside -1..9."""
+    return _httpgzip.compress_response(req, r, level, min_bytes)
+
+
+task request_body_decoded(req: Request) -> bytes ! HttpError:
+    """`req`'s body with its `Content-Encoding` (gzip, deflate or identity)
+    undone, at most `max_body_bytes` decoded: 413 past it, 400 when the
+    coding is not valid, 415 for any other coding."""
+    return _httpgzip.request_body_decoded(req) !
+
+
+task response_set_header(mut r: Response, name: str, value: str):
+    """Set header `name` (case-insensitive, stored lowercased -- `Header`'s
+    own convention) to `value`: REPLACES the first existing entry with
+    that name IN PLACE (order preserved), or APPENDS a new one at the end
+    if there is none. The replace scan itself lowercases each existing
+    entry's name before comparing, so an entry a caller put in with mixed
+    case (bypassing this task) is still found -- never produces a
+    duplicate name, a property `serialize_response`'s own Content-Length/
+    Connection replacement relies on holding for ANY header, not just the
+    two it manages itself. FAULTS if `name` or `value` could forge extra
+    header lines on the wire -- see `_check_header_safe` and
+    docs/http-module-notes.md's HEADER-INJECTION BOUND section."""
+    _check_header_safe(name, value)
+    key: str = name.lower()
+    mut i: int = 0
+    n: int = len(r.headers)
+    while i < n:
+        if r.headers[i].name.lower() == key:
+            r.headers[i] = Header(key, value)
+            return
+        i += 1
+    r.headers.append(Header(key, value))
+
+
+task _chunk_frame(data: str) -> str:
+    """One chunk's wire framing, `<hex-size>\\r\\n<bytes>\\r\\n` (gitea
+    #196) -- the hex SIZE (`format(len(data), "x")`, lowercase, no
+    leading zeros beyond the minimal representation) then the bytes
+    themselves, each `\\r\\n`-terminated. The ONE place either surface
+    this module offers for a streamed response -- `serialize_response`'s
+    `Chunks` branch (the `Response`-level pre-rendered pieces,
+    `response_stream`) and `write_chunk` (the direct-`Socket` incremental
+    writer, `write_response_chunked`'s sibling) -- renders a chunk, so the
+    two can never drift on the wire format between them. An empty `data`
+    renders as `"0\\r\\n\\r\\n"` -- BYTE-IDENTICAL to `write_chunk_end`'s
+    own terminator, because a zero-size chunk IS the chunked-encoding
+    end-of-body marker (RFC 9112): there is no wire distinction between
+    "an empty chunk" and "the stream ends here". `write_chunk` therefore
+    should never be called with `""` unless ending the stream is exactly
+    the intent -- `write_chunk_end` is the named, self-documenting way to
+    do that; see its own docstring."""
+    return format(len(data), "x") + "\r\n" + data + "\r\n"
+
+
+task _chunk_frame_bytes(data: bytes) -> bytes:
+    """`_chunk_frame` over `bytes` (gitea #363): the same
+    `<hex-size>\\r\\n<bytes>\\r\\n` frame, the size a BYTE count. The
+    one place a binary chunk is framed (`serialize_response_bytes`,
+    `write_chunk_bytes`)."""
+    return (format(len(data), "x") + "\r\n").encode() + data + b"\r\n"
+
+
+task _fault_binary_as_str():
+    """FAULTS, saying why: `serialize_response` was handed a BINARY
+    `Response` (gitea #363, DEC-363-3), whose body a `str` result cannot
+    carry -- dropping it or rendering it lossily would be a wrong answer on
+    the wire. Use `serialize_response_bytes`."""
+    fault("http: serialize_response cannot render a binary Response; " +
+          "use serialize_response_bytes")
+
+
+task _fault_sourced():
+    """FAULTS, saying why:
+    `serialize_response`/`serialize_response_bytes` was handed a SOURCED
+    `Response` (gitea #257, DEC-257-8), whose body is pulled while it is
+    written -- a one-shot renderer would have to drain a possibly endless,
+    possibly parking source into one buffer. `write_response`/
+    `write_response_tls` reach this through `serialize_response_bytes`.
+    Return it from a `Handler` instead, or drive it with
+    `write_response_chunked`/`write_chunk`/`write_chunk_end`."""
+    fault("http: a sourced Response cannot be rendered in one pass; " +
+          "return it from a Handler, or drive it with write_chunk")
+
+
+task serialize_response(r: Response, keep_alive: bool = False,
+                         head: bool = False) -> str:
+    """Render `r` to the exact HTTP/1.1 wire bytes: the status line
+    (`HTTP/1.1 <status> <reason>\\r\\n`, `reason_phrase(r.status)` when
+    `r.reason` is `""`), then `r.headers` in order EXCEPT any existing
+    `content-length`/`connection`/`transfer-encoding`/`date` entry (dropped,
+    never emitted alongside the ones this function adds itself -- the DROP
+    check itself lowercases each entry's name before comparing, so a
+    hand-built `Header("Content-Length", ...)` is still caught, not merely
+    one `response_set_header` stored), then this function's OWN `Date`
+    header (gitea #305, RFC 9110 section 5.6.7, ALWAYS present -- see the
+    docs/http-module-notes.md's DATE section), then EITHER `Content-Length:
+    <the body's byte count>` for a `Text` body (always present and exact,
+    even for an empty body) OR, for a `Chunks` body (gitea #196,
+    `response_stream` --
+    see docs/http-module-notes.md's CHUNKED TRANSFER ENCODING / STREAMED
+    RESPONSES sections), `Transfer-Encoding: chunked` instead -- the two
+    are mutually exclusive on the wire and this function never emits both
+    -- and a `Connection` header -- `keep-alive` when `keep_alive`, `close`
+    otherwise, ALWAYS one or the other, never omitted (gitea #195,
+    DEC-195-2 in docs/http-module-notes.md's KEEP-ALIVE section) -- a blank
+    line, then the body UNLESS `head` (gitea #256, docs/http-module-notes.md's
+    HEAD / OPTIONS section): a `Text` body verbatim, or every piece of a
+    `Chunks` body in order each rendered as its own
+    `<hex-size>\\r\\n<bytes>\\r\\n` wire chunk (`_chunk_frame`) followed by
+    the `0\\r\\n\\r\\n` terminator. (The connection tasks render a chunked
+    body toward an HTTP/1.0 client close-delimited, gitea #485: the pieces
+    raw, no framing, no terminator, no `Transfer-Encoding`/
+    `Content-Length`, and `Connection: close` even if `keep_alive`.)
+    `head` skips ALL of that -- no body bytes, no chunk frames, no terminator -- while every
+    header above (INCLUDING `Content-Length`/`Transfer-Encoding`) still
+    renders exactly as it would for the same `r` with `head=False`: RFC
+    9112 §6.3's own rule, "the same header fields ... except that the
+    payload body MUST be omitted". `keep_alive`/`head` both default to
+    `False` (`Connection: close`, a body rendered), the exact pre-#195/
+    pre-#256 v1 behaviour, so every existing caller that never names
+    either is unaffected byte-for-byte. A plain sync task, so the
+    defaults always cost nothing at any call site -- unlike an ASYNC
+    task's spawn call sites elsewhere in this module before gitea #251
+    closed that gap, there was never an arity wall here. Header names
+    render EXACTLY as stored (lowercased, `Header`'s own convention)
+    rather than re-cased to Title-Case: HTTP header names are
+    case-insensitive by spec, and a second casing convention living in
+    this one function would buy nothing. FAULTS if `r.status` is outside
+    100-599 -- see docs/http-module-notes.md's STATUS-RANGE BOUND section; this
+    is the SECOND of this module's two bound-check call sites, so a
+    `Response` built by hand (bypassing `reason_phrase`) cannot skip it.
+    Also FAULTS (via `_check_header_safe`) if any header actually emitted
+    could forge extra header lines on the wire -- see
+    docs/http-module-notes.md's HEADER-INJECTION BOUND section; this is
+    likewise the
+    SECOND call site (`response_set_header` is the first), so a hand-built
+    `Header` bypassing it cannot skip that check either. Both bound checks
+    live in `_response_head`, which `serialize_response_bytes` shares.
+    FAULTS, too, on a `Bytes` or `ChunksBytes` body (gitea #363,
+    DEC-363-3): a `str` result cannot carry its body -- render it with
+    `serialize_response_bytes`. And on a SOURCED one (gitea #257,
+    `_fault_sourced`): its body is pulled while it is written."""
+    return _serialize_response(r, keep_alive, head, False)
+
+
+task _serialize_response(r: Response, keep_alive: bool, head: bool,
+                         delimited: bool) -> str:
+    """`serialize_response`, and close-delimited when `delimited` (gitea
+    #485): the connection tasks' renderer."""
+    match r.body:
+        case Pulled(source):
+            _fault_sourced()
+        case PulledBytes(bsource):
+            _fault_sourced()
+        case Bytes(data):
+            _fault_binary_as_str()
+        case ChunksBytes(bpieces):
+            _fault_binary_as_str()
+    mut out: str = _response_head(r, keep_alive, delimited)
+    if head:
+        return out
+    match r.body:
+        case Chunks(pieces):
+            for piece in pieces:
+                # An empty piece is SKIPPED: `_chunk_frame("")` is
+                # byte-identical to the terminator, so emitting it would end
+                # the body early and leave the remaining chunks to be read as
+                # the NEXT response on a keep-alive connection (response
+                # splitting, #196 review S3).
+                if len(piece) > 0:
+                    out = out + _piece_wire(piece, delimited)
+            if not delimited:
+                out = out + "0\r\n\r\n"
+        case Text(text):
+            out = out + text
+    return out
+
+
+task _response_head(r: Response, keep_alive: bool, delimited: bool) -> str:
+    """The status line, headers and blank line `serialize_response` and
+    `serialize_response_bytes` both render (see `serialize_response`'s
+    docstring for every rule) -- the ONE copy, so the text and binary wire
+    heads cannot drift. `Content-Length` is the body's byte count for a
+    `Text` or `Bytes` body; a chunked one is `Transfer-Encoding: chunked`,
+    or neither header when `delimited` (gitea #485). Holds both bound checks
+    (status range, header injection)."""
+    if r.status < 100 or r.status > 599:
+        _fault_bad_status(r.status)
+    mut reason: str = r.reason
+    if reason == "":
+        reason = reason_phrase(r.status)
+    mut out: str = "HTTP/1.1 " + str(r.status) + " " + reason + "\r\n"
+    for h in r.headers:
+        lname: str = h.name.lower()
+        if (lname != "content-length" and lname != "connection" and
+                lname != "transfer-encoding" and lname != "date"):
+            _check_header_safe(h.name, h.value)
+            out = out + h.name + ": " + h.value + "\r\n"
+    out = out + "Date: " + now().http_date() + "\r\n"
+    chunked: bool = _is_chunked(r.body)
+    match r.body:
+        case Text(text):
+            out = out + "Content-Length: " + str(len(text)) + "\r\n"
+        case Bytes(data):
+            out = out + "Content-Length: " + str(len(data)) + "\r\n"
+    if chunked and not delimited:
+        out = out + "Transfer-Encoding: chunked\r\n"
+    if keep_alive and not (chunked and delimited):
+        out = out + "Connection: keep-alive\r\n"
+    else:
+        out = out + "Connection: close\r\n"
+    out = out + "\r\n"
+    return out
+
+
+task _delimit_for(version: str, b: Body) -> bool:
+    """True when a response must go out CLOSE-DELIMITED (gitea #485): its
+    body `b` is chunked (streamed or pulled) and the request it answers was not
+    HTTP/1.1 -- `Transfer-Encoding: chunked` is forbidden toward an
+    HTTP/1.0 client (RFC 9112 section 6.1). The ONE copy, read by
+    `_handle_conn` and `_handle_conn_tls`; HTTP/1.1 is untouched."""
+    return _is_chunked(b) and version != "HTTP/1.1"
+
+
+task _piece_wire(piece: str, delimited: bool) -> str:
+    """One pulled piece as it goes on the wire: raw when close-delimited
+    (gitea #485), else its chunk frame."""
+    if delimited:
+        return piece
+    return _chunk_frame(piece)
+
+
+task _piece_wire_bytes(piece: bytes, delimited: bool) -> bytes:
+    """`_piece_wire` for a `bytes` piece."""
+    if delimited:
+        return piece
+    return _chunk_frame_bytes(piece)
+
+
+task serialize_response_bytes(r: Response, keep_alive: bool = False,
+                               head: bool = False) -> bytes:
+    """`serialize_response` as `bytes`, for EITHER kind of `Response`
+    (gitea #363, DEC-363-3): the identical head, then -- unless `head` --
+    the body: a `Bytes` body's data (or every non-empty piece of a
+    `ChunksBytes` body framed by `_chunk_frame_bytes`, then
+    `0\\r\\n\\r\\n`); a text response is exactly `serialize_response(r,
+    keep_alive, head)`, encoded (that task stays the ONE text renderer).
+    Every writer in this module renders through this task, so a
+    text and a binary response take ONE write path -- except for a
+    SOURCED response (gitea #257), on which this FAULTS like
+    `serialize_response`: only the connection tasks' own pull loops
+    (`_handle_conn`, `_handle_conn_tls`) send one."""
+    return _serialize_response_bytes(r, keep_alive, head, False)
+
+
+task _serialize_response_bytes(r: Response, keep_alive: bool, head: bool,
+                               delimited: bool) -> bytes:
+    """`serialize_response_bytes`, and close-delimited when `delimited`
+    (gitea #485): the connection tasks' renderer."""
+    match r.body:
+        case Pulled(source):
+            _fault_sourced()
+        case PulledBytes(bsource):
+            _fault_sourced()
+        case Text(text):
+            return _serialize_response(r, keep_alive, head, delimited).encode()
+        case Chunks(pieces):
+            return _serialize_response(r, keep_alive, head, delimited).encode()
+    mut out: bytes = _response_head(r, keep_alive, delimited).encode()
+    if head:
+        return out
+    match r.body:
+        case ChunksBytes(bpieces):
+            for bpiece in bpieces:
+                # An empty piece is the terminator: skipped (#196 S3).
+                if len(bpiece) > 0:
+                    out = out + _piece_wire_bytes(bpiece, delimited)
+            if not delimited:
+                out = out + b"0\r\n\r\n"
+        case Bytes(data):
+            out = out + data
+    return out
+
+
+task write_response(s: Socket, r: Response,
+                     write_timeout: int | None = default_write_timeout_ms) -> int ! IoError:
+    """`serialize_response_bytes(r)` (gitea #363: either kind of
+    `Response`, text or binary; its `keep_alive` default, `False` --
+    `Connection: close`, DEC-HTTP-5's original one-request behaviour,
+    UNCHANGED by gitea #195; its `head` default, `False` -- a body always
+    renders, UNCHANGED by gitea #256), then `sock_write_bytes(s, ...,
+    timeout=write_timeout)` it (S1's raw, unframed write, now bounded by a
+    deadline -- gitea #306, this module's WRITE TIMEOUT section) -- the
+    byte count written. `write_timeout` (default `default_write_timeout_
+    ms`, 30s) is a caller-tunable bound for a write, the write twin of
+    `read_timeout` -- but NOT the same SHAPE of bound (review Should-fix
+    S3, `default_write_timeout_ms`'s own doc comment carries the full
+    argument): it covers the WHOLE call, not idle time, so it is a
+    total-transfer bound rather than the effectively-idle one
+    `read_timeout` is. A peer that stops draining its receive window
+    fills the kernel send buffer on this end, and `sock_write` now PARKS
+    on it (unlike before this slice) rather than blocking the whole OS
+    thread indefinitely. On a real write failure OR an expired deadline, the
+    SAME `IoError` this task's own signature already promises is
+    re-raised unchanged (the `code` field alone tells the two apart --
+    1503 or 1507 vs 1505, `docs/lang/README.md`'s Sockets section). See
+    `_write_response_conn` for the `keep_alive`/`head`-aware sibling
+    `_handle_conn` uses internally (module-private, DEC-195-2). Calls `serialize_response_bytes(r, False, False)` with both
+    parameters explicit. `write_response`
+    itself gains no `head` parameter of its own: a caller with direct
+    `Socket` access to write a HEAD response body-less already has
+    `serialize_response_bytes(r, False, True)` + `sock_write_bytes`
+    available directly
+    (this task's own short body), and `_write_response_conn` is where
+    the module's OWN accept loop needs the parameter threaded, not here.
+
+    FAULTS on a SOURCED `Response` (gitea #257, DEC-257-8, through
+    `serialize_response_bytes`): pulling its source would ADVANCE `r`, and a
+    writer that mutates its `Response` parameter no longer crosses the
+    sync-call-to-async boundary natively for ANY caller (measured: `the
+    callee uses this struct argument beyond field reads`). A hand-written
+    loop that owns a sourced `Response` drives it with
+    `write_response_chunked` + one `write_chunk` per `next_chunk()` +
+    `write_chunk_end`, the loop `_handle_conn` itself runs."""
+    data: bytes = serialize_response_bytes(r, False, False)
+    n = sock_write_bytes(s, data, timeout=write_timeout)
+    match n:
+        case IoError(path, code):
+            fail IoError(path, code)
+        case count:
+            return count
+
+
+task _write_response_conn(s: Socket, r: Response, keep_alive: bool,
+                           head: bool, delimited: bool,
+                           write_timeout: int | None = default_write_timeout_ms) -> int ! IoError:
+    """Module-private sibling of `write_response`, `keep_alive`/`head` both
+    threaded straight through to `serialize_response_bytes` (gitea #363;
+    then `sock_write_bytes`) instead of hard-coded
+    `False` (gitea #195 DEC-195-2 / gitea #256) -- the ONLY caller is
+    `_handle_conn`'s own per-connection loop, which alone knows whether
+    this response is the connection's last AND whether the request it
+    answers was a `HEAD` (see docs/http-module-notes.md's HEAD / OPTIONS
+    section). `write_timeout` (gitea #306) is `_handle_conn`'s own
+    parameter of the same name, forwarded VERBATIM -- see `write_response`'s
+    identical parameter for the full argument. Never handed a SOURCED
+    `Response` (gitea #257): `_handle_conn` pulls one itself (see its
+    docstring), and this task would FAULT on it (`serialize_response_bytes`).
+    `delimited` renders a chunked body close-delimited (gitea #485)."""
+    data: bytes = _serialize_response_bytes(r, keep_alive, head, delimited)
+    n = sock_write_bytes(s, data, timeout=write_timeout)
+    match n:
+        case IoError(path, code):
+            fail IoError(path, code)
+        case count:
+            return count
+
+
+# --- Streamed responses, direct-Socket writer (gitea #196) -------------
+# `write_response_chunked`/`write_chunk`/`write_chunk_end` are the
+# INCREMENTAL sibling of `response_stream`: for a caller with direct
+# `Socket` access (a hand-written accept loop, mirroring
+# `docs/classifier-app-design.md`'s own pattern -- see this module's
+# docstring for why `Handler`/`serve()`-reached code cannot reach a Socket
+# at all), each chunk is written to the wire the INSTANT it is produced,
+# rather than collected into a `List[str]` first. Three free tasks, not a
+# class (this module's own "A FREE-TASK API, NOT STRUCT METHODS"
+# convention, docs/http-module-notes.md), called in a fixed sequence against the
+# SAME `s`: `write_response_chunked` once (status line + headers, no
+# body), then `write_chunk` once per piece of the body, then
+# `write_chunk_end` exactly once to terminate it -- see
+# docs/http-module-notes.md's STREAMED RESPONSES section for the whole design
+# and its
+# residue.
+task write_chunk(s: Socket, data: str,
+                  write_timeout: int | None = default_write_timeout_ms) -> int ! IoError:
+    """Write ONE chunk of a streamed response directly to `s`:
+    `_chunk_frame(data)` via `sock_write(s, frame, timeout=write_timeout)` --
+    the byte count written. `write_timeout` (gitea #306) is
+    `write_response`'s own parameter of the same name -- see its
+    docstring for the full argument. Call `write_response_chunked` FIRST
+    (the status line and headers), then this once per chunk IN ORDER,
+    then `write_chunk_end` -- never write a body chunk to a socket that
+    has not yet had its headers written. An EMPTY `data` writes NOTHING
+    and returns 0: a zero-size chunk IS the end-of-body marker
+    (`_chunk_frame`'s own docstring), and only `write_chunk_end` may
+    write it, so a caller that streams pieces from a source that can
+    yield `""` cannot cut its own response short."""
+    if len(data) == 0:
+        return 0
+    frame: str = _chunk_frame(data)
+    n = sock_write(s, frame, timeout=write_timeout)
+    match n:
+        case IoError(path, code):
+            fail IoError(path, code)
+        case count:
+            return count
+
+
+task write_chunk_bytes(s: Socket, data: bytes,
+                        write_timeout: int | None = default_write_timeout_ms) -> int ! IoError:
+    """`write_chunk` for a `bytes` chunk (gitea #363, DEC-363-4): one
+    `_chunk_frame_bytes(data)` frame via `sock_write_bytes(...,
+    timeout=write_timeout)` -- the byte count written. Every rule of
+    `write_chunk` holds, including an EMPTY `data` writing nothing and
+    returning 0 (only `write_chunk_end` may write the terminator)."""
+    if len(data) == 0:
+        return 0
+    frame: bytes = _chunk_frame_bytes(data)
+    n = sock_write_bytes(s, frame, timeout=write_timeout)
+    match n:
+        case IoError(path, code):
+            fail IoError(path, code)
+        case count:
+            return count
+
+
+task write_chunk_end(s: Socket,
+                      write_timeout: int | None = default_write_timeout_ms) -> int ! IoError:
+    """Write the chunked-encoding TERMINATOR (`"0\\r\\n\\r\\n"`, no
+    trailers) to `s` -- the byte count written (always 5). `write_timeout`
+    (gitea #306) is `write_response`'s own parameter of the same name --
+    see its docstring for the full argument. Call this EXACTLY ONCE,
+    after every `write_chunk` call, to end a streamed response's body --
+    see `write_chunk`'s own docstring for the whole sequence."""
+    n = sock_write(s, "0\r\n\r\n", timeout=write_timeout)
+    match n:
+        case IoError(path, code):
+            fail IoError(path, code)
+        case count:
+            return count
+
+
+task write_response_chunked(s: Socket, status: int, headers: List[Header],
+                             keep_alive: bool = False,
+                             write_timeout: int | None = default_write_timeout_ms) -> int ! IoError:
+    """Write the STATUS LINE and HEADERS of a STREAMED response to `s`,
+    with NO body: `HTTP/1.1 <status> <reason_phrase(status)>\\r\\n`, then
+    `headers` in order except any existing `content-length`/`connection`/
+    `transfer-encoding`/`date` entry (dropped, exactly `serialize_
+    response`'s own drop rule -- see its docstring), then this task's OWN
+    `Date` header (gitea #305, docs/http-module-notes.md's DATE section --
+    ALWAYS present, same as `serialize_response`) and
+    `Transfer-Encoding: chunked` (never a `Content-Length` -- the body's
+    total length is not known up front for a genuinely incremental
+    writer) and `Connection: keep-alive`/`close` per `keep_alive` (`False`
+    by default, `write_response`'s own default -- DEC-HTTP-5/DEC-195-2),
+    then the blank line -- the byte count written. Call this ONCE, then
+    `write_chunk` per chunk of the body, then `write_chunk_end` to
+    terminate it -- see `write_chunk`'s own docstring for the whole
+    sequence, and docs/http-module-notes.md's STREAMED RESPONSES section for
+    why this exists ALONGSIDE `response_stream` rather than instead of it
+    (`response_stream` builds a `Response` a `Handler`/`serve()`-reached
+    handler can return, which has no Socket to write to directly; this
+    task is for a caller that already owns one, e.g. a hand-written accept
+    loop in the shape `docs/classifier-app-design.md`'s own examples use).
+    FAULTS if `status` is outside 100-599, or (via `_check_header_safe`)
+    if any header actually emitted could forge extra header lines on the
+    wire -- the same two bounds `serialize_response`/`response_set_header`
+    take, checked here for the identical reason (DEC-HTTP-9,
+    docs/http-module-notes.md's STATUS-RANGE BOUND / HEADER-INJECTION BOUND
+    sections).
+    `write_timeout` (gitea #306) is `write_response`'s own parameter of
+    the same name -- see its docstring for the full argument."""
+    if status < 100 or status > 599:
+        _fault_bad_status(status)
+    mut out: str = ("HTTP/1.1 " + str(status) + " " + reason_phrase(status) +
+                     "\r\n")
+    for h in headers:
+        lname: str = h.name.lower()
+        if (lname != "content-length" and lname != "connection" and
+                lname != "transfer-encoding" and lname != "date"):
+            _check_header_safe(h.name, h.value)
+            out = out + h.name + ": " + h.value + "\r\n"
+    out = out + "Date: " + now().http_date() + "\r\n"
+    out = out + "Transfer-Encoding: chunked\r\n"
+    if keep_alive:
+        out = out + "Connection: keep-alive\r\n"
+    else:
+        out = out + "Connection: close\r\n"
+    out = out + "\r\n"
+    n = sock_write(s, out, timeout=write_timeout)
+    match n:
+        case IoError(path, code):
+            fail IoError(path, code)
+        case count:
+            return count
+
+
+# --- TLS twins (gitea #128 / C17) --------------------------------------
+#
+# `read_request_tls`/`write_response_tls`: the same two shapes as
+# `read_request`/`write_response`, over an already-ACCEPTED `tls.TlsConn`
+# instead of a plaintext `Socket`, so one `route`/`handle` written against
+# `Request`/`Response` serves either transport (`docs/classifier-app-design
+# .md` G18). Neither is a method on `TlsConn`, mirroring "A FREE-TASK API,
+# NOT STRUCT METHODS" above -- this module's one existing surface shape.
+#
+# THE COST OF KEEPING THEM HERE WAS REAL AND IS NOW GONE (gitea #166,
+# DEC-LOAD-1). The `from tls import` line above used to put EVERY `tls`
+# declaration into every program that imports `http`, reached or not -- the
+# loader merges a module's whole declaration set, not the names a program
+# uses -- and `examples/http_hello.velo`, plaintext end to end, carried 35
+# `tls` references in its emitted C and `-lssl -lcrypto` on
+# `velo --link-libs` because of it. The fix was the root one rather than a
+# split into an `http_tls` module (which would have put a workaround in the
+# stdlib where the gap was in the loader): the C backend and both link/
+# include flags are now handed only the declarations a program REACHES, so
+# that example emits zero `tls` references and prints no link libraries,
+# while a program that actually calls the twins below still gets both. The
+# twins therefore stay here, which is the spelling the classifier dream asks
+# for -- one module, one `Request`/`Response`, either transport. See
+# docs/loader-pruning-design.md.
+#
+# DEC-C17-1 (docs/classifier-app-design.md): EITHER TLS TASK DRIVES THE
+# HANDSHAKE, IDEMPOTENTLY, RATHER THAN REQUIRING A SEPARATE CALLER-SIDE
+# `handshake_tls` LINE. `tls.accept_tls` is deliberately BEGIN-ONLY (C16's
+# own finding: a park may not sit inside an `if`/`match` arm, so the
+# handshake cannot be nested under a check of the accept's result) -- its
+# `TlsConn` has not shaken hands yet. Rather than push that detail onto
+# every caller, both tasks below open with a `handshake_tls(c)` call:
+# `tls.handshake_tls` is documented idempotent ("True once the session is
+# established... idempotent after that"), so a caller that already drove it
+# (e.g. `read_request_tls` before the matching `write_response_tls` on the
+# same `c`) pays nothing extra, and a caller that calls `write_response_tls`
+# FIRST -- a handler that answers without reading, an early rejection --
+# still gets a live session. This is what lets
+# `docs/classifier-app-design.md` §1.5's `handle` call `read_request_tls`
+# directly off `accept_tls`'s result with no `handshake_tls` line of its
+# own, exactly as written.
+#
+# A `TlsError` inside either task's accumulation loop becomes an `HttpError`
+# for `read_request_tls` (mirroring `read_request`'s own `IoError`->
+# `HttpError` mapping: an unreadable peer is this module's 500, a
+# connection that goes away before a complete request is its 400) and
+# stays a `TlsError` for `write_response_tls` (there is no `HttpError` half
+# to report a WRITE failure into -- `write_response`'s own signature is
+# `! IoError` for the identical reason, one error type per transport
+# failure mode). `read_request_tls`'s accumulation loop is written with the
+# natural `return` from inside the loop, same as `read_request` (gitea
+# #108); `write_response_tls`'s own loop returns the byte count only AFTER
+# the loop, but not because of #108 -- it has no early-return moment to
+# begin with (the count it returns is only known once the loop condition
+# itself goes false), so it is unchanged. Neither task uses trypro `!` on a
+# call that PARKS (`handshake_tls`/`read_tls`/`write_tls` all do) -- that
+# combination has no walker arm yet on either backend (gitea #131's class,
+# named in `docs/classifier-app-design.md`'s C16-AS-LANDED section); each
+# result is taken through an explicit `match` instead, the same shape
+# `tls_parking_round_trip`'s own test program uses.
+task read_request_tls(c: TlsConn, read_timeout: int | None = default_read_timeout_ms) -> Request ! HttpError:
+    """Twin of `read_request`, reading off a TLS session instead of a raw
+    `Socket`: drives the handshake first (DEC-C17-1, idempotent), then
+    accumulates `read_tls` bytes exactly as `read_request` accumulates
+    `sock_read` bytes, using the SAME `parse_request` -- the wire format
+    is unchanged by the transport underneath it. The handshake's result is
+    bound to a name BEFORE the `match` (rather than matching the call
+    directly), the same shape every `tls`-parking call in this codebase
+    takes: a park call is its own top-level statement, never an inline
+    expression inside another statement.
+
+    THE 400/408/500 SPLIT MIRRORS `read_request`'s 400/408/500, AND IT NEEDS
+    TWO BITS FROM THE SHIM TO DO IT. A peer that goes away mid-request is a
+    400 ("connection closed before a complete request"), a deadline that
+    passes first is a 408 ("read timed out", gitea #253), and every other TLS
+    failure is a 500 -- exactly as an `IoError` splits on the plaintext side,
+    but both reach velo as an ordinary `TlsError` like any other failure, so
+    this asks `tls.last_error_is_timeout()`/`last_error_is_peer_close()`
+    (velo/tls.h's two structured bits) rather than reading the detail text.
+    A clean `close_notify` never gets here at all: `read_tls` answers `""`
+    for it, the empty-chunk arm below.
+
+    EDIT IN LOCKSTEP WITH `read_request`: the two are one accumulation
+    policy over two transports. WRITTEN AS THE NATURAL `return` from
+    inside the loop, same as `read_request` (gitea #108) -- see that
+    task's own docstring for what changed and why.
+
+    The handshake is bounded by `read_timeout` too (gitea #481): a client
+    that connects and never sends its ClientHello is a 408, not a parked
+    task.
+
+    BOUNDED BY `read_timeout` ms PER `read_tls` (gitea #253, closing the
+    gap this docstring used to carry as "STILL NO TIMEOUT"): unlike
+    `sock_read`'s deadline, which waits on a single fixed fd DIRECTION,
+    `read_tls`'s own timed form (tls.velo's own docstring) bounds the WHOLE
+    call regardless of which direction a given re-entry's step actually
+    waits on -- the record layer's own `SSL_read_ex` may answer WANT_WRITE
+    mid-read (a renegotiation, a pending write it must flush first), so the
+    direction is decided by `velo_tlslang_step_events` at each step, not
+    fixed at the call site, and the ONE absolute deadline this call arms
+    does not need to know which.
+
+    THE TLS/PLAINTEXT ASYMMETRY (gitea #195) IS NARROWER NOW, NOT CLOSED:
+    the plaintext side (`read_request`/`_handle_conn`) gained PERSISTENT
+    connections (docs/http-module-notes.md's KEEP-ALIVE section); this task and
+    `write_response_tls` still do not -- #253 lands the DEADLINE this slice's
+    predecessor said keep-alive needed, but wiring the TLS server driver's
+    own accept-loop/connection-reuse shape onto it (the `_handle_conn`
+    twin `read_request_tls` would need to actually STAY OPEN between
+    requests) is unbuilt, scoped-out follow-up, not a gap in THIS call's own
+    timeout. So the TLS server path stays close-per-request: `read_timeout`
+    bounds this ONE request's reads, the same way it always bounded
+    `read_request`'s, and a slow-to-send client gets the same 408 the
+    plaintext path already gives one.
+
+    `Expect: 100-continue` (gitea #305): the same one-shot check
+    `read_request` makes, over `write_tls` instead of `sock_write` -- see
+    its own docstring for the full argument. Unlike `sock_write`,
+    `write_tls` PARKS, so its result must be bound/matched rather than
+    left bare (a bare park call has no plain C symbol -- codegen_gate.c);
+    the matched result is discarded either way, the same posture as
+    `read_request`'s bare `sock_write`: the next `read_tls` reports a
+    dead session on its own."""
+    req: Request = _read_request_tls_by(c, read_timeout, 0,
+                                        default_write_timeout_ms) !
+    return req
+
+
+task _read_request_tls_by(c: TlsConn, read_timeout: int | None, deadline: int,
+                          write_timeout: int | None) -> Request ! HttpError:
+    """`read_request_tls` with the whole request (handshake included) due by
+    `deadline` (`_deadline_after`'s, 0 = none): a `408` once it has passed. The
+    interim `100 Continue` write is bounded by `write_timeout`."""
+    if _due(deadline):
+        fail HttpError("request timed out", 408, 0)
+    hs = handshake_tls(c, timeout=_wait_left(read_timeout, deadline))
+    match hs:
+        case TlsError(_, hdetail):
+            if last_error_is_timeout():
+                fail HttpError("tls handshake timed out", 408, 0)
+            fail HttpError("tls handshake failed: " + hdetail, 400, 0)
+        case established:
+            pass
+    mut buf: str = ""
+    mut st: _ChunkDecode = _ChunkDecode(0, [], 0)
+    mut sent_continue: bool = False
+    while True:
+        if _due(deadline):
+            fail HttpError("request timed out", 408, len(buf))
+        chunk = read_tls(c, _read_chunk,
+                         timeout=_wait_left(read_timeout, deadline))
+        match chunk:
+            case TlsError(_, rdetail):
+                if last_error_is_timeout():
+                    fail HttpError("read timed out", 408, len(buf))
+                if last_error_is_peer_close():
+                    fail HttpError(
+                        "connection closed before a complete request", 400,
+                        len(buf))
+                fail HttpError("tls read failed: " + rdetail, 500, len(buf))
+            case data:
+                if data == "":
+                    fail HttpError(
+                        "connection closed before a complete request", 400,
+                        len(buf))
+                buf = buf + data
+        if not sent_continue:
+            match _parse_headers(buf):
+                case HttpError(hmsg, hstatus, hpos):
+                    pass
+                case Incomplete(hwhy):
+                    pass
+                case head:
+                    if head.expect_continue:
+                        # `write_tls` PARKS (unlike `sock_write`), so its
+                        # result must be bound/matched, never left bare --
+                        # a bare park call has no plain C symbol to emit
+                        # (codegen_gate.c). The result itself is discarded
+                        # either way, same posture as `read_request`'s own
+                        # `sock_write`: a dead session surfaces on the
+                        # next `read_tls` instead.
+                        cont_put = write_tls(c, "HTTP/1.1 100 Continue\r\n\r\n",
+                                             timeout=write_timeout)
+                        match cont_put:
+                            case TlsError(cmsg, cdetail):
+                                pass
+                            case cn:
+                                pass
+                    sent_continue = True
+        match _parse_prefix(buf, st):
+            case HttpError(pmsg, status, ppos):
+                fail HttpError(pmsg, status, ppos)
+            case Incomplete(why):
+                pass
+            case parsed:
+                return parsed.req
+    # Unreachable (the loop's only exits are the `return` above and the
+    # `fail`s throughout) but required: the checker does not treat
+    # `while True:` as an unconditional loop for return-coverage (same note
+    # as json.velo's `_parse_string_text`).
+    return Request("", "", "", [], "")
+
+
+task write_response_tls(c: TlsConn, r: Response,
+                         write_timeout: int | None = default_write_timeout_ms) -> int ! TlsError:
+    """Twin of `write_response`: drives the handshake first (DEC-C17-1,
+    idempotent -- a caller that reached this through `read_request_tls`
+    pays nothing extra), then `serialize_response_bytes(r, False, False)`
+    + `write_tls_bytes` (gitea #363: either kind of `Response`) -- the byte
+    count written. Always `False`/`False`
+    (`Connection: close`, a body always renders) -- the TLS server path
+    stays close-per-request with no `HEAD` handling (gitea #195's asymmetry
+    note, `read_request_tls`'s own docstring; `read_request_tls` never
+    grew `_handle_conn`'s per-connection loop, so there is nowhere on this
+    path to have computed a `head` flag from). `keep_alive`/`head` are both
+    explicit here. `write_tls` PARKS (unlike `sock_write`), so
+    unlike `write_response` this cannot take its result through trypro
+    `!`; see this section's own note above. The handshake's result is
+    bound to a name BEFORE the `match`, for the same reason
+    `read_request_tls` binds it -- see that task's own docstring.
+
+    LOOPS ON THE REMAINDER, because `tls.write_tls` is documented to write
+    LESS than it was given -- UNLIKE `sock_write`, which writes all of it
+    or fails. A record layer that fills its output buffer mid-response
+    answers with a partial count, and a single call would silently truncate
+    the response on exactly the responses big enough to matter.
+
+    THE LOOP HAS TEETH SINCE gitea #172: the shim sets
+    `SSL_MODE_ENABLE_PARTIAL_WRITE`, so `write_tls` answers a SHORT count
+    (at most one 16 KiB TLS record per call), and
+    `tls_http_write_backpressure_loop` goes red if this loop is reduced to
+    one call. Each step is handed a bounded slice (64 KiB) so the remainder
+    copy stays linear and the task is not held for a whole 4 MiB copy.
+
+    `write_timeout` (gitea #330) is a CUMULATIVE bound over the whole
+    response, like `write_response`'s `sock_write(..., timeout=)`: one
+    deadline is taken from the MONOTONIC clock (`monotonic_ns()`, gitea
+    #413 -- immune to wall-clock steps; `_deadline_after`) before the loop,
+    and every `write_tls` call is handed what is left of it (None: no bound).
+    Partial-write mode (gitea #172) makes each call move one 16 KiB record, so
+    a per-call deadline would restart per record and let a slow-but-steady
+    reader hold a 4 MiB response for hours; once the deadline has passed
+    after a step ran, the loop fails with the same `TlsError("write",
+    "operation timed out")` a timed `write_tls` reports (a 0 polls one
+    step). The handshake this task drives first is bounded by
+    `write_timeout` as well (gitea #481), so a negative `write_timeout`
+    FAULTS there, and a 0 polls it (an unfinished handshake is the
+    TlsError at once), as `read_timeout` does in `read_request_tls`.
+
+    The loop returns the byte count only AFTER the loop -- unlike
+    `read_request`'s own accumulation loop (gitea #108), this is not a
+    workaround for anything: the count is only known once the loop
+    CONDITION itself goes false, so there is no earlier point a `return`
+    could fire from. A step that accepts ZERO bytes of a non-empty
+    remainder is failed rather
+    than retried: `write_tls` parks until the session can make progress, so
+    a zero here is a session that will never finish this response, and
+    spinning on it would hang the connection instead of reporting it.
+
+    FAULTS on a SOURCED `Response` (gitea #257, DEC-257-8, through
+    `serialize_response_bytes`) -- `write_response`'s docstring says why;
+    return it from a `Handler` served by `serve_tls`, which pulls it."""
+    hs = handshake_tls(c, timeout=write_timeout)
+    match hs:
+        case TlsError(hmsg, hdetail):
+            fail TlsError(hmsg, hdetail)
+        case established:
+            pass
+    data: bytes = serialize_response_bytes(r, False, False)
+    total: int = len(data)
+    mut sent: int = 0
+    deadline: int = _deadline_after(write_timeout)
+    while sent < total:
+        remaining: int | None = _left(deadline)
+        if sent > 0 and remaining is not None and remaining <= 0:
+            fail TlsError("write", "operation timed out")
+        stop: int = sent + 65536
+        if stop > total:
+            stop = total
+        rest: bytes = data[sent:stop]
+        put = write_tls_bytes(c, rest, timeout=remaining)
+        match put:
+            case TlsError(wmsg, wdetail):
+                fail TlsError(wmsg, wdetail)
+            case w:
+                if w <= 0:
+                    fail TlsError("write", "the session accepted none " +
+                                   "of the remaining response bytes")
+                sent = sent + w
+    return sent
+
+
+# --- Server driver (gitea #55 S5) -------------------------------------
+# See docs/http-module-notes.md's "THE SERVER DRIVER (S5)" section for the
+# whole design (why `Handler` is a protocol, not a bare function value;
+# how it differs from the classifier dream's own hand-written accept loop;
+# the listener-lifecycle, cancellation and spawn-cap arguments).
+
+
+protocol Handler:
+    """A per-connection callback: one parsed `Request` in, one `Response`
+    out. `serve`'s accept loop calls `h.handle(req)` exactly once per
+    connection, from inside that connection's own `_handle_conn` task --
+    never the accept-loop task itself, and never twice. Application state
+    a handler needs (a served model, a counter, a config value) lives in
+    the fields of the struct implementing this protocol; see
+    docs/http-module-notes.md for why that is the answer to "where does a
+    handler's state
+    live" rather than an extra `serve` parameter. `handle` carries no `!`,
+    so a FALLIBLE implementation cannot structurally satisfy this protocol
+    at all (the checker rejects it) -- "a handler that fails" is
+    impossible by construction; only a handler that FAULTS (a bug, not a
+    checked error) has the blast radius docs/http-module-notes.md's gitea #134
+    section describes. A `handle` that PARKS (`sleep`/`await`/any other
+    park) dispatches natively since gitea #133, and since gitea #90
+    `serve` ITSELF lowers with such a handler too -- the `Response`
+    RESULT and the by-ref `Request` ARGUMENT were the last two fences,
+    neither of them a protocol question. `handle` may READ any field of
+    `req`, `req.headers` through `header_get` included (gitea #206 retired
+    the old "reading headers keeps the program on the VM" residue); writing,
+    storing or returning `req` still declines -- see docs/http-module-notes.md's
+    own section. A WebSocket upgrade is a SECOND, opt-in protocol,
+    `WsHandler`, handed to `serve`/`serve_ready` as `ws=`; without it an
+    `Upgrade: websocket` request reaches `handle` like any other. A
+    `handle(mut self, ...)` is NOT a `Handler` -- receiver mutability is
+    part of a protocol's declared signature (gitea #207 S2) -- it is a
+    `Resource`, served on its own task by `serve_resource` and reached
+    through `mount`; a `Handler` keeps per-connection state, if any, in a
+    container field it appends to through a plain `self`."""
+    def handle(self, req: Request) -> Response
+
+
+task _request_wants_close(req: Request) -> bool:
+    """Whether `req` ITSELF says to close the connection after answering
+    it (gitea #195, DEC-195-4, docs/http-module-notes.md's KEEP-ALIVE section): an
+    explicit `Connection: close` header, or an HTTP/1.0 request that did
+    NOT explicitly ask for `Connection: keep-alive` -- HTTP/1.0's own
+    default is close, HTTP/1.1's is persist (RFC 9110). `parse_request`/
+    `_parse_prefix` accept only `HTTP/1.1`/`HTTP/1.0`, so "anything but
+    1.1" here means exactly "1.0"."""
+    conn: str = _headers_get(req.headers, "connection").lower()
+    if conn == "close":
+        return True
+    if req.version != "HTTP/1.1":
+        if conn != "keep-alive":
+            return True
+    return False
+
+
+task _response_wants_close(r: Response) -> bool:
+    """Whether the HANDLER's own response opts OUT of persistence (gitea
+    #195, DEC-195-2): an explicit `Connection: close` header on `r`,
+    read BEFORE `_write_response_conn`/`serialize_response` drop it (they
+    always render their OWN `Connection` header instead -- this task
+    decides intent only, never renders)."""
+    return _headers_get(r.headers, "connection").lower() == "close"
+
+
+struct Route:
+    """One row of a `Router`'s table (gitea #194): the exact `method` and
+    `path` a request must carry to be dispatched to `h`. Built by `route`;
+    a program never needs to construct one by hand."""
+    method: str
+    path: str
+    h: Handler
+
+
+protocol Resource:
+    """A STATEFUL HTTP resource (gitea #207 S2; docs/http-module-notes.md's
+    RESOURCES section): ONE task, one inbox -- `handle` runs once per
+    request ON the resource's own task (`serve_resource`), so `mut self`
+    persists across connections. Verb dispatch is the body's own
+    `match req.method`; a verb it does not implement it answers itself
+    (`response_error(405)` + an `allow` header). `Handler`'s sibling: the
+    one line of difference is `mut self`."""
+    def handle(mut self, req: Request) -> Response
+
+
+struct _Proxy:
+    """A `mount` row (gitea #207 S2): forwards every request at `prefix`
+    or below to the resource behind `inbox` and returns its answer.
+    `forward`, not `handle`: a `_Proxy` is deliberately NOT a `Handler`
+    (a channel-holding `Handler` satisfier would pin every connection task
+    of every server in the program, not only a mounting router's)."""
+    prefix: str
+    inbox: Chan[Request, Response]
+    max_queue: int
+    ask_timeout: int | None
+    def forward(self, req: Request) -> Response:
+        """`ask` the resource; `503` + `Retry-After: 1` when `max_queue`
+        calls are already waiting (DEC-207-5), `504` when it has not
+        answered within `ask_timeout` (DEC-PT-26). The inbox is read into a
+        local first: a channel operand is a binding, never a field
+        expression, on both backends."""
+        ib: Chan[Request, Response] = self.inbox
+        if self.max_queue > 0 and len(ib) >= self.max_queue:
+            mut busy: Response = response_error(503)
+            response_set_header(busy, "retry-after", "1")
+            return busy
+        t: int | None = self.ask_timeout
+        match ask(ib, req, timeout=t):
+            case TimeoutError(w):
+                return response_error(504)
+            case rep:
+                return rep
+
+
+task _mount_matches(prefix: str, key: str) -> bool:
+    """Whether the query-stripped request target `key` is at `prefix` or
+    below it: `/kv` matches `/kv` and `/kv/a`, never `/kvx`; a `/` prefix
+    matches everything."""
+    if prefix == "/" or key == prefix:
+        return True
+    pl: int = len(prefix)
+    if prefix.endswith("/"):
+        return key.startswith(prefix)
+    return len(key) > pl and key.startswith(prefix) and key[pl:pl + 1] == "/"
+
+
+task path_tail(path: str, prefix: str) -> str:
+    """The part of a request target below its mount `prefix`, without the
+    `?query` (gitea #207 S2): `path_tail("/kv/a/b?x=1", "/kv")` is
+    `"/a/b"`, the mount point itself is `""`. A `path` not under `prefix`
+    comes back query-stripped and whole."""
+    q: int = path.find("?")
+    mut key: str = path
+    if q >= 0:
+        key = path[0:q]
+    if prefix == "/" or not _mount_matches(prefix, key):
+        return key
+    if prefix.endswith("/"):
+        return "/" + key[len(prefix):]
+    return key[len(prefix):]
+
+
+struct Router:
+    """A `Handler` that dispatches on (method, path) -- see
+    docs/http-module-notes.md's ROUTING section. `routes` is consulted top to
+    bottom;
+    hand it to `serve`/`serve_ready` exactly as any other `Handler`.
+    `mounts` (gitea #207 S2) are the `mount`ed resources, consulted only
+    when no exact row answers, longest prefix first."""
+    routes: List[Route]
+    mounts: List[_Proxy]
+    def handle(self, req: Request) -> Response:
+        """The first row equal on BOTH `path` (the request target with any
+        `?query` stripped) and `method` answers via its own handler. A
+        `HEAD` request with no exact `HEAD` row falls back to that same
+        path's `GET` row (gitea #256, RFC 9110 §9.1) -- so `req` still
+        reaches `GET`'s own handler exactly as a real `GET` would, and
+        `_write_response_conn` strips the body afterwards. With no row
+        answering, the LONGEST mounted prefix at or above the target takes
+        the request, whatever its method (gitea #207 S2, DEC-207-3). A path
+        hit with no method hit (after both) is `405` carrying `Allow:
+        <every method registered for that path, each once, PLUS "HEAD"
+        whenever "GET" is among them>`; no hit at all is `404`.
+
+        Every answer is BOUND before it is returned (`ans`, `fwd`): a mount
+        makes this a PARKING dispatch (`_Proxy.forward` parks on its
+        `ask`), and a parking call lowers natively only at a root position
+        -- a binding -- never inside `return`."""
+        # Match on the target MINUS its query string (`/x?a=1` routes as
+        # `/x`); `req.path` itself is left untouched, so a handler can still
+        # read the query off it (review of #194).
+        q: int = req.path.find("?")
+        mut key: str = req.path
+        if q >= 0:
+            key = req.path[0:q]
+        is_head: bool = req.method == "HEAD"
+        mut allowed: List[str] = []
+        for r in self.routes:
+            if r.path == key:
+                if r.method == req.method:
+                    ans: Response = r.h.handle(req)
+                    return ans
+                if is_head and r.method == "GET":
+                    head_ans: Response = r.h.handle(req)
+                    return head_ans
+                if r.method not in allowed:
+                    allowed.append(r.method)
+        # No exact row answered: the longest mounted prefix takes it, every
+        # method -- even one a row's path matched with another method,
+        # since a mount answers its whole subtree. Two passes over the
+        # loop variable rather than an index into `self.mounts`: the
+        # receiver proof tracks a loop variable, not a bound element.
+        mut best_len: int = -1
+        for m in self.mounts:
+            if _mount_matches(m.prefix, key) and len(m.prefix) > best_len:
+                best_len = len(m.prefix)
+        if best_len >= 0:
+            for m in self.mounts:
+                if len(m.prefix) == best_len and _mount_matches(m.prefix, key):
+                    fwd: Response = m.forward(req)
+                    return fwd
+        if len(allowed) > 0:
+            if "GET" in allowed and "HEAD" not in allowed:
+                allowed.append("HEAD")
+            mut resp: Response = response_error(405)
+            response_set_header(resp, "allow", ", ".join(allowed))
+            return resp
+        return response_error(404)
+
+
+task router() -> Router:
+    """An empty routing table (gitea #194); add rows with `route` and
+    resources with `mount`."""
+    return Router([], [])
+
+
+task route(mut r: Router, method: str, path: str, mut h: Handler):
+    """Append a row to `r`: requests whose method and path EQUAL `method`
+    and `path` (case-sensitive, no patterns) dispatch to `h.handle`. Rows
+    are matched in insertion order, so a duplicate (method, path) pair
+    never reaches its second row."""
+    r.routes.append(Route(method, path, h))
+
+
+@positive[ask_timeout]
+task mount(mut r: Router, prefix: str, inbox: Chan[Request, Response],
+           max_queue: int = 1024, ask_timeout: int | None = 30s):
+    """Send every request at `prefix` or below (`/kv`, `/kv/...`; any
+    method) to the resource behind `inbox` (gitea #207 S2, DEC-207-3):
+    exact `route` rows win over a mount, the longest mounted prefix wins
+    among mounts. Once `max_queue` calls (1024 by default) wait in
+    `inbox`, the next is answered `503` + `Retry-After: 1` at once
+    (DEC-207-5, DEC-DOS-13); `0` sets no cap, leaving it to the inbox's
+    own bound (a full `Chan(cap=N)` parks the connection); a negative one
+    faults. A call the resource has not answered within `ask_timeout`
+    (30 s by default, the wait for a queue slot included) is answered
+    `504` (DEC-PT-26); the call stays queued and the resource still runs
+    it, its answer dropped, so a 504 does not mean the request had no
+    effect. `None` waits with no bound; 0 or a negative one faults."""
+    if max_queue < 0:
+        fault("http.mount(): max_queue must be >= 0")
+    if ask_timeout is not None and ask_timeout <= 0:
+        fault("http.mount(): ask_timeout must be positive or None")
+    r.mounts.append(_Proxy(prefix, inbox, max_queue, ask_timeout))
+
+
+task serve_resource(mut template: Resource, inbox: Chan[Request, Response]) -> int:
+    """THE resource task (gitea #207 S2): ONE copy of `template` lives here
+    and answers every call on `inbox`, in order, until the task is
+    cancelled or `inbox` is closed and drained (then the `recv` faults --
+    contain it with `Domain(isolate=True)`). Spawn it yourself, beside
+    `serve`/`serve_ready`: its life and ending are the program's, and a
+    server `stop` does not end it. A `handle` that faults FAILS its call
+    (the asking connection closes with no response) and ends the task."""
+    mut r: Resource = template
+    mut req: Request = Request("", "", "", [], "")
+    mut resp: Response = response_error(500)
+    while True:
+        req = recv(inbox)
+        resp = r.handle(req)
+        reply(inbox, resp)
+    return 0
+
+
+# --- WebSocket upgrade (gitea #206 S1, docs/websocket-design.md §3) ---------
+# The HANDSHAKE half of RFC 6455 lives here, beside `Handler`, because the
+# opt-in protocol references `Request`/`Response`; the frame codec and the
+# `ws_*` I/O live in the `websocket` module (which imports this one, never
+# the other way round). A server opts in by handing `serve`/`serve_ready` a
+# `ws=` value implementing `WsHandler`; the default, `NoUpgrade()`, passes
+# every request through, so a server without `ws=` is byte-identical to one
+# built before WebSockets existed (DEC-206-1).
+
+# RFC 6455 §1.3's fixed GUID, appended to the client's key before hashing.
+const _ws_guid: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+task accept_key(key: str) -> str:
+    """The `Sec-WebSocket-Accept` value for a client's `Sec-WebSocket-Key`:
+    base64(SHA-1(key + the RFC 6455 GUID)). RFC 6455 §1.3's example:
+    `accept_key("dGhlIHNhbXBsZSBub25jZQ==")` is
+    `"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="`."""
+    return b64encode(sha1((key + _ws_guid).encode()))
+
+
+task _has_token(value: str, token: str) -> bool:
+    """Whether the comma-separated header `value` lists `token`,
+    case-insensitively (`Connection: keep-alive, Upgrade` lists `upgrade`)."""
+    for part in value.split(","):
+        if part.strip().lower() == token:
+            return True
+    return False
+
+
+task is_upgrade(req: Request) -> bool:
+    """Whether `req` asks to become a WebSocket (RFC 6455 §4.2.1): a
+    `GET` over HTTP/1.1 whose `Connection` lists `upgrade` and whose
+    `Upgrade` is `websocket` (both case-insensitive), carrying a
+    `Sec-WebSocket-Key`. The version and the key's shape are checked
+    later, when a `WsHandler` has agreed to upgrade (`_handle_conn`)."""
+    # `upgrade` first: most requests lack it, so an ordinary keep-alive
+    # request costs one header scan here, not a `Connection` split.
+    if header_get(req, "upgrade").strip().lower() != "websocket":
+        return False
+    if req.method != "GET" or req.version != "HTTP/1.1":
+        return False
+    if not _has_token(header_get(req, "connection"), "upgrade"):
+        return False
+    return header_get(req, "sec-websocket-key") != ""
+
+
+task _ws_key_ok(key: str) -> bool:
+    """Whether a `Sec-WebSocket-Key` is what RFC 6455 §4.1 says a client
+    sends: 24 characters of base64 encoding exactly 16 bytes."""
+    if len(key) != 24:
+        return False
+    match b64decode(key):
+        case Base64Error(msg, pos):
+            return False
+        case raw:
+            return len(raw) == 16
+
+
+task pass_through() -> Response:
+    """The `WsHandler.accept` answer "not a WebSocket of mine": a
+    `Response` with status 0, which `serve` answers by running the ordinary
+    `Handler.handle` on the request exactly as if no `ws=` were given."""
+    # Built through `response` and then zeroed rather than with the struct
+    # constructor: status 0 is outside `reason_phrase`'s domain, and the
+    # constructor's field list grows (it would break this on every new
+    # field).
+    mut r: Response = response(200, "")
+    r.status = 0
+    r.reason = ""
+    r.headers = []
+    return r
+
+
+protocol WsHandler:
+    """The opt-in WebSocket side of a server (gitea #206, DEC-206-1/-5),
+    handed to `serve`/`serve_ready` as `ws=`. Two methods:
+
+    `accept(req)` runs, in the connection's own task, for every request
+    `is_upgrade` says asks to become a WebSocket, and DECIDES by the status
+    of the `Response` it returns: `101` upgrades (build it with
+    `response(101, "")`; its headers are not sent in S1), status 0
+    (`pass_through()`) hands the request to the ordinary `Handler.handle`,
+    and any other status is written as the refusal (`403`, `404`, ...) and
+    the connection closed. Origin checks and path routing belong here
+    (`header_get(req, "origin")`, `req.path`). Only once `accept` said 101
+    does the server check the protocol itself: a `Sec-WebSocket-Version`
+    other than 13 is answered `426` with `Sec-WebSocket-Version: 13`, a
+    malformed key `400`, and so is a client that sent bytes behind its
+    handshake before seeing the 101 (RFC 6455 §4.1 forbids it).
+
+    `session(s, req)` then runs after the `101` head is on the wire, in the
+    SAME task, with the connection's socket BORROWED: drive it with the
+    `websocket` module (`ws_recv`, `ws_send_text`, ...) until done. When it
+    returns, the server closes TCP (RFC 6455 §7.1.1: the server closes
+    first). The return value is informational (the close code the session
+    ended on, say). A fault inside `session` has a handler fault's blast
+    radius: this one connection."""
+    def accept(self, req: Request) -> Response
+    def session(self, s: Socket, req: Request) -> int
+
+
+struct NoUpgrade:
+    """The `ws=` default: a `WsHandler` that upgrades nothing. Every
+    request -- an `Upgrade: websocket` one included -- reaches the ordinary
+    `Handler.handle`, exactly as before gitea #206."""
+
+    def accept(self, req: Request) -> Response:
+        """Never upgrades: `pass_through()`."""
+        return pass_through()
+
+    def session(self, s: Socket, req: Request) -> int:
+        """Unreachable (`accept` never answers 101)."""
+        return 0
+
+
+task _ws_switch_head(key: str) -> str:
+    """The `101 Switching Protocols` head for a client key -- written RAW
+    by `_handle_conn` (the `100 Continue` precedent), never through
+    `serialize_response`, which always adds `Content-Length` and its own
+    `Connection` header."""
+    return ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+            + "Connection: Upgrade\r\nSec-WebSocket-Accept: "
+            + accept_key(key) + "\r\n\r\n")
+
+
+task _handle_conn(c: Socket, h: Handler, read_timeout: int | None,
+                   write_timeout: int | None, ws: WsHandler, lim: _Limits) -> int:
+    """One connection, start to finish, now PERSISTENT (gitea #195,
+    superseding DEC-HTTP-5's one-request close -- see
+    docs/http-module-notes.md's KEEP-ALIVE section for the full contract): an
+    OUTER loop
+    serves requests off `c` one at a time -- accumulate + parse (the
+    INNER loop, unchanged in shape from pre-#195), `h.handle` ->
+    `_write_response_conn` on success, `response_error(status)` instead of
+    calling the handler on a parse failure -- until a closing condition
+    fires (the request's own `Connection: close`/HTTP-1.0-without-
+    keep-alive, the handler's response's own `Connection: close`, a parse
+    failure, a read timeout on a request AFTER the first, or a peer EOF
+    with nothing yet read for a new request). Always `close`s `c` before
+    returning, on every path this task's own code controls -- including
+    when `_write_response_conn` itself fails (the peer is already gone;
+    there is nowhere left to report that to, so it is silently ignored,
+    the same posture a TCP server takes on a reset while sending its last
+    reply). A FAULT (a bug inside `h.handle`, gitea #134) is NOT one of
+    those paths: this task's own execution ends before its `close(c)`
+    statement is ever reached, so it is the per-task socket pool's
+    teardown -- not this body -- that closes the moved socket then,
+    exactly once, same as it would for a normal exit; `serve`'s isolated
+    Domain (CF-S3) contains the fault to this one connection, so no other
+    connection is affected. See docs/http-module-notes.md's #134 section.
+    Module-private: called only from `serve`'s own accept loop, one per
+    connection, with the `Socket` MOVED in at the `spawn` statement (gitea
+    #110) -- never call this directly with a socket you still hold
+    elsewhere.
+
+    A SUCCESSFUL request's own response is written `head`-aware (gitea
+    #256): `req.method == "HEAD"` is read right before `h.handle(req)`
+    runs (the SAME `req` `h.handle` itself sees, so a handler may still
+    build and return a body for a `HEAD` request -- the WRITER strips it,
+    not the handler) and threaded into `_write_response_conn`, which
+    threads it into `serialize_response` -- see docs/http-module-notes.md's
+    HEAD / OPTIONS section for the full contract. A PARSE-FAILURE
+    response (`had_error`, below) is `sock_shutdown_write` + drained
+    before `close` (gitea #255) rather than written `head`-aware: this
+    task cannot know at that point whether the request that failed to
+    parse (or never fully arrived) WAS a `HEAD` -- `_parse_prefix` reports
+    a status before this loop's own `req` is ever populated for a
+    request that fails this early -- so an error response's body is
+    unconditionally rendered, unchanged from pre-#256.
+
+    THE DRAIN (gitea #255) IS INLINED HERE TOO, for the identical reason
+    the accumulation loop above is: it reads off `c` (an `async` op,
+    `sock_read`), and a `Socket` argument cannot cross a bare sync-call-
+    to-async at all (`call_to_async_ok`'s ARG fence, the same restriction
+    `read_request(c)` hits, this docstring's own next section) -- a
+    separate `_drain_before_close(c)` task, tried first, declined
+    natively with exactly that message the instant it was factored out.
+    See docs/http-module-notes.md's ERROR-THEN-CLOSE WITHOUT AN RST section for
+    what the drain itself is for.
+
+    WHY THIS DOES NOT JUST CALL `read_request(c)`, a genuine constraint,
+    not a stylistic choice, and WHY THERE IS NO "read another request off
+    an open connection" PUBLIC PRIMITIVE EITHER (gitea #195, DEC-195-3):
+    `c` must stay OPEN after a request is parsed (the response still has
+    to go back down the SAME socket, possibly more than once now), but
+    `read_request` is itself `async` (it parks on `sock_read`), and BOTH
+    ways to invoke an async task hand `c` away for good -- an explicit
+    `spawn read_request(c, read_timeout) inside d2` MOVES `c` into that
+    task's own pool (gitea #110), which then `close`s it at ITS OWN
+    terminate the moment `read_request` returns, before `_handle_conn`
+    ever gets `c` back; and the implicit sync-call-to-async form
+    (`rr = read_request(c)`) deliberately EXCLUDES a Socket/File argument
+    outright regardless (`call_to_async_ok`, codegen.c -- see
+    docs/http-module-notes.md's "moving a handle into a spawned task"
+    cross-reference). So
+    this task inlines `read_request`'s own accumulation loop directly
+    against `c` -- the SAME reads (`sock_read` + `_parse_prefix`) -- rather
+    than delegating to it, which is the only way for a park on `c` and a
+    later use of `c` to share one task and therefore one Socket-pool
+    slot -- and it is ALSO the only way MULTIPLE requests can share that
+    one slot: a hypothetical repeatable "read the next request" sibling
+    would move `c` away on its very FIRST call, exactly as `read_request`
+    does, leaving no way to call it again on the same connection. See the
+    docs/http-module-notes.md's DEC-195-3 for the full argument. `_parse_prefix`
+    itself (pure, no I/O) stays the single source of truth for what a
+    complete request IS and how many bytes of `buf` it occupies; only the
+    "keep reading until there is one" loop is duplicated, and only
+    because keeping `c` alive across it is not optional here.
+
+    `buf` IS THE PER-CONNECTION BUFFER (gitea #195, PIPELINING): unlike
+    pre-#195, a successful parse does NOT reset `buf` to `""` -- it slices
+    off only the CONSUMED prefix (`buf[parsed.consumed:len(buf)]`),
+    keeping any bytes already read for a pipelined NEXT request. The
+    inner loop therefore tries `_parse_prefix(buf, st)` BEFORE issuing a new
+    `sock_read`, so a fully-pipelined next request already sitting in
+    `buf` is answered with no extra read at all (see
+    `native_http_keepalive_pipelined_both_answered`).
+
+    Returns the number of requests the HANDLER actually ran (0 if the very
+    first attempt never got past a parse error; a request the `ws`
+    WsHandler decided -- upgraded or refused, gitea #206 -- counts as one
+    too) -- read only by this
+    module's own codegen-parity cases; an ordinary caller never sees this
+    task at all. Pre-#195 this was a bare 0/1; #195 widens it to a real
+    count since more than one request may now be served. A
+    `_write_response_conn` failure -- the peer already gone (a genuine
+    `IoError`), OR the peer merely STOPPED READING and `write_timeout`
+    expired (gitea #306, `code == 1505`) -- is not distinguished from EACH
+    OTHER (there is nowhere left to report which one happened), but it IS
+    checked: `conn_open` is forced to `False` on either, ending the
+    connection unconditionally rather than `conn_open = persist`. This
+    matters specifically for the timeout case: a stalled peer that merely
+    stopped reading is NOT "already gone" the way a genuine write failure
+    is, so leaving `conn_open` at its ordinary `persist` value would loop
+    a keep-alive connection back into ANOTHER `sock_read` against a peer
+    that may still be pipelining requests onto a response stream this
+    write only partially got out, corrupting the framing -- measured
+    during review before this fix, where a stalled HTTP/1.1 (no
+    `Connection: close`) client kept the connection open for the FULL
+    `read_timeout` after its response write timed out.
+
+    `read_timeout` (gitea #193, G6/G9), and its DIFFERENT meaning on a
+    SUBSEQUENT request (gitea #195, DEC-195-1): each `sock_read` gives up
+    after this many ms. On the connection's FIRST request that is still a
+    `408` -- a slow-loris peer (connects, sends nothing) that has not yet
+    proven it is a real client. On any LATER request it is the ordinary,
+    SILENT end of an idle keep-alive connection's life -- `served == 0` is
+    this task's own test for "which one was this". `code == 1504` is
+    `VELO_ERROR_SOCKET_READ_TIMEOUT` (types.h); see `read_request`'s own
+    docstring for why this is a bare literal rather than a named
+    constant. `write_timeout` (gitea #306) is the write twin, threaded to
+    every `_write_response_conn` call this task makes -- a peer that
+    stops READING its response no longer pins this connection's write
+    forever either. `serve`/`serve_ready` supply their own default (or a
+    caller's override) through `_serve_loop`'s identical parameters --
+    every one of this task's parameters is threaded EXPLICITLY at its one
+    `spawn` site, the #241 constraint `_serve_loop`'s own docstring
+    names.
+
+    `Expect: 100-continue` (gitea #305): `sent_continue` is reset per
+    REQUEST (this loop already serves more than one over `c`, gitea
+    #195), and the same one-shot check `read_request` makes -- see its
+    own docstring -- runs at the top of the INNER loop, before this
+    request's own `_parse_prefix` retry / next `sock_read`.
+
+    A SOURCED response (gitea #257, `response_source`, docs/http-server-
+    design.md section 12) is PULLED here, inline: the head
+    (`_response_head`), then -- unless `is_head` (DEC-257-7: never pulled)
+    -- one `next_chunk()`/`next_chunk_bytes()` per wire chunk, each
+    written (`_chunk_frame`) before the next pull (DEC-257-5), until the
+    source answers empty, then the terminator; `write_timeout` bounds each
+    write (DEC-257-6). A failed write stops the pulls at once and closes
+    the connection (DEC-257-4: a client that went away cancels its producer
+    by never resuming it). INLINE rather than a helper for the measured
+    reason `write_response`'s docstring gives: a task that advances a
+    `Response` PARAMETER's source does not cross the sync-call-to-async
+    boundary natively, while `resp` here is this task's own local."""
+    mut buf: str = ""
+    mut served: int = 0
+    mut conn_open: bool = True
+    # A close that needs the shutdown + drain below: after an error, an
+    # upgrade, or the `max_conn_requests`th response.
+    mut drain: bool = False
+    mut deadline: int = _deadline_after(lim.request)
+    peer: str = sock_peer(c)
+    while conn_open:
+        if served > 0 and buf != "":
+            deadline = _deadline_after(lim.request)
+        mut st: _ChunkDecode = _ChunkDecode(0, [], 0)
+        mut have_req: bool = False
+        mut had_error: bool = False
+        mut silent_close: bool = False
+        mut err_status: int = 0
+        mut req: Request = Request("", "", "", [], "")
+        mut sent_continue: bool = False
+        while not have_req and not had_error and not silent_close:
+            if not sent_continue:
+                match _parse_headers(buf):
+                    case HttpError(hmsg, hstatus, hpos):
+                        pass
+                    case Incomplete(hwhy):
+                        pass
+                    case head:
+                        if head.expect_continue:
+                            # A failed interim write surfaces as the next
+                            # read's failure.
+                            _ = sock_write(c, "HTTP/1.1 100 Continue\r\n\r\n",
+                                           timeout=write_timeout)
+                        sent_continue = True
+            match _parse_prefix(buf, st):
+                case HttpError(msg, status, pos):
+                    had_error = True
+                    err_status = status
+                case Incomplete(why):
+                    # The read's bound: `idle_timeout` (at most
+                    # `read_timeout`) while a kept-alive connection waits
+                    # for its next request, else
+                    # `read_timeout` cut to what is left of the request's
+                    # `request_timeout` (DEC-DOS-3/4); a passed deadline is
+                    # the timeout arm's answer below without a read.
+                    wait: int | None = _next_wait(buf, served, deadline,
+                                                  read_timeout, lim.idle)
+                    if _due(deadline) and not (buf == "" and served > 0):
+                        if served == 0:
+                            had_error = True
+                            err_status = 408
+                        else:
+                            silent_close = True
+                    else:
+                        chunk = sock_read(c, _read_chunk, timeout=wait)
+                        match chunk:
+                            case IoError(path, code):
+                                # After the first request a timeout, idle
+                                # or mid-request, closes silently, never a
+                                # 400: a hung peer gets a clean close. The
+                                # EOF arm below differs because a FIN says
+                                # which case it is.
+                                if code == 1504:
+                                    if served == 0:
+                                        had_error = True
+                                        err_status = 408
+                                    else:
+                                        silent_close = True
+                                else:
+                                    had_error = True
+                                    err_status = 500
+                            case data:
+                                if data == "":
+                                    if buf == "" and served > 0:
+                                        silent_close = True
+                                    else:
+                                        had_error = True
+                                        err_status = 400
+                                else:
+                                    if buf == "" and served > 0:
+                                        deadline = _deadline_after(
+                                            lim.request)
+                                    buf = buf + data
+                case parsed:
+                    pr: Request = parsed.req
+                    req = Request(pr.method, pr.path, pr.version, pr.headers,
+                                  pr.body, peer)
+                    buf = buf[parsed.consumed:len(buf)]
+                    # A fresh decoder state per request: `st.pos` indexed
+                    # the buffer just sliced (`_ChunkDecode`'s docstring).
+                    st = _ChunkDecode(0, [], 0)
+                    have_req = True
+        # gitea #206: a WebSocket upgrade request goes to `ws.accept`
+        # FIRST, whose status decides (`WsHandler`'s docstring): 0 leaves it
+        # to the ordinary chain below, unchanged -- which is all the default
+        # `NoUpgrade` ever answers, so a server without `ws=` is
+        # byte-identical to one from before #206 -- 101 upgrades, anything
+        # else is the refusal. The protocol checks (version 13, a
+        # well-formed key, nothing pipelined behind the handshake) run only
+        # once `accept` has said 101, so they never change what a
+        # pass-through request sees. `have_req` is exactly "neither
+        # `had_error` nor `silent_close`" here.
+        mut ws_status: int = 0
+        if have_req and is_upgrade(req):
+            ws_resp: Response = ws.accept(req)
+            ws_status = ws_resp.status
+            if ws_status == 101:
+                key: str = header_get(req, "sec-websocket-key")
+                mut ws_bad: int = 0
+                if header_get(req, "sec-websocket-version").strip() != "13":
+                    ws_bad = 426
+                elif not _ws_key_ok(key):
+                    ws_bad = 400
+                elif buf != "":
+                    # Bytes behind the handshake: RFC 6455 §4.1 says a
+                    # client sends nothing before the 101, and `ws_recv`
+                    # reads a fresh stream (design §3.3, DEC-206-7).
+                    ws_bad = 400
+                if ws_bad != 0:
+                    mut ws_err: Response = response_error(ws_bad)
+                    if ws_bad == 426:
+                        response_set_header(ws_err, "sec-websocket-version",
+                                            "13")
+                    # Best effort: the connection closes next either way.
+                    _ = _write_response_conn(c, ws_err, False, False, False,
+                                             write_timeout)
+                else:
+                    sw = sock_write(c, _ws_switch_head(key), timeout=write_timeout)
+                    match sw:
+                        case IoError(swpath, swcode):
+                            pass
+                        case swn:
+                            ws.session(c, req)
+            elif ws_status != 0:
+                _ = _write_response_conn(c, ws_resp, False, False, False,
+                                         write_timeout)
+            if ws_status != 0:
+                served += 1
+        if silent_close:
+            conn_open = False
+        elif had_error or ws_status != 0:
+            # gitea #206: an upgraded connection whose session has returned,
+            # or a refused upgrade (its response already written above),
+            # ends here too, through the SAME shutdown + drain before
+            # `close(c)` -- a session that failed 1009 from a frame header
+            # leaves the payload in flight, the RST case the drain block
+            # describes.
+            if had_error:
+                _ = _write_response_conn(c, response_error(err_status),
+                                         False, False, False, write_timeout)
+            drain = True
+            conn_open = False
+        else:
+            mut resp: Response = h.handle(req)
+            if lim.compress:
+                resp = _httpgzip.compress_response(req, resp, 6, 1024)
+            served += 1
+            # gitea #256: a HEAD response carries the real headers (the
+            # SAME ones a GET would get) but no body --
+            # docs/http-module-notes.md's HEAD / OPTIONS section. `req.method`
+            # is read
+            # here, before this loop's next iteration overwrites `req`.
+            is_head: bool = req.method == "HEAD"
+            # gitea #485: a streamed/pulled body toward an HTTP/1.0 client
+            # is close-delimited, so the connection cannot persist.
+            delimited: bool = _delimit_for(req.version, resp.body)
+            # The `max_conn_requests`th response is the connection's last;
+            # a client may have pipelined more, so that close drains.
+            capped: bool = (lim.conn_requests > 0 and
+                            served >= lim.conn_requests)
+            persist: bool = not (_request_wants_close(req) or
+                                  _response_wants_close(resp) or
+                                  delimited or capped)
+            mut pulled: bool = False
+            mut binary: bool = False
+            mut src: ChunkSource = _NoSource()
+            mut bsrc: BytesChunkSource = _NoSource()
+            match resp.body:
+                case Pulled(source):
+                    src = source
+                    pulled = True
+                case PulledBytes(bsource):
+                    bsrc = bsource
+                    binary = True
+                    pulled = True
+            if pulled:
+                mut sent_ok: bool = True
+                hw = sock_write(c, _response_head(resp, persist, delimited),
+                                timeout=write_timeout)
+                match hw:
+                    case IoError(hwpath, hwcode):
+                        sent_ok = False
+                    case hwn:
+                        pass
+                mut pulling: bool = sent_ok and not is_head
+                while pulling:
+                    # A yield per pull: a write that succeeds never parks,
+                    # so a gzipped piece (a few wire bytes) to a client that
+                    # does not read would hold the scheduler until it filled.
+                    time.sleep(0)
+                    if binary:
+                        bpiece: bytes = bsrc.next_chunk_bytes()
+                        if len(bpiece) == 0:
+                            pulling = False
+                        else:
+                            bw = sock_write_bytes(
+                                c, _piece_wire_bytes(bpiece, delimited),
+                                timeout=write_timeout)
+                            match bw:
+                                case IoError(bwpath, bwcode):
+                                    sent_ok = False
+                                    pulling = False
+                                case bwn:
+                                    pass
+                    else:
+                        piece: str = src.next_chunk()
+                        if len(piece) == 0:
+                            pulling = False
+                        else:
+                            pw = sock_write(
+                                c, _piece_wire(piece, delimited),
+                                timeout=write_timeout)
+                            match pw:
+                                case IoError(pwpath, pwcode):
+                                    sent_ok = False
+                                    pulling = False
+                                case pwn:
+                                    pass
+                if sent_ok and not is_head and not delimited:
+                    tw = sock_write(c, "0\r\n\r\n", timeout=write_timeout)
+                    match tw:
+                        case IoError(twpath, twcode):
+                            sent_ok = False
+                        case twn:
+                            pass
+                if sent_ok:
+                    conn_open = persist
+                    drain = capped
+                else:
+                    conn_open = False
+            else:
+                wr = _write_response_conn(c, resp, persist, is_head,
+                                          delimited, write_timeout)
+                match wr:
+                    case IoError(wpath, wcode):
+                        # gitea #306 review Should-fix: a write failure/timeout
+                        # is NOT "the peer is already gone" the way a read
+                        # failure is -- a stalled peer that stopped READING is
+                        # still there, so `conn_open = persist` unconditionally
+                        # (the pre-fix code) looped this connection back into
+                        # ANOTHER `sock_read` for up to a full `read_timeout`
+                        # against a peer that may keep pipelining requests onto
+                        # a response stream this write only partially got out,
+                        # corrupting the framing. Ending the connection here,
+                        # regardless of `persist`, is what actually gives the
+                        # "connection ends up closed" claim (right above, and
+                        # this task's own docstring)
+                        # its truth.
+                        conn_open = False
+                    case wn:
+                        conn_open = persist
+                        drain = capped
+    if drain:
+        # Shut down the write half (a FIN), then drain whatever the peer
+        # still has in flight, BEFORE close(c) -- see docs/http-module-
+        # notes.md's ERROR-THEN-CLOSE WITHOUT AN RST section. Without this,
+        # unread bytes still queued at close(2) make Linux answer with an
+        # RST instead, and the client can lose the last response written.
+        # Inlined (not a separate task) for the same reason the
+        # accumulation loop above is -- see this task's own docstring.
+        sock_shutdown_write(c)
+        mut drained: int = 0
+        mut drain_done: bool = False
+        # The drain as a whole gets one read's time, so a peer dripping
+        # bytes cannot hold the connection read after read.
+        drain_by: int = _deadline_after(_drain_read_timeout_ms)
+        while not drain_done and drained < _drain_max_bytes:
+            mut drain_cap: int = _drain_max_bytes - drained
+            if drain_cap > _read_chunk:
+                drain_cap = _read_chunk
+            if _due(drain_by):
+                drain_done = True
+            else:
+                leftover = sock_read(c, drain_cap,
+                                     timeout=_left(drain_by))
+                match leftover:
+                    case IoError(dpath, dcode):
+                        drain_done = True
+                    case ddata:
+                        if ddata == "":
+                            drain_done = True
+                        else:
+                            drained = drained + len(ddata)
+    close(c)
+    return served
+
+
+task _handle_open(c: Socket, h: Handler, read_timeout: int | None,
+                  write_timeout: int | None, ws: WsHandler, lim: _Limits,
+                  live: shared Dict[int, int]) -> int:
+    """One connection counted against `max_open`. The `isolate=True` Domain
+    lets a FAULTING handler give its slot back (a fault runs no `defer`), so
+    faults cannot shrink the cap; a cancel (stop) skips it, unneeded then."""
+    with Domain(isolate=True) as g:
+        spawn _handle_conn(c, h, read_timeout, write_timeout, ws, lim) inside g
+    live[0] -= 1
+    return 0
+
+
+task _serve_loop(listener: Socket, h: Handler, max_conns: int,
+                 read_timeout: int | None, write_timeout: int | None, stop: Chan[int],
+                 drain_timeout: int, ws: WsHandler, max_open: int,
+                 live: shared Dict[int, int], lim: _Limits) -> int:
+    """Module-private: the ONE accept loop `serve`/`serve_ready` share, once
+    the listener is already bound and (for `serve_ready`) the readiness
+    signal already sent. UNDER `--cores N` (gitea #447 S2) the handler spawn
+    below is a PLACED one: `c` is a moved Socket, `h` a copied protocol
+    value, the two timeouts ints, and `_handle_conn`'s reachable body (this
+    file's socket reads/writes, the parser, `h.handle(req)` fanned out to
+    every `Handler` implementation) touches no channel -- so the checker's
+    placement rule (`velo --why-pinned`, include/velo/lang/placement.h)
+    answers remote-safe and the connection's whole life runs on the core
+    `velo_lang_cluster_place` picked, its parks on that core's own IO poll
+    and timers, a deadline or `d.cancel()` reaching it there. Since S3 the
+    channel ring is cross-core (velo/chan.h), so a caller's `spawn
+    serve_ready(port, h, ready, …, stop, …)` is itself a placed child: this
+    loop only `len`-peeks `stop` and `send`s on `ready`, and a child whose
+    body never RECEIVES from a channel is remote-safe (DEC-447-5 keeps
+    receivers on one home). A `Handler` implementation whose fields hold a
+    function value or an `@extern` handle (a `TlsContext`), or whose
+    `handle` receives from a channel, pins the handlers back to this core,
+    and `--why-pinned` on the program says so. Accepts connections and spawns one
+    `_handle_conn(c, h, read_timeout) inside d` per connection
+    (G5/DEC-HTTP-6), under ONE
+    `Domain` for the whole server's lifetime -- so a `Domain` deadline or
+    the owning nursery's `cancel` reaches every live handler through the
+    ordinary structured-concurrency path, not a bespoke one. Runs until
+    EITHER `max_conns` connections have been accepted (unchanged from
+    before gitea #307: `max_conns == 0` means forever) OR `stop` is
+    signalled (gitea #307, below) -- whichever comes first. Returns the
+    number of connections accepted -- ACCEPTED, not successfully answered: a
+    connection whose handler FAULTED still counts (see the next
+    paragraph), because `accepted` is this loop's own exit test,
+    incremented right after the `spawn`, before anything about that
+    connection's outcome is known. UNCHANGED by gitea #195's keep-alive:
+    `max_conns` still bounds ACCEPT calls, never REQUESTS -- one keep-alive
+    client sending many requests over one connection still counts as
+    exactly ONE toward `max_conns`, however many requests `_handle_conn`
+    ends up serving on it (see
+    `native_http_keepalive_max_conns_counts_connections`).
+
+    GRACEFUL STOP (gitea #307, docs/http-server-design.md's own section):
+    `stop` is a caller-supplied `Chan[int]` (default a private one nobody
+    ever sends on, `serve`/`serve_ready`'s own docstrings) a caller `send`s
+    on to ask this loop to stop ACCEPTING, let in-flight connections finish
+    on their own, and then return. The mechanism, in order:
+
+    1. Every loop iteration starts with `len(stop) > 0` -- a NON-BLOCKING
+       peek at how many values are currently queued (docs/lang/README.md's
+       `len()` section), the SAME primitive `native_http_serve_ready_signal`
+       already pins (`len(ready) == 0`) -- never consuming the value, so it
+       costs nothing (no park, no task, no `select`) and adds no latency to
+       the accept loop. An earlier version of this mechanism spawned a
+       one-shot `_wait_stop(stop)` watcher and `select`ed it against a 1ms
+       `timeout` arm every iteration (since `select` cannot name a channel
+       directly) -- review-MEASURED to add roughly 1.3ms of real park time
+       per iteration (300 sequential connections: 5.6ms -> 394ms native,
+       22.6ms -> 412ms VM), because a `select` timeout arm genuinely parks
+       for its duration rather than returning immediately at 0/1ms. `len()`
+       has no such cost, and needs no watcher task, no nested/second
+       `Domain`, and no self-unblock step (below did not exist in the old
+       version and does not exist in this one) -- a strictly simpler
+       mechanism, not just a faster one.
+    2. `accept(listener, timeout=_accept_poll_interval_ms)` -- a TIMED
+       accept (gitea #307), so a quiet listener (nobody connecting) still
+       returns control to this loop every `_accept_poll_interval_ms`
+       instead of blocking forever, which is what makes step 1's
+       `stop`-check periodic rather than one-shot. Its deadline expiring
+       (`_accept_timeout_code`) loops back to re-check `stop`; a failed
+       take (out of descriptors or buffers, the peer aborted) sleeps the
+       back-off (`_accept_backoff_ms`, doubling to
+       `_accept_backoff_max_ms`) first, so a flood past the descriptor
+       limit neither spins nor ends the server; `stop` is next read after
+       that sleep, so a stop can wait up to `_accept_backoff_max_ms` more.
+    3. The listener is `close`d (G7) the MOMENT the loop exits, for EITHER
+       reason, BEFORE the drain wait below -- so a new connection is
+       refused from the instant this loop stops accepting, including
+       DURING the drain window, not only once the whole call has returned.
+       (Review-caught: closing it only after the join, the original shape,
+       left the kernel completing handshakes into the listen backlog for
+       the entire `drain_timeout`.)
+    4. When the loop ends because `stop` fired (`stopping`), `sleep
+       drain_timeout` -- during which every in-flight `_handle_conn` keeps
+       running UNTOUCHED (no cancellation pressure at all), so a request
+       already being answered completes exactly as it would without `stop`
+       -- then `d.cancel()`, cooperatively ending whatever is STILL
+       outstanding after the sleep (a stuck handler: an infinite loop in
+       `Handler.handle`, or a peer that keeps the connection alive past
+       every per-call `read_timeout`/`write_timeout` without making
+       progress). `with Domain`'s own closing join then settles quickly
+       either way: everything already finished during the sleep, or
+       `d.cancel()` just asked the rest to wind down. **The sleep is
+       UNCONDITIONAL** -- a graceful stop always costs the full
+       `drain_timeout`, even when nothing is in flight to wait for; this is
+       a deliberate scope choice (the issue asks for a BOUND, not minimum
+       latency) rather than an oversight, and a caller for whom that matters
+       picks a small `drain_timeout` rather than relying on an early-exit
+       this slice does not build.
+    5. When the loop ends because `max_conns` was reached WITHOUT `stop`
+       ever firing, step 4 never runs at all (`stopping` is still `False`)
+       -- the join below is the UNCHANGED, UNBOUNDED one every pre-#307
+       `max_conns` caller already relies on (existing in-flight connections
+       still run to completion with no bound, exactly as before this
+       slice). Nothing needs unblocking, because nothing is parked waiting
+       on `stop` -- unlike the superseded `_wait_stop` design, `len()`
+       never parks, so there is no watcher left stranded on a channel
+       nobody will ever send on.
+
+    `stop` must be SENT ON, never CLOSED, to request a stop: `len()` reports
+    only values currently QUEUED, so a closed-and-drained channel reads `0`
+    forever and a caller that closes `stop` instead of sending on it will
+    silently never trigger graceful stop (no fault either, unlike closing
+    `ready` would cause if misused the same way for `recv` -- `len()` simply
+    keeps answering `0`).
+
+    THE `Domain` IS `isolate=True` (gitea #134 CF-S3, DEC-CF-5,
+    `docs/contained-fault-design.md`), UNCONDITIONALLY -- no parameter
+    turns it off. One handler's FAULT (a genuine bug: an index out of
+    range, a division by zero -- `Handler.handle` cannot be fallible, so
+    "a handler that fails" is impossible by construction) is logged once
+    by the runtime's own terminal line, its own connection's resources are
+    reclaimed by its own teardown (the moved socket closed exactly once),
+    every OTHER in-flight connection is untouched, and this accept loop
+    keeps running to `max_conns`/`stop`. The faulting connection's own PEER
+    sees the connection CLOSE with no response -- a fault is uncatchable,
+    so no `500` can ever be written for it; behind Nginx that is a `502`
+    for that one client, never an outage for the rest. A handler that wants
+    to answer a `500` uses ordinary fallible calls and `response_error`,
+    the checked-error path, unaffected by any of this. See
+    docs/http-module-notes.md's own gitea #134 section for the full argument.
+
+    SYNC-CALLED by both `serve` and `serve_ready` (gitea #284, superseding
+    #241's "SPAWNED, NEVER SYNC-CALLED" finding) -- a plain top-level
+    `accepted: int = _serve_loop(listener, h, max_conns, read_timeout, ...)`,
+    no wrapping `Domain`/`spawn`/`await` of its own. Two gaps used to block
+    this and are both closed now: `h`'s static type is the `Handler`
+    PROTOCOL, and gitea #248 admitted a read-only sum/protocol argument to
+    the sync-call-to-async gate (`async_call_inputs_alias_free`,
+    codegen.c) -- this task's own forward of `h`, bare, into
+    `spawn _handle_conn(c, h, read_timeout) inside d` below clears that
+    admission exactly as an ordinary spawn's protocol argument always has
+    (both deep-copy through the identical `velo_cgproto_copy`, so there is
+    nothing for the two crossings to disagree about). `listener`'s type is
+    `Socket`, and gitea #284 admitted a BORROWED Socket/File argument to
+    the same gate: the hidden sync-call-to-async spawn shares the raw
+    handle rather than moving it into a pool this task never populates,
+    sound because this task never forwards `listener` ITSELF into a
+    further spawn (only the freshly `accept`ed `c` crosses the
+    `_handle_conn` spawn below, an ordinary MOVE of a handle nobody else
+    holds). `stop` (gitea #307) crosses the SAME sync-call-to-async
+    boundary `_serve_loop` ITSELF is reached through, an ordinary `Chan[T]`
+    argument gitea #242 already admits -- it is never forwarded into any
+    FURTHER spawn (there is no watcher task; see the GRACEFUL STOP section
+    above), so it needed no gate work beyond what #242 already covers.
+    `serve`/`serve_ready` therefore need no outer `Domain` of their own any
+    more -- ONE `Domain` per call (this task's own, `isolate=True`), not
+    two, and the price of the protocol/socket crossings that used to force
+    the extra one is gone.
+
+    `read_timeout`/`write_timeout` (gitea #193 / #306): forwarded VERBATIM
+    to every `_handle_conn` this loop spawns -- one pair of values for the
+    whole server's lifetime, same as `max_conns`; `serve`/`serve_ready`
+    are where a caller actually names either (or takes the defaults).
+
+    `max_open` is `serve`'s: `live[0]` counts the open connections, raised
+    here and lowered by `_handle_open`; at the cap the loop sleeps
+    `_open_poll_ms` instead of accepting, still seeing `stop`."""
+    if max_open < 0:
+        fault("http.serve(): max_open must be 0 (unbounded) or positive")
+    mut accepted: int = 0
+    mut stopping: bool = False
+    mut backoff: int = _accept_backoff_ms
+    with Domain(isolate=True) as d:
+        while not stopping and (max_conns == 0 or accepted < max_conns):
+            if len(stop) > 0:
+                stopping = True
+            elif max_open > 0 and live[0] >= max_open:
+                time.sleep(_open_poll_ms)
+            else:
+                match accept(listener, timeout=_accept_poll_interval_ms):
+                    case IoError(apath, acode):
+                        if acode != _accept_timeout_code:
+                            time.sleep(backoff)
+                            backoff = min(backoff * 2, _accept_backoff_max_ms)
+                    case c:
+                        backoff = _accept_backoff_ms
+                        if max_open > 0:
+                            live[0] += 1
+                            spawn _handle_open(c, h, read_timeout,
+                                               write_timeout, ws, lim,
+                                               live) inside d
+                        else:
+                            spawn _handle_conn(c, h, read_timeout,
+                                               write_timeout, ws, lim) inside d
+                        accepted += 1
+        close(listener)
+        if stopping:
+            time.sleep(drain_timeout)
+            d.cancel()
+    return accepted
+
+
+task _listen_at(host: str, port: int) -> Socket ! IoError:
+    """Module-private: `listen(port)` for `host == ""` (every interface, the
+    IoError's path is the port, as `listen(port)`'s is), else
+    `listen(host, port)`."""
+    if host == "":
+        every: Socket = listen(port) !
+        return every
+    one: Socket = listen(host, port) !
+    return one
+
+
+task _listen_shared_at(host: str, port: int) -> Socket ! IoError:
+    """Module-private: `_listen_at` for a `listen_shared` member."""
+    if host == "":
+        every: Socket = listen_shared(port) !
+        return every
+    one: Socket = listen_shared(host, port) !
+    return one
+
+
+task _serve_members(port: int, more: int, h: Handler, ready: Chan[int],
+                    read_timeout: int | None, write_timeout: int | None, stop: Chan[int],
+                    drain_timeout: int, ws: WsHandler, host: str,
+                    max_open: int, live: shared Dict[int, int],
+                    lim: _Limits) -> int ! IoError:
+    """Module-private: bind the `more` members of a `listen_shared` group
+    still to come, each a whole `_serve_loop`, then send `port` on `ready`.
+    A failed bind sends -1 instead, cancels the members already running and
+    fails with its `IoError`. The chain's order is what spreads the loops:
+    placement steps round-robin from the spawner's core, so spawning the
+    next step FIRST leaves every loop one core past the last (loop first
+    would take every second core). A chain because a `Socket` cannot wait in
+    a list for its `spawn`. Returns the connections accepted by this member
+    and those after it."""
+    if more == 0:
+        send(ready, port)
+        return 0
+    match _listen_shared_at(host, port):
+        case IoError(ep, code):
+            send(ready, -1)
+            fail IoError(ep, code)
+        case listener:
+            mut mine: int = 0
+            mut later: int = 0
+            mut failed: bool = False
+            mut fail_path: str = ""
+            mut fail_code: int = 0
+            with Domain() as d:
+                rest = spawn _serve_members(port, more - 1, h, ready,
+                                            read_timeout, write_timeout, stop,
+                                            drain_timeout, ws, host, max_open,
+                                            live, lim) inside d
+                member = spawn _serve_loop(listener, h, 0, read_timeout,
+                                           write_timeout, stop, drain_timeout,
+                                           ws, max_open, live, lim) inside d
+                result = await rest
+                match result:
+                    case IoError(ep, code):
+                        failed = True
+                        fail_path = ep
+                        fail_code = code
+                    case n:
+                        later = n
+                if failed:
+                    d.cancel()
+                else:
+                    mine = await member
+            if failed:
+                fail IoError(fail_path, fail_code)
+            return mine + later
+    return 0
+
+
+task _serve_shared(port: int, loops: int, h: Handler, ready: Chan[int],
+                   read_timeout: int | None, write_timeout: int | None, stop: Chan[int],
+                   drain_timeout: int, ws: WsHandler, host: str,
+                   max_open: int, lim: _Limits) -> int ! IoError:
+    """Module-private: `serve_ready`'s `accept_loops` path, sending on `ready`
+    exactly as it does. A plain `listen` first, because a shared bind alone
+    would JOIN a server already on the port where one loop gets an
+    `IoError`; two servers starting at the same instant can still both pass
+    it. Where `listen_shared` fails, always on a platform without port
+    sharing, this runs one loop."""
+    live: shared Dict[int, int] = {}
+    live[0] = 0
+    match _listen_at(host, port):
+        case IoError(ep, code):
+            send(ready, -1)
+            fail IoError(ep, code)
+        case plain:
+            bound: int = sock_port(plain)
+            match _listen_shared_at(host, 0):
+                case IoError(sp, scode):
+                    send(ready, bound)
+                    one: int = _serve_loop(plain, h, 0, read_timeout,
+                                           write_timeout, stop, drain_timeout,
+                                           ws, max_open, live, lim)
+                    return one
+                case sharing:
+                    close(sharing)
+                    close(plain)
+                    total: int = _serve_members(bound, loops, h, ready,
+                                                read_timeout, write_timeout,
+                                                stop, drain_timeout, ws,
+                                                host, max_open, live, lim) !
+                    return total
+    return 0
+
+
+@positive[request_timeout]
+task serve_ready(port: int, h: Handler, ready: Chan[int],
+                 max_conns: int = 0,
+                 read_timeout: int | None = default_read_timeout_ms,
+                 write_timeout: int | None = default_write_timeout_ms,
+                 stop: Chan[int] = Chan(),
+                 drain_timeout: int = default_drain_timeout_ms,
+                 ws: WsHandler = NoUpgrade(),
+                 accept_loops: int = 1, host: str = "",
+                 max_open: int = _default_max_open(),
+                 request_timeout: int | None = default_request_timeout_ms,
+                 idle_timeout: int | None = default_idle_timeout_ms,
+                 compress: bool = False,
+                 max_conn_requests: int = default_max_conn_requests
+                 ) -> int ! IoError:
+    """Like `serve` (see its docstring for the accept loop's own contract),
+    except this entry point also gives a caller a READINESS signal (gitea
+    #241): the instant `listen(port)` returns successfully, `send(ready,
+    sock_port(listener))` -- the BOUND port (`port` itself when it is
+    fixed; the OS's pick when `port == 0`, gitea #240), exactly once,
+    BEFORE the first `accept()` --
+    so a test or supervisor that `recv`s on `ready` has proof the listener
+    is actually bound before it `connect()`s, no sleep-and-retry guess
+    required. `docs/loopback-tests.md`'s `Chan[int]` ready-signal shape,
+    generalised from a test's own `listen()` to this module's: the SAME
+    channel a `spawn`ed OR a plain-sync-called caller can supply (gitea
+    #242 admits a `Chan[T]` argument across either crossing).
+
+    `serve` itself is a one-line wrapper around this task that mints a
+    private channel nobody ever `recv`s from -- see `serve`'s own
+    docstring. Both entry points SYNC-CALL `_serve_loop` -- see ITS
+    docstring for the gitea #248/#284 admissions that make a plain call
+    possible, and for the accept loop's own full contract (isolation,
+    `max_conns`, GRACEFUL STOP, what ACCEPTED counts, the listener
+    lifecycle).
+
+    `read_timeout` (gitea #193, G6/G9's slow-client bound) and
+    `write_timeout` (gitea #306, the write twin) are threaded through to
+    `_serve_loop` VERBATIM -- see `serve`'s own docstring for the history
+    (gitea #193's fence-lift finding forced every existing `spawn`ed
+    caller to name `read_timeout` explicitly; gitea #251 closed that gap,
+    so a caller may once again omit either and take the default). `stop`/
+    `drain_timeout` (gitea #307) are two MORE trailing defaults on the
+    identical shelf -- see `serve`'s own docstring for why a `Chan[int]`
+    default lowers natively with the argument omitted (it does; #251's fix
+    is general, not scalar-specific) and `_serve_loop`'s own docstring for
+    the full stop/drain mechanism.
+
+    A FAILED `listen` still signals, exactly once (gitea #501): `ready`
+    receives -1 and the task then fails with the `IoError`. A waiter on
+    `ready` is never stranded (it would otherwise sit in `recv` forever --
+    the runtime's deadlock report, with the real cause, say a loopback
+    port shortage, nowhere in sight); it checks for a negative port.
+
+    `accept_loops` is `serve`'s; `ready` is sent once every loop is bound. The
+    one case that strands a waiter is a group member faulting while the rest
+    are still binding. `host`, `max_open`, `request_timeout`,
+    `idle_timeout`, `compress` and `max_conn_requests` are `serve`'s."""
+    lim: _Limits = _limits(request_timeout, idle_timeout, compress,
+                           max_conn_requests)
+    _check_rw(read_timeout, write_timeout, "http.serve")
+    if accept_loops > 1 and max_conns == 0:
+        shared: int = _serve_shared(port, accept_loops, h, ready, read_timeout,
+                                    write_timeout, stop, drain_timeout, ws,
+                                    host, max_open, lim) !
+        return shared
+    match _listen_at(host, port):
+        case IoError(ep, code):
+            send(ready, -1)
+            fail IoError(ep, code)
+        case listener:
+            # The BOUND port, not the requested one: `listen(0)` asks the OS
+            # for an ephemeral port (gitea #240) and `sock_port` reads back
+            # which one -- for a fixed port the two are equal.
+            send(ready, sock_port(listener))
+            live: shared Dict[int, int] = {}
+            live[0] = 0
+            accepted: int = _serve_loop(listener, h, max_conns, read_timeout,
+                                        write_timeout, stop, drain_timeout,
+                                        ws, max_open, live, lim)
+            return accepted
+
+
+@positive[request_timeout]
+task serve(port: int, h: Handler, max_conns: int = 0,
+          read_timeout: int | None = default_read_timeout_ms,
+          write_timeout: int | None = default_write_timeout_ms,
+          stop: Chan[int] = Chan(),
+          drain_timeout: int = default_drain_timeout_ms,
+          ws: WsHandler = NoUpgrade(),
+          accept_loops: int = 1, host: str = "",
+          max_open: int = _default_max_open(),
+          request_timeout: int | None = default_request_timeout_ms,
+          idle_timeout: int | None = default_idle_timeout_ms,
+          compress: bool = False,
+          max_conn_requests: int = default_max_conn_requests) -> int ! IoError:
+    """Listen on `port`, then run the shared `_serve_loop` (see its own
+    docstring for the accept loop's full contract: one
+    `_handle_conn(c, h, read_timeout, write_timeout) inside d` per
+    connection, G5/DEC-HTTP-6; the `isolate=True` fault containment,
+    gitea #134 CF-S3; `max_conns`; GRACEFUL STOP (gitea #307); what
+    ACCEPTED counts; the listener closed on exit, G7). `serve` itself
+    does not return until every spawned handler has joined (or, with
+    `stop`, until the drain mechanism `_serve_loop` documents settles) --
+    so a caller that gets a return value back has proof every connection
+    this call accepted was fully served.
+
+    NO READINESS SIGNAL (gitea #241) -- STILL, by choice, not by a native-
+    lowering limitation (see the next paragraph for why that old
+    limitation no longer applies): unlike `serve_ready`, this entry point
+    sends nothing on any channel. Kept this way deliberately rather than
+    folded in as a third defaulted `Chan[int]` parameter here, because a
+    readiness signal is a one-shot event (bound port, once, before the
+    first `accept`) with an existing dedicated entry point, while `stop`
+    (below) is a capability every caller plausibly wants on `serve`
+    itself -- conflating the two into one parameter shelf would make a
+    caller that only wants graceful stop also have to reason about a
+    readiness channel it never reads. A caller that wants the readiness
+    signal calls `serve_ready` directly with its own `ready` channel.
+
+    `read_timeout` gets an ordinary defaulted parameter here (gitea #193,
+    G6/G9's slow-client bound). Its history is worth recording: for a
+    while (between #193 and #251) `read_timeout: int =
+    default_read_timeout_ms` -- a plain SCALAR default -- still DECLINED
+    natively the instant an existing `spawn serve(port, h, N) inside d`
+    OMITTED it, because a spawn's native lowering required EVERY
+    parameter of its callee supplied in the call's own AST, and a default
+    was a CHECKER-time fallback a spawn's fixed-arity emitted C call never
+    reached (it always worked for a PLAIN SYNC call, which resolves the
+    default before that fence ran) -- so gitea #241's original "no
+    arity-preserving way" finding (there, about adding a `Chan[int]`
+    default for readiness) was, at the time, never specific to a
+    constructor-valued default; it was ANY new defaulted parameter on a
+    task any existing SPAWN already named by arity. #193 worked around it
+    by naming `default_read_timeout_ms` explicitly at every existing spawn
+    site in this tree. gitea #251 fixed the root cause instead: a spawn's
+    native lowering now binds its call through the same resolver an
+    ordinary call's arguments do, filling an omitted trailing default (or
+    a keyword argument) exactly as a plain call already did -- so every
+    SPAWN SITE naming `serve_ready`/`read_request`
+    (examples/http_hello.velo and every
+    `native_http_serve_*`/`native_http_read_request_loopback`
+    codegen-parity case; since gitea #456 they spawn `serve_ready(0, …)`
+    so the port is ephemeral) went back to omitting it. `write_timeout` (gitea
+    #306, the write twin -- G6/G9's write-direction half) was a SECOND
+    trailing defaulted parameter added AFTER #251 landed, and never hit
+    the arity wall at all. `stop`/`drain_timeout` (gitea #307) are TWO
+    MORE, and this is the slice that actually tests #241's original
+    claim against a CONSTRUCTOR-valued default (`Chan()`), not just a
+    scalar one: PROVEN to lower natively with the argument omitted (a
+    throwaway probe program, an existing `spawn consumer() inside d`
+    omitting a trailing `stop: Chan[int] = Chan()` parameter, emits and
+    runs identically on both backends) -- #251's fix is the general
+    resolver, not a scalar-only one, so gitea #241's own finding is
+    SUPERSEDED, not merely worked around a second time. Every EXISTING
+    `spawn`/sync-call site in this tree that already omits `read_timeout`/
+    `write_timeout` also omits `stop`/`drain_timeout` with no change
+    needed anywhere. (This task's own call to `_serve_loop` below always
+    names every parameter explicitly, spawn or plain sync call alike --
+    `_serve_loop`'s own parameters have no default to omit; it only ever
+    forwards the values `serve`/`serve_ready` received.) A caller that
+    wants a different bound still spawns `serve(port, h, max_conns,
+    my_read_ms, my_write_ms, my_stop, my_drain) inside d` (or
+    `serve_ready`) with the trailing argument(s) it needs -- only an
+    existing caller relying on any DEFAULT no longer has to spell it
+    out.
+
+    `ws` (gitea #206) is the opt-in WebSocket side, a `WsHandler` -- see
+    its docstring. The default `NoUpgrade()` passes every request to `h`,
+    so leaving it out keeps this server byte-identical to one from before
+    WebSockets; a session runs inside the same per-connection task and
+    Domain, so `stop`/`drain_timeout` end it like any other connection.
+
+    `accept_loops` above 1 runs that many accept loops, placed across the
+    cores under `--cores N`, each on its own `SO_REUSEPORT` listener
+    (`listen_shared`) so the kernel spreads connections over them: one loop
+    stops scaling at about 155k connections a second. Every loop is a whole
+    `_serve_loop`: a `stop` reaches them all within the poll interval, each
+    closes its listener, drains and joins as one loop does, and the return
+    value is their total. Connections are not accepted in arrival order, and
+    each listener's queued connections die with it on close. The default is
+    1: the group only exists on Linux, and any process of the same user could
+    join it. Below 2 is one loop. `max_conns > 0` always runs one loop,
+    because no loop could tell the exact moment the total was reached; so
+    does a platform without port sharing (Windows).
+
+    `host` binds one local address (`"127.0.0.1"`: this machine only); `""`,
+    the default, binds every interface.
+
+    `max_open` bounds the connections OPEN at once (`max_conns` counts
+    accepts): at the cap the listen backlog holds new clients until one
+    ends. Default half `os.fd_limit()`, 16..10000; `0` is unbounded, a
+    negative value a fault. With `accept_loops` it caps the group's total
+    (passed by at most one connection per loop).
+
+    `request_timeout` bounds a request's whole head and body from its first
+    byte (the first request's from accept), where `read_timeout` bounds each
+    read, so a client dripping a byte per read is answered `408` (or closed,
+    after its first request) once it runs out; `idle_timeout` is the wait for
+    a kept-alive connection's next request, never longer than `read_timeout`
+    (DEC-DOS-3/4). Every timeout here is ms or None (no bound); a negative
+    value faults. `read_timeout`, `write_timeout` and `idle_timeout` take 0
+    as a poll, the socket calls' rule (an `idle_timeout` of 0 serves only a
+    next request already sent); a `request_timeout` of 0 faults, since every
+    request would be late (DEC-TIMEOUT-3). `drain_timeout` stays an int:
+    `0` stops at once (DEC-TIMEOUT-4). `compress=True` passes every
+    response through `compress_response` (opt-in: BREACH).
+
+    `max_conn_requests` closes a kept-alive connection after that many
+    responses, the last one carrying `Connection: close`, so the client
+    reconnects (default `default_max_conn_requests`, 100; 0 is no cap, a
+    negative value faults)."""
+    lim: _Limits = _limits(request_timeout, idle_timeout, compress,
+                           max_conn_requests)
+    _check_rw(read_timeout, write_timeout, "http.serve")
+    if accept_loops > 1 and max_conns == 0:
+        unread: Chan[int] = Chan(1)
+        shared: int = _serve_shared(port, accept_loops, h, unread,
+                                    read_timeout, write_timeout, stop,
+                                    drain_timeout, ws, host, max_open,
+                                    lim) !
+        return shared
+    listener: Socket = _listen_at(host, port) !
+    live: shared Dict[int, int] = {}
+    live[0] = 0
+    accepted: int = _serve_loop(listener, h, max_conns, read_timeout,
+                                write_timeout, stop, drain_timeout, ws,
+                                max_open, live, lim)
+    return accepted
+
+
+# --- The TLS server driver (gitea #460) --------------------------------
+# `serve_tls`/`serve_ready_tls`: `serve`/`serve_ready` over native TLS.
+# The accept loop is `_serve_loop`'s (the same stop/drain/isolate contract,
+# documented there), minus `ws=` (a `WsHandler.session` drives a `Socket`;
+# a TLS twin needs its own session surface); each connection is
+# `_handle_conn_tls`. Kept as a SECOND loop rather than a `ctx` parameter
+# on `_serve_loop` so a plaintext program reaches no `tls` symbol at all
+# (gitea #166's reachability pruning: `http_hello.velo` links no OpenSSL).
+
+
+task _handle_conn_tls(s: Socket, ctx: TlsContext, h: Handler,
+                      read_timeout: int | None, write_timeout: int | None,
+                      request_timeout: int | None) -> int:
+    """One TLS connection (gitea #460), close-per-request (the TLS path's
+    standing keep-alive asymmetry, `read_request_tls`'s docstring): begin
+    the session on the moved socket `s`, run the handshake bounded by
+    `read_timeout` (gitea #481 -- a client that never sends a ClientHello
+    is dropped, never parked on), read ONE request, answer it with
+    `h.handle(req)` (or `response_error(status)` for a request that does
+    not parse), close the session and then the socket. Both closes are
+    `defer`s, so a cancel mid-park still frees the `SSL*` and the
+    descriptor (tls.velo's cancel contract). A FAULT runs no `defer`
+    (docs/lang/README.md), but the session is owned by the Socket it rides
+    (gitea #489), so the pool that reclaims the moved socket frees the
+    session first -- VM and native alike, and for a hand-written TLS loop
+    too. A failed handshake answers nothing: there is no
+    session to answer over. Returns the number of requests answered (0 or
+    1).
+
+    PLACED under `--cores N` (gitea #460, DEC-460-1 (b)): `ctx` is only
+    BORROWED here -- the first argument of `accept_tls`, nothing else --
+    from `_serve_loop_tls`, which owns it and frees it only after joining
+    every handler.
+
+    A SOURCED response (gitea #257, `response_source`) is PULLED here,
+    inline, exactly as `_handle_conn` pulls one (docs/http-server-design.md
+    section 12): the head, then -- unless the request is `HEAD` -- one
+    `next_chunk()`/`next_chunk_bytes()` per wire chunk, each written in
+    full (`_write_all_tls`, every write bounded by `write_timeout`) before
+    the next pull, until the source answers empty, then the terminator. A
+    failed write stops the pulls (DEC-257-4). INLINE for the reason
+    `_handle_conn` gives: a task advancing a `Response` PARAMETER's source
+    does not cross the sync-call-to-async boundary natively."""
+    defer:
+        close(s)
+    match accept_tls(ctx, s):
+        case TlsError(am, ad):
+            return 0
+        case c:
+            defer:
+                close_conn(c)
+            # `request_timeout` runs from here, the handshake included.
+            deadline: int = _deadline_after(request_timeout)
+            hs = handshake_tls(c, timeout=_wait_left(read_timeout, deadline))
+            match hs:
+                case TlsError(hm, hd):
+                    return 0
+                case established:
+                    pass
+            match _read_request_tls_by(c, read_timeout, deadline,
+                                       write_timeout):
+                case HttpError(msg, status, pos):
+                    match write_response_tls(c, response_error(status),
+                                             write_timeout):
+                        case TlsError(em, ed):
+                            pass
+                        case en:
+                            pass
+                    return 0
+                case got:
+                    req: Request = Request(got.method, got.path, got.version,
+                                           got.headers, got.body, sock_peer(s))
+                    mut resp: Response = h.handle(req)
+                    delimited: bool = _delimit_for(req.version, resp.body)
+                    mut pulled: bool = False
+                    mut binary: bool = False
+                    mut src: ChunkSource = _NoSource()
+                    mut bsrc: BytesChunkSource = _NoSource()
+                    match resp.body:
+                        case Pulled(source):
+                            src = source
+                            pulled = True
+                        case PulledBytes(bsource):
+                            bsrc = bsource
+                            binary = True
+                            pulled = True
+                    if pulled:
+                        # gitea #257 over TLS: the head, one wire chunk per
+                        # pull (written before the next pull, DEC-257-5),
+                        # the terminator; a failed write stops the pulls.
+                        mut sent_ok: bool = _write_all_tls(
+                            c, _response_head(resp, False, delimited).encode(),
+                            write_timeout)
+                        mut pulling: bool = sent_ok and req.method != "HEAD"
+                        while pulling:
+                            if binary:
+                                bpiece: bytes = bsrc.next_chunk_bytes()
+                                if len(bpiece) == 0:
+                                    pulling = False
+                                else:
+                                    sent_ok = _write_all_tls(
+                                        c, _piece_wire_bytes(bpiece, delimited),
+                                        write_timeout)
+                                    pulling = sent_ok
+                            else:
+                                piece: str = src.next_chunk()
+                                if len(piece) == 0:
+                                    pulling = False
+                                else:
+                                    sent_ok = _write_all_tls(
+                                        c, _piece_wire(piece, delimited).encode(),
+                                        write_timeout)
+                                    pulling = sent_ok
+                        if (sent_ok and req.method != "HEAD" and
+                                not delimited):
+                            sent_ok = _write_all_tls(c, b"0\r\n\r\n",
+                                                     write_timeout)
+                        return 1
+                    if delimited:
+                        # Close-delimited (gitea #485): the handshake is done,
+                        # so the rendered bytes go straight out.
+                        _ = _write_all_tls(
+                            c, _serialize_response_bytes(resp, False, False,
+                                                         True),
+                            write_timeout)
+                        return 1
+                    match write_response_tls(c, resp, write_timeout):
+                        case TlsError(wm, wd):
+                            pass
+                        case wn:
+                            pass
+                    return 1
+    return 0
+
+
+task _write_all_tls(c: TlsConn, data: bytes, timeout_ms: int | None) -> bool:
+    """Write every byte of `data` over `c`, looping on `write_tls_bytes`'s
+    short counts (one TLS record per call, gitea #172). ONE deadline,
+    `timeout_ms` from the monotonic clock, bounds the whole frame -- the
+    plain path's one `sock_write(..., timeout=)` per head/chunk/terminator
+    (DEC-257-6), and `write_response_tls`'s cumulative bound (#330): a
+    per-record deadline would let a slow-but-steady reader hold a large
+    chunk for size/16 KiB timeouts. Each step gets a bounded 64 KiB slice,
+    so the remainder copy stays linear. False on a failure, an expired
+    deadline or a step that accepted nothing."""
+    total: int = len(data)
+    mut sent: int = 0
+    deadline: int = _deadline_after(timeout_ms)
+    while sent < total:
+        remaining: int | None = _left(deadline)
+        if sent > 0 and remaining is not None and remaining <= 0:
+            return False
+        stop: int = sent + 65536
+        if stop > total:
+            stop = total
+        put = write_tls_bytes(c, data[sent:stop], timeout=remaining)
+        match put:
+            case TlsError(wm, wd):
+                return False
+            case w:
+                if w <= 0:
+                    return False
+                sent = sent + w
+    return True
+
+task _handle_open_tls(c: Socket, ctx: TlsContext, h: Handler,
+                      read_timeout: int | None, write_timeout: int | None,
+                      request_timeout: int | None,
+                      live: shared Dict[int, int]) -> int:
+    """`_handle_open` over TLS; `ctx` is borrowed from the loop."""
+    with Domain(isolate=True) as g:
+        spawn _handle_conn_tls(c, ctx, h, read_timeout, write_timeout,
+                               request_timeout) inside g
+    live[0] -= 1
+    return 0
+
+
+task _serve_loop_tls(listener: Socket, ctx: TlsContext, h: Handler,
+                     max_conns: int, read_timeout: int | None, write_timeout: int | None,
+                     stop: Chan[int], drain_timeout: int,
+                     max_open: int, request_timeout: int | None) -> int:
+    """`_serve_loop` over TLS (gitea #460): the SAME accept loop -- the
+    `len(stop)` peek, the timed accept, the listener closed the moment the
+    loop exits, the drain sleep then `d.cancel()`, the `isolate=True` Domain
+    -- spawning `_handle_conn_tls(c, ctx, h, ...)` per connection. See
+    `_serve_loop`'s docstring for every one of those; EDIT IN LOCKSTEP.
+
+    `ctx` is OWNED here (gitea #460, DEC-460-1 (b)): it was MOVED in, every
+    handler only BORROWS it, and this loop frees it -- in a `defer`, so on
+    return and on a cancel alike -- only after the `with Domain` block has
+    joined every handler. That is what lets `--cores N` PLACE the handlers
+    on other cores (`velo --why-pinned`): nothing can free the context
+    while one of them may still use it."""
+    defer:
+        close_context(ctx)
+    mut accepted: int = 0
+    mut stopping: bool = False
+    if max_open < 0:
+        fault("http.serve_tls(): max_open must be >= 0")
+    if request_timeout is not None and request_timeout <= 0:
+        fault("http.serve_tls(): request_timeout must be positive or None")
+    _check_rw(read_timeout, write_timeout, "http.serve_tls")
+    mut backoff: int = _accept_backoff_ms
+    live: shared Dict[int, int] = {}
+    live[0] = 0
+    with Domain(isolate=True) as d:
+        while not stopping and (max_conns == 0 or accepted < max_conns):
+            if len(stop) > 0:
+                stopping = True
+            elif max_open > 0 and live[0] >= max_open:
+                time.sleep(_open_poll_ms)
+            else:
+                match accept(listener, timeout=_accept_poll_interval_ms):
+                    case IoError(apath, acode):
+                        if acode != _accept_timeout_code:
+                            time.sleep(backoff)
+                            backoff = min(backoff * 2, _accept_backoff_max_ms)
+                    case c:
+                        backoff = _accept_backoff_ms
+                        if max_open > 0:
+                            live[0] += 1
+                            spawn _handle_open_tls(c, ctx, h, read_timeout,
+                                                   write_timeout,
+                                                   request_timeout,
+                                                   live) inside d
+                        else:
+                            spawn _handle_conn_tls(c, ctx, h, read_timeout,
+                                                   write_timeout,
+                                                   request_timeout) inside d
+                        accepted += 1
+        close(listener)
+        if stopping:
+            time.sleep(drain_timeout)
+            d.cancel()
+    return accepted
+
+
+@positive[request_timeout]
+task serve_ready_tls(port: int, ctx: TlsContext, h: Handler,
+                     ready: Chan[int], max_conns: int = 0,
+                     read_timeout: int | None = default_read_timeout_ms,
+                     write_timeout: int | None = default_write_timeout_ms,
+                     stop: Chan[int] = Chan(),
+                     drain_timeout: int = default_drain_timeout_ms,
+                     host: str = "",
+                     max_open: int = _default_max_open(),
+                     request_timeout: int | None = default_request_timeout_ms
+                     ) -> int ! IoError:
+    """`serve_ready` over native TLS (gitea #460): listen on `port`, send
+    the BOUND port on `ready` once before the first accept, then serve
+    every connection with `h` over a TLS session minted from `ctx` (a
+    `tls.server_context`). `ctx` is MOVED in (gitea #460, DEC-460-1 (b)):
+    the server frees it once every handler has finished -- on a failed
+    `listen` too -- so the caller must NOT `close_context` it (a later use
+    of the variable is a compile error). Each connection is
+    close-per-request; `read_timeout` also bounds its handshake (a client
+    that never sends a ClientHello is dropped). `max_conns`/`stop`/
+    `drain_timeout` are `serve`'s. Under `--cores N` the per-connection
+    handlers are PLACED across the cores, as `serve`'s are: each borrows
+    the context the server owns (`velo --why-pinned`). Returns the number
+    of connections accepted. A failed `listen` frees `ctx`, sends -1 on
+    `ready` and then fails with the `IoError` (`serve_ready`'s rule, gitea
+    #501). `host`, `max_open` and `request_timeout` are `serve`'s (it runs
+    from accept, the handshake included)."""
+    match _listen_at(host, port):
+        case IoError(lpath, lcode):
+            close_context(ctx)
+            send(ready, -1)
+            fail IoError(lpath, lcode)
+        case listener:
+            send(ready, sock_port(listener))
+            accepted: int = _serve_loop_tls(listener, ctx, h, max_conns,
+                                            read_timeout, write_timeout, stop,
+                                            drain_timeout, max_open,
+                                            request_timeout)
+            return accepted
+    return 0
+
+
+@positive[request_timeout]
+task serve_tls(port: int, ctx: TlsContext, h: Handler, max_conns: int = 0,
+               read_timeout: int | None = default_read_timeout_ms,
+               write_timeout: int | None = default_write_timeout_ms,
+               stop: Chan[int] = Chan(),
+               drain_timeout: int = default_drain_timeout_ms,
+               host: str = "",
+               max_open: int = _default_max_open(),
+               request_timeout: int | None = default_request_timeout_ms
+               ) -> int ! IoError:
+    """`serve` over native TLS (gitea #460) -- `serve_ready_tls` without the
+    readiness signal; see it for the contract. `ctx` is a
+    `tls.server_context(cert, key)`, MOVED in: the server frees it (gitea
+    #460, DEC-460-1 (b)) -- do not `close_context` it after."""
+    match _listen_at(host, port):
+        case IoError(lpath, lcode):
+            close_context(ctx)
+            fail IoError(lpath, lcode)
+        case listener:
+            accepted: int = _serve_loop_tls(listener, ctx, h, max_conns,
+                                            read_timeout, write_timeout, stop,
+                                            drain_timeout, max_open,
+                                            request_timeout)
+            return accepted
+    return 0

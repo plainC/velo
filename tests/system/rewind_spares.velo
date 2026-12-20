@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The arena-spares fixture (gitea #1757): a recursive-descent XML scan of a
+# generated 1 MB document, run twice in a loop. The first pass
+# grows the task's arena; each later pass's call-scope rewinds must cost
+# the chunks in use, not every spare chunk the first pass left. A rewind
+# that walked the spares made the second pass take seconds natively where
+# the first took milliseconds. tests/system/systest/lang_rows.py's
+# lang_rewind_spares row runs it on the VM and natively under the row's
+# clock; perf_smoke_run times it too.
+"""Scan a generated XML document twice; print the event count."""
+
+
+type Node = Elem | Txt
+
+
+struct Attr:
+    """One attribute."""
+    name: str
+    value: str
+
+
+struct Txt:
+    """A text run."""
+    v: str
+
+
+struct Elem:
+    """An element."""
+    name: str
+    attrs: List[Attr]
+    children: List[Node]
+
+
+error struct XErr:
+    """A parse error."""
+    msg: str
+    pos: int
+
+
+task _name_byte(o: int) -> bool:
+    """A name byte (ASCII subset plus any non-ASCII byte)."""
+    return (o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or o == 95 or o == 58 or o == 45 or o == 46 or o >= 128
+
+
+task _decode(s: str, lo: int, hi: int) -> str ! XErr:
+    """Text between lo and hi with the five predefined entities decoded."""
+    mut out: str = ""
+    mut start: int = lo
+    mut i: int = lo
+    while i < hi:
+        if ord(s[i]) == 38:
+            mut j: int = i + 1
+            while j < hi and ord(s[j]) != 59:
+                j += 1
+            if j >= hi:
+                fail XErr("unterminated reference", i)
+            name: str = s[i + 1:j]
+            mut rep: str = ""
+            if name == "amp":
+                rep = "&"
+            elif name == "lt":
+                rep = "<"
+            elif name == "gt":
+                rep = ">"
+            elif name == "quot":
+                rep = "\""
+            elif name == "apos":
+                rep = "'"
+            else:
+                fail XErr("unknown entity", i)
+            out += s[start:i] + rep
+            i = j + 1
+            start = i
+        else:
+            i += 1
+    if start == lo:
+        return s[lo:hi]
+    return out + s[start:hi]
+
+
+struct P:
+    """The cursor."""
+    s: str
+    n: int
+    pos: int
+    events: int
+    depth: int
+
+    def skip_to(mut self, pat: str) -> None ! XErr:
+        """Advance past the next `pat`."""
+        k: int = self.s.find(pat, self.pos)
+        if k < 0:
+            fail XErr("unterminated", self.pos)
+        self.pos = k + len(pat)
+        return None
+
+    def name(mut self) -> str:
+        """A name at the cursor."""
+        start: int = self.pos
+        while self.pos < self.n and _name_byte(ord(self.s[self.pos])):
+            self.pos += 1
+        return self.s[start:self.pos]
+
+    def ws(mut self) -> None:
+        """Skip whitespace."""
+        while self.pos < self.n:
+            o: int = ord(self.s[self.pos])
+            if o == 32 or o == 10 or o == 9 or o == 13:
+                self.pos += 1
+            else:
+                break
+        return None
+
+    def element(mut self, build: bool) -> Elem ! XErr:
+        """The element whose `<` is at the cursor."""
+        self.pos += 1
+        nm: str = self.name()
+        mut attrs: List[Attr] = []
+        mut kids: List[Node] = []
+        while True:
+            self.ws()
+            if self.pos >= self.n:
+                fail XErr("eof in tag", self.pos)
+            o: int = ord(self.s[self.pos])
+            if o == 62:
+                self.pos += 1
+                break
+            if o == 47:
+                self.pos += 2
+                self.events += 1
+                return Elem(nm, attrs, kids)
+            an: str = self.name()
+            self.ws()
+            self.pos += 1
+            self.ws()
+            q: str = self.s[self.pos]
+            self.pos += 1
+            k: int = self.s.find(q, self.pos)
+            if k < 0:
+                fail XErr("unterminated value", self.pos)
+            v: str = _decode(self.s, self.pos, k) !
+            self.pos = k + 1
+            self.events += 1
+            if build:
+                attrs.append(Attr(an, v))
+        self.events += 1
+        self.depth += 1
+        while True:
+            start: int = self.pos
+            k: int = self.s.find("<", self.pos)
+            if k < 0:
+                fail XErr("eof in content", self.pos)
+            if k > start:
+                t: str = _decode(self.s, start, k) !
+                self.events += 1
+                if build:
+                    kids.append(Txt(t))
+            self.pos = k
+            c: int = ord(self.s[k + 1])
+            if c == 47:
+                self.pos = k + 2
+                _ = self.name()
+                self.ws()
+                self.pos += 1
+                self.depth -= 1
+                return Elem(nm, attrs, kids)
+            elif c == 33:
+                if self.s[k + 2] == "-":
+                    self.skip_to("-->") !
+                    self.events += 1
+                else:
+                    cs: int = k + 9
+                    self.skip_to("]]>") !
+                    self.events += 1
+                    if build:
+                        kids.append(Txt(self.s[cs:self.pos - 3]))
+            elif c == 63:
+                self.skip_to("?>") !
+                self.events += 1
+            else:
+                child: Elem = self.element(build) !
+                if build:
+                    kids.append(child)
+
+
+task parse(s: str, build: bool) -> int ! XErr:
+    """Parse a document; answer the event count."""
+    mut p: P = P(s, len(s), 0, 0, 0)
+    if s.startswith("<?"):
+        p.skip_to("?>") !
+    p.ws()
+    root: Elem = p.element(build) !
+    if build and len(root.children) == 0:
+        return -1
+    return p.events
+
+
+task main() -> int ! XErr:
+    """Builds the document, scans it twice, prints the event total."""
+    mut parts: List[str] = ["<?xml version=\"1.0\"?>\n<catalog>\n"]
+    for i in range(6000):
+        parts.append(f"  <item id=\"{i}\" kind=\"a&amp;b\">\n")
+        parts.append(f"    <name>Widget &lt;{i}&gt;</name>\n")
+        parts.append(f"    <note><![CDATA[raw <stuff> & more]]></note>\n")
+        parts.append(f"    <!-- comment {i} -->\n    <empty/>\n  </item>\n")
+    parts.append("</catalog>\n")
+    text: str = "".join(parts)
+    mut total: int = 0
+    for _ in range(2):
+        total += parse(text, False) !
+    print(total)
+    return 0

@@ -1,0 +1,293 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# the `safetensors` module (gitea #1707). The fixtures under
+# tests/fixtures/safetensors/ were written by tools/make_safetensors_fixtures.py
+# (struct + json, cross-checked byte for byte against the Python `safetensors`
+# library's serialize); the fixture directory is the first argument.
+# tests/unit/test_lang_codegen_safetensors.c pins every stdout ABSOLUTELY:
+# both backends read through one fs.read_into core, so parity alone cannot see
+# a wrong answer they share. Files a case writes are RELATIVE (the wine note)
+# and removed first and last.
+
+# @case safetensors_mlp_forward
+"""A 2-layer MLP (4 -> 8 -> 3, torch.nn.Linear's [out, in] weights) loaded
+from mlp.safetensors, run on golden.safetensors' input batch `x`, against its
+`y`: the fixture script's forward pass in f64 over the same F32 weights. The
+tolerance is 1e-5 absolute (velo computes in F32)."""
+import safetensors
+import sys
+
+task row(st: safetensors.Safetensors, name: str) -> Tensor[F32] ! safetensors.SafetensorsError:
+    """A bias vector as a [1, n] row, so it broadcasts over the batch."""
+    v = st.vector(name) !
+    mut t = Tensor[F32](1, len(v))
+    for i in range(len(v)):
+        t[0, i] = v[i]
+    return t
+
+task run(dir: str) -> int ! safetensors.SafetensorsError | IoError:
+    """Load, forward, compare."""
+    st = safetensors.load(dir + "/mlp.safetensors") !
+    gold = safetensors.load(dir + "/golden.safetensors") !
+    print(st.metadata, sorted(st.tensors.keys()))
+    x = gold.matrix("x") !
+    w1 = st.matrix("fc1.weight") !
+    w2 = st.matrix("fc2.weight") !
+    h = (x.matmul(w1.transpose()) + row(st, "fc1.bias") !).relu()
+    y = h.matmul(w2.transpose()) + row(st, "fc2.bias") !
+    mut worst: float = 0.0
+    match gold.tensors["y"]:
+        case safetensors.FlatF64(want, shape):
+            print(shape)
+            for r in range(shape[0]):
+                for c in range(shape[1]):
+                    print(f"{y[r, c]:.6f}")
+                    worst = max(worst, abs(y[r, c] - want[r * shape[1] + c]))
+        case _:
+            print("y is not F64")
+    print("within 1e-5:", worst < 1e-5)
+    return 0
+
+task main() -> int:
+    """Report an error as text."""
+    match run(sys.args()[0]):
+        case safetensors.SafetensorsError(msg, pos):
+            print("error:", msg, pos)
+            return 1
+        case IoError(p, code):
+            print("io error")
+            return 2
+        case n:
+            return n
+
+# @case safetensors_dtypes_exact
+"""Every supported dtype, decoded exactly: each tensor's shape, values and
+little-endian bytes (F16 -65504 is fbfb, BF16 3.140625 is 4940, F64 -1e300 is
+9c7500883ce437fe, I64 -2^62 is 00000000000000c0), a rank-0 scalar, and the
+metadata."""
+import safetensors
+import sys
+
+task show(name: str, t: safetensors.FlatTensor) -> None:
+    """One tensor: dtype, shape, values, bytes."""
+    match t:
+        case safetensors.FlatF32(data, shape):
+            print(name, "F32", shape, [data[i] for i in range(len(data))], data.to_le_bytes().hex())
+        case safetensors.FlatF16(data, shape):
+            print(name, "F16", shape, [data[i] for i in range(len(data))], data.to_le_bytes().hex())
+        case safetensors.FlatBF16(data, shape):
+            print(name, "BF16", shape, [data[i] for i in range(len(data))], data.to_le_bytes().hex())
+        case safetensors.FlatF64(data, shape):
+            print(name, "F64", shape, [data[i] for i in range(len(data))], data.to_le_bytes().hex())
+        case safetensors.FlatI64(data, shape):
+            print(name, "I64", shape, [data[i] for i in range(len(data))], data.to_le_bytes().hex())
+
+task run(dir: str) -> int ! safetensors.SafetensorsError | IoError:
+    """Load the mixed file and print it."""
+    st = safetensors.load(dir + "/mixed.safetensors") !
+    print(st.metadata)
+    for name in sorted(st.tensors.keys()):
+        show(name, st.tensors[name])
+    return 0
+
+task main() -> int:
+    """Report an error as text."""
+    match run(sys.args()[0]):
+        case safetensors.SafetensorsError(msg, pos):
+            print("error:", msg, pos)
+            return 1
+        case IoError(p, code):
+            print("io error")
+            return 2
+        case n:
+            return n
+
+# @case safetensors_round_trip_exact
+"""`save` writes the reference writer's bytes: mixed.safetensors loaded and
+saved again is the same file. Tensors velo made (NaN with a payload, -0.0,
+infinities, an F32 subnormal, every dtype) survive save -> load bit for bit,
+with their metadata, an empty [0, 3] tensor among them; an empty Safetensors
+is a valid 16-byte file."""
+import fs
+import safetensors
+import sys
+
+task gone(path: str) -> None:
+    """Remove `path` if it exists."""
+    match fs.remove_file(path):
+        case IoError(p, code):
+            pass
+        case _:
+            pass
+
+task image(t: safetensors.FlatTensor) -> str:
+    """A tensor's shape and bytes, for an exact comparison."""
+    match t:
+        case safetensors.FlatF32(data, shape):
+            return f"F32 {shape} {data.to_le_bytes().hex()}"
+        case safetensors.FlatF16(data, shape):
+            return f"F16 {shape} {data.to_le_bytes().hex()}"
+        case safetensors.FlatBF16(data, shape):
+            return f"BF16 {shape} {data.to_le_bytes().hex()}"
+        case safetensors.FlatF64(data, shape):
+            return f"F64 {shape} {data.to_le_bytes().hex()}"
+        case safetensors.FlatI64(data, shape):
+            return f"I64 {shape} {data.to_le_bytes().hex()}"
+    return ""
+
+task run(dir: str) -> int ! safetensors.SafetensorsError | IoError:
+    """Save, reload, compare."""
+    gone("st_rt1.tmp")
+    gone("st_rt2.tmp")
+    gone("st_rt3.tmp")
+    mx = safetensors.load(dir + "/mixed.safetensors") !
+    safetensors.save("st_rt1.tmp", mx) !
+    print("same file:", fs.read_file("st_rt1.tmp") ! == fs.read_file(dir + "/mixed.safetensors") !)
+    mut mine = safetensors.Safetensors({}, {})
+    mut f = Array[F32].from_le_bytes(b"\x01\x00\xc0\x7f\x00\x00\x00\x80\x00\x00\x80\xff\x01\x00\x00\x00")
+    mine.tensors["nan_negzero_inf_sub"] = safetensors.FlatF32(f, [2, 2])
+    mine.tensors["h"] = safetensors.FlatF16(Array[F16].from_le_bytes(b"\x01\x7e\x00\x80\x00\x7c"), [3])
+    mine.tensors["b"] = safetensors.FlatBF16(Array[BF16].from_le_bytes(b"\xc1\x7f\x80\xff"), [1, 2])
+    mine.tensors["d"] = safetensors.FlatF64(Array[F64].from_le_bytes(b"\x01\x00\x00\x00\x00\x00\x00\x00"), [1, 1, 1])
+    mine.tensors["i"] = safetensors.FlatI64(Array[I64].from_le_bytes(b"\xff\xff\xff\xff\xff\xff\xff\x7f"), [])
+    mine.tensors["e"] = safetensors.FlatF32(Array[F32].from_le_bytes(b""), [0, 3])
+    mine.metadata["k"] = "v \"quoted\" é"
+    safetensors.save("st_rt2.tmp", mine) !
+    back = safetensors.load("st_rt2.tmp") !
+    print(back.metadata == mine.metadata, len(back.tensors))
+    for name in sorted(mine.tensors.keys()):
+        a = image(mine.tensors[name])
+        print(name, a == image(back.tensors[name]), a)
+    em = back.matrix("e") !
+    print("empty matrix", em.sum(), len(em.sum(axis=0)))
+    safetensors.save("st_rt3.tmp", safetensors.Safetensors({}, {})) !
+    print(len(fs.read_file("st_rt3.tmp") !), len(safetensors.load("st_rt3.tmp") !.tensors))
+    gone("st_rt1.tmp")
+    gone("st_rt2.tmp")
+    gone("st_rt3.tmp")
+    return 0
+
+task main() -> int:
+    """Report an error as text."""
+    match run(sys.args()[0]):
+        case safetensors.SafetensorsError(msg, pos):
+            print("error:", msg, pos)
+            return 1
+        case IoError(p, code):
+            print("io error")
+            return 2
+        case n:
+            return n
+
+# @case safetensors_malformed_refused
+"""Every malformed fixture is refused, each with its own message and file
+position; a key the format does not define is ignored; an extent of 0 is an
+empty tensor; a missing file is an IoError."""
+import safetensors
+import sys
+
+task main() -> int:
+    """Load each file and print the verdict."""
+    dir = sys.args()[0]
+    for bad in ["bad_short", "bad_header_len", "bad_truncated", "bad_json",
+                "bad_dtype", "bad_overlap", "bad_offsets", "bad_shape",
+                "bad_gap", "bad_tail", "bad_duplicate", "bad_utf8",
+                "bad_brace", "bad_missing_key", "empty_extent",
+                "bad_fraction", "bad_huge_shape", "bad_metadata",
+                "bad_deep", "bad_dup_key", "bad_entry", "bad_dtype_type",
+                "bad_offsets_len", "bad_metadata_obj", "bad_metadata_dup",
+                "extra_key", "no_such_file"]:
+        match safetensors.load(dir + "/" + bad + ".safetensors"):
+            case safetensors.SafetensorsError(msg, pos):
+                print(f"{bad}: {msg} @ {pos}")
+            case IoError(p, code):
+                print(f"{bad}: IoError")
+            case st:
+                match st.vector("x"):
+                    case safetensors.SafetensorsError(msg, pos):
+                        print(f"{bad}: loaded, but {msg}")
+                    case x:
+                        if len(x) == 0:
+                            print(f"{bad}: loaded {sorted(st.tensors.keys())} empty")
+                        else:
+                            print(f"{bad}: loaded {sorted(st.tensors.keys())} {x[0]} {x[1]}")
+    return 0
+
+# @case safetensors_save_and_accessors_refuse
+"""`save` refuses a shape that disagrees with the data and the reserved name
+`__metadata__` (writing nothing); `matrix` and `vector` refuse a missing
+name, a wrong rank, a wrong dtype and a shape that does not hold its data."""
+import fs
+import safetensors
+
+task say(r: None ! safetensors.SafetensorsError | IoError) -> None:
+    """Print a save's verdict."""
+    match r:
+        case safetensors.SafetensorsError(msg, pos):
+            print("refused:", msg, pos)
+        case IoError(p, code):
+            print("IoError")
+        case _:
+            print("saved")
+
+task main() -> int:
+    """Each refusal in turn."""
+    mut st = safetensors.Safetensors({}, {})
+    st.tensors["m"] = safetensors.FlatF32(Array[F32](6), [2, 3])
+    st.tensors["v"] = safetensors.FlatF32(Array[F32](3), [3])
+    st.tensors["h"] = safetensors.FlatF16(Array[F16](2), [2])
+    st.tensors["lie"] = safetensors.FlatF32(Array[F32](6), [4, 2])
+    st.tensors["lie1"] = safetensors.FlatF32(Array[F32](6), [5])
+    for name in ["nope", "v", "h", "lie", "m"]:
+        match st.matrix(name):
+            case safetensors.SafetensorsError(msg, pos):
+                print("matrix:", msg, pos)
+            case t:
+                print("matrix", name, len(t), len(t[0]))
+    for name in ["nope", "m", "h", "lie1", "v"]:
+        match st.vector(name):
+            case safetensors.SafetensorsError(msg, pos):
+                print("vector:", msg, pos)
+            case a:
+                print("vector", name, len(a))
+    mut bad = safetensors.Safetensors({}, {})
+    bad.tensors["x"] = safetensors.FlatF32(Array[F32](6), [4, 2])
+    say(safetensors.save("st_refused.tmp", bad))
+    mut zero = safetensors.Safetensors({}, {})
+    zero.tensors["z"] = safetensors.FlatI64(Array[I64](1), [1, -1])
+    say(safetensors.save("st_refused.tmp", zero))
+    mut meta = safetensors.Safetensors({}, {})
+    meta.tensors["__metadata__"] = safetensors.FlatF64(Array[F64](1), [1])
+    say(safetensors.save("st_refused.tmp", meta))
+    match fs.stat("st_refused.tmp"):
+        case IoError(p, code):
+            print("nothing written")
+        case s:
+            print("written", s.size)
+    return 0
+
+# @case safetensors_save_write_error_is_ioerror
+"""A write that fails (a full device) is the IoError half of `save`, not a
+fault. /dev/full is Linux's; elsewhere the case says so."""
+import fs
+import safetensors
+
+task main() -> int:
+    """Save onto /dev/full."""
+    match fs.stat("/dev/full"):
+        case IoError(p, code):
+            print("no /dev/full")
+            return 0
+        case _:
+            pass
+    mut st = safetensors.Safetensors({}, {})
+    st.tensors["x"] = safetensors.FlatF64(Array[F64](4), [4])
+    match safetensors.save("/dev/full", st):
+        case safetensors.SafetensorsError(msg, pos):
+            print("refused:", msg)
+        case IoError(p, code):
+            print("IoError", fs.error_kind(IoError(p, code)))
+        case _:
+            print("saved")
+    return 0

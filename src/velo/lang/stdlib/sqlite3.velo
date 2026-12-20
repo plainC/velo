@@ -1,0 +1,283 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `sqlite3` standard-library module: SQLite, bound through @extern.
+#
+# This is a BINDING, not an implementation. Unlike `regex` (which reaches velo's
+# OWN C) it reaches an OPTIONAL SYSTEM library, so `lib="sqlite3"` is an ALIAS:
+# there is no one portable filename to write (libsqlite3.so.0 on a Linux runtime,
+# libsqlite3.so where the -dev package is installed, .dylib on macOS,
+# sqlite3.dll on Windows). velo never links sqlite3 itself -- the VM dlopens it
+# on first call, and the C backend emits a direct call and leaves it to your
+# linker (`velo --link-libs prog.velo` prints the flag it needs). bind_text is
+# the exception on both: it goes through velo's runtime glue, which finds
+# SQLite at run time.
+#
+# The API is prepare / step / column / finalize, NOT sqlite3_exec. That is not a
+# simplification: exec's third parameter is a CALLBACK, and ISO C forbids
+# converting between a function pointer and `void *`, so no velo boundary type
+# can carry it. prepare/step is the typed API anyway.
+#
+# The result codes are velo consts mirroring the header's macros -- macros have
+# no symbol for @extern to bind, the same reason `math` re-declares M_PI. They
+# are PINNED against the real sqlite3.h by a _Static_assert in
+# tests/unit/test_sqlite3_codes.c, so a value that ever drifts fails the build
+# rather than misreading a result at run time.
+"""SQLite: connect, prepare, step, read columns.
+
+Every call here is an ORDINARY BLOCKING C call, and this is the first standard
+module where that has teeth: `step` on a real file does disk I/O and stalls the
+whole scheduler thread until it returns, so the cooperative watchdog will log a
+slice overrun. In-memory databases (":memory:") and small queries are fine;
+treat a large query the way you would any blocking foreign call.
+
+@author Velo"""
+
+# --- result codes and column types -----------------------------------------
+# ENUMS, not ALL_CAPS consts: docs/lang/naming.md makes ALL_CAPS an ENUM-MEMBER
+# spelling (R4) and constants snake_case (R3) -- `math.pi` and `limits.int_max`
+# are deliberate lowercasings. A closed vocabulary is what an enum is for, and
+# `velo.core.TaskPriority` is the shape this follows. It types better too: `step`
+# returns a ResultCode rather than a bare int, so comparing it against a column
+# type is a compile error instead of a silent nonsense.
+#
+# The VALUES mirror sqlite3.h's macros, which have no symbol for @extern to
+# bind (the `M_PI` situation). They are PINNED against the real header by
+# _Static_asserts in tests/unit/test_sqlite3_codes.c, so a value that ever
+# drifts fails the build rather than misreading a result at run time.
+
+enum ResultCode:
+    """The subset of sqlite3's result codes this module reports.
+
+    sqlite3 defines many more; these are the ones its functions return here.
+    An unrecognised code arrives as its integer value through `int()`."""
+    OK = 0
+    ERROR = 1
+    BUSY = 5
+    MISUSE = 21
+    ROW = 100
+    DONE = 101
+
+enum ColumnType:
+    """A column's storage class, as reported by `column_type`.
+
+    SQLite is dynamically typed per VALUE, not per column: two rows of one
+    column may report different classes."""
+    INTEGER = 1
+    FLOAT = 2
+    TEXT = 3
+    BLOB = 4
+    NULL = 5
+
+# --- the opaque C types ------------------------------------------------------
+# Each `name=` spells a POINTER type, which is what an @extern handle must be:
+# velo passes it as an opaque pointer and never dereferences it.
+
+# An opaque handle to an open database connection (C's `sqlite3 *`). velo
+# never dereferences it; connect()/close() are the only way to mint or
+# release one.
+@extern[header="<sqlite3.h>", name="sqlite3 *"]
+struct Db
+
+# An opaque handle to a prepared statement (C's `sqlite3_stmt *`), returned
+# by prepare() and consumed by step()/finalize()/the bind_*/column_*
+# accessors.
+@extern[header="<sqlite3.h>", name="sqlite3_stmt *"]
+struct Stmt
+
+# `sqlite3_prepare_v2`'s pzTail is `const char **` -- itself an out parameter,
+# reporting where parsing stopped. It may be NULL, and this module never needs
+# it, so it is typed as a HANDLE to that pointer-to-pointer and passed None
+# rather than spent as a second out.
+@extern[header="<sqlite3.h>", name="const char **"]
+struct Tail
+
+# --- the bindings ------------------------------------------------------------
+
+@extern[header="<sqlite3.h>", name="sqlite3_open", lib="sqlite3"]
+task _open(path: str, db: Out[Db]) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_close", lib="sqlite3"]
+task _close(db: Db) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_errmsg", lib="sqlite3"]
+task _errmsg(db: Db) -> str
+
+@extern[header="<sqlite3.h>", name="sqlite3_changes", lib="sqlite3"]
+task _changes(db: Db) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_prepare_v2", lib="sqlite3"]
+task _prepare(db: Db, sql: str, n: i32, st: Out[Stmt], tail: Tail) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_step", lib="sqlite3"]
+task _step(s: Stmt) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_finalize", lib="sqlite3"]
+task _finalize(s: Stmt) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_reset", lib="sqlite3"]
+task _reset(s: Stmt) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_column_count", lib="sqlite3"]
+task _column_count(s: Stmt) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_column_type", lib="sqlite3"]
+task _column_type(s: Stmt, i: i32) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_column_int64", lib="sqlite3"]
+task _column_int(s: Stmt, i: i32) -> i64
+
+@extern[header="<sqlite3.h>", name="sqlite3_column_double", lib="sqlite3"]
+task _column_float(s: Stmt, i: i32) -> f64
+
+# Returns `const unsigned char *`, which is a str at this boundary like any
+# other spelling of a C string -- the wrapper copies the bytes out.
+@extern[header="<sqlite3.h>", name="sqlite3_column_text", lib="sqlite3"]
+task _column_text(s: Stmt, i: i32) -> str
+
+@extern[header="<sqlite3.h>", name="sqlite3_bind_int64", lib="sqlite3"]
+task _bind_int(s: Stmt, i: i32, v: i64) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_bind_double", lib="sqlite3"]
+task _bind_float(s: Stmt, i: i32, v: f64) -> i32
+
+@extern[header="<sqlite3.h>", name="sqlite3_bind_null", lib="sqlite3"]
+task _bind_null(s: Stmt, i: i32) -> i32
+
+# sqlite3_bind_text's destructor is a function pointer, which no @extern type
+# carries, so velo's runtime glue makes the call with SQLITE_TRANSIENT: SQLite
+# copies the text. No lib=: the symbol is the velo executable's on the VM and
+# libvelo_lang_rt.a's in emitted C (velo/lang/sqlite3lang.h).
+@extern[header="velo/lang/sqlite3lang.h", name="velo_sqlite3_bind_text"]
+task _bind_text(s: Stmt, i: i32, v: str) -> i32
+
+# --- the velo-facing surface -------------------------------------------------
+
+task connect(path: str) -> Db:
+    """Open (or create) a database. Returns a null handle on failure.
+
+    ":memory:" opens a private in-memory database.
+
+    The failure path CLOSES before returning None, and that is not tidiness:
+    sqlite3_open allocates the connection even when it fails (only
+    SQLITE_NOMEM leaves it NULL), and its contract says the handle must be
+    passed to sqlite3_close "whether or not an error occurs". Dropping it
+    leaks the whole connection -- measured under ASan, ~1 KB per failed open.
+    The cost is that a failed connect carries no message: errmsg() needs the
+    handle this just closed."""
+    rc, db = _open(path)
+    if int(rc) != int(ResultCode.OK):
+        _close(db)
+        return None
+    return db
+
+task close(db: Db) -> bool:
+    """Close a connection. False if sqlite3 refused (unfinalized statements).
+
+    On False the connection is still OPEN and still yours to close -- finalize
+    the outstanding statements and call again. (sqlite3_close_v2 would instead
+    mark it a zombie and close when the last statement goes, which suits a
+    language with no destructors better; this binds the strict one so a leak
+    stays visible rather than deferred.)"""
+    return int(_close(db)) == int(ResultCode.OK)
+
+task errmsg(db: Db) -> str:
+    """The most recent error text for this connection."""
+    return _errmsg(db)
+
+task changes(db: Db) -> int:
+    """Rows changed by the most recent INSERT / UPDATE / DELETE."""
+    return int(_changes(db))
+
+task prepare(db: Db, sql: str) -> Stmt:
+    """Compile one SQL statement. Returns a null handle on failure.
+
+    Also null -- with no error -- when the SQL contains no statement at all
+    (an empty string, or only a comment): sqlite3 reports success and hands
+    back nothing to step.
+
+    -1 as the byte length means "read to the first NUL", which is what a velo
+    str always is; the tail-out is unused (see Tail above)."""
+    rc, st = _prepare(db, sql, -1, None)
+    if int(rc) != int(ResultCode.OK):
+        return None
+    return st
+
+task step(s: Stmt) -> int:
+    """Advance one row: `ResultCode.ROW` if one is ready, `DONE` when done.
+
+    Returns the raw integer so an unlisted sqlite3 code still arrives intact;
+    compare against `int(ResultCode.ROW)`."""
+    return int(_step(s))
+
+task finalize(s: Stmt) -> bool:
+    """Release a statement. False if the last step reported an error."""
+    return int(_finalize(s)) == int(ResultCode.OK)
+
+task reset(s: Stmt) -> bool:
+    """Rewind a statement so it can be stepped again.
+
+    Bindings SURVIVE a reset -- rebind only what changes. This is what makes a
+    prepared statement worth preparing: compile once, run per row."""
+    return int(_reset(s)) == int(ResultCode.OK)
+
+task column_count(s: Stmt) -> int:
+    """How many columns the current row has."""
+    return int(_column_count(s))
+
+task column_type(s: Stmt, i: int) -> int:
+    """The storage class of column `i` (0-based), a `ColumnType` value."""
+    return int(_column_type(s, i))
+
+task column_int(s: Stmt, i: int) -> int:
+    """Column `i` as an integer (0-based -- note bind_* is 1-based)."""
+    return int(_column_int(s, i))
+
+task column_float(s: Stmt, i: int) -> float:
+    """Column `i` as a float (0-based)."""
+    return _column_float(s, i)
+
+task column_text(s: Stmt, i: int) -> str:
+    """Column `i` as text (0-based).
+
+    A SQL NULL reads as the EMPTY STRING, which it is indistinguishable from
+    by value -- ask `column_type(s, i) == ColumnType.NULL` to tell them
+    apart."""
+    return _column_text(s, i)
+
+task bind_int(s: Stmt, i: int, v: int) -> bool:
+    """Bind an integer to parameter `i` (1-based)."""
+    return int(_bind_int(s, i, v)) == int(ResultCode.OK)
+
+task bind_float(s: Stmt, i: int, v: float) -> bool:
+    """Bind a float to parameter `i` (1-based)."""
+    return int(_bind_float(s, i, v)) == int(ResultCode.OK)
+
+task bind_null(s: Stmt, i: int) -> bool:
+    """Bind SQL NULL to parameter `i` (1-based)."""
+    return int(_bind_null(s, i)) == int(ResultCode.OK)
+
+task bind_text(s: Stmt, i: int, v: str) -> bool:
+    """Bind text to parameter `i` (1-based): the way a str reaches SQL as
+    DATA, never as SQL, whatever quotes or `;` it holds.
+
+    SQLite copies the text during the call, so `v` may be anything, a
+    temporary included. It stops at a NUL byte, as C text does."""
+    return int(_bind_text(s, i, v)) == int(ResultCode.OK)
+
+task execute(db: Db, sql: str) -> bool:
+    """Run ONE statement that returns no rows (DDL, INSERT, UPDATE, DELETE).
+
+    ONE, literally: anything after the first `;` is IGNORED, and this still
+    reports True. That is where it differs from sqlite3_exec, which runs a
+    whole script -- exec cannot be bound at all (its callback is a function
+    pointer, and ISO C forbids converting one to `void *`), so call this once
+    per statement.
+
+    False also when the SQL compiles to nothing -- an empty string, or only a
+    comment -- since there is then no statement to step."""
+    st: Stmt = prepare(db, sql)
+    if st == None:
+        return False
+    ok: bool = step(st) == int(ResultCode.DONE)
+    finalize(st)
+    return ok

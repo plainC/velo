@@ -1,0 +1,525 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# domain.velo test cases (exit_plan): the shared exit plan's shape table
+# (gitea #563 S0, docs/convergence-root-cause-design.md §5) and #545's
+# divergence-hunt probes. `# @case <name>` blocks loaded by velo_case();
+# tests/unit/test_lang_exit_plan.c asserts each one's printed plan and
+# cross-checks every escape against what BOTH backends emit. Each case is a
+# runnable program whose obligations print a tag, so the same case is a
+# tools/parity.sh probe. Line numbers in the expected plans count from the
+# case's own first line (its docstring).
+
+# @case ep_return_scopes
+"""A return two Domains deep: inner defers, inner join, outer defers, outer
+join, task defers; an errdefer is skipped on a non-error exit."""
+import time
+task kid(n: int) -> int:
+    time.sleep(1ms)
+    return n
+
+task main() -> int:
+    defer:
+        print("task")
+    errdefer:
+        print("never")
+    with Domain() as outer:
+        defer:
+            print("outer block")
+        with Domain() as inner:
+            defer:
+                print("inner block")
+            spawn kid(1) inside inner
+            return 1
+    return 0
+
+# @case ep_fail_errdefer
+"""A fail inside a Domain runs the errdefers too, LIFO with the defers."""
+
+error struct Boom:
+    code: int
+
+task work(n: int) -> int ! Boom:
+    defer:
+        print("first")
+    errdefer:
+        print("undo")
+    with Domain() as d:
+        errdefer:
+            print("block undo")
+        fail Boom(n)
+
+task main():
+    match work(-1):
+        case Boom(code):
+            print(code)
+        case v:
+            print(v)
+
+# @case ep_propagate
+"""A `!` two Domains deep: the error edge leaves every scope, errdefers
+included; the statement's own `return` keys a separate edge."""
+
+error struct Boom:
+    code: int
+
+task check(n: int) -> int ! Boom:
+    if n < 0:
+        fail Boom(n)
+    return n
+
+task work(n: int) -> int ! Boom:
+    errdefer:
+        print("task undo")
+    with Domain() as outer:
+        errdefer:
+            print("outer undo")
+        with Domain() as inner:
+            defer:
+                print("inner block")
+            v: int = check(n)!
+            print(v)
+    return n
+
+task main():
+    match work(-2):
+        case Boom(code):
+            print(code)
+        case v:
+            print(v)
+
+# @case ep_break_labelled
+"""A labelled break leaves two loop levels and the Domain opened between
+them: the defers armed since the target's entry, the join, then the inner
+level's rewind."""
+import time
+task kid(n: int) -> int:
+    time.sleep(1ms)
+    return n
+
+task main():
+    defer:
+        print("task")
+    mut i: int = 0
+    while i < 3 as outer:
+        defer:
+            print("outer pass")
+        with Domain() as d:
+            for j in range(2):
+                defer:
+                    print("inner pass")
+                spawn kid(j) inside d
+                if i == 1:
+                    break outer
+                continue
+        i = i + 1
+    print("after")
+
+# @case ep_lazy_return
+"""A return inside two lazy generator loops frees both instances first
+(retention class (b)), then runs the chain."""
+
+task gen(n: int) -> yields int:
+    for i in range(n):
+        yield i
+
+task find(limit: int) -> int:
+    defer:
+        print("find done")
+    for a in gen(3):
+        for b in gen(3):
+            defer:
+                print("pass")
+            if a + b == limit:
+                return a * 10 + b
+    return -1
+
+task main():
+    print(find(3))
+
+# @case ep_lazy_break
+"""A break out of a lazy loop frees its instance; a labelled break out of
+the inner one frees the inner (crossed) and the outer (target) instances."""
+
+task gen(n: int) -> yields int:
+    for i in range(n):
+        yield i
+
+task main():
+    for a in gen(3) as outer:
+        for b in gen(3):
+            if b == 1:
+                break
+            if a == 2:
+                break outer
+            print(a * 10 + b)
+    print("done")
+
+# @case ep_eager_varargs
+"""A `for` over a generator whose call binds through `*args` / `**kwargs` is
+collected EAGERLY on both backends, so no edge out of it frees an instance:
+return, break and continue leave such a loop like any list loop (gitea #563
+S1 review: the exit plan once listed a GEN_FREE here)."""
+
+task gen(*xs: int) -> yields int:
+    """Each positional."""
+    for x in xs:
+        yield x
+
+task kgen(**kw: int) -> yields int:
+    """Each keyword value."""
+    for k in kw:
+        yield kw[k]
+
+task first(stop: int) -> int:
+    """Return out of the loop."""
+    defer:
+        print("first done")
+    for v in gen(4, 5, 6):
+        if v == stop:
+            return v
+    return 0
+
+task kfirst() -> int:
+    """Return out of the kwargs loop."""
+    for v in kgen(a=7, b=8):
+        if v == 8:
+            return v
+    return 0
+
+task main():
+    """Every edge."""
+    print(first(5))
+    print(kfirst())
+    for v in gen(1, 2, 3, 4):
+        if v == 2:
+            continue
+        if v == 4:
+            break
+        print(v)
+    for v in kgen(a=1, b=2):
+        if v == 2:
+            break
+        print(v)
+    print("done")
+
+# @case ep_fall_through
+"""A Domain body's fall-through runs its own defers, then its join; a body
+that always returns has a DEAD fall-through."""
+import time
+task kid(n: int) -> int:
+    time.sleep(1ms)
+    return n
+
+task dead() -> int:
+    with Domain() as d:
+        defer:
+            print("dead block")
+        spawn kid(2) inside d
+        return 2
+
+task main():
+    with Domain() as m:
+        defer:
+            print("live block")
+        h = spawn dead() inside m
+        v: int = await h
+        print(v)
+    print("live after")
+
+# @case ep_defer_body_break
+"""A loop inside a defer body: its break is an edge of the body's own copy,
+inlined at every exit edge of the task."""
+
+task main():
+    defer:
+        for i in range(3):
+            if i == 1:
+                break
+            print(i)
+    print("body")
+
+# @case ep_match_arm_fail
+"""A fail in a match arm, in a loop, in a Domain: the pass's defer, the
+join, the task errdefer."""
+import time
+error struct Bad:
+    at: int
+
+task kid(n: int) -> int:
+    time.sleep(1ms)
+    return n
+
+task scan(xs: List[int]) -> int ! Bad:
+    errdefer:
+        print("scan undo")
+    with Domain() as d:
+        for x in xs:
+            defer:
+                print("pass")
+            spawn kid(x) inside d
+            match x:
+                case 3:
+                    fail Bad(x)
+                case _:
+                    print(x)
+    return 0
+
+task main():
+    match scan([1, 3, 5]):
+        case Bad(at):
+            print(at)
+        case v:
+            print(v)
+
+# @case ep_generator_exits
+"""A generator's own exits: a break out of its loop and its exhaustion
+return each run the armed defers."""
+
+task gen(n: int) -> yields int:
+    defer:
+        print("gen done")
+    for i in range(n):
+        defer:
+            print("step")
+        if i == 2:
+            break
+        yield i
+    return
+
+task main():
+    for v in gen(5):
+        print(v)
+
+# @case ep_method
+"""A method's return runs the method's defers."""
+
+struct Acc:
+    total: int
+
+    def add(mut self, n: int) -> int:
+        defer:
+            print("added")
+        self.total = self.total + n
+        return self.total
+
+task main():
+    mut a = Acc(0)
+    print(a.add(2))
+
+# @case ep_fault_in_defer
+"""#545 probe: a fault inside a defer body, inside a loop, inside a Domain
+— the loop's break edge and the Domain's fall-through each inline the
+faulting body."""
+import time
+task kid(n: int) -> int:
+    time.sleep(1ms)
+    return n
+
+task main():
+    xs: List[int] = [1, 2]
+    with Domain() as d:
+        defer:
+            print("block")
+        for i in range(3):
+            defer:
+                print(xs[i])
+            spawn kid(i) inside d
+            if i == 2:
+                break
+    print("unreached")
+
+# @case ep_cancel_errdefer
+"""#545 probe: a cancel landing while the child's errdefer and defer are
+armed — both run (DEC-DC-3 (b)); the parent's fall-through still joins."""
+import time
+task child() -> int:
+    defer:
+        print("child defer")
+    errdefer:
+        print("child errdefer")
+    time.sleep(50ms)
+    return 1
+
+task main():
+    with Domain() as d:
+        defer:
+            print("parent block")
+        spawn child() inside d
+        time.sleep(1ms)
+        d.cancel()
+    print("after")
+
+# @case ep_nested_generators
+"""#545 probe: a generator pulling a generator, both with defers, the
+consumer breaking out early."""
+
+task inner(n: int) -> yields int:
+    defer:
+        print("inner done")
+    for i in range(n):
+        yield i
+
+task outer(n: int) -> yields int:
+    defer:
+        print("outer done")
+    for v in inner(n):
+        defer:
+            print("outer step")
+        yield v * 10
+
+task main():
+    for w in outer(4):
+        if w == 20:
+            break
+        print(w)
+    print("done")
+
+# @case ep_continue_through_defer
+"""#545 probe: continue and a labelled continue through defers at two
+loop levels."""
+
+task main():
+    for i in range(2) as outer:
+        defer:
+            print("outer pass")
+        mut j: int = 0
+        while j < 3:
+            defer:
+                print("inner pass")
+            j = j + 1
+            if j == 1:
+                continue
+            if j == 2:
+                continue outer
+            print(j)
+
+# @case ep_return_value_order
+"""#545 probe: the return VALUE is evaluated before the defers run."""
+
+task f() -> int:
+    mut x: int = 1
+    defer:
+        print("defer sees", x)
+    x = 2
+    return x * 10
+
+task main():
+    print(f())
+
+# @case ep_method_gen_pull
+"""A pull through a generator METHOD is lazy too: the return frees both
+instances, the labelled break frees the crossed and the target one."""
+
+struct Box:
+    n: int
+
+    def items(self) -> yields int:
+        for i in range(self.n):
+            yield i
+
+task find(b: Box) -> int:
+    for x in b.items() as outer:
+        for y in b.items():
+            if y == 2:
+                break outer
+            if x + y == 3:
+                return x * 10 + y
+    return -1
+
+task main():
+    print(find(Box(3)))
+
+# @case ep_gen_match_return
+"""A `return` in a yield-bearing match arm inside a generator's delegation
+loop frees the inner instance (the step walker's match arm keeps the
+enclosing loop open for the recorder)."""
+
+task inner(n: int) -> yields int:
+    for i in range(n):
+        yield i
+
+task outer(n: int) -> yields int:
+    for v in inner(n):
+        match v:
+            case 2:
+                yield 100
+                return
+            case _:
+                yield v
+
+task main():
+    for x in outer(5):
+        print(x)
+
+# @case ep_propagate_lazy
+"""A `!` out of two lazy generator loops frees both instances like a
+`return` does (gitea #571), then runs the chain; so does a fallible pull's
+own failure for the OUTER lazy loop (its own instance ended with the
+failure)."""
+
+error struct Boom:
+    code: int
+
+task gen(n: int) -> yields int:
+    for i in range(n):
+        yield i
+
+task gen_fail(n: int) -> yields int ! Boom:
+    for i in range(n):
+        yield i
+    fail Boom(n)
+
+task check(n: int) -> int ! Boom:
+    if n == 2:
+        fail Boom(n)
+    return n
+
+task work(k: int) -> int ! Boom:
+    defer:
+        print("work done")
+    mut total: int = 0
+    for a in gen(3):
+        for b in gen(4):
+            v: int = check(b + k)!
+            total = total + 10 * a + v
+        for c in gen_fail(k)!:
+            total = total + c
+    return total
+
+task main():
+    match work(0):
+        case Boom(code):
+            print(code)
+        case v:
+            print(v)
+
+# @case ep_frame_edges_rewind_nothing
+"""A loop that rewinds every pass (MM v3 §2.4) left by `return`, `fail` and
+`!` with values its pass made: those edges owe no rewind, `continue` does."""
+
+error struct Late:
+    at: str
+
+task step(i: int) -> int ! Late:
+    if i < 0:
+        fail Late(f"neg{i}")
+    return i
+
+task work(n: int, want: int) -> str ! Late:
+    for i in range(n):
+        s = f"row{i}"
+        if i == want:
+            return s
+        if i == n - 1:
+            fail Late(s)
+        v = step(i)!
+        if v % 2 == 0:
+            continue
+    return ""
+
+task main():
+    match work(10, 4):
+        case Late(a):
+            print(a)
+        case v:
+            print(v)

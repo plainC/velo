@@ -1,0 +1,645 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `gpu.opencl` standard-library module: GPUs (and other OpenCL devices)
+# of any vendor through the OpenCL C API, bound through @extern
+# (docs/opencl-design.md).
+#
+# This is a BINDING, the `gpu.cuda` / `sqlite3` model: the OpenCL ICD loader
+# (libOpenCL.so.1 on Linux, System32's OpenCL.dll on Windows) is an OPTIONAL
+# system library reached through the `lib="OpenCL"` alias, which dispatches to
+# every vendor driver installed (Intel, NVIDIA, AMD). velo never links it --
+# the VM dlopens it on first call, the C backend emits direct calls and
+# `velo --link-libs` prints -lOpenCL (OpenCL.lib under MSVC).
+#
+# A kernel is OpenCL C SOURCE held in the velo program, compiled at run time
+# by the driver (clBuildProgram, the NVRTC analogue): no offline compiler.
+# The API is plain C, so there is no shim: the one thing @extern cannot spell
+# -- a C value passed BY ADDRESS (clSetKernelArg's `const void *`, the
+# ND-range's `const size_t *`, the handle arrays clGetPlatformIDs and
+# clGetDeviceIDs fill) -- rides the cells of velo/cuda_args.h, the cuda
+# module's helper, which is plain memory and links nothing.
+#
+# Every value crosses as what it is in C: the OpenCL objects are opaque
+# handles, a host buffer is an `Array[F32]` passed BY ADDRESS (the cuda
+# module's DEC-CUDA-4 shape). The CL_* numbers mirror CL/cl.h;
+# tests/unit/test_opencl_codes.c pins them against the real header wherever
+# it is installed.
+"""opencl: run OpenCL C kernels on a GPU of any vendor, explicitly.
+
+The LOW-LEVEL, explicit binding, the `gpu.cuda` and `gpu.metal` twin: it adds
+no language surface and no device-tagged Tensor, and nothing moves to the GPU
+implicitly -- only these calls run there. The surface takes their names
+(`open_device`, `compile`, `alloc` / `upload` / `download`, `args`,
+`launch`, the releases); `alloc` and `upload` take the `Device`, as in
+`gpu.metal`, since an OpenCL buffer is made in a device's context.
+
+Call `is_available()` first: on a box with no OpenCL ICD loader, no platform
+or no device (a CI box without a driver) it answers False, and a program
+should skip -- `examples/opencl_hello.velo` exits 77. Every fallible
+call reports an `OpenclError`; for a kernel that does not compile its
+message carries the driver's build log.
+
+Devices are numbered across every platform, GPUs FIRST (in platform order),
+then every other device: `open_device(0)` is the first GPU when there is one.
+`device_count()` says how many there are.
+
+Device memory is NOT covered by any velo memory bound: free what you
+allocate (`free_buffer`, `unload`, `close_device`), on the error paths too --
+`defer` does it. A kernel and a buffer keep their device's queue, so the
+device is closed last. A `Device` and everything made on it belong to the
+TASK that opened it; keep them inside one task.
+
+Every call is an ordinary BLOCKING C call, as `gpu.cuda`'s are: `launch`
+enqueues the kernel and waits until the device has finished it, on the
+calling scheduler's thread.
+
+@author Velo"""
+
+import sys
+
+enum OpenclSource:
+    """Who reported an OpenclError."""
+    # The OpenCL implementation: `code` is its (negative) cl_int error.
+    OPENCL
+    # velo's own check.
+    VELO
+
+error struct OpenclError:
+    """An OpenCL failure. `code` is OpenCL's cl_int error (always negative)
+    when `source` is OPENCL, else velo's own: 1 an argument out of range, 2
+    out of memory, 3 not found (no such device). `message` names the call
+    that failed and the error's CL_* name; for a kernel that does not
+    compile, it carries the driver's build log."""
+    code: int
+    source: OpenclSource
+    message: str
+
+# --- the opaque C types -----------------------------------------------------
+
+# An OpenCL platform (one vendor's driver), C's `cl_platform_id`.
+@extern[header="velo/opencl.h", name="cl_platform_id"]
+struct PlatformId
+
+# One device of a platform, C's `cl_device_id`.
+@extern[header="velo/opencl.h", name="cl_device_id"]
+struct DeviceId
+
+# A context over one device, C's `cl_context`.
+@extern[header="velo/opencl.h", name="cl_context"]
+struct ContextHandle
+
+# An in-order command queue on the device, C's `cl_command_queue`.
+@extern[header="velo/opencl.h", name="cl_command_queue"]
+struct QueueHandle
+
+# A program built from source, C's `cl_program`.
+@extern[header="velo/opencl.h", name="cl_program"]
+struct ProgramHandle
+
+# One kernel function of a program, C's `cl_kernel`.
+@extern[header="velo/opencl.h", name="cl_kernel"]
+struct KernelHandle
+
+# A device memory object, C's `cl_mem`.
+@extern[header="velo/opencl.h", name="cl_mem"]
+struct MemHandle
+
+# clCreateContext's property list: always None here.
+@extern[header="velo/opencl.h", name="const cl_context_properties *"]
+struct ContextProps
+
+# An event wait list or an event out: always None here (an in-order queue).
+@extern[header="velo/opencl.h", name="cl_event *"]
+struct Events
+
+# A device list for clBuildProgram: always None here (every device).
+@extern[header="velo/opencl.h", name="const cl_device_id *"]
+struct DeviceList
+
+# A `size_t` out (an info query's actual size): always None here.
+@extern[header="velo/opencl.h", name="size_t *"]
+struct SizeOut
+
+# A `void *` the call reads or writes nothing through here: always None.
+@extern[header="velo/opencl.h", name="void *"]
+struct NoData
+
+# The helper's argument block (velo/cuda_args.h).
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_t *"]
+struct ArgBlock
+
+# One cell's ADDRESS, handed to a C function that reads or writes it.
+@extern[header="velo/cuda_args.h", name="void *"]
+struct Cell
+
+# --- the helper (velo's own runtime, no lib=) --------------------------------
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_create"]
+task _args_create(count: int) -> ArgBlock
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_destroy"]
+task _args_destroy(a: ArgBlock) -> None
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_set_u64"]
+task _args_set_u64(a: ArgBlock, i: int, v: u64) -> bool
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_set_i32"]
+task _args_set_i32(a: ArgBlock, i: int, v: i32) -> bool
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_set_f32"]
+task _args_set_f32(a: ArgBlock, i: int, v: f32) -> bool
+
+# A cell holding a memory object: clSetKernelArg reads the cl_mem through it.
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_set_ptr"]
+task _args_set_mem(a: ArgBlock, i: int, m: MemHandle) -> bool
+
+# A cell holding a device id: clCreateContext reads a one-element list there.
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_set_ptr"]
+task _args_set_device(a: ArgBlock, i: int, d: DeviceId) -> bool
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_cell"]
+task _args_cell(a: ArgBlock, i: int) -> Cell
+
+# Cell `i` of a handle array clGetPlatformIDs / clGetDeviceIDs filled.
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_ptr"]
+task _args_platform(a: ArgBlock, i: int) -> PlatformId
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_ptr"]
+task _args_device(a: ArgBlock, i: int) -> DeviceId
+
+# --- the OpenCL API ------------------------------------------------------------
+
+@extern[header="velo/opencl.h", name="clGetPlatformIDs", lib="OpenCL"]
+task _get_platform_ids(n: u32, platforms: Cell, count: Out[u32]) -> i32
+
+@extern[header="velo/opencl.h", name="clGetDeviceIDs", lib="OpenCL"]
+task _get_device_ids(p: PlatformId, kind: u64, n: u32, devices: Cell,
+                     count: Out[u32]) -> i32
+
+@extern[header="velo/opencl.h", name="clGetDeviceInfo", lib="OpenCL"]
+task _get_device_info(d: DeviceId, param: u32, size: u64, value: Array[U8],
+                      size_ret: SizeOut) -> i32
+
+@extern[header="velo/opencl.h", name="clGetPlatformInfo", lib="OpenCL"]
+task _get_platform_info(p: PlatformId, param: u32, size: u64,
+                        value: Array[U8], size_ret: SizeOut) -> i32
+
+@extern[header="velo/opencl.h", name="clCreateContext", lib="OpenCL"]
+task _create_context(props: ContextProps, n: u32, devices: Cell,
+                     notify: NoData, user: NoData,
+                     err: Out[i32]) -> ContextHandle
+
+@extern[header="velo/opencl.h", name="clReleaseContext", lib="OpenCL"]
+task _release_context(c: ContextHandle) -> i32
+
+# The OpenCL 1.2 call (deprecated by 2.0, kept by every ICD): wine's
+# opencl.dll and older drivers have no clCreateCommandQueueWithProperties.
+@extern[header="velo/opencl.h", name="clCreateCommandQueue", lib="OpenCL"]
+task _create_queue(c: ContextHandle, d: DeviceId, props: u64,
+                   err: Out[i32]) -> QueueHandle
+
+@extern[header="velo/opencl.h", name="clReleaseCommandQueue", lib="OpenCL"]
+task _release_queue(q: QueueHandle) -> i32
+
+@extern[header="velo/opencl.h", name="clCreateProgramWithSource", lib="OpenCL"]
+task _create_program(c: ContextHandle, n: u32, sources: List[str],
+                     lengths: SizeOut, err: Out[i32]) -> ProgramHandle
+
+@extern[header="velo/opencl.h", name="clBuildProgram", lib="OpenCL"]
+task _build_program(p: ProgramHandle, n: u32, devices: DeviceList,
+                    options: str, notify: NoData, user: NoData) -> i32
+
+@extern[header="velo/opencl.h", name="clGetProgramBuildInfo", lib="OpenCL"]
+task _build_log_size(p: ProgramHandle, d: DeviceId, param: u32, size: u64,
+                     value: NoData, size_ret: Out[u64]) -> i32
+
+@extern[header="velo/opencl.h", name="clGetProgramBuildInfo", lib="OpenCL"]
+task _build_log(p: ProgramHandle, d: DeviceId, param: u32, size: u64,
+                value: Array[U8], size_ret: SizeOut) -> i32
+
+@extern[header="velo/opencl.h", name="clReleaseProgram", lib="OpenCL"]
+task _release_program(p: ProgramHandle) -> i32
+
+@extern[header="velo/opencl.h", name="clCreateKernel", lib="OpenCL"]
+task _create_kernel(p: ProgramHandle, name: str,
+                    err: Out[i32]) -> KernelHandle
+
+@extern[header="velo/opencl.h", name="clReleaseKernel", lib="OpenCL"]
+task _release_kernel(k: KernelHandle) -> i32
+
+@extern[header="velo/opencl.h", name="clSetKernelArg", lib="OpenCL"]
+task _set_kernel_arg(k: KernelHandle, i: u32, size: u64, value: Cell) -> i32
+
+@extern[header="velo/opencl.h", name="clCreateBuffer", lib="OpenCL"]
+task _create_buffer(c: ContextHandle, flags: u64, size: u64, host: NoData,
+                    err: Out[i32]) -> MemHandle
+
+@extern[header="velo/opencl.h", name="clReleaseMemObject", lib="OpenCL"]
+task _release_mem(m: MemHandle) -> i32
+
+@extern[header="velo/opencl.h", name="clEnqueueWriteBuffer", lib="OpenCL"]
+task _write_buffer(q: QueueHandle, m: MemHandle, blocking: u32, offset: u64,
+                   size: u64, src: Array[F32], nwait: u32, wait: Events,
+                   event: Events) -> i32
+
+@extern[header="velo/opencl.h", name="clEnqueueReadBuffer", lib="OpenCL"]
+task _read_buffer(q: QueueHandle, m: MemHandle, blocking: u32, offset: u64,
+                  size: u64, dst: Array[F32], nwait: u32, wait: Events,
+                  event: Events) -> i32
+
+@extern[header="velo/opencl.h", name="clEnqueueNDRangeKernel", lib="OpenCL"]
+task _enqueue_kernel(q: QueueHandle, k: KernelHandle, dims: u32,
+                     offset: Cell, global_size: Cell, local_size: Cell,
+                     nwait: u32, wait: Events, event: Events) -> i32
+
+@extern[header="velo/opencl.h", name="clFinish", lib="OpenCL"]
+task _finish(q: QueueHandle) -> i32
+
+# --- the velo-facing surface -------------------------------------------------
+
+# CL/cl.h's numbers (macros, no symbol to bind; pinned by
+# tests/unit/test_opencl_codes.c).
+const _device_type_gpu: int = 4
+# CL_DEVICE_TYPE_CPU | CL_DEVICE_TYPE_ACCELERATOR, then CL_DEVICE_TYPE_CUSTOM
+# on its own (OpenCL 1.2; a 1.1 platform refuses the type, and asked with the
+# others it would hide them): every device that is not a GPU.
+const _device_type_other: int = 10
+const _device_type_custom: int = 16
+const _device_name: int = 4139
+const _platform_name: int = 2306
+const _program_build_log: int = 4483
+const _mem_read_write: int = 1
+const _true: int = 1
+
+# velo's own codes (OpenclSource.VELO).
+const _err_invalid_value: int = 1
+const _err_out_of_memory: int = 2
+const _err_not_found: int = 3
+
+# The most platforms, and devices per platform, the discovery reads.
+const _max_ids: int = 64
+# The largest global size `launch` hands the driver (2^62).
+const _max_global: int = 4611686018427387904
+
+task _code_name(rc: int) -> str:
+    """CL/cl.h's name for error `rc` (OpenCL has no error-string call)."""
+    match rc:
+        case -1:
+            return "CL_DEVICE_NOT_FOUND"
+        case -2:
+            return "CL_DEVICE_NOT_AVAILABLE"
+        case -3:
+            return "CL_COMPILER_NOT_AVAILABLE"
+        case -4:
+            return "CL_MEM_OBJECT_ALLOCATION_FAILURE"
+        case -5:
+            return "CL_OUT_OF_RESOURCES"
+        case -6:
+            return "CL_OUT_OF_HOST_MEMORY"
+        case -11:
+            return "CL_BUILD_PROGRAM_FAILURE"
+        case -30:
+            return "CL_INVALID_VALUE"
+        case -33:
+            return "CL_INVALID_DEVICE"
+        case -34:
+            return "CL_INVALID_CONTEXT"
+        case -36:
+            return "CL_INVALID_COMMAND_QUEUE"
+        case -38:
+            return "CL_INVALID_MEM_OBJECT"
+        case -44:
+            return "CL_INVALID_PROGRAM"
+        case -45:
+            return "CL_INVALID_PROGRAM_EXECUTABLE"
+        case -46:
+            return "CL_INVALID_KERNEL_NAME"
+        case -48:
+            return "CL_INVALID_KERNEL"
+        case -49:
+            return "CL_INVALID_ARG_INDEX"
+        case -50:
+            return "CL_INVALID_ARG_VALUE"
+        case -51:
+            return "CL_INVALID_ARG_SIZE"
+        case -52:
+            return "CL_INVALID_KERNEL_ARGS"
+        case -53:
+            return "CL_INVALID_WORK_DIMENSION"
+        case -54:
+            return "CL_INVALID_WORK_GROUP_SIZE"
+        case -55:
+            return "CL_INVALID_WORK_ITEM_SIZE"
+        case -61:
+            return "CL_INVALID_BUFFER_SIZE"
+        case -1001:
+            return "CL_PLATFORM_NOT_FOUND_KHR"
+        case _:
+            return f"cl_int {rc}"
+
+task _cl_error(rc: int, what: str) -> OpenclError:
+    """The OpenclError for OpenCL error `rc` from call `what`."""
+    return OpenclError(rc, OpenclSource.OPENCL, f"{what}: {_code_name(rc)}")
+
+task _velo_error(code: int, message: str) -> OpenclError:
+    """An OpenclError from velo's own check."""
+    return OpenclError(code, OpenclSource.VELO, message)
+
+struct Device:
+    """An open OpenCL device: its ordinal in `open_device`'s numbering, the
+    driver's device and platform names, and the context and in-order command
+    queue made on it."""
+    ordinal: int
+    name: str
+    platform: str
+    id: DeviceId
+    context: ContextHandle
+    queue: QueueHandle
+
+struct Kernel:
+    """A compiled kernel: its program, the kernel in it, and the queue of
+    the device it runs on."""
+    program: ProgramHandle
+    handle: KernelHandle
+    queue: QueueHandle
+
+struct Buffer:
+    """A device buffer of `count` float32 elements, with its device's queue."""
+    handle: MemHandle
+    count: int
+    queue: QueueHandle
+
+struct Args:
+    """A kernel's arguments, in order: `buffer(b)` (a `__global float *`),
+    `i32(v)` (an `int`), `f32(v)` (a `float`)."""
+    kinds: List[int]
+    ints: List[int]
+    floats: List[float]
+    buffers: List[MemHandle]
+
+    def buffer(mut self, b: Buffer) -> None:
+        """Append a buffer argument."""
+        self.kinds.append(0)
+        self.ints.append(len(self.buffers))
+        self.floats.append(0.0)
+        self.buffers.append(b.handle)
+
+    def i32(mut self, v: int) -> None:
+        """Append an `int` argument."""
+        self.kinds.append(1)
+        self.ints.append(v)
+        self.floats.append(0.0)
+
+    def f32(mut self, v: float) -> None:
+        """Append a `float` argument."""
+        self.kinds.append(2)
+        self.ints.append(0)
+        self.floats.append(v)
+
+task args() -> Args:
+    """An empty argument list for `launch`."""
+    return Args([], [], [], [])
+
+task _platforms() -> List[PlatformId]:
+    """Every OpenCL platform the ICD loader knows (none on any failure)."""
+    mut out: List[PlatformId] = []
+    blk: ArgBlock = _args_create(_max_ids)
+    if blk == None:
+        return out
+    rc, n = _get_platform_ids(_max_ids, _args_cell(blk, 0))
+    if int(rc) == 0:
+        mut i: int = 0
+        while i < int(n) and i < _max_ids:
+            out.append(_args_platform(blk, i))
+            i += 1
+    _args_destroy(blk)
+    return out
+
+task _devices_of(p: PlatformId, kind: int, mut out: List[DeviceId],
+                 mut owners: List[PlatformId]) -> None:
+    """Append platform `p`'s devices of type mask `kind` to `out`, and `p`
+    once per device to `owners` (no devices on any failure)."""
+    blk: ArgBlock = _args_create(_max_ids)
+    if blk == None:
+        return None
+    rc, n = _get_device_ids(p, kind, _max_ids, _args_cell(blk, 0))
+    if int(rc) == 0:
+        mut i: int = 0
+        while i < int(n) and i < _max_ids:
+            out.append(_args_device(blk, i))
+            owners.append(p)
+            i += 1
+    _args_destroy(blk)
+    return None
+
+task _discover(mut devices: List[DeviceId],
+               mut owners: List[PlatformId]) -> None:
+    """Every device, GPUs first in platform order, then the others."""
+    ps = _platforms()
+    for p in ps:
+        _devices_of(p, _device_type_gpu, devices, owners)
+    for p in ps:
+        _devices_of(p, _device_type_other, devices, owners)
+        _devices_of(p, _device_type_custom, devices, owners)
+    return None
+
+task device_count() -> int:
+    """How many OpenCL devices this process sees (0 without an ICD loader,
+    a platform or a device)."""
+    if not sys.has_library("OpenCL"):
+        return 0
+    mut devices: List[DeviceId] = []
+    mut owners: List[PlatformId] = []
+    _discover(devices, owners)
+    return len(devices)
+
+task is_available() -> bool:
+    """True when this process can run a kernel: the OpenCL ICD loader opens
+    and some platform has a device. False without one. Under wine it
+    answers whatever wine's opencl.dll bridges to: usually the host's
+    driver, so True on a host with a GPU."""
+    return device_count() > 0
+
+task _info_text(buf: Array[U8]) -> str:
+    """A C string an info query wrote into `buf`, up to its NUL."""
+    mut n: int = 0
+    while n < len(buf) and buf[n] != 0:
+        n += 1
+    return str(buf[0:n])
+
+task _device_name_of(d: DeviceId) -> str:
+    """The driver's name for device `d` ("" if the query fails)."""
+    mut buf = Array[U8](256)
+    if int(_get_device_info(d, _device_name, 256, buf, None)) != 0:
+        return ""
+    return _info_text(buf)
+
+task _platform_name_of(p: PlatformId) -> str:
+    """The driver's name for platform `p` ("" if the query fails)."""
+    mut buf = Array[U8](256)
+    if int(_get_platform_info(p, _platform_name, 256, buf, None)) != 0:
+        return ""
+    return _info_text(buf)
+
+task open_device(ordinal: int) -> Device ! OpenclError:
+    """Open device `ordinal` (GPUs first, see the module doc): a context
+    over it and an in-order command queue. Release it with `close_device`,
+    after everything made on it."""
+    mut devices: List[DeviceId] = []
+    mut owners: List[PlatformId] = []
+    if sys.has_library("OpenCL"):
+        _discover(devices, owners)
+    if ordinal < 0 or ordinal >= len(devices):
+        fail _velo_error(_err_not_found,
+                         f"open_device: no OpenCL device {ordinal} " +
+                         f"({len(devices)} found)")
+    dev: DeviceId = devices[ordinal]
+    blk: ArgBlock = _args_create(1)
+    if blk == None:
+        fail _velo_error(_err_out_of_memory,
+                         "open_device: out of memory for the device list")
+    _args_set_device(blk, 0, dev)
+    ctx, cr = _create_context(None, 1, _args_cell(blk, 0), None, None)
+    _args_destroy(blk)
+    if int(cr) != 0:
+        fail _cl_error(int(cr), "clCreateContext")
+    q, qr = _create_queue(ctx, dev, 0)
+    if int(qr) != 0:
+        _release_context(ctx)
+        fail _cl_error(int(qr), "clCreateCommandQueue")
+    return Device(ordinal, _device_name_of(dev),
+                  _platform_name_of(owners[ordinal]), dev, ctx, q)
+
+task close_device(d: Device) -> None:
+    """Release a device's queue and context. A failure is not reported (this
+    is the `defer` path)."""
+    _release_queue(d.queue)
+    _release_context(d.context)
+
+task _build_fail(p: ProgramHandle, d: DeviceId, rc: int) -> OpenclError:
+    """The OpenclError for a failed clBuildProgram, with the build log."""
+    mut msg: str = f"clBuildProgram: {_code_name(rc)}"
+    lr, n = _build_log_size(p, d, _program_build_log, 0, None)
+    if int(lr) == 0 and n > 1:
+        mut log = Array[U8](n)
+        if int(_build_log(p, d, _program_build_log, n, log, None)) == 0:
+            msg = msg + "\n" + _info_text(log)
+    return OpenclError(rc, OpenclSource.OPENCL, msg)
+
+task compile(d: Device, source: str, name: str) -> Kernel ! OpenclError:
+    """Compile OpenCL C `source` for `d` at run time and make its `__kernel`
+    function `name`. A source that does not compile is an OpenclError whose
+    message carries the driver's build log. Release with `unload`."""
+    sources: List[str] = [source]
+    p, pr = _create_program(d.context, 1, sources, None)
+    if int(pr) != 0:
+        fail _cl_error(int(pr), "clCreateProgramWithSource")
+    br = int(_build_program(p, 0, None, "", None, None))
+    if br != 0:
+        err = _build_fail(p, d.id, br)
+        _release_program(p)
+        fail err
+    k, kr = _create_kernel(p, name)
+    if int(kr) != 0:
+        _release_program(p)
+        fail _cl_error(int(kr), f"clCreateKernel({name})")
+    return Kernel(p, k, d.queue)
+
+task unload(k: Kernel) -> None:
+    """Release a kernel and its program. A failure is not reported (this is
+    the `defer` path)."""
+    _release_kernel(k.handle)
+    _release_program(k.program)
+
+task alloc(d: Device, count: int) -> Buffer ! OpenclError:
+    """A device buffer of `count` float32 elements on `d` (uninitialised).
+    Release with `free_buffer`."""
+    if count < 1:
+        fail _velo_error(_err_invalid_value,
+                         "alloc: a buffer holds at least one element, " +
+                         f"not {count}")
+    m, rc = _create_buffer(d.context, _mem_read_write, count * 4, None)
+    if int(rc) != 0:
+        fail _cl_error(int(rc), "clCreateBuffer")
+    return Buffer(m, count, d.queue)
+
+task free_buffer(b: Buffer) -> None:
+    """Release a device buffer. A failure is not reported (this is the
+    `defer` path)."""
+    _release_mem(b.handle)
+
+task upload(d: Device, a: Array[F32]) -> Buffer ! OpenclError:
+    """A new device buffer on `d` holding a copy of host array `a`. Release
+    with `free_buffer`."""
+    b = alloc(d, len(a)) !
+    rc = int(_write_buffer(d.queue, b.handle, _true, 0, len(a) * 4, a, 0,
+                           None, None))
+    if rc != 0:
+        free_buffer(b)
+        fail _cl_error(rc, "clEnqueueWriteBuffer")
+    return b
+
+task download(b: Buffer, out: Array[F32]) -> None ! OpenclError:
+    """Copy `b` into host array `out` (which must hold `b.count` elements).
+    `launch` has already waited for the device."""
+    if len(out) < b.count:
+        fail _velo_error(_err_invalid_value,
+                         f"download: the host array holds {len(out)} " +
+                         f"elements, the buffer {b.count}")
+    rc = int(_read_buffer(b.queue, b.handle, _true, 0, b.count * 4, out, 0,
+                          None, None))
+    if rc != 0:
+        fail _cl_error(rc, "clEnqueueReadBuffer")
+    return None
+
+task launch(k: Kernel, grid: int, block: int, a: Args) -> None ! OpenclError:
+    """Run `k` over a 1-D range of `grid` work-groups of `block` work-items
+    (a global size of grid * block) with arguments `a`, and wait until the
+    device has finished it."""
+    n = len(a.kinds)
+    if n == 0:
+        fail _velo_error(_err_invalid_value,
+                         "launch: a kernel takes at least one argument here")
+    if n > 62:
+        fail _velo_error(_err_invalid_value,
+                         "launch: at most 62 kernel arguments")
+    if grid < 1 or block < 1:
+        fail _velo_error(_err_invalid_value,
+                         f"launch: grid {grid} and block {block} must be " +
+                         "at least 1")
+    # The global size grid * block must not wrap a velo int.
+    if grid > _max_global // block:
+        fail _velo_error(_err_invalid_value,
+                         f"launch: grid {grid} * block {block} is too large")
+    # Cells 0..n-1 are the arguments, n the global size, n + 1 the local.
+    blk: ArgBlock = _args_create(n + 2)
+    if blk == None:
+        fail _velo_error(_err_out_of_memory,
+                         "launch: out of memory for the argument block")
+    defer:
+        _args_destroy(blk)
+    mut i: int = 0
+    while i < n:
+        kind = a.kinds[i]
+        mut size: int = 4
+        if kind == 0:
+            _args_set_mem(blk, i, a.buffers[a.ints[i]])
+            size = 8
+        elif kind == 1:
+            _args_set_i32(blk, i, a.ints[i])
+        else:
+            _args_set_f32(blk, i, a.floats[i])
+        rc = int(_set_kernel_arg(k.handle, i, size, _args_cell(blk, i)))
+        if rc != 0:
+            fail _cl_error(rc, f"clSetKernelArg({i})")
+        i += 1
+    _args_set_u64(blk, n, grid * block)
+    _args_set_u64(blk, n + 1, block)
+    er = int(_enqueue_kernel(k.queue, k.handle, 1, None, _args_cell(blk, n),
+                             _args_cell(blk, n + 1), 0, None, None))
+    if er != 0:
+        fail _cl_error(er, "clEnqueueNDRangeKernel")
+    fr = int(_finish(k.queue))
+    if fr != 0:
+        fail _cl_error(fr, "clFinish")
+    return None

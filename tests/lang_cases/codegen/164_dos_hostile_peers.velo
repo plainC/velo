@@ -1,0 +1,2403 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# the stdlib's network clients against hostile loopback peers, the
+# docs/dos-census.md rows a fix pins (one case per row).
+# tests/unit/test_lang_codegen_dos.c holds the absolute output.
+
+# @case httpclient_interim_flood
+"""docs/dos-census.md row C2 (gitea #1948): a raw server answers each request
+with interim `100 Continue` replies before the final one. Sixteen are
+skipped; a seventeenth is `err_protocol` (5), as is an endless stream (here
+4000 of them in one write before the final reply, which the client used to
+reach). A head of 2000 header lines sent in 400 small writes still parses. Each reply's result,
+`<status>|<body>` or `E<code>`, is checked; returns the number that matched
+(4)."""
+from httpclient import get, ClientResponse, ClientError
+
+task answer(c: Socket, rep: str) -> int:
+    """Read the request off `c`, then write `rep` part by part (`|` is a
+    write boundary)."""
+    got = sock_read(c, 4096)
+    for part in rep.split("|"):
+        if part != "":
+            _ = sock_write(c, part)
+    return 0
+
+task raw_server(ready: Chan[int], replies: List[str]) -> int ! IoError:
+    """Accept one connection per canned reply and answer it."""
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    mut served: int = 0
+    for rep in replies:
+        c: Socket = accept(s)!
+        n: int = answer(c, rep)
+        close(c)
+        served += 1
+    close(s)
+    return served
+
+task probe(url: str) -> str:
+    """`get(url)` rendered as `<status>|<body>` or `E<code>`."""
+    match get(url, 5000):
+        case ClientError(m, c):
+            return "E" + str(c)
+        case r:
+            return str(r.status) + "|" + r.body
+    return "?"
+
+task client(port: int, wants: List[str]) -> int:
+    """Probe once per expected result, in order; count the exact matches."""
+    url: str = "http://127.0.0.1:" + str(port) + "/"
+    mut ok: int = 0
+    mut i: int = 0
+    for want in wants:
+        got: str = probe(url)
+        if got == want:
+            ok += 1
+        else:
+            print("MISMATCH", i, "got:", got, "want:", want)
+        i += 1
+    return ok
+
+task interims(n: int, sep: str) -> str:
+    """`n` interim replies, `sep` after each."""
+    mut out: List[str] = []
+    mut i: int = 0
+    while i < n:
+        out.append("HTTP/1.1 100 Continue\r\n\r\n" + sep)
+        i += 1
+    return "".join(out)
+
+task dripped_head() -> str:
+    """A final reply whose 2000 header lines go in 400 writes."""
+    mut out: List[str] = ["HTTP/1.1 200 OK\r\n"]
+    mut i: int = 0
+    while i < 2000:
+        out.append("X-H" + str(i) + ": v\r\n")
+        if i % 5 == 4:
+            out.append("|")
+        i += 1
+    out.append("Content-Length: 2\r\n\r\nok")
+    return "".join(out)
+
+task main() -> int:
+    """4 when every reply parses to its expected result."""
+    final: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    replies: List[str] = [
+        interims(16, "") + final,
+        interims(17, "") + final,
+        interims(4000, "") + final,
+        dripped_head()
+    ]
+    wants: List[str] = ["200|ok", "E5", "E5", "200|ok"]
+    ready: Chan[int] = Chan()
+    mut total: int = 0
+    with Domain() as d:
+        srv = spawn raw_server(ready, replies) inside d
+        rdy: int = 0
+        with Domain(5000ms) as w:
+            rdy = recv(ready)
+        cli = spawn client(rdy, wants) inside d
+        total = await cli
+        rs = await srv
+    return total
+
+# @case http_max_open
+"""docs/dos-census.md row S2 (gitea #1957): `serve_ready(max_open=2)` holds two
+idle connections; a third client's request is not answered while they are
+open (its read times out) and is answered, on the same connection, once one
+of them closes: the backlog held it. Two
+requests whose handler FAULTS each give their slot back: two more requests
+are answered after them, where two leaked slots would leave none. Returns the
+number of the four checks that held (4)."""
+from http import serve_ready, Request, Response, response
+import time
+struct FaultOnBoom:
+    """Answers `hi`, or faults on `/boom`."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """`hi`, or an index fault on `/boom`."""
+        if req.path == "/boom":
+            xs: List[int] = []
+            return response(200, str(xs[3]))
+        return response(200, "hi")
+
+task fetch(port: int, path: str, wait: int) -> str:
+    """One request; what came back, `T` appended on a read timeout, or `C`
+    when the connect failed."""
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            return "C"
+        case c:
+            _ = sock_write(c, "GET " + path +
+                           " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            mut out: str = ""
+            while True:
+                match sock_read(c, 4096, timeout=wait):
+                    case IoError(rp, rcode):
+                        close(c)
+                        return out + "T"
+                    case got:
+                        if got == "":
+                            close(c)
+                            return out
+                        out = out + got
+    return "?"
+
+task held_then_served(port: int, a: Socket) -> int:
+    """A request on a new connection: not answered within 300 ms (1), then
+    answered on that same connection once `a` closes (1 more)."""
+    mut n: int = 0
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            return 0
+        case c:
+            _ = sock_write(c, "GET / HTTP/1.1\r\nHost: x\r\n" +
+                           "Connection: close\r\n\r\n")
+            match sock_read(c, 4096, timeout=300):
+                case IoError(rp, rcode):
+                    n += 1
+                case early:
+                    pass
+            close(a)
+            mut got: str = ""
+            mut more: bool = True
+            while more:
+                match sock_read(c, 4096, timeout=3000):
+                    case IoError(rp2, rcode2):
+                        more = False
+                    case data:
+                        if data == "":
+                            more = False
+                        got = got + data
+            if got.endswith("hi"):
+                n += 1
+            close(c)
+    return n
+
+task main() -> int:
+    """4 when the cap holds, frees on a close and survives faults."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, FaultOnBoom(1), ready, stop=stop,
+                                drain_timeout=10, max_open=2) inside d
+        port: int = recv(ready)
+        match connect("127.0.0.1", port, timeout=2000):
+            case IoError(ap, acode):
+                print("connect a failed")
+            case a:
+                match connect("127.0.0.1", port, timeout=2000):
+                    case IoError(bp, bcode):
+                        print("connect b failed")
+                    case b:
+                        time.sleep(100)
+                        ok += held_then_served(port, a)
+                        close(b)
+        _ = fetch(port, "/boom", 3000)
+        _ = fetch(port, "/boom", 3000)
+        if fetch(port, "/", 3000).endswith("hi"):
+            ok += 1
+        if fetch(port, "/", 3000).endswith("hi"):
+            ok += 1
+        send(stop, 1)
+        n = await srv
+    return ok
+
+# @case http_max_open_tls
+"""docs/dos-census.md row S2 (gitea #1957) over TLS: `serve_ready_tls` with
+`max_open=1` holds one handshaken idle session; a second client's request is
+not answered while it is open and is answered, on the same connection, once
+it closes. A request whose handler FAULTS gives the slot back: the next one
+is answered. Arguments: the fixture cert and key. Returns the number of the
+four checks that held (4)."""
+from sys import args
+from http import serve_ready_tls, Request, Response, response
+from tls import TlsContext, TlsConn, TlsError, available, server_context
+from tls import client_context, close_context, connect_tls, handshake_tls
+from tls import read_tls, write_tls, close_conn
+import time
+struct FaultOnBoom:
+    """Answers `hi`, or faults on `/boom`."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """`hi`, or an index fault on `/boom`."""
+        if req.path == "/boom":
+            xs: List[int] = []
+            return response(200, str(xs[3]))
+        return response(200, "hi")
+
+task read_all(c: TlsConn) -> str:
+    """Everything until the peer closes, a failure or a 3 s silence."""
+    mut buf: str = ""
+    mut more: bool = True
+    while more:
+        match read_tls(c, 4096, timeout=3000):
+            case TlsError(m, d):
+                more = False
+            case data:
+                if data == "":
+                    more = False
+                else:
+                    buf = buf + data
+    return buf
+
+task fetch(ca: str, port: int, path: str, out: Chan[str]) -> int:
+    """One TLS request; sends what came back on `out`."""
+    ctx: TlsContext = client_context(ca)
+    mut got: str = "C"
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            pass
+        case s:
+            match connect_tls(ctx, s, "localhost"):
+                case TlsError(m, d):
+                    got = "H"
+                case c:
+                    w = write_tls(c, "GET " + path +
+                                  " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    got = read_all(c)
+                    close_conn(c)
+            close(s)
+    close_context(ctx)
+    send(out, got)
+    return 0
+
+task holder(ca: str, port: int, held: Chan[int], release: Chan[int]) -> int:
+    """A handshaken session that sends nothing until `release` holds a value."""
+    ctx: TlsContext = client_context(ca)
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            send(held, 0)
+        case s:
+            match connect_tls(ctx, s, "localhost"):
+                case TlsError(m, d):
+                    send(held, 0)
+                case c:
+                    hs = handshake_tls(c, timeout=3000)
+                    send(held, 1)
+                    while len(release) == 0:
+                        time.sleep(5ms)
+                    close_conn(c)
+            close(s)
+    close_context(ctx)
+    return 0
+
+task main() -> int:
+    """4 when the cap holds, frees on a close and survives a fault."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    sctx: TlsContext = server_context(argv[0], argv[1])
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    held: Chan[int] = Chan()
+    release: Chan[int] = Chan()
+    out: Chan[str] = Chan()
+    mut ok: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn serve_ready_tls(0, sctx, FaultOnBoom(1), ready, stop=stop,
+                                    drain_timeout=10, max_open=1) inside d
+        port: int = recv(ready)
+        hold = spawn holder(argv[0], port, held, release) inside d
+        if recv(held) == 1:
+            first = spawn fetch(argv[0], port, "/", out) inside d
+            time.sleep(400ms)
+            if len(out) == 0:
+                ok += 1
+            send(release, 1)
+            if recv(out).endswith("hi"):
+                ok += 1
+        boom = spawn fetch(argv[0], port, "/boom", out) inside d
+        if not recv(out).endswith("hi"):
+            ok += 1
+        after = spawn fetch(argv[0], port, "/", out) inside d
+        if recv(out).endswith("hi"):
+            ok += 1
+        send(stop, 1)
+        n = await srv
+    return ok
+
+# @case os_fd_limit
+"""docs/dos-census.md row S2 (gitea #1957): `os.fd_limit()` reads the
+descriptor limit `http.serve`'s default `max_open` is half of: at least 16
+on any box the suite runs on (a POSIX soft limit; the largest `int` on
+Windows). Returns 1."""
+from os import fd_limit
+
+task main() -> int:
+    """1 when the limit reads as at least 16."""
+    if fd_limit() >= 16:
+        return 1
+    return 0
+
+# @case http_request_idle_timeout
+"""docs/dos-census.md rows H2, H3 (gitea #1958): `serve_ready` with
+`read_timeout=5000`, `request_timeout=500` and `idle_timeout=300`. A request
+dripped one byte per 40 ms (each read well inside `read_timeout`) is answered
+`408` once its 500 ms run out, before its last byte; one sent whole is
+answered `200`; on the kept-alive connection the server closes after 300 ms
+of idleness (the client sees end of stream inside its 2 s read, where
+`read_timeout` alone would hold it 5 s). Returns the checks that held (3)."""
+from http import serve_ready, Request, Response, response
+import time
+struct Hi:
+    """Answers `hi`."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """`hi`."""
+        return response(200, "hi")
+
+task read_reply(c: Socket) -> str:
+    """Read until `hi` arrives, end of stream, or a 2 s silence (`T`)."""
+    mut got: str = ""
+    while not got.endswith("hi"):
+        match sock_read(c, 4096, timeout=2000):
+            case IoError(rp, rcode):
+                return got + "T"
+            case data:
+                if data == "":
+                    return got
+                got = got + data
+    return got
+
+task drip(port: int) -> int:
+    """1 when a dripped request is answered 408."""
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            return 0
+        case c:
+            req: str = "GET /dripped-path HTTP/1.1\r\nHost: x\r\n\r\n"
+            mut i: int = 0
+            mut early: bool = False
+            while i < len(req) and not early:
+                _ = sock_write(c, req[i:i + 1])
+                time.sleep(40ms)
+                match sock_read(c, 4096, timeout=1):
+                    case IoError(rp, rcode):
+                        pass
+                    case data:
+                        early = data.startswith("HTTP/1.1 408")
+                i += 1
+            close(c)
+            if early:
+                return 1
+    return 0
+
+task idle(port: int) -> int:
+    """1 for a 200, 1 more when the idle connection is then closed."""
+    mut n: int = 0
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            return 0
+        case c:
+            _ = sock_write(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            if read_reply(c).startswith("HTTP/1.1 200"):
+                n += 1
+            match sock_read(c, 4096, timeout=2000):
+                case IoError(rp, rcode):
+                    pass
+                case data:
+                    if data == "":
+                        n += 1
+            close(c)
+    return n
+
+task main() -> int:
+    """3 when the request deadline and the idle bound both hold."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn serve_ready(0, Hi(1), ready, read_timeout=5000,
+                                stop=stop, drain_timeout=10,
+                                request_timeout=500,
+                                idle_timeout=300) inside d
+        port: int = recv(ready)
+        ok += drip(port)
+        ok += idle(port)
+        send(stop, 1)
+        n = await srv
+    return ok
+
+# @case http_request_timeout_tls
+"""docs/dos-census.md row H2 (gitea #1958) over TLS: `serve_ready_tls` with
+`read_timeout=5000` and `request_timeout=2000`. A request of over 80 bytes
+dripped one byte per 40 ms over a TLS session is answered `408` before its
+last byte; one sent whole is answered `200`. Arguments: the fixture cert and key. Returns the
+checks that held (2)."""
+from sys import args
+from http import serve_ready_tls, Request, Response, response
+from tls import TlsContext, TlsConn, TlsError, available, server_context
+from tls import client_context, close_context, connect_tls, handshake_tls
+from tls import read_tls, write_tls, close_conn
+import time
+struct Hi:
+    """Answers `hi`."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """`hi`."""
+        return response(200, "hi")
+
+task session(ca: str, port: int, step: int) -> str:
+    """Send one request, a byte per 40 ms when `step` is 1, else whole;
+    returns the first reply bytes (as soon as any arrive)."""
+    ctx: TlsContext = client_context(ca)
+    mut got: str = ""
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            pass
+        case s:
+            match connect_tls(ctx, s, "localhost"):
+                case TlsError(m, d):
+                    pass
+                case c:
+                    hs = handshake_tls(c, timeout=3000)
+                    req: str = ("GET /a-long-dripped-path-that-takes-the-drip-" +
+                                "past-its-deadline HTTP/1.1\r\nHost: x\r\n\r\n")
+                    if step == 1:
+                        mut i: int = 0
+                        while i < len(req) and got == "":
+                            w = write_tls(c, req[i:i + 1])
+                            time.sleep(40ms)
+                            match read_tls(c, 4096, timeout=1):
+                                case TlsError(rm, rd):
+                                    pass
+                                case data:
+                                    got = data
+                            i += 1
+                    else:
+                        w2 = write_tls(c, req)
+                    if got == "":
+                        match read_tls(c, 4096, timeout=3000):
+                            case TlsError(rm2, rd2):
+                                pass
+                            case data2:
+                                got = data2
+                    close_conn(c)
+            close(s)
+    close_context(ctx)
+    return got
+
+task main() -> int:
+    """2 when a dripped TLS request runs out of its deadline."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    sctx: TlsContext = server_context(argv[0], argv[1])
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn serve_ready_tls(0, sctx, Hi(1), ready, read_timeout=5000,
+                                    stop=stop, drain_timeout=10,
+                                    request_timeout=2000) inside d
+        port: int = recv(ready)
+        if session(argv[0], port, 1).startswith("HTTP/1.1 408"):
+            ok += 1
+        if session(argv[0], port, 0).startswith("HTTP/1.1 200"):
+            ok += 1
+        send(stop, 1)
+        n = await srv
+    return ok
+
+# @case http_deadline_resets_and_drain
+"""docs/dos-census.md rows H2, H11 (gitea #1958): `request_timeout=800`,
+`idle_timeout=2000`, `read_timeout=5000`. On one kept-alive connection: a
+request answered `200`; 1200 ms later (past the first deadline) a request
+sent in two writes 300 ms apart is answered `200` (its deadline runs from
+its own first byte); a request sent over 500 ms whose last write starts the
+next, the rest of which comes 500 ms later, gets both answered (a pipelined
+request's deadline starts when the one before it ends, not at its first
+byte 1000 ms earlier). Then a malformed request is answered `400` and the
+client keeps dripping a byte every 200 ms: the server's drain gives up
+within its one bounded window, so a write fails within 6 s. Returns the
+checks that held (4)."""
+from http import serve_ready, Request, Response, response
+import time
+struct Hi:
+    """Answers `hi`."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """`hi`."""
+        return response(200, "hi")
+
+task replies(c: Socket, n: int) -> int:
+    """Read until `n` `200` replies arrived or a 2 s silence; their count."""
+    mut got: str = ""
+    while got.count("HTTP/1.1 200") < n:
+        match sock_read(c, 4096, timeout=2000):
+            case IoError(rp, rcode):
+                return got.count("HTTP/1.1 200")
+            case data:
+                if data == "":
+                    return got.count("HTTP/1.1 200")
+                got = got + data
+    return n
+
+task keepalive(port: int) -> int:
+    """The three keep-alive checks (3)."""
+    req: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    mut n: int = 0
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            return 0
+        case c:
+            _ = sock_write(c, req)
+            n += replies(c, 1)
+            time.sleep(1200ms)
+            _ = sock_write(c, "GET / HTTP/1.1\r\n")
+            time.sleep(300ms)
+            _ = sock_write(c, "Host: x\r\n\r\n")
+            n += replies(c, 1)
+            _ = sock_write(c, "GET / HTTP/1.1\r\n")
+            time.sleep(500ms)
+            _ = sock_write(c, "Host: x\r\n\r\nGET / HTT")
+            time.sleep(500ms)
+            _ = sock_write(c, "P/1.1\r\nHost: x\r\n\r\n")
+            if replies(c, 2) == 2:
+                n += 1
+            close(c)
+    return n
+
+task drain(port: int) -> int:
+    """1 when the server stops draining a dripping peer within 6 s."""
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            return 0
+        case c:
+            _ = sock_write(c, "BAD\r\n\r\n")
+            mut i: int = 0
+            mut closed: bool = False
+            while i < 30 and not closed:
+                time.sleep(200ms)
+                match sock_write(c, "x"):
+                    case IoError(wp, wcode):
+                        closed = True
+                    case w:
+                        pass
+                i += 1
+            close(c)
+            if closed:
+                return 1
+    return 0
+
+task main() -> int:
+    """4 when every deadline resets and the drain is bounded."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain(30000ms) as d:
+        srv = spawn serve_ready(0, Hi(1), ready, read_timeout=5000,
+                                stop=stop, drain_timeout=10,
+                                request_timeout=800,
+                                idle_timeout=2000) inside d
+        port: int = recv(ready)
+        ok += keepalive(port)
+        ok += drain(port)
+        send(stop, 1)
+        n = await srv
+    return ok
+
+# @case sock_write_parks
+"""docs/dos-census.md row S5 (gitea #1972): a write to a peer that never
+reads parks the writing task, never the scheduler thread. On one core a
+ticker beside three 32 MiB writes (no `timeout=`, `timeout=None`, and a short
+`timeout=` that expires) still ticks five times; before the fix the untimed
+write blocked the only thread and the program never finished. The sink then
+closes, failing the two writes still parked. Returns 1 per flood that ended
+in an IoError plus 10 per tick (53). On Windows a fresh socket's first
+non-blocking send is absorbed whole, whatever its size (the kernel keeps
+it), so each flood writes until a write comes back as an IoError, at most
+twice: the second write is the one that parks there."""
+import time
+task sink(ready: Chan[int], hold: Chan[int]) -> int ! IoError:
+    """Accept three clients, read nothing until told, then close them."""
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    c0: Socket = accept(l)!
+    c1: Socket = accept(l)!
+    c2: Socket = accept(l)!
+    go: int = recv(hold)
+    close(c0)
+    close(c1)
+    close(c2)
+    close(l)
+    return 3
+
+task flood(p: int, how: int) -> int:
+    """32 MiB writes, until one comes back as an IoError or two have been
+    written: 0 untimed, 1 `timeout=None`, 2 `timeout=300ms`. 1 on the
+    IoError."""
+    match connect("127.0.0.1", p):
+        case IoError(path, code):
+            return 0
+        case c:
+            big: str = "x" * 33554432
+            mut got: int = 0
+            mut tries: int = 0
+            while got == 0 and tries < 2:
+                tries += 1
+                if how == 0:
+                    match sock_write(c, big):
+                        case IoError(path, code):
+                            got = 1
+                        case n:
+                            got = 0
+                elif how == 1:
+                    match sock_write(c, big, timeout=None):
+                        case IoError(path, code):
+                            got = 1
+                        case n:
+                            got = 0
+                else:
+                    match sock_write(c, big, timeout=300ms):
+                        case IoError(path, code):
+                            got = 1
+                        case n:
+                            got = 0
+            close(c)
+            return got
+    return 0
+
+task ticker(n: int) -> int:
+    """Tick `n` times, 100 ms apart."""
+    mut i: int = 0
+    while i < n:
+        time.sleep(100ms)
+        i += 1
+    return i
+
+task main() -> int:
+    """53 when every tick ran while the writes were parked."""
+    ready: Chan[int] = Chan()
+    hold: Chan[int] = Chan()
+    mut total: int = 0
+    with Domain() as d:
+        s = spawn sink(ready, hold) inside d
+        p: int = recv(ready)
+        f0 = spawn flood(p, 0) inside d
+        f1 = spawn flood(p, 1) inside d
+        f2 = spawn flood(p, 2) inside d
+        t = spawn ticker(5) inside d
+        total = 10 * await t
+        total += await f2
+        send(hold, 1)
+        total += await f0
+        total += await f1
+        rs = await s
+    return total
+
+# @case sock_write_closed_operand_order
+"""Row S5 (gitea #1972): a write on a Socket the program closed evaluates its
+data operand first: here that operand faults, so the fault is in `mk`, not
+at the write's "requires an open Socket", on both backends."""
+
+task mk(n: int) -> str:
+    """Fault when `n` is 0."""
+    return str(10 // n)
+
+task main() -> int:
+    """Faults in `mk`."""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            close(l)
+            w = sock_write(l, mk(0))
+    return 0
+
+# @case sock_write_timeout_operand_order
+"""Row S5: the data operand runs before the timeout operand (which would
+fault too) and before the timeout check: the fault is in `mk`, on both
+backends."""
+
+task mk(n: int) -> str:
+    """Fault when `n` is 0."""
+    return str(10 // n)
+
+task tm(n: int) -> int:
+    """Fault when `n` is -1."""
+    return 10 // (n + 1)
+
+task main() -> int:
+    """Faults in `mk`."""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            w = sock_write(l, mk(0), timeout=tm(-1))
+    return 0
+
+# @case sock_send_parks
+"""docs/dos-census.md row S5b (gitea #1972): a framed `sock_send` to a peer
+that never reads parks the sending task, never the scheduler thread. On one
+core a ticker beside three senders (no `timeout=`, `timeout=None`, and a short
+`timeout=` that expires) still ticks five times. Every failure of a
+`sock_send` faults: the timed sender's fault names the deadline, and the
+other two fault once the sink closes. Returns 10 per tick, 1 per sender that
+faulted and 100 when the timed one's text says it timed out: prints 153."""
+import time
+task sink(ready: Chan[int], hold: Chan[int]) -> int ! IoError:
+    """Accept three clients, read nothing until told, then close them."""
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    c0: Socket = accept(l)!
+    c1: Socket = accept(l)!
+    c2: Socket = accept(l)!
+    go: int = recv(hold)
+    close(c0)
+    close(c1)
+    close(c2)
+    close(l)
+    return 3
+
+task flood(p: int, how: int) -> int:
+    """Send 8000-byte frames until a send faults: 0 untimed, 1 `timeout=None`,
+    2 `timeout=300ms`."""
+    match connect("127.0.0.1", p):
+        case IoError(path, code):
+            return 0
+        case c:
+            frame: str = "x" * 8000
+            while True:
+                if how == 0:
+                    sock_send(c, frame)
+                elif how == 1:
+                    sock_send(c, frame, timeout=None)
+                else:
+                    sock_send(c, frame, timeout=300ms)
+    return 0
+
+task ticker(n: int) -> int:
+    """Tick `n` times, 100 ms apart."""
+    mut i: int = 0
+    while i < n:
+        time.sleep(100ms)
+        i += 1
+    return i
+
+task main() -> int:
+    """Prints 153 when every tick ran while the senders were parked."""
+    ready: Chan[int] = Chan()
+    hold: Chan[int] = Chan()
+    mut total: int = 0
+    with Domain(isolate=True) as d:
+        s = spawn sink(ready, hold) inside d
+        p: int = recv(ready)
+        f0 = spawn flood(p, 0) inside d
+        f1 = spawn flood(p, 1) inside d
+        f2 = spawn flood(p, 2) inside d
+        t = spawn ticker(5) inside d
+        total = 10 * await t
+        r2 = await f2 ! TaskFault
+        match r2:
+            case TaskFault(name, text, code, line, spawn_line):
+                total += 1
+                if "timed out" in text:
+                    total += 100
+            case v:
+                pass
+        send(hold, 1)
+        r0 = await f0 ! TaskFault
+        match r0:
+            case TaskFault(name, text, code, line, spawn_line):
+                total += 1
+            case v:
+                pass
+        r1 = await f1 ! TaskFault
+        match r1:
+            case TaskFault(name, text, code, line, spawn_line):
+                total += 1
+            case v:
+                pass
+        rs = await s
+    print(total)
+    return 0
+
+# @case sock_send_timeout_fault
+"""Row S5b: a `sock_send` whose deadline passes faults with the text naming
+`timeout=`, byte for byte on both backends."""
+import time
+task sink(ready: Chan[int]) -> int ! IoError:
+    """Accept one client and never read."""
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    c: Socket = accept(l)!
+    time.sleep(10s)
+    close(c)
+    close(l)
+    return 1
+
+task main() -> int:
+    """Faults at the send."""
+    ready: Chan[int] = Chan()
+    with Domain() as d:
+        _ = spawn sink(ready) inside d
+        p: int = recv(ready)
+        match connect("127.0.0.1", p):
+            case IoError(path, code):
+                return -1
+            case c:
+                frame: str = "x" * 8000
+                while True:
+                    sock_send(c, frame, timeout=200ms)
+    return 0
+
+# @case sock_send_closed_operand_order
+"""Row S5b: a `sock_send` on a Socket the program closed evaluates its message
+operand first: here that operand faults, so the fault is in `mk`, not at the
+send's own "sock_send() failed", on both backends."""
+
+task mk(n: int) -> str:
+    """Fault when `n` is 0."""
+    return str(10 // n)
+
+task main() -> int:
+    """Faults in `mk`."""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            close(l)
+            sock_send(l, mk(0))
+    return 0
+
+# @case sock_send_closed_fault
+"""Row S5b: a `sock_send` on a closed Socket faults with the send's own
+text, on both backends."""
+
+task main() -> int:
+    """Faults at the send."""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            close(l)
+            sock_send(l, "x")
+    return 0
+
+# @case sock_send_bad_timeout_fault
+"""Row S5b: a negative `timeout=` faults before the Socket is used; a
+send's 0 means no deadline."""
+
+task main() -> int:
+    """Faults at the send."""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            sock_send(l, "x", timeout=-1ms)
+    return 0
+
+# @case write_tls_timeout_none
+"""Rows S5b / T1 (gitea #1972, DEC-TIMEOUT-1 (a)): the checker and both
+backends take `timeout=None` and `timeout=0` on `write_tls` (each faulted
+before), and an untimed `write_tls_bytes` still runs: on a session that is
+not open each is a TlsError, never a fault (3). The park itself is not
+reached here."""
+from tls import TlsConn, TlsError, write_tls, write_tls_bytes
+
+task main() -> int:
+    """3 when the three writes are TlsErrors, not faults."""
+    mut tc: TlsConn = None
+    mut n: int = 0
+    match write_tls(tc, "x", timeout=None):
+        case TlsError(m, dt):
+            n += 1
+        case k:
+            n += 10
+    match write_tls(tc, "x", timeout=0):
+        case TlsError(m, dt):
+            n += 1
+        case k:
+            n += 10
+    match write_tls_bytes(tc, b"x"):
+        case TlsError(m, dt):
+            n += 1
+        case k:
+            n += 10
+    return n
+
+# @case sock_write_poll
+"""DEC-TIMEOUT-1 (a): a write's `timeout=0` POLLS. 32 MiB to a peer that
+never reads: the write sends what fits now and comes back at once as the
+timeout IoError (1505) instead of parking, on both backends; the sink then
+closes. Returns 1505 + 1. On Windows a fresh socket's first non-blocking
+send is absorbed whole, whatever its size (the kernel keeps it), so the
+write is polled until it comes back as the IoError, at most twice."""
+
+task sink(ready: Chan[int], hold: Chan[int]) -> int ! IoError:
+    """Accept one client, read nothing until told, then close it."""
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    c: Socket = accept(l)!
+    go: int = recv(hold)
+    close(c)
+    close(l)
+    return 1
+
+task main() -> int:
+    """1506 when the polled write timed out."""
+    ready: Chan[int] = Chan()
+    hold: Chan[int] = Chan()
+    mut got: int = 0
+    with Domain() as d:
+        s = spawn sink(ready, hold) inside d
+        p: int = recv(ready)
+        match connect("127.0.0.1", p):
+            case IoError(path, code):
+                got = -1
+            case c:
+                big: str = "x" * 33554432
+                mut tries: int = 0
+                while got == 0 and tries < 2:
+                    tries += 1
+                    match sock_write(c, big, timeout=0):
+                        case IoError(wpath, wcode):
+                            got = wcode
+                        case n:
+                            got = 0
+                close(c)
+        send(hold, 1)
+        rs = await s
+        match rs:
+            case IoError(q, code):
+                got = -2
+            case v:
+                got += v
+    return got
+
+# @case sock_send_poll_fault
+"""DEC-TIMEOUT-1 (a): a `sock_send` with `timeout=0` polls: frames go out
+while the peer's buffer has room, and the first that does not fit faults
+at once with the send's timeout text, on both backends."""
+import time
+task sink(ready: Chan[int]) -> int ! IoError:
+    """Accept one client and never read."""
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    c: Socket = accept(l)!
+    time.sleep(10s)
+    close(c)
+    close(l)
+    return 1
+
+task main() -> int:
+    """Faults at the send."""
+    ready: Chan[int] = Chan()
+    with Domain() as d:
+        _ = spawn sink(ready) inside d
+        p: int = recv(ready)
+        match connect("127.0.0.1", p):
+            case IoError(path, code):
+                return -1
+            case c:
+                frame: str = "x" * 8000
+                while True:
+                    sock_send(c, frame, timeout=0)
+    return 0
+
+# @case sock_send_listener_fault
+"""Row S5b: a `sock_send` on a listening Socket faults at once with the
+send's own text (a listener never polls writable, so the write is tried and
+fails), not after its deadline; the same with `timeout=None`, on both
+backends."""
+
+task main() -> int:
+    """Faults at the first send."""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            sock_send(l, "x", timeout=None)
+            sock_send(l, "x")
+    return 0
+
+# @case sock_write_listener_fails
+"""Rows S5 / S5b: a `sock_write` on a listening Socket comes back at once as
+a write-failure IoError (not 1505, the timeout), on both backends (1)."""
+
+task main() -> int:
+    """1 when the write failed without timing out."""
+    match listen(0):
+        case IoError(p, code):
+            return -1
+        case l:
+            match sock_write(l, "x", timeout=None):
+                case IoError(wp, wcode):
+                    if wcode != 1505:
+                        return 1
+                    return 2
+                case n:
+                    return 3
+    return 0
+
+# @case sock_send_frame_cap
+"""Row S5b: the frame cap is VELO_IPC_FRAME_MAX = 8192 bytes: a message of
+exactly 8192 bytes is sent and received whole, and one of 8193 faults with
+the cap's text before anything is written, on both backends."""
+
+task echo_len(ready: Chan[int]) -> int ! IoError:
+    """Accept one client, receive one frame, return its length."""
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    c: Socket = accept(l)!
+    msg: str = sock_recv(c)
+    close(c)
+    close(l)
+    return len(msg)
+
+task main() -> int:
+    """Faults at the 8193-byte send, after the 8192-byte one went out whole
+    (a short one returns -3 instead)."""
+    ready: Chan[int] = Chan()
+    with Domain() as d:
+        e = spawn echo_len(ready) inside d
+        p: int = recv(ready)
+        match connect("127.0.0.1", p):
+            case IoError(path, code):
+                return -1
+            case c:
+                sock_send(c, "y" * 8192)
+                r = await e
+                match r:
+                    case IoError(q, rc):
+                        return -2
+                    case n:
+                        if n != 8192:
+                            return -3
+                sock_send(c, "z" * 8193)
+    return 0
+
+# @case write_tls_poll_prefix
+"""Rows S5b / T1, DEC-TIMEOUT-1 (a), over a real TLS session (the fixture
+pair as args): a polled `write_tls(c, 16 MiB, timeout=0)` to a peer not
+reading yet comes back at once (+1) with a short count, or, when the poll
+ended inside a record, as the timeout TlsError; either way a PREFIX went out
+that the peer later reads (+100: after the TlsError the stream is out of
+step, which is why a timed-out write's connection is closed, not retried).
+A `timeout=None` write of the same size then waits until the peer drains
+and completes (+10). Both backends: 111."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, write_tls
+from tls import close_conn, last_error_is_timeout, last_error_is_peer_close
+
+task server(cert: str, key: str, ready: Chan[int], hold: Chan[int]) -> int ! IoError:
+    """Handshake, read nothing until told, then read to the end."""
+    ctx: TlsContext = server_context(cert, key)
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    mut tc: TlsConn = None
+    match accept_tls(ctx, c):
+        case TlsError(m, d):
+            return -1
+        case t:
+            tc = t
+    match handshake_tls(tc, timeout=5000):
+        case TlsError(hm, hd):
+            return -2
+        case ok:
+            pass
+    g: int = recv(hold)
+    mut tot: int = 0
+    mut more: bool = True
+    while more:
+        match read_tls(tc, 65536, timeout=10000):
+            case TlsError(rm, rd):
+                if not last_error_is_peer_close():
+                    return -3
+                more = False
+            case body:
+                if len(body) == 0:
+                    more = False
+                tot += len(body)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return tot
+
+task main() -> int:
+    """111 when the poll timed out after a prefix and the wait completed."""
+    a: List[str] = args()
+    ready: Chan[int] = Chan()
+    hold: Chan[int] = Chan()
+    big: int = 16777216
+    mut out: int = 0
+    with Domain() as d:
+        srv = spawn server(a[0], a[1], ready, hold) inside d
+        port: int = recv(ready)
+        ctx: TlsContext = client_context(a[0])
+        match connect("127.0.0.1", port):
+            case IoError(p, code):
+                return -10
+            case c:
+                mut tc: TlsConn = None
+                match connect_tls(ctx, c, "localhost"):
+                    case TlsError(m, dd):
+                        return -11
+                    case t:
+                        tc = t
+                match handshake_tls(tc, timeout=5000):
+                    case TlsError(hm, hd):
+                        return -12
+                    case ok:
+                        pass
+                match write_tls(tc, "q" * big, timeout=0):
+                    case TlsError(wm, wd):
+                        if last_error_is_timeout():
+                            out += 1
+                    case n:
+                        if n < big:
+                            out += 1
+                        else:
+                            out += 1000
+                send(hold, 1)
+                body: str = "r" * big
+                mut sent: int = 0
+                while sent < big:
+                    match write_tls(tc, body[sent:], timeout=None):
+                        case TlsError(wm2, wd2):
+                            return -13
+                        case n2:
+                            sent += n2
+                out += 10
+                close_conn(tc)
+                close(c)
+        close_context(ctx)
+        rs = await srv
+        match rs:
+            case IoError(q, code):
+                return -14
+            case v:
+                if v > big:
+                    out += 100
+    return out
+
+# @case read_timeout_rule
+"""DEC-TIMEOUT-1 (a) (gitea #2004) for the reads: `timeout=` on `accept` and
+`sock_read` takes a duration, an `int | None` or `None`. 0 POLLS (the timeout
+IoError at once when nothing is there: accept 1506, read 1504); None waits
+with no deadline and an `int | None` holding either does the same. The peer
+acts only some 50 ms after each hold, so every None wait is a real park (read
+as a poll it would be the timeout error). Both backends; each step adds its
+digit: 1+10+100+1000+10000+100000 = 111111."""
+import time
+task pick(none: bool) -> int | None:
+    """None, or a 0 ms poll."""
+    if none:
+        return None
+    return 0
+
+task peer(port: int, hold: Chan[int]) -> int ! IoError:
+    """Connect, then write twice, each a while after its hold."""
+    g: int = recv(hold)
+    time.sleep(50ms)
+    c: Socket = connect("127.0.0.1", port) !
+    g2: int = recv(hold)
+    time.sleep(50ms)
+    n: int = sock_write(c, "hello") !
+    g3: int = recv(hold)
+    time.sleep(50ms)
+    n2: int = sock_write(c, "again") !
+    g4: int = recv(hold)
+    close(c)
+    return 0
+
+task main() -> int ! IoError:
+    """111111 when every poll timed out and every None wait completed."""
+    mut out: int = 0
+    l: Socket = listen(0) !
+    port: int = sock_port(l)
+    hold: Chan[int] = Chan()
+    match accept(l, timeout=0):
+        case IoError(p, code):
+            if code == 1506:
+                out += 1
+        case c0:
+            out += 1000000
+    match accept(l, timeout=pick(False)):
+        case IoError(p2, code2):
+            if code2 == 1506:
+                out += 10
+        case c1:
+            out += 1000000
+    with Domain() as d:
+        w = spawn peer(port, hold) inside d
+        send(hold, 1)
+        s: Socket = accept(l, timeout=pick(True)) !
+        out += 100
+        match sock_read(s, 5, timeout=pick(False)):
+            case IoError(p3, code3):
+                if code3 == 1504:
+                    out += 1000
+            case got:
+                out += 1000000
+        send(hold, 1)
+        got2: str = sock_read(s, 5, timeout=pick(True)) !
+        if got2 == "hello":
+            out += 10000
+        send(hold, 1)
+        got3: str = sock_read(s, 5, timeout=None) !
+        if got3 == "again":
+            out += 100000
+        send(hold, 1)
+        rw = await w
+        match rw:
+            case IoError(p4, code4):
+                out += 1000000
+            case v:
+                pass
+        close(s)
+    close(l)
+    return out
+
+# @case timeout_optional_negative_fault
+"""DEC-TIMEOUT-1 (a): a negative duration in an `int | None` faults like a
+negative int, with the same text and site on both backends (the None the
+optional may hold is read only from its own flag, never from a value)."""
+
+task pick(n: int) -> int | None:
+    """A negative duration, as an optional."""
+    if n > 100:
+        return None
+    return n - 5
+
+task main() -> int ! IoError:
+    """Faults at the read."""
+    l: Socket = listen(0) !
+    c: Socket = connect("127.0.0.1", sock_port(l)) !
+    s: Socket = accept(l)!
+    got: str = sock_read(s, 5, timeout=pick(0)) !
+    print(got)
+    return 0
+
+# @case timeout_int_min_fault
+"""A plain int timeout holding INT64_MIN, the bit pattern an `int | None`'s
+None travels as on the VM, faults as a negative: only an optional's own flag
+reads as None."""
+
+task main() -> int ! IoError:
+    """Faults at the accept."""
+    l: Socket = listen(0) !
+    m: int = -9223372036854775807 - 1
+    c: Socket = accept(l, timeout=m) !
+    close(c)
+    return 0
+
+# @case timeout_optional_int_min_fault
+"""An `int | None` holding INT64_MIN faults as a negative, never reads as
+None."""
+
+task pick(n: int) -> int | None:
+    """INT64_MIN as an optional, unless asked for None."""
+    if n > 100:
+        return None
+    return -9223372036854775807 - 1 + n
+
+task main() -> int ! IoError:
+    """Faults at the accept."""
+    l: Socket = listen(0) !
+    c: Socket = accept(l, timeout=pick(0)) !
+    close(c)
+    return 0
+
+# @case connect_timeout_rule
+"""DEC-TIMEOUT-1 (a) for `connect`: `timeout=0` POLLS and `timeout=None` (or
+an `int | None` holding None) waits with no deadline. An AF_UNIX connect to a
+live listener completes on the first step, so the poll connects (+1, it
+faulted before); a None and an optional None connect over TCP (+10, +100), and
+a poll of a TCP connect is either connected or an IoError (the timeout when
+the handshake had not finished), never a fault (+1000). Both backends: 1111."""
+
+task pick(none: bool) -> int | None:
+    """None, or a 0 ms poll."""
+    if none:
+        return None
+    return 0
+
+task main() -> int ! IoError:
+    """1111 when every form connected or timed out as its rule says."""
+    mut out: int = 0
+    path: str = "connect_timeout_rule.sock"
+    u: Socket = listen(path) !
+    match connect(path, timeout=0):
+        case IoError(p, code):
+            out += 100000
+        case uc:
+            out += 1
+            close(uc)
+    close(u)
+    l: Socket = listen(0) !
+    port: int = sock_port(l)
+    match connect("127.0.0.1", port, timeout=None):
+        case IoError(p2, code2):
+            out += 100000
+        case c1:
+            out += 10
+            close(c1)
+    match connect("127.0.0.1", port, timeout=pick(True)):
+        case IoError(p3, code3):
+            out += 100000
+        case c2:
+            out += 100
+            close(c2)
+    match connect("127.0.0.1", port, timeout=pick(False)):
+        case IoError(p4, code4):
+            out += 1000
+        case c3:
+            out += 1000
+            close(c3)
+    close(l)
+    return out
+
+# @case tls_read_timeout_rule
+"""DEC-TIMEOUT-1 (a) for `read_tls` and `handshake_tls`: the checker and both
+backends take `timeout=0`, `timeout=None` and an `int | None` (each but the
+first refused before, 0 faulted). On a session that is not open each is a
+TlsError, never a fault (6)."""
+from tls import TlsConn, TlsError, read_tls, read_tls_bytes, handshake_tls
+
+task pick(none: bool) -> int | None:
+    """None, or a 0 ms poll."""
+    if none:
+        return None
+    return 0
+
+task main() -> int:
+    """6 when the six calls are TlsErrors, not faults."""
+    mut tc: TlsConn = None
+    mut n: int = 0
+    match read_tls(tc, 5, timeout=0):
+        case TlsError(m, dt):
+            n += 1
+        case k:
+            n += 10
+    match read_tls(tc, 5, timeout=None):
+        case TlsError(m2, dt2):
+            n += 1
+        case k2:
+            n += 10
+    match read_tls_bytes(tc, 5, timeout=pick(True)):
+        case TlsError(m3, dt3):
+            n += 1
+        case k3:
+            n += 10
+    match handshake_tls(tc, timeout=0):
+        case TlsError(m4, dt4):
+            n += 1
+        case k4:
+            n += 10
+    match handshake_tls(tc, timeout=None):
+        case TlsError(m5, dt5):
+            n += 1
+        case k5:
+            n += 10
+    match handshake_tls(tc, timeout=pick(False)):
+        case TlsError(m6, dt6):
+            n += 1
+        case k6:
+            n += 10
+    return n
+
+# @case read_tls_poll
+"""DEC-TIMEOUT-1 (a) over a real TLS session (the fixture pair as args): a
+`read_tls(c, n, timeout=0)` with nothing sent comes back at once as the
+timeout TlsError (+1); once the peer has written, a `timeout=None` read waits
+for it (+10). Both backends: 11."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, write_tls
+from tls import close_conn, last_error_is_timeout
+
+task server(cert: str, key: str, ready: Chan[int], hold: Chan[int]) -> int ! IoError:
+    """Handshake, write nothing until told, then write `hi`."""
+    ctx: TlsContext = server_context(cert, key)
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    mut tc: TlsConn = None
+    match accept_tls(ctx, c):
+        case TlsError(m, d):
+            return -1
+        case t:
+            tc = t
+    match handshake_tls(tc, timeout=5000):
+        case TlsError(hm, hd):
+            return -2
+        case ok:
+            pass
+    g: int = recv(hold)
+    match write_tls(tc, "hi"):
+        case TlsError(wm, wd):
+            return -3
+        case n:
+            pass
+    g2: int = recv(hold)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return 0
+
+task main() -> int:
+    """11 when the poll timed out and the None read got the data."""
+    a: List[str] = args()
+    ready: Chan[int] = Chan()
+    hold: Chan[int] = Chan()
+    mut out: int = 0
+    with Domain() as d:
+        srv = spawn server(a[0], a[1], ready, hold) inside d
+        port: int = recv(ready)
+        ctx: TlsContext = client_context(a[0])
+        match connect("127.0.0.1", port):
+            case IoError(p, code):
+                return -10
+            case c:
+                mut tc: TlsConn = None
+                match connect_tls(ctx, c, "localhost"):
+                    case TlsError(m, dd):
+                        return -11
+                    case t:
+                        tc = t
+                match handshake_tls(tc, timeout=None):
+                    case TlsError(hm, hd):
+                        return -12
+                    case ok:
+                        pass
+                match read_tls(tc, 16, timeout=0):
+                    case TlsError(rm, rd):
+                        if last_error_is_timeout():
+                            out += 1
+                    case early:
+                        out += 1000
+                send(hold, 1)
+                match read_tls(tc, 16, timeout=None):
+                    case TlsError(rm2, rd2):
+                        out += 1000
+                    case body:
+                        if body == "hi":
+                            out += 10
+                send(hold, 1)
+                close_conn(tc)
+                close(c)
+        close_context(ctx)
+        rs = await srv
+        match rs:
+            case IoError(q, code):
+                return -14
+            case v:
+                if v != 0:
+                    return -15
+    return out
+
+# @case http_knob_rule
+"""DEC-TIMEOUT-1 (a) for `http`'s knobs (gitea #2004): `serve_ready` with
+`read_timeout=None`, `write_timeout=None`, `request_timeout=None` and
+`idle_timeout=0` (no keep-alive wait). A request sent 300 ms after the
+connect is answered `200` (+1: a polled read would have been a 408) and,
+with no next request already sent, the connection is closed at once (+10).
+Two requests in one write, the first exactly one 4096-byte read long so the
+second is still unread when the first is answered, are both answered (+100:
+the idle poll serves a request already sent); an `httpclient.get` with
+`io_timeout=None` gets its `200` (+1000). `write_timeout=None` is not told
+apart from a poll here (the replies are small). Both backends: 1111."""
+from http import serve_ready, Request, Response, response
+from httpclient import get, ClientResponse, ClientError
+import time
+struct Hi:
+    """Answers `hi`."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """`hi`."""
+        return response(200, "hi")
+
+task read_all(c: Socket) -> str:
+    """Read until end of stream or a 2 s silence (`T` appended)."""
+    mut got: str = ""
+    mut more: bool = True
+    while more:
+        match sock_read(c, 4096, timeout=2000):
+            case IoError(rp, rcode):
+                return got + "T"
+            case data:
+                if data == "":
+                    more = False
+                got = got + data
+    return got
+
+task one(port: int) -> int:
+    """+1 for the 200, +10 when the server then closed by itself."""
+    mut n: int = 0
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            return 0
+        case c:
+            time.sleep(300ms)
+            _ = sock_write(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            got: str = read_all(c)
+            if got.startswith("HTTP/1.1 200"):
+                n += 1
+            if not got.endswith("T"):
+                n += 10
+            close(c)
+    return n
+
+task two(port: int) -> int:
+    """100 when both pipelined requests are answered."""
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            return 0
+        case c:
+            q: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+            head: str = "GET / HTTP/1.1\r\nHost: x\r\nX-Pad: "
+            pad: str = "p" * (4096 - len(head) - 4)
+            first: str = head + pad + "\r\n\r\n"
+            _ = sock_write(c, first + q)
+            got: str = read_all(c)
+            close(c)
+            if got.count("HTTP/1.1 200") == 2:
+                return 100
+    return 0
+
+task main() -> int:
+    """1111 when every knob read its None or 0 as the rule says."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn serve_ready(0, Hi(1), ready, read_timeout=None,
+                                write_timeout=None, stop=stop,
+                                drain_timeout=10, request_timeout=None,
+                                idle_timeout=0) inside d
+        port: int = recv(ready)
+        ok += one(port)
+        ok += two(port)
+        match get("http://127.0.0.1:" + str(port) + "/", io_timeout=None):
+            case ClientError(m, code):
+                pass
+            case r:
+                if r.status == 200:
+                    ok += 1000
+        send(stop, 1)
+        n = await srv
+    return ok
+
+# @case http_request_timeout_zero_fault
+"""DEC-TIMEOUT-3 (gitea #2004): `request_timeout=0` faults in `serve`, since
+every request would be late."""
+from http import serve, Request, Response, response
+
+struct Hi:
+    """Answers `hi`."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """`hi`."""
+        return response(200, "hi")
+
+task main() -> int ! IoError:
+    """Faults before it listens."""
+    zero: int = 0
+    n: int = serve(0, Hi(1), request_timeout=zero) !
+    return n
+
+# @case httpclient_timeout_zero_fault
+"""DEC-TIMEOUT-5 (gitea #2004): `io_timeout=0` faults in the call, since a
+polled connect would fail every request."""
+from httpclient import get, ClientResponse, ClientError
+
+task main() -> int:
+    """Faults before it dials."""
+    zero: int = 0
+    match get("http://127.0.0.1:1/", io_timeout=zero):
+        case ClientError(m, code):
+            return code
+        case r:
+            return r.status
+    return 0
+
+# @case http_read_timeout_negative_fault
+"""gitea #2004: a negative `read_timeout` faults in `serve` before it
+listens, not in every connection's handler."""
+from http import serve, Request, Response, response
+
+struct Hi:
+    """Answers `hi`."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """`hi`."""
+        return response(200, "hi")
+
+task main() -> int ! IoError:
+    """Faults before it listens."""
+    n: int = serve(0, Hi(1), read_timeout=-1) !
+    return n
+
+# @case http_max_conn_requests
+"""`serve_ready` with `max_conn_requests=3`: on one kept-alive connection the
+first two responses say `Connection: keep-alive` (+1), the third says
+`Connection: close` (+10) and the server then closes the connection, an end
+of stream rather than a 2 s silence (+100); a new connection is served
+(+1000). Both backends: 1111."""
+from http import serve_ready, Request, Response, response
+struct Hi:
+    """Answers `hi`."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """`hi`."""
+        return response(200, "hi")
+
+task reply(c: Socket) -> str:
+    """One response (its body is `hi`), or what came before a 2 s silence or
+    the end of stream, `T` or `E` appended."""
+    mut got: str = ""
+    while not got.endswith("\r\n\r\nhi"):
+        match sock_read(c, 4096, timeout=2000):
+            case IoError(rp, rcode):
+                return got + "T"
+            case data:
+                if data == "":
+                    return got + "E"
+                got = got + data
+    return got
+
+task capped(port: int) -> int:
+    """+1, +10 and +100 as the docstring says."""
+    mut n: int = 0
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            return 0
+        case c:
+            q: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+            mut kept: int = 0
+            for i in range(2):
+                _ = sock_write(c, q)
+                if "Connection: keep-alive" in reply(c):
+                    kept += 1
+            if kept == 2:
+                n += 1
+            _ = sock_write(c, q)
+            if "Connection: close" in reply(c):
+                n += 10
+            match sock_read(c, 4096, timeout=2000):
+                case IoError(rp, rcode):
+                    pass
+                case rest:
+                    if rest == "":
+                        n += 100
+            close(c)
+    return n
+
+task fresh(port: int) -> int:
+    """1000 when a new connection is answered."""
+    match connect("127.0.0.1", port, timeout=2000):
+        case IoError(ep, code):
+            return 0
+        case c:
+            _ = sock_write(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            got: str = reply(c)
+            close(c)
+            if got.startswith("HTTP/1.1 200"):
+                return 1000
+    return 0
+
+task main() -> int:
+    """1111 when the third response closed the connection."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn serve_ready(0, Hi(1), ready, stop=stop, drain_timeout=10,
+                                max_conn_requests=3) inside d
+        port: int = recv(ready)
+        ok += capped(port)
+        ok += fresh(port)
+        send(stop, 1)
+        n = await srv
+    return ok
+
+# @case http_max_conn_requests_pipelined
+"""`max_conn_requests=1` and a client that pipelines past it: the second
+request arrives while the handler (which parks) is still answering the
+first, so it is unread when the connection closes. The close drains it, so
+the client gets the whole 2 MB response (+1) and then a clean end of stream
+(+10), not an RST that cuts the response short. Both backends: 11."""
+from http import serve_ready, Request, Response, response
+import time
+struct Big:
+    """2 MB after a short park."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """The body, once the second request is surely in flight."""
+        time.sleep(300ms)
+        return response(200, "x" * 2000000)
+
+task main() -> int:
+    """+1 for the whole body, +10 for the end of stream after it."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn serve_ready(0, Big(1), ready, stop=stop, drain_timeout=10,
+                                max_conn_requests=1) inside d
+        port: int = recv(ready)
+        match connect("127.0.0.1", port, timeout=2000):
+            case IoError(ep, code):
+                ok = 0
+            case c:
+                q: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+                _ = sock_write(c, q)
+                time.sleep(100ms)
+                _ = sock_write(c, q)
+                mut total: int = 0
+                mut head: int = -1
+                mut ended: bool = False
+                mut more: bool = True
+                while more:
+                    match sock_read(c, 65536, timeout=5000):
+                        case IoError(rp, rcode):
+                            more = False
+                        case data:
+                            if data == "":
+                                ended = True
+                                more = False
+                            else:
+                                if head < 0:
+                                    head = data.find("\r\n\r\n") + 4
+                                total += len(data)
+                close(c)
+                if head > 3 and total - head == 2000000:
+                    ok += 1
+                if ended:
+                    ok += 10
+        send(stop, 1)
+        n = await srv
+    return ok
+
+# @case http_max_conn_requests_negative_fault
+"""A negative `max_conn_requests` faults in `serve` before it listens."""
+from http import serve, Request, Response, response
+
+struct Hi:
+    """Answers `hi`."""
+    tag: int
+
+    def handle(self, req: Request) -> Response:
+        """`hi`."""
+        return response(200, "hi")
+
+task main() -> int ! IoError:
+    """Faults before it listens."""
+    n: int = serve(0, Hi(1), max_conn_requests=-1) !
+    return n
+
+# @case httpclient_total_timeout
+"""docs/dos-census.md row C1 (gitea #1973): a raw server answers with a
+`Content-Length: 40` head and then drips the body one byte per 50 ms, inside
+every `io_timeout`. With `total_timeout=400` the request ends as
+`err_timeout` (4) long before the 2 s drip is done (+1); with
+`total_timeout=None` it waits for the whole body (+10). Both backends:
+11."""
+from httpclient import get, ClientResponse, ClientError
+import time
+task drip(c: Socket) -> int:
+    """Read the request, then the head and 40 bytes one by one."""
+    got = sock_read(c, 4096)
+    _ = sock_write(c, "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n")
+    mut i: int = 0
+    mut alive: bool = True
+    while i < 40 and alive:
+        time.sleep(50ms)
+        match sock_write(c, "x"):
+            case IoError(wp, wc):
+                alive = False
+            case n:
+                pass
+        i += 1
+    return 0
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """Drip two replies, one per connection."""
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    mut k: int = 0
+    while k < 2:
+        c: Socket = accept(s)!
+        n: int = drip(c)
+        close(c)
+        k += 1
+    close(s)
+    return 0
+
+task main() -> int:
+    """11 when the total bound cut the drip and None did not."""
+    ready: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn server(ready) inside d
+        port: int = recv(ready)
+        url: str = "http://127.0.0.1:" + str(port) + "/"
+        match get(url, io_timeout=1000, total_timeout=400):
+            case ClientError(m, code):
+                if code == 4:
+                    ok += 1
+            case r:
+                pass
+        match get(url, io_timeout=1000, total_timeout=None):
+            case ClientError(m2, code2):
+                pass
+            case r2:
+                if len(r2.body) == 40:
+                    ok += 10
+        rs = await srv
+    return ok
+
+# @case httpclient_session_total_timeout
+"""docs/dos-census.md row C1 (gitea #1973) through a `client_session` (its own
+deadline, taken when the session picks the call up): a raw server answers with a
+`Content-Length: 40` head and then drips the body one byte per 50 ms, inside
+every `io_timeout`. With `total_timeout=400` the request ends as
+`err_timeout` (4) long before the 2 s drip is done (+1); with
+`total_timeout=None` it waits for the whole body (+10). Both backends:
+11."""
+from httpclient import client_session, client_get, client_stop
+from httpclient import ClientCall, ClientReply, ClientResponse, ClientError
+import time
+task drip(c: Socket) -> int:
+    """Read the request, then the head and 40 bytes one by one."""
+    got = sock_read(c, 4096)
+    _ = sock_write(c, "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n")
+    mut i: int = 0
+    mut alive: bool = True
+    while i < 40 and alive:
+        time.sleep(50ms)
+        match sock_write(c, "x"):
+            case IoError(wp, wc):
+                alive = False
+            case n:
+                pass
+        i += 1
+    return 0
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """Drip two replies, one per connection."""
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    mut k: int = 0
+    while k < 2:
+        c: Socket = accept(s)!
+        n: int = drip(c)
+        close(c)
+        k += 1
+    close(s)
+    return 0
+
+task main() -> int:
+    """11 when the total bound cut the drip and None did not."""
+    ready: Chan[int] = Chan()
+    calls: Chan[ClientCall] = Chan()
+    replies: Chan[ClientReply] = Chan()
+    mut ok: int = 0
+    with Domain(20000ms) as d:
+        srv = spawn server(ready) inside d
+        sess = spawn client_session(calls, replies) inside d
+        port: int = recv(ready)
+        url: str = "http://127.0.0.1:" + str(port) + "/"
+        match client_get(calls, replies, url, io_timeout=1000,
+                         total_timeout=400):
+            case ClientError(m, code):
+                if code == 4:
+                    ok += 1
+            case r:
+                pass
+        match client_get(calls, replies, url, io_timeout=1000,
+                         total_timeout=None):
+            case ClientError(m2, code2):
+                pass
+            case r2:
+                if len(r2.body) == 40:
+                    ok += 10
+        client_stop(calls)
+        rs = await srv
+        n = await sess
+    return ok
+
+# @case httpclient_chunked_wire_cap
+"""docs/dos-census.md row C4 (gitea #1973): a chunked reply of 1-byte chunks,
+each behind a 70-byte chunk extension (the size line's cap is 80), decodes to
+little but costs 77 wire bytes a byte. Past twice `max_response_bytes` (32 MiB) of wire the reply
+is `err_too_large` (7), before the decoded body nears the cap. Both
+backends: 7."""
+from httpclient import get, ClientResponse, ClientError
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """One reply: the head, then 1 MiB blocks of tiny chunks until the client
+    goes away (or 40 MiB were sent), then the terminator."""
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    got = sock_read(c, 4096)
+    _ = sock_write(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    one: str = "1;" + "e" * 70 + "\r\na\r\n"
+    block: str = one * (1048576 // len(one))
+    mut sent: int = 0
+    mut alive: bool = True
+    while alive and sent < 41943040:
+        match sock_write(c, block):
+            case IoError(wp, wc):
+                alive = False
+            case n:
+                sent += n
+    if alive:
+        _ = sock_write(c, "0\r\n\r\n")
+    close(c)
+    close(s)
+    return 0
+
+task main() -> int:
+    """7 when the wire cap ended the reply."""
+    ready: Chan[int] = Chan()
+    mut out: int = 0
+    with Domain(60000ms) as d:
+        srv = spawn server(ready) inside d
+        port: int = recv(ready)
+        match get("http://127.0.0.1:" + str(port) + "/", io_timeout=10000):
+            case ClientError(m, code):
+                out = code
+            case r:
+                out = 100 + len(r.body) // 1000
+        rs = await srv
+    return out
+
+# @case httpclient_total_timeout_zero_fault
+"""DEC-TIMEOUT-5 for `total_timeout` (gitea #1973): 0 faults in the call,
+as `io_timeout`'s does."""
+from httpclient import get, ClientResponse, ClientError
+
+task main() -> int:
+    """Faults before it dials."""
+    zero: int = 0
+    match get("http://127.0.0.1:1/", total_timeout=zero):
+        case ClientError(m, code):
+            return code
+        case r:
+            return r.status
+    return 0
+
+# @case connect_untimed_default
+"""docs/dos-census.md row S6 (gitea #1975): an untimed `connect`. The test
+reads its compiled shape, not its run: the 30 s default sits in the timeout
+operand on both backends."""
+
+task main() -> int:
+    """1 when the dial fails, 0 when it connects."""
+    match connect("127.0.0.1", 1):
+        case IoError(p, c):
+            return 1
+        case s:
+            close(s)
+    return 0
+
+# @case httpclient_chunk_count_cap
+"""docs/dos-census.md row C4 (gitea #2010): the cheapest chunked shape,
+`1\r\na\r\n` (6 wire bytes a decoded byte), sent as three blocks just under
+3 MiB of wire (524286 chunks, under the wire cap of 32 MiB) and then the
+terminator. Past 262144 data chunks the reply is `err_too_large` with a
+text naming the chunks (71), well before the wire cap; without the count
+cap the whole reply decodes (107). Both backends: 71."""
+from httpclient import get, ClientResponse, ClientError
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """One reply: the head, then three blocks of 1-byte chunks (fewer if
+    the client goes away), then the terminator."""
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    got = sock_read(c, 4096)
+    _ = sock_write(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    block: str = "1\r\na\r\n" * (1048576 // 6)
+    mut sent: int = 0
+    mut alive: bool = True
+    while alive and sent + len(block) <= 3145728:
+        match sock_write(c, block):
+            case IoError(wp, wc):
+                alive = False
+            case n:
+                sent += n
+    if alive:
+        _ = sock_write(c, "0\r\n\r\n")
+    close(c)
+    close(s)
+    return 0
+
+task main() -> int:
+    """71 when the chunk-count cap ended the reply."""
+    ready: Chan[int] = Chan()
+    mut out: int = 0
+    with Domain(120000ms) as d:
+        srv = spawn server(ready) inside d
+        port: int = recv(ready)
+        match get("http://127.0.0.1:" + str(port) + "/", io_timeout=30000):
+            case ClientError(m, code):
+                out = code * 10
+                if m.find("chunks") >= 0:
+                    out += 1
+            case r:
+                out = 100 + len(r.body) // 65536
+        rs = await srv
+    return out
+
+# @case httpclient_trailer_split
+"""docs/dos-census.md row C4 (gitea #2023): the chunked decoder keeps only a
+trailer's last 3 bytes between reads. A trailer whose blank line arrives
+split at each point (after `\r`, `\r\n`, `\r\n\r`, and mid-field) still ends
+the body (+1 each), and a trailer over 64 KiB sent in two parts is
+`err_protocol` (5, +5000). Both backends: 5004 when every split reads
+separately or not (the result does not depend on how reads fall)."""
+from httpclient import get, ClientResponse, ClientError
+import time
+task server(ready: Chan[int], parts: List[str]) -> int ! IoError:
+    """One reply: the head and one data chunk, then `parts` with a pause
+    between them, so each tends to arrive in a read of its own."""
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    got = sock_read(c, 4096)
+    _ = sock_write(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n")
+    for p in parts:
+        time.sleep(30ms)
+        match sock_write(c, p):
+            case IoError(wp, wc):
+                break
+            case n:
+                pass
+    close(c)
+    close(s)
+    return 0
+
+task fetch(parts: List[str]) -> int:
+    """1 for the body `abc`, 5000 for err_protocol, 0 otherwise."""
+    ready: Chan[int] = Chan()
+    mut out: int = 0
+    with Domain(30000ms) as d:
+        srv = spawn server(ready, parts) inside d
+        port: int = recv(ready)
+        match get("http://127.0.0.1:" + str(port) + "/", io_timeout=10000):
+            case ClientError(m, code):
+                if code == 5:
+                    out = code * 1000
+            case r:
+                if r.body == "abc":
+                    out = 1
+        rs = await srv
+    return out
+
+task main() -> int:
+    """5004 when every split ends the body and the big trailer fails."""
+    mut out: int = 0
+    out += fetch(["X-T: 1\r\n\r", "\n"])
+    out += fetch(["X-T: 1\r\n", "\r\n"])
+    out += fetch(["X-T: 1\r", "\n\r\n"])
+    out += fetch(["X-", "T: 1\r\n", "\r\n"])
+    out += fetch(["X-T: " + "v" * 40000, "w" * 40000 + "\r\n\r\n"])
+    return out
+
+# @case sqlparse_placeholder_overflow
+"""docs/dos-census.md row F11 (gitea #2017): a `$N` placeholder whose number
+does not fit an int is a SqlParseError instead of wrapping
+(`$18446744073709551617` read as `$1`); the largest int still parses.
+Both backends: 1111."""
+from sqlparse import parse_select, SqlParseError
+
+task too_large(sql: str) -> int:
+    """1 when `sql` is refused with the too-large text."""
+    match parse_select(sql):
+        case SqlParseError(m, p):
+            if m == "placeholder number too large" and p == 26:
+                return 1
+            return 0
+        case s:
+            return 0
+    return 0
+
+task main() -> int:
+    """1111 when both wrapping numbers are refused and the edge parses."""
+    mut out: int = 0
+    out += too_large("SELECT a FROM t WHERE a = $18446744073709551617")
+    out += 10 * too_large("SELECT a FROM t WHERE a = $9223372036854775808")
+    match parse_select("SELECT a FROM t WHERE a = $9223372036854775807"):
+        case SqlParseError(m, p):
+            out += 0
+        case s:
+            out += 100
+    match parse_select("SELECT a FROM t WHERE a = $007"):
+        case SqlParseError(m, p):
+            out += 0
+        case s:
+            out += 1000
+    return out
+
+# @case fifo_read_parks
+"""docs/dos-census.md row F3 (gitea #2019), POSIX: `fs.read_file` of a FIFO
+whose writer is silent parks its task on the descriptor and holds no file
+helper. Nine such reads at once (the pool has at most eight helpers) leave a
+ticker's twenty `fs.stat` calls running, and its go file then lets the writer
+write `go` and close. Were the reads to hold helpers, the stats would wait
+behind them until the writer gave up and wrote `late`. Both backends: 1."""
+import fs
+import subprocess
+
+task reader(p: str, out: Chan[str]) -> int:
+    """Sends the whole of the FIFO `p`, or `err`."""
+    match fs.read_file(p):
+        case IoError(q, c):
+            send(out, "err")
+        case data:
+            send(out, data)
+    return 0
+
+task ticker(p: str, go: str) -> int ! IoError:
+    """Twenty stats of `p`, then the go file: 20."""
+    mut n: int = 0
+    while n < 20:
+        s: fs.Stat = fs.stat(p) !
+        n += 1
+    fs.write_file(go, "x") !
+    return n
+
+task main() -> int ! IoError:
+    """1: one reader has `go`, the rest the end."""
+    subprocess.run(["sh", "-c", "rm -f velo_f3.tmp velo_f3_go.tmp; mkfifo velo_f3.tmp; exec 3<>velo_f3.tmp; (i=0; while [ ! -f velo_f3_go.tmp ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; if [ -f velo_f3_go.tmp ]; then echo go >&3; else echo late >&3; fi) > /dev/null 2>&1 &"]) !
+    keep: File = open("velo_f3.tmp") !
+    out: Chan[str] = Chan()
+    mut total: int = 0
+    with Domain() as d:
+        mut i: int = 0
+        while i < 9:
+            r = spawn reader("velo_f3.tmp", out) inside d
+            i += 1
+        t = spawn ticker("velo_f3.tmp", "velo_f3_go.tmp") inside d
+        mut k: int = 0
+        while k < 9:
+            got: str = recv(out)
+            if got == "go\n":
+                total += 1
+            elif got == "late\n":
+                total += 100
+            elif got != "":
+                total += 1000
+            k += 1
+        n: int = (await t) !
+        if n != 20:
+            total += 10000
+    close(keep)
+    subprocess.run(["sh", "-c", "rm -f velo_f3.tmp velo_f3_go.tmp"]) !
+    return total
+
+# @case fifo_read_in_place
+"""docs/dos-census.md row F3 (gitea #2019), POSIX: where `fs.read_file` of a
+FIFO is no park site (here inside a Domain body on the VM) it waits for the
+descriptor in place and still reads to the end: the writer's two parts,
+`aaabbb`. Both backends: 1."""
+import fs
+import subprocess
+
+task main() -> int ! IoError:
+    """1 when both parts arrive."""
+    subprocess.run(["sh", "-c", "rm -f velo_f3b.tmp; mkfifo velo_f3b.tmp; exec 3<>velo_f3b.tmp; (sleep 0.2; printf aaa >&3; sleep 0.2; printf bbb >&3; sleep 0.1) > /dev/null 2>&1 &"]) !
+    mut z: str = ""
+    with Domain() as d:
+        z = fs.read_file("velo_f3b.tmp") !
+    subprocess.run(["sh", "-c", "rm -f velo_f3b.tmp"]) !
+    if z == "aaabbb":
+        return 1
+    return 0
+
+# @case mount_max_queue_default
+"""docs/dos-census.md row H12 (gitea #2020, DEC-DOS-13): a `mount` caps its
+resource's queue at 1024 waiting calls by default. With 1023 calls queued the
+1024th is still taken, the 1025th is answered `503` + `Retry-After: 1` at once
+(were there no cap it would wait like the rest, and with no resource running
+the program would deadlock), and `max_queue=0` sets no cap. Then the resource
+answers all 1025. Both backends: 111."""
+from http import Request, Response, router, mount, serve_resource, response
+import time
+struct Ok:
+    """Answers 200."""
+    n: int
+    def handle(mut self, req: Request) -> Response:
+        """200."""
+        self.n += 1
+        return response(200, "ok")
+
+task asker(inbox: Chan[Request, Response], done: Chan[int]) -> int:
+    """One call straight to the inbox; sends its status."""
+    rep: Response = ask(inbox, Request("GET", "/c", "HTTP/1.1", [], ""))
+    send(done, rep.status)
+    return 0
+
+task via_mount(inbox: Chan[Request, Response], no_cap: bool, done: Chan[int]) -> int:
+    """One call through a mount with the default cap or `max_queue=0`;
+    sends its status, 5031 for a 503 carrying `retry-after: 1`."""
+    mut r = router()
+    if no_cap:
+        mount(r, "/c", inbox, max_queue=0)
+    else:
+        mount(r, "/c", inbox)
+    rep: Response = r.handle(Request("GET", "/c", "HTTP/1.1", [], ""))
+    mut s: int = rep.status
+    if s == 503:
+        for h in rep.headers:
+            if h.name == "retry-after" and h.value == "1":
+                s = 5031
+    send(done, s)
+    return 0
+
+task wait_len(inbox: Chan[Request, Response], n: int) -> bool:
+    """Whether `n` calls wait in `inbox` within 5000 sleeps of 1 ms."""
+    mut tries: int = 0
+    while len(inbox) < n:
+        if tries >= 5000:
+            return False
+        time.sleep(1ms)
+        tries += 1
+    return True
+
+task main() -> int:
+    """111: the 503 at 1025, no cap at 0, and every queued call answered."""
+    inbox: Chan[Request, Response] = Chan()
+    done: Chan[int] = Chan()
+    mut out: int = 0
+    with Domain(isolate=True) as d:
+        mut i: int = 0
+        while i < 1023:
+            a = spawn asker(inbox, done) inside d
+            i += 1
+        if not wait_len(inbox, 1023):
+            d.cancel()
+            return out
+        b = spawn via_mount(inbox, False, done) inside d
+        if not wait_len(inbox, 1024):
+            d.cancel()
+            return out
+        c = spawn via_mount(inbox, False, done) inside d
+        if recv(done) == 5031:
+            out += 1
+        e = spawn via_mount(inbox, True, done) inside d
+        if not wait_len(inbox, 1025):
+            d.cancel()
+            return out
+        out += 10
+        res = spawn serve_resource(Ok(0), inbox) inside d
+        mut oks: int = 0
+        mut k: int = 0
+        while k < 1025:
+            if recv(done) == 200:
+                oks += 1
+            k += 1
+        if oks == 1025:
+            out += 100
+        d.cancel()
+    return out
+
+# @case mount_max_queue_negative_fault
+"""docs/dos-census.md row H12 (gitea #2020): a negative `max_queue` faults in
+`mount` instead of turning the cap off."""
+from http import Request, Response, router, mount
+
+task main() -> int:
+    """Faults before the row is added."""
+    inbox: Chan[Request, Response] = Chan()
+    mut r = router()
+    mount(r, "/c", inbox, max_queue=-1)
+    return 0
+
+# @case mount_ask_timeout_504
+"""gitea #24 (PT-S2b, DEC-PT-26 (b)): a mount answers `504` when its
+resource has not answered within `ask_timeout`; `None` waits with no bound,
+and the default (30 s) lets an answering resource through. Both backends:
+111."""
+from http import Request, Response, router, mount, serve_resource, response
+struct Ok:
+    """Answers 200."""
+    n: int
+    def handle(mut self, req: Request) -> Response:
+        """200."""
+        self.n += 1
+        return response(200, "ok")
+
+task via_mount(inbox: Chan[Request, Response], tmo: int | None, dflt: bool, done: Chan[int]) -> int:
+    """One call through a mount; sends its status."""
+    mut r = router()
+    if dflt:
+        mount(r, "/c", inbox)
+    else:
+        mount(r, "/c", inbox, ask_timeout=tmo)
+    rep: Response = r.handle(Request("GET", "/c", "HTTP/1.1", [], ""))
+    send(done, rep.status)
+    return 0
+
+task main() -> int:
+    """111: a 504 with nobody answering, then None and the default answered."""
+    inbox: Chan[Request, Response] = Chan()
+    done: Chan[int] = Chan()
+    mut out: int = 0
+    with Domain(isolate=True) as d:
+        a = spawn via_mount(inbox, 20ms, False, done) inside d
+        if recv(done) == 504:
+            out += 1
+        res = spawn serve_resource(Ok(0), inbox) inside d
+        b = spawn via_mount(inbox, None, False, done) inside d
+        if recv(done) == 200:
+            out += 10
+        c = spawn via_mount(inbox, None, True, done) inside d
+        if recv(done) == 200:
+            out += 100
+        d.cancel()
+    return out
+
+# @case mount_ask_timeout_negative_fault
+"""gitea #24 (PT-S2b): a negative `ask_timeout` faults in `mount`."""
+from http import Request, Response, router, mount
+
+task main() -> int:
+    """Faults before the row is added."""
+    inbox: Chan[Request, Response] = Chan()
+    mut r = router()
+    neg: int = -1
+    mount(r, "/c", inbox, ask_timeout=neg)
+    return 0
+
+# @case mount_ask_timeout_zero_fault
+"""gitea #24 (PT-S2b): `ask_timeout=0` faults in `mount` (DEC-TIMEOUT-3's
+rule: a poll would answer 504 to a call the resource still runs)."""
+from http import Request, Response, router, mount
+
+task main() -> int:
+    """Faults before the row is added."""
+    inbox: Chan[Request, Response] = Chan()
+    mut r = router()
+    zero: int = 0
+    mount(r, "/c", inbox, ask_timeout=zero)
+    return 0

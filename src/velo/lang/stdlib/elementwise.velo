@@ -1,0 +1,490 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `elementwise` standard-library module: `@elementwise`, a user-written
+# fused elementwise kernel macro (tensor macro epic TM-S1, gitea #50,
+# DEC-50-META, docs/tensor-macro-design.md). It is the `@fused`-class escape
+# hatch DEC-50-META deferred, generalised: the compiler's own automatic
+# fusion (`lower_fused_bind`, T5) already fuses a chain of `+ - *`/`relu()`
+# over named tensors into one loop with ZERO surface, but its kernel set is
+# closed (no `exp`/`tanh`, no tensor-scalar broadcast, no division) — every
+# operation outside that set is a hand-written per-element loop today
+# (`examples/grad_descent.velo`'s `w = w - lr * g`, verbatim, before this
+# macro existed). `@elementwise` lets a caller name the missing kernel
+# itself, in ordinary velo, and get the SAME one-loop fusion the automatic
+# pass gives the closed set.
+#
+# `n` IS ANY INT-VALUED EXPRESSION, NOT ONLY A LITERAL (DEC-TM-15, gitea
+# #120, classifier epic slice C10). TM-S1 shipped requiring `n` to be an
+# `Int` AST literal -- a structural check `elementwise` made itself, before
+# any type existed to consult -- which refused a runtime-sized tensor
+# outright (`@elementwise(len(t), ...)` read "n must be an integer
+# literal"). That check is GONE, and `n` rides into `reshape[..]()`'s
+# bracket and `range(..)`'s call everywhere it used to -- EXCEPT that a
+# NON-TRIVIAL `n` (anything but a bare `Int` literal or a bare `Ident`) is
+# first bound ONCE, up front, to a hidden `ew_n` local (`Let("ew_n", ...,
+# n)`, exactly like `ew_fo`/`ew_fi<i>`), and `ew_n` -- never the caller's
+# own expression a second time -- is what rides into every site instead.
+# (Review-caught: splicing a SIDE-EFFECTING `n` verbatim into each of those
+# k+2 sites, as the first cut of this slice did, calls it k+2 times instead
+# of once -- unlike an ordinary call's argument, which is always evaluated
+# exactly once. See `elementwise`'s own docstring below for the pin.) A
+# literal or a bare name is deliberately NOT hoisted: re-splicing either
+# has no observable effect (a literal computes nothing, and re-reading an
+# unmutated local between two macro-generated statements with no user code
+# between them yields the identical value), and UNLIKE a hoisted `ew_n`,
+# a bare `Int` still folds through the ordinary checker's own constant
+# evaluator (`try_fold_int`, which has no case for `Ident` and so cannot
+# see THROUGH a hoisted binding) -- hoisting one would have silently moved
+# every literal-`n`-against-a-static-tensor mismatch from a COMPILE error
+# to a run-time fault, which independent review's own `codegen.velo`/
+# `typecheck.velo` pins caught the moment they were run. Gitea #112
+# already taught `reshape` to accept a run-time extent there -- lifting
+# the macro's OWN redundant, stricter literal-only gate is the rest of the
+# fix, and every existing literal-`n` call keeps compiling and behaving
+# identically (a literal takes the un-hoisted fast path, and the ORDINARY
+# checker's static agreement check on it against a static tensor is
+# unchanged: still a COMPILE error on a mismatch, never a fault). "The
+# count comes from the tensor itself" (the item's own wording) is
+# therefore something the CALLER writes, not something `elementwise`
+# derives on its own behalf -- `n = len(t)` for a rank-1 operand,
+# `n = len(t) * len(t[0])` for a rank-2 one (or the already-built row
+# view's own `len()`, C6) -- because a `@macro` task's compile-time body
+# runs BEFORE Pass 2 resolves any type (DEC-MACRO-8), so `out`'s rank is
+# not a fact `elementwise` itself could ever branch on; the ordinary
+# checker resolves it once the expansion splices back in, for free,
+# exactly as it already resolves `out` not being tensor-typed. Every
+# tensor operand still builds its OWN `reshape[..]()` against the SAME
+# count expression, so two operands whose actual lengths disagree fault at
+# whichever one's `reshape` first disagrees with it -- no separate
+# agreement check was ever needed, static or dynamic.
+#
+# THE APPROACH: `@elementwise` is a STATEMENT macro
+# (`-> Stmt ! MacroError`, DEC-TM-2(a)) that takes a flat element COUNT
+# expression, an output tensor, a list of input tensors, a list of
+# placeholder names (one per input) and a scalar BODY expression written in
+# terms of those placeholders. It expands to: one `reshape[n]()` flat view
+# per tensor (output and every input — zero-copy, T4), a single
+# `for k in range(n)` loop, and inside it the caller's `body` with every
+# placeholder `Ident` STRUCTURALLY REWRITTEN to the matching input's k-th
+# flat-view read, stored into the output's k-th flat-view slot. This is the
+# macro system's FIRST tree-REWRITING macro (every earlier one only matched
+# or spliced verbatim) — `_elementwise_subst` below walks the full curated
+# `ast.Expr` sum recursively and rebuilds it, substituting as it goes.
+#
+# WHY A SECOND `@macro` TASK, NOT AN ORDINARY HELPER (review precedent,
+# `queryas.velo`'s own header): an ORDINARY (non-`@macro`) top-level task
+# that returns `ast.Expr` (or any curated sum) stays in the merged program
+# after macro expansion — only an `@macro`-TAGGED declaration is dropped
+# (`drop_macro_decls`) — and so is native-lowering-gate-checked like any
+# other declaration, even though it is only ever called from a macro body at
+# COMPILE time and never survives into a runtime call (`docs/
+# macro-codegen-design.md`'s MC-S2 "as shipped" §8.1 finding: a plain
+# `-> Expr` return can decline `task_ret_cgproto_crosses_boundary_ok` once
+# the program ALSO instantiates an unrelated generic elsewhere, and a
+# fallible `-> Expr ! MacroError` return declines even earlier). Tagging
+# `_elementwise_subst` itself `@macro` sidesteps this outright:
+# `macro_collect_reachable_tasks` (`typecheck.c`) seeds the macro
+# sub-program with EVERY `@macro`-tagged procedural task unconditionally
+# (not only ones actually invoked via `@name(...)` — confirmed by fence-lift
+# probe, TM-S1), so a `@macro` task may call another `@macro` task as an
+# ORDINARY function (macros-design.md's own purity table: "calls to other
+# `@macro` and ordinary pure tasks" are allowed) with no `@name(...)`
+# invocation syntax anywhere, and `drop_macro_decls` removes it from the
+# final program unconditionally on its decorator alone, never reaching the
+# native gate. `_elementwise_subst` is therefore never invoked via `@` at
+# any call site — it is a plain recursive function, called by name, that
+# happens to carry the decorator so it is dropped like its caller.
+#
+# EVERY helper in this module carries `@macro` for the same reason (review-
+# caught, TM-S1): `_exprs_as_list` returns `List[Expr] ! MacroError`, the
+# identical curated-`ast`-sum-bearing shape, so it needed the tag on its own
+# merits; `_require_ident`/`_names_as_list` return plain scalars/`List[str]`
+# and have no native-lowering-gate exposure of their own (`queryas.velo`'s
+# untagged `_sql_text_of`/`_check_columns` precedent), but are tagged
+# uniformly rather than left as a per-helper judgment call a future edit
+# could get wrong. (DEC-TM-15, gitea #120: `_require_int_literal`, which
+# used to be a third member of this uniformly-tagged group, is gone with
+# the check it backed.)
+#
+# HYGIENE (DEC-TM-3(a)): the macro's own binders — the flat views (`ew_fo`,
+# `ew_fi<i>`) and the loop variable (`ew_k`) — are ordinary `Let`/`For`
+# nodes in the reified result, so DEC-MACRO-5's existing binder-renaming
+# renames every occurrence of those literal names to the unforgeable
+# `___X___<n>` joint, INCLUDING the ones `_elementwise_subst` fabricates deep
+# inside the rewritten body (confirmed by fence-lift probe: a bare
+# `Ident("ew_k")` built by the recursive helper is renamed identically to
+# the `For` node's own binder, exactly the way `query_as` builds bare
+# `Ident("qa_res")` references elsewhere in its own reified tree and relies
+# on the same mechanism). A placeholder name that is NOT substituted (a bug
+# in this macro, or a body naming a placeholder outside `names`) is left as
+# a literal `Ident` in the spliced body — an ordinary UNBOUND NAME at the
+# splice site, since nothing in the caller's scope declares it: a compile
+# error, never a wrong number (the mandatory teeth case, DEC-TM-3). A
+# placeholder that happens to share a caller local's name, or one of the
+# tensor arguments' own names, is the caller's own choice (the body and the
+# argument names are both theirs) and works correctly: the substitution
+# looks up placeholders by NAME against `names`, so aliasing `w` as both
+# `out` and an input (the SGD-step shape below) reads then writes one flat
+# view's slot per `k`, exactly as `w = w - lr * g` would by hand.
+#
+# GUARD SEMANTICS (DEC-TM-4(a)): the loop stores only the FINAL value of
+# `body` per element — there is no intermediate tensor for a partial result
+# to be materialised into — so an ARMED numerical guard can never observe an
+# intermediate that the unfused, multi-statement form of the same
+# computation would have stored and trapped on (confirmed by fence-lift
+# probe: `1.0 / (1.0 + exp(0.0 - x))` at `x = -500.0` computes `exp(500)`,
+# which overflows to `+Inf`, but the FINAL sigmoid value is finite and
+# `+Inf` itself is never stored anywhere the guard watches — both backends
+# return success). A non-contiguous operand (a transposed view) FAULTS at
+# the `reshape` call with its own position, on both backends, exactly as a
+# hand-written `t.transpose().reshape[n]()` would.
+#
+# WHAT THE MACRO CHECKS, AND WHAT IT LEAVES TO THE ORDINARY CHECKER
+# (§4.1, DEC-TM-15): the macro itself raises a `MacroError` only for
+# STRUCTURAL problems it alone can see (before any type is resolved,
+# DEC-MACRO-8's synthesis-band posture) — `out`/an input not a bare
+# identifier, `inputs`/`names` length mismatch or a duplicate placeholder
+# name, and an `Opaque` anywhere in `body` (a lambda, a multi-axis
+# subscript `t[i, j]`, a keyword-argument call — none curated, §3.1 of the
+# design doc). `n` is checked by NEITHER the macro NOR a special case here
+# — it is an ordinary Expr that rides into `reshape[..]()`/`range(..)`
+# everywhere `n` itself is written, EXCEPT that a non-trivial `n` (not a
+# bare `Int`/`Ident`) is bound ONCE to the hidden `ew_n` local first, so a
+# side-effecting `n` runs exactly once, never once per site (a literal or
+# a bare name is spliced directly, unhoisted, which is what keeps a
+# literal foldable -- see the module header above). The ORDINARY checker
+# enforces everything that matters, for free, exactly as query_as's
+# generated body is: `out.reshape[..]()`/`input.reshape[..]()` against a
+# `[2, 3]`-shaped tensor is the SAME "names both counts" check a
+# hand-written `reshape[6]()` gets, so a literal-`n` mismatch against a
+# static tensor is a COMPILE error, never a silent truncation or a runtime
+# fault (unchanged since TM-S1); a run-time `n` (or a static `n` against a
+# dynamic tensor, gitea #112) is the run-time agreement `reshape` itself
+# already makes, one `reshape[..]()` call per operand against the SAME
+# count expression, so two operands whose actual lengths disagree fault at
+# whichever one's `reshape` first disagrees with it — no additional
+# cross-operand check was ever needed. `out`/every input not being
+# tensor-typed fails the same way (`reshape` is not a method of a
+# non-tensor type); the body's arithmetic is type-checked at the splice
+# site like hand-written code; and a placeholder the body never actually
+# reads still gets its flat-view `Let` built (one per INPUT, unconditionally
+# — the macro has no way to know an unused one from a used one without
+# walking `body` first, which it does anyway for the Opaque check but does
+# not special-case on) — harmless: an unread local `Let` is not an error,
+# and `parity.sh` confirms the unused view compiles and runs cleanly.
+"""elementwise: `@elementwise`, a user-written fused elementwise kernel
+macro (tensor macro epic TM-S1, gitea #50). `@elementwise(n, out, [inputs],
+[names], body)` takes `n` flat elements' worth of `out` and every input
+tensor as zero-copy `reshape[n]()` views and expands to ONE
+`for k in range(n)` loop that evaluates `body` (written in terms of the
+placeholder `names`, one per input) and stores the result into `out`'s
+k-th slot — the escape hatch for an elementwise operation outside the
+compiler's closed automatic-fusion kernel set (`exp`/`tanh`/a tensor-scalar
+broadcast/division), rank-agnostic, both backends, no C. See this module's
+own header for the full account of the tree-rewrite mechanism, the hygiene
+guarantee, and the guard semantics.
+
+@author Velo"""
+
+from ast import *
+
+
+@macro
+task _elementwise_subst(e: Expr, names: List[str],
+                        flats: List[str]) -> Expr ! MacroError:
+    """Structurally rewrite `e`: every `Ident` whose name matches an entry
+    of `names` becomes `Index(Ident(flats[i]), Ident("ew_k"))` — a read of
+    the matching input's flat view at the loop's own index — and every
+    other node is rebuilt with its children rewritten the same way. An
+    `Ident` that names neither a placeholder nor anything the caller
+    otherwise resolves is left untouched here and becomes an ordinary
+    UNBOUND NAME once spliced (the caller's own free reference, exactly as
+    `lr` in `wi - lr * gi` resolves against the enclosing task's scope).
+    `Opaque` — the reflection of any expression shape this module's curated
+    `ast.Expr` does not name, which includes BOTH a lambda and a multi-axis
+    subscript `t[i, j]` (a rank-2 `Index` reflects as `Opaque`, `ast.velo`'s
+    own doc on `Index`) — is refused BY NAME here rather than spliced
+    blind, since carrying it forward would silently drop whatever operation
+    it stood for."""
+    match e:
+        case Ident(name, pos, builtin):
+            mut i: int = 0
+            while i < len(names):
+                if names[i] == name:
+                    return Index(Ident(flats[i]), Ident("ew_k"))
+                i += 1
+            return e
+        case Int(text, pos):
+            return e
+        case Float(text, pos):
+            return e
+        case Str(text, pos):
+            return e
+        case Bool(value, pos):
+            return e
+        case NoneLit(pos):
+            return e
+        case Binary(op, lhs, rhs, pos):
+            nl: Expr = _elementwise_subst(lhs, names, flats)!
+            nr: Expr = _elementwise_subst(rhs, names, flats)!
+            return Binary(op, nl, nr)
+        case Unary(op, operand, pos):
+            no: Expr = _elementwise_subst(operand, names, flats)!
+            return Unary(op, no)
+        case Call(callee, args, ckwargs, pos):
+            # gitea #323 S3: `Call.kwargs` is now curated (previously a
+            # keyword argument forced the WHOLE call to `Opaque`, refused
+            # by this match's `case _:` below). The refusal was always
+            # deliberate (this module's own curated surface, and that
+            # arm's message, already name "a keyword argument" as an
+            # unsupported shape) -- restored explicitly here rather than
+            # silently dropping the keyword arguments by reconstructing a
+            # 2-field `Call`, exactly the "carrying it forward would
+            # silently drop whatever operation it stood for" principle
+            # this task's own docstring states for `Opaque`.
+            if len(ckwargs) != 0:
+                fail MacroError(
+                    "elementwise: the body contains an unsupported " +
+                    "expression shape (today: a lambda, a multi-axis " +
+                    "subscript, or a keyword argument -- none curated " +
+                    "inside an @elementwise body)")
+            nc: Expr = _elementwise_subst(callee, names, flats)!
+            nargs: List[Expr] = _elementwise_subst_list(args, names, flats)!
+            return Call(nc, nargs)
+        case Attr(base, name, pos):
+            nb: Expr = _elementwise_subst(base, names, flats)!
+            return Attr(nb, name)
+        case Index(base, index, pos):
+            nb: Expr = _elementwise_subst(base, names, flats)!
+            ni: Expr = _elementwise_subst(index, names, flats)!
+            return Index(nb, ni)
+        case Propagate(value, pos):
+            nv: Expr = _elementwise_subst(value, names, flats)!
+            return Propagate(nv)
+        case ListLit(elements, pos):
+            nel: List[Expr] = _elementwise_subst_list(elements, names, flats)!
+            return ListLit(nel)
+        case TupleLit(elements, pos):
+            nel: List[Expr] = _elementwise_subst_list(elements, names, flats)!
+            return TupleLit(nel)
+        case _:
+            fail MacroError(
+                "elementwise: the body contains an unsupported expression " +
+                "shape (today: a lambda, a multi-axis subscript, or a " +
+                "keyword argument -- none curated inside an @elementwise " +
+                "body)")
+
+
+@macro
+task _elementwise_subst_list(elements: List[Expr], names: List[str],
+                             flats: List[str]) -> List[Expr] ! MacroError:
+    """`_elementwise_subst` applied to every element of `elements`, in
+    order — `Call.args`/`ListLit.elements`/`TupleLit.elements` are each a
+    plain `List[Expr]` (gitea #69 JL-S4), so this is an ordinary forward
+    walk with no backward prepend needed."""
+    mut out: List[Expr] = []
+    mut i: int = 0
+    while i < len(elements):
+        out.append(_elementwise_subst(elements[i], names, flats)!)
+        i += 1
+    return out
+
+
+@macro
+task _require_ident(e: Expr, what: str) -> str ! MacroError:
+    """`e` must be a bare identifier (the caller's own tensor argument, or
+    one input among several) — `elementwise` never constructs one, so a
+    non-`Ident` argument is refused by name rather than spliced blind (an
+    expression like `t.transpose()` cannot be `reshape`d in place; the
+    caller must bind it to a name first). Tagged `@macro` (review-caught,
+    TM-S1): a plain scalar `str ! MacroError` return has no native-
+    lowering-gate concern of its OWN, but tagging every helper `@macro`
+    uniformly is the structural fix, not a per-helper judgment call — see
+    `_exprs_as_list`'s own doc below for the helper that actually needed
+    it, and `elementwise.velo`'s module header for the full argument."""
+    match e:
+        case Ident(name, pos, builtin):
+            return name
+        case _:
+            fail MacroError(f"elementwise: {what} must be a plain name")
+
+
+@macro
+task _names_as_list(names: Expr) -> List[str] ! MacroError:
+    """`names` must be a list literal of distinct plain identifiers, one
+    per input — the placeholder roster `_elementwise_subst` substitutes
+    against. Distinctness is checked here (an O(n^2) pairwise scan; a
+    kernel body names a handful of inputs, never enough for this to
+    matter) so that two inputs bound to the SAME placeholder name is a
+    named compile error rather than a silent "whichever came first"
+    resolution. Tagged `@macro` for the same uniform reason `_require_ident`
+    is."""
+    mut out: List[str] = []
+    match names:
+        case ListLit(elements, pos):
+            mut i: int = 0
+            while i < len(elements):
+                nm: str = _require_ident(elements[i], "each name")!
+                mut j: int = 0
+                while j < len(out):
+                    if out[j] == nm:
+                        fail MacroError(
+                            f"elementwise: placeholder name '{nm}' is " +
+                            "used more than once in names")
+                    j += 1
+                out.append(nm)
+                i += 1
+        case _:
+            fail MacroError("elementwise: names must be a list literal")
+    return out
+
+
+@macro
+task _exprs_as_list(inputs: Expr) -> List[Expr] ! MacroError:
+    """`inputs` must be a list literal — its elements ride through
+    verbatim (each is the CALLER's own argument expression, echoed into the
+    reified `reshape[n]()` call exactly as `query_as` echoes `conn`/`sql`,
+    which is why free-reference hygiene never has to resolve them). Tagged
+    `@macro` (review-caught, TM-S1) — UNLIKE `_require_ident`/
+    `_names_as_list`, this one is not merely a
+    uniform-tagging judgment call: `List[Expr] ! MacroError` IS a curated-
+    `ast`-sum-bearing return (a `List[Expr]`, not a plain scalar), exactly
+    the `docs/macro-codegen-design.md` §8.1 shape that stays in the merged
+    program and is native-lowering-gate-checked like any other declaration
+    once left untagged — silently, only once the program ALSO instantiates
+    an unrelated generic elsewhere, which is why an isolated probe of this
+    module alone did not surface it. Tagging it `@macro` is the same fix
+    `_elementwise_subst`/`_elementwise_subst_list` already use, for the
+    same reason: `drop_macro_decls` removes every `@macro`-tagged
+    declaration unconditionally, on its decorator alone, never reaching
+    that gate — regardless of whether the task is ever invoked via
+    `@name(...)` syntax (it never is; every helper here is called only as
+    an ordinary function from `elementwise`'s own compile-time body)."""
+    match inputs:
+        case ListLit(elements, pos):
+            return elements
+        case _:
+            fail MacroError("elementwise: inputs must be a list literal")
+
+
+@macro
+task elementwise(n: Expr, out: Expr, inputs: Expr, names: Expr, body: Expr) -> Stmt ! MacroError:
+    """Expand `@elementwise(n, out, [inputs...], [names...], body)` into a
+    single fused element loop (this module's own header carries the full
+    account). Checks, each a named `MacroError` (DEC-TM-2(a)/§4.1):
+
+      - `n` may be ANY expression (DEC-TM-15, gitea #120) — a literal
+        (`6`), a variable, or a computed count such as `len(t)` or
+        `len(t) * len(t[0])`. `elementwise` never type-checks it, but DOES
+        pattern-match its own SHAPE for one purely mechanical reason: a
+        non-trivial `n` (anything but a bare `Int`/`Ident`) is bound ONCE
+        to a hidden `ew_n` local (so a SIDE-EFFECTING `n` -- a call -- runs
+        exactly once, not once per `reshape[..]()`/`range(..)` site) and
+        `ew_n` rides into every site instead; a bare `Int`/`Ident` is
+        spliced directly, unhoisted, everywhere `n` itself used to ride --
+        which is what keeps a LITERAL `n` foldable by the ordinary
+        checker's own constant evaluator (a hoisted `ew_n` is an `Ident`,
+        and nothing folds through one). The ORDINARY checker enforces
+        everything else that matters at the splice site, exactly as it does
+        for `out` not being tensor typed -- a non-int `n` is refused there,
+        a literal `n` against a static tensor is a COMPILE error on a
+        mismatch (unchanged since TM-S1), and a run-time `n` (or a static
+        `n` against a dynamic tensor, gitea #112) is the run-time agreement
+        `reshape` itself already makes.
+      - `out` is a plain identifier (`_require_ident`).
+      - `inputs` is a list literal (`_exprs_as_list`); every element is a
+        plain identifier (`_require_ident`, applied per element below).
+      - `names` is a list literal of distinct plain identifiers
+        (`_names_as_list`), of the SAME LENGTH as `inputs` — one
+        placeholder per input, positionally paired.
+      - `body` contains no `Opaque` (`_elementwise_subst`'s own arm).
+
+    Expansion (every binder below is hygienically renamed `___X___<n>` at
+    splice time, DEC-MACRO-5). Shown with `n` HOISTED (the general case --
+    `n` anything but a bare `Int`/`Ident`); when `n` IS a bare `Int`/`Ident`
+    the `ew_n = n` line is OMITTED and `n` itself is spliced at every site
+    below instead, unchanged from before this addendum:
+
+        ew_n = n                            # n EVALUATED EXACTLY ONCE
+        ew_fo = out.reshape[ew_n]()         # a MUTABLE flat view -- written
+        ew_fi0 = <input 0>.reshape[ew_n]()  # one immutable flat view per
+        ew_fi1 = <input 1>.reshape[ew_n]()  # input, in argument order
+        ...
+        for ew_k in range(ew_n):
+            ew_fo[ew_k] = <body, every placeholder Ident substituted for
+                           its matching ew_fi<i>[ew_k]>
+
+    `ew_n` exists SO THAT `n` is evaluated exactly once (DEC-TM-15's own
+    addendum, independent review): `n` used to be spliced VERBATIM into
+    k+2 sites (`out`'s `reshape[n]()`, each input's `reshape[n]()`, and
+    `range(n)`), so a SIDE-EFFECTING count (a call, not merely a name or a
+    literal) ran k+2 times instead of once -- the property an ordinary
+    call's argument has for free and this macro silently did not, before
+    this binder existed. One hygienic `Let` up front, referenced
+    everywhere else, is the fix -- but ONLY for a NON-TRIVIAL `n`: a bare
+    `Int`/`Ident` is deliberately left un-hoisted (spliced directly, as
+    before), because re-splicing either has no observable effect (a
+    literal computes nothing; re-reading an unmutated local with no user
+    code between the reads yields the identical value) and because
+    hoisting a LITERAL would cost something real -- the ordinary checker's
+    constant evaluator (`try_fold_int`) has no case for `Ident`, so a
+    literal `n` wrapped in `ew_n = n` would stop folding, silently turning
+    every literal-`n`-against-a-static-tensor mismatch from a COMPILE
+    error into a run-time fault. `count_expr` below is `n` itself on the
+    un-hoisted path and `Ident("ew_n")` on the hoisted one; either way it
+    is what rides into every `reshape[..]()`/`range(..)` site.
+
+    `out` may also appear among `inputs` (the SGD-step shape,
+    `examples/elementwise_kernels.velo`): `reshape` is a zero-copy VIEW, so
+    `ew_fo` and the aliased `ew_fi<i>` share the same backing storage, and
+    each iteration reads every input's slot (evaluating the substituted
+    `body`) BEFORE writing `out`'s slot (`Assign`'s value is evaluated
+    before the store), so aliasing is correct by construction -- exactly
+    what a hand-written `w[j] = w[j] - lr * g[j]` does."""
+    out_name: str = _require_ident(out, "out")!
+    input_list: List[Expr] = _exprs_as_list(inputs)!
+    name_list: List[str] = _names_as_list(names)!
+    if len(input_list) != len(name_list):
+        fail MacroError(
+            f"elementwise: inputs has {len(input_list)} tensor(s) but " +
+            f"names has {len(name_list)} placeholder(s)")
+    mut ii: int = 0
+    while ii < len(input_list):
+        in_name: str = _require_ident(input_list[ii], "each input")!
+        ii += 1
+
+    mut flat_names: List[str] = []
+    mut body_stmts: List[Stmt] = []
+    mut count_expr: Expr = n
+    mut hoist_n: bool = True
+    match n:
+        case Int(text, pos):
+            hoist_n = False
+        case Ident(name, pos, builtin):
+            hoist_n = False
+        case _:
+            pass
+    if hoist_n:
+        let_n: Stmt = Let("ew_n", False, False, Type("", []), True, n)
+        body_stmts.append(let_n)
+        count_expr = Ident("ew_n")
+    let_fo: Stmt = Let("ew_fo", True, False, Type("", []), True,
+                       Call(Index(Attr(out, "reshape"), count_expr), []))
+    body_stmts.append(let_fo)
+    mut fi: int = 0
+    while fi < len(input_list):
+        fname: str = f"ew_fi{fi}"
+        flat_names.append(fname)
+        let_fi: Stmt = Let(fname, False, False, Type("", []), True,
+                           Call(Index(Attr(input_list[fi], "reshape"),
+                                     count_expr), []))
+        body_stmts.append(let_fi)
+        fi += 1
+
+    substituted: Expr = _elementwise_subst(body, name_list, flat_names)!
+    store: Stmt = Assign(Index(Ident("ew_fo"), Ident("ew_k")), AssignOp.SET,
+                         substituted)
+    loop: Stmt = For("ew_k", False, Type("", []), Call(Ident("range"),
+                     [count_expr]), [store], False, "")
+    body_stmts.append(loop)
+    return Block(body_stmts)

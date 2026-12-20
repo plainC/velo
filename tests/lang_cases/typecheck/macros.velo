@@ -1,0 +1,2864 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# domain.velo test cases, group `typecheck`: the @macro layer and query_as expansion checks.
+# `# @case <name>` blocks loaded by velo_case(); editing these does not
+# recompile the C test.
+
+# @case error_macro_would_be_capture
+"""REJECTED (docs/macros-design.md DEC-MACRO-5): a `@macro` template's FREE
+reference (`tmp` inside `bump`'s quotation, which is not one of its
+parameters) is shadowed by a local of the same name at the call site --
+`main`'s own `tmp`. The expander must refuse this, not silently resolve
+`tmp` to the caller's local (a silent capture is exactly what hygiene
+promises never happens). NOTE this is a DIFFERENT hazard from `swap`'s own
+local `tmp` (a name the template BINDS, not a free reference) -- a BOUND
+name never reaches this check at all, because it is hygienically renamed
+away first (see codegen.velo's macro_template_hygiene_coexist case); this
+case is about the OTHER hazard DEC-5 names, a free reference into a name the
+caller happens to already have."""
+@macro
+task bump(x: int) -> int:
+    """d"""
+    return @quote(x + tmp)
+
+task main() -> int:
+    """d"""
+    mut tmp: int = 5
+    return @bump(1)
+
+# @case error_macro_self_recursive_expr_bounded
+"""REJECTED (docs/macros-design.md DEC-MACRO-7): an EXPRESSION macro that
+expands into an invocation of ITSELF must be bounded, not left to grow the
+C stack one frame per expansion (expand_macro_expr re-enters check_expr on
+the spliced result). Review found this: with only the program-wide
+expansion-COUNT bound (10 000, far more C frames than an 8 MB default stack
+holds), `@loopy(1)` SEGFAULTED the compiler with no diagnostic. The fix adds
+a separate DEPTH bound (VELO_LANG_MACRO_MAX_DEPTH, 64, DEC-MACRO-7's own
+default) around that one C re-entry; this case pins the clean error, not a
+crash. The STATEMENT form needs no such bound (try_expand_macro_stmt splices
+and lets check_block's ordinary loop iterate -- no C recursion)."""
+@macro
+task loopy(x: int) -> int:
+    """d"""
+    return @quote(@loopy(x))
+
+task main() -> int:
+    """d"""
+    return @loopy(1)
+
+# @case error_macro_purity_extern_rejected
+"""REJECTED (docs/macros-design.md macro system S3, DEC-MACRO-7 point 3): a
+PROCEDURAL `@macro`'s own body calls `sqrt`, an `@extern` task (a body-less
+declaration -- externness has no flag of its own, per the census in
+docs/macros-design.md S1.7). The purity walk (macro_check_purity) runs
+BEFORE the sub-program is ever type-checked or compiled, and names the
+offending callee -- a compile-time macro must be pure, and this must never
+reach the sub-VM at all, let alone run it."""
+from ast import *
+from math import sqrt
+
+@macro
+task bad_extern_macro(e: Expr) -> Expr:
+    """d"""
+    x: float = sqrt(4.0)
+    return e
+
+task main() -> int:
+    """d"""
+    return @bad_extern_macro(1)
+
+# @case error_macro_purity_extern_qualified_rejected
+"""REJECTED: the same body-less callee reached through a module qualifier
+(`import math` + `math.sqrt`) is refused by the purity walk too."""
+from ast import *
+import math
+
+@macro
+task bad_qualified(e: Expr) -> Expr:
+    """d"""
+    x: float = math.sqrt(4.0)
+    return e
+
+task main() -> int:
+    """d"""
+    return @bad_qualified(1)
+
+# @case error_macro_purity_extern_module_alias_rejected
+"""REJECTED: through an aliased module qualifier (`import math as m`)."""
+from ast import *
+import math as m
+
+@macro
+task bad_alias(e: Expr) -> Expr:
+    """d"""
+    x: float = m.sqrt(4.0)
+    return e
+
+task main() -> int:
+    """d"""
+    return @bad_alias(1)
+
+# @case error_macro_purity_extern_import_as_rejected
+"""REJECTED: through an aliased name (`from math import sqrt as s`)."""
+from ast import *
+from math import sqrt as s
+
+@macro
+task bad_import_as(e: Expr) -> Expr:
+    """d"""
+    x: float = s(4.0)
+    return e
+
+task main() -> int:
+    """d"""
+    return @bad_import_as(1)
+
+# @case error_macro_purity_extern_transitive_qualified_rejected
+"""REJECTED: a bodied helper the macro calls reaches `math.sqrt`."""
+from ast import *
+import math
+
+task root2() -> float:
+    """d"""
+    return math.sqrt(2.0)
+
+@macro
+task bad_transitive(e: Expr) -> Expr:
+    """d"""
+    x: float = root2()
+    return e
+
+task main() -> int:
+    """d"""
+    return @bad_transitive(1)
+
+# @case enum_shares_name_with_struct_text
+"""REJECTED: an enum whose module also declares a struct of the same name
+has no default text (its minted task could name the struct)."""
+struct X:
+    """d"""
+    k: int
+
+enum X:
+    """d"""
+    A = 0
+
+task main() -> int:
+    """d"""
+    print(f"{X.A}")
+    return 0
+
+# @case error_macro_purity_sleep_rejected
+"""REJECTED (docs/macros-design.md macro system S3, DEC-MACRO-7 point 3): a
+PROCEDURAL `@macro`'s own body tries to `sleep` -- VELO_AST_SLEEP is one of
+the syntactic park kinds macro_kind_is_parking refuses regardless of what it
+sits inside (the sub-VM's `no_park` flag is only the RUNTIME backstop for
+whatever this static walk misses; this case pins the STATIC, named
+refusal)."""
+from ast import *
+import time
+@macro
+task bad_sleep_macro(e: Expr) -> Expr:
+    """d"""
+    time.sleep(1)
+    return e
+
+task main() -> int:
+    """d"""
+    return @bad_sleep_macro(1)
+
+# @case error_macro_fuel_exhausted
+"""REJECTED (docs/macros-design.md macro system S3, DEC-MACRO-7 point 1): a
+PROCEDURAL `@macro`'s own body loops without terminating. The fuel counter
+(VELO_CONFIG_MACRO_FUEL VM-instruction steps, decremented once per dispatched
+instruction) exhausts and fails the invocation with a NAMED, deterministic
+diagnostic -- never a hang. Teeth: neutering the decrement (or the check)
+turns this from a fast, clean compile error into an unbounded loop inside
+the compiler itself -- cage a by-hand run of that neutered build with
+tools/teeth_run.sh, never run it bare."""
+from ast import *
+
+@macro
+task runaway_macro(e: Expr) -> Expr:
+    """d"""
+    mut n: int = 0
+    while True:
+        n = n + 1
+    return e
+
+task main() -> int:
+    """d"""
+    return @runaway_macro(1)
+
+# @case error_macro_binder_collides_with_argument
+"""REJECTED (docs/macros-design.md macro system S3, DEC-MACRO-5): a
+PROCEDURAL macro constructs a binder (`ast.Let("tmp", ...)`) whose name
+collides with an identifier already present in the invocation's own
+arguments. Review found this: unlike S2's template tier (rename runs on the
+cloned quotation BEFORE an argument is ever spliced in), a procedural
+macro's reified tree already contains any echoed argument identifier before
+the rename walk ever sees it, and rename_occurrences is purely textual, so
+it cannot tell the macro's own binder apart from the caller's own same-named
+reference. Silently renaming both is a v1 residue that could ship later;
+what must NEVER ship is renaming the macro's binder alone while leaving the
+caller's own reference untouched (or vice versa) -- `main`'s `tmp` argument
+would then read back as whichever of 5 (untouched) or 99 (the macro's own
+value) the miss happened to pick, silently. This case pins the SAFE
+interim: refuse by name rather than guess."""
+from ast import *
+
+@macro
+task shadow(e: Expr) -> Stmt:
+    """d"""
+    l: Stmt = Let("tmp", True, False, Type("int", []), True, Int("99"))
+    p: Stmt = ExprStmt(Call(Ident("print"), [e]))
+    return Block([l, p])
+
+task main() -> int:
+    """d"""
+    mut tmp: int = 5
+    @shadow(tmp)
+    return 0
+
+# @case error_macro_purity_io_rejected
+"""REJECTED (docs/macros-design.md macro system S3, DEC-MACRO-7 point 3): a
+PROCEDURAL macro's own body calls `print`, which performs IO. `print`
+resolves to NO declaration at all (a checker special case, not a task with a
+body-less `.b`), so the decl-resolution half of the purity walk cannot see
+it on its own -- review found a bare `print(...)` inside a macro body ran
+during `--quiet` compilation, undetected. This case pins the dedicated
+IO-by-name check (macro_name_is_io)."""
+from ast import *
+
+@macro
+task bad_io_macro(e: Expr) -> Expr:
+    """d"""
+    print("HELLO FROM COMPILE TIME")
+    return e
+
+task main() -> int:
+    """d"""
+    return @bad_io_macro(0)
+
+# @case error_macro_invokes_macro_rejected
+"""REJECTED (docs/macros-design.md macro system S3): a PROCEDURAL macro's
+own body invokes ANOTHER `@macro` via `@name(...)` -- DEC-MACRO-7 point 3
+lists "calls to other `@macro` … tasks" under what IS allowed, but S3 does
+not implement this composition (it would need the invoked macro's OWN
+independent check-and-compile nested inside the calling macro's, a second
+dimension of the two-tc_t question this slice answers once, not
+recursively). Must be a clean, NAMED refusal (macro_find_bad_meta_
+invocation) at the point the sub-program is built, never the confusing
+"unknown attribute" a stripped `@macro` tag would otherwise produce."""
+from ast import *
+
+@macro
+task inner(e: Expr) -> Expr:
+    """d"""
+    return e
+
+@macro
+task outer(e: Expr) -> Expr:
+    """d"""
+    return @inner(e)
+
+task main() -> int:
+    """d"""
+    return @outer(0)
+
+# @case error_macro_fuel_exhausted_nested_str
+"""REJECTED (docs/macros-design.md macro system S3, DEC-MACRO-7 point 1),
+review-caught: a PROCEDURAL macro pulling a struct's `__str__` (via an
+f-string) whose OWN body never terminates must still hit the fuel bound,
+not hang the compiler. `__str__` runs on a NESTED vm_state_t
+(vm_str_struct's own sub-VM) that has no linkage back to the invoking
+vm_state_t at all -- this is exactly why fuel is a THREAD-LOCAL shared
+counter (g_velo_macro_fuel) rather than a field on vm_state_t: a
+per-instance field resets to -1 in every nested sub-VM, so a macro body
+could escape its own budget entirely through one. Pins the fix, not just
+the mechanism the sibling error_macro_fuel_exhausted case already pins."""
+from ast import *
+
+struct Loopy:
+    """d"""
+    v: int
+    def __str__(self) -> str:
+        """d"""
+        mut n: int = 0
+        while True:
+            n = n + 1
+        return "x"
+
+@macro
+task stringify(e: Expr) -> Expr:
+    """d"""
+    l: Loopy = Loopy(1)
+    s: str = f"{l}"
+    return e
+
+task main() -> int:
+    """d"""
+    return @stringify(0)
+
+# @case error_macro_reify_too_deep
+"""REJECTED (docs/macros-design.md macro system S3), independently
+review-caught: a PROCEDURAL macro's OWN fuel budget (~1,000,000 VM steps)
+bounds how much WORK its code does building a value, not how DEEP the value
+it builds is -- a left-leaning `Binary` chain grown one loop iteration at a
+time reaches a depth the fuel counter would not stop for tens of thousands
+of iterations, but reify_expr's C-stack recursion (astvalue.c) overflows
+long before that (measured: depth 60 000 SIGSEGVs the compiler).
+
+VELO_ASTVALUE_REIFY_MAX_DEPTH is 200, not a much larger number, because the
+bound is not about reify's own recursion alone: a tree that survived reify
+is handed straight back to the ordinary checker, which recurses over it
+with its OWN `check_expr` -- and THAT has a much lower, SEPARATE,
+PRE-EXISTING crash threshold that has nothing to do with macros (measured:
+a hand-written, macro-free `1 + 1 + 1 + ...` nested ~1500 deep SIGSEGVs the
+plain checker on its own, and the same shape crashes an ASan build at only
+~500-600). 400 iterations here is comfortably PAST the shipped 200-deep
+bound while staying well UNDER the fuel budget (measured: each loop
+iteration costs several VM steps for the Binary/Int construction, so
+100 000 iterations exhausts fuel FIRST -- a real, separate bound this case
+must not trip, or it would pin the wrong mechanism). Must be a clean
+compile error, never a crash -- teeth: revert the depth guard in
+astvalue.c's reify_expr/reify_stmt wrappers and this SIGSEGVs instead."""
+from ast import *
+
+@macro
+task deep(e: Expr) -> Expr:
+    """d"""
+    mut acc: Expr = Int("1")
+    mut i: int = 0
+    while i < 400:
+        acc = Binary(BinOp.ADD, acc, Int("1"))
+        i = i + 1
+    return acc
+
+task main() -> int:
+    """d"""
+    return @deep(0)
+
+# @case error_macro_fail_not_in_error_set
+"""Macro codegen MC-S1 (DEC-MC-2): a curated `Fail` reifies to the ordinary
+`VELO_AST_FAIL` and is checked by the EXISTING arm against the enclosing
+task's declared error set -- no macro-specific carve-out. `fail_caller_
+error` (mirrors codegen.velo's macro_procedural_fail_caller_error) is
+called from a task declared `-> int ! OtherErr`, so failing with `MyErr`
+via the reified `Fail` hits the existing "not in this task's error set"
+diagnostic, positioned at the invocation. Teeth: revert the FAIL arm's set
+check (typecheck.c) in a scratch copy -- must pass wrongly."""
+from ast import *
+
+error struct MyErr:
+    """d"""
+    msg: str
+
+error struct OtherErr:
+    """d"""
+    code: int
+
+@macro
+task fail_caller_error(err: StructDecl, cond: Expr) -> Stmt:
+    """d"""
+    call: Expr = Call(Ident(err.name), [Str("\"boom\"")])
+    fail_stmt: Stmt = Fail(call)
+    then_body: List[Stmt] = [fail_stmt]
+    if_stmt: Stmt = If(cond, then_body, [])
+    ret_stmt: Stmt = Return(True, Int("1"))
+    body: List[Stmt] = [if_stmt, ret_stmt]
+    return Block(body)
+
+task risky(bad: bool) -> int ! OtherErr:
+    """d"""
+    @fail_caller_error(MyErr, bad)
+
+task main() -> int:
+    """d"""
+    match risky(True):
+        case OtherErr(c):
+            return c
+        case v:
+            return v
+
+# @case error_macro_fail_from_infallible
+"""Macro codegen MC-S1 (DEC-MC-2): the same reified `Fail` from a task
+declared PLAIN `-> int` (no error union at all) hits the existing "'fail'
+requires the enclosing task to be declared fallible" diagnostic."""
+from ast import *
+
+error struct MyErr:
+    """d"""
+    msg: str
+
+@macro
+task fail_caller_error(err: StructDecl, cond: Expr) -> Stmt:
+    """d"""
+    call: Expr = Call(Ident(err.name), [Str("\"boom\"")])
+    fail_stmt: Stmt = Fail(call)
+    then_body: List[Stmt] = [fail_stmt]
+    if_stmt: Stmt = If(cond, then_body, [])
+    ret_stmt: Stmt = Return(True, Int("1"))
+    body: List[Stmt] = [if_stmt, ret_stmt]
+    return Block(body)
+
+task risky(bad: bool) -> int:
+    """d"""
+    @fail_caller_error(MyErr, bad)
+
+task main() -> int:
+    """d"""
+    return risky(True)
+
+# @case error_macro_propagate_set_missing
+"""Macro codegen MC-S1 (DEC-MC-3): a curated `Propagate` reifies to the
+ordinary `VELO_AST_TRYPROP` and is checked by the EXISTING arm against the
+enclosing task's error set. `convert` (mirrors codegen.velo's macro_
+procedural_propagate_at_let_root) is called from a task declared
+`-> int ! OtherErr`, whose error set lacks `ValueError` (the error `int()`
+of a runtime string can carry) -- hits the existing "does not include
+every error it can carry" propagate diagnostic."""
+from ast import *
+
+error struct OtherErr:
+    """d"""
+    code: int
+
+@macro
+task convert(s: Expr) -> Stmt:
+    """d"""
+    call: Expr = Call(Ident("int"), [s])
+    prop: Expr = Propagate(call)
+    binder: Stmt = Let("v", False, True, Type("int", []), True, prop)
+    ret_stmt: Stmt = Return(True, Ident("v"))
+    body: List[Stmt] = [binder, ret_stmt]
+    return Block(body)
+
+task convert_it(s: str) -> int ! OtherErr:
+    """d"""
+    @convert(s)
+
+task main() -> int:
+    """d"""
+    return convert_it("x")
+
+# @case error_macro_purity_extern_by_value_rejected
+"""REJECTED (docs/macros-design.md macro system S3, DEC-MACRO-7 point 3),
+independently review-caught: a PROCEDURAL macro's own body takes `sqrt` (an
+`@extern` task, math module) BY VALUE -- passed as a callback to `apply1`,
+which then invokes it indirectly -- rather than calling it directly. The
+purity walk's original form (macro_purity_violation) inspected only a
+CALL's callee, so a bare IDENT reference used as a plain VALUE evaded it
+entirely; PROVEN before the fix: `apply1(sqrt, 4.0)` ran `sqrt` on the
+sub-VM during `--quiet` compilation with no diagnostic. Now refused at
+EVERY bare IDENT the walk visits (not only a callee position), naming the
+reference; the macro program's `compile_time` flag (vm.h) is the matching
+RUNTIME backstop for whatever this static check still misses."""
+from ast import *
+from math import sqrt
+
+task apply1(f: (float) -> float, x: float) -> float:
+    """d"""
+    return f(x)
+
+@macro
+task extern_by_value(e: Expr) -> Expr:
+    """d"""
+    y: float = apply1(sqrt, 4.0)
+    return e
+
+task main() -> int:
+    """d"""
+    return @extern_by_value(1)
+
+# @case error_macro_item_duplicate_method
+"""REJECTED (macro system S4, docs/macros-design.md DEC-MACRO-6, §7's own
+S4 pin: "a user `@derive`-alike beside a hand-written method must error
+like `@derive[str]` does"): `Point` already declares `greet` by hand;
+`@add_greet`'s injected `greet` collides. Checked via the SAME
+`method_lookup` every `@derive[*]` synthesis function uses, BEFORE
+`derive_inject` runs -- not a silent duplicate two methods of the same name
+sitting in the struct's method list, whichever the resolver happens to pick
+first (review-caught: this was exactly what happened before the check
+existed -- the hand-written method silently won with no diagnostic at
+all)."""
+from ast import *
+
+@macro
+task add_greet(sd: StructDecl) -> List[TaskDecl]:
+    """d"""
+    return @quote:
+        def greet(self) -> str:
+            return "hi"
+
+@add_greet
+struct Point:
+    """d"""
+    x: int
+
+    def greet(self) -> str:
+        """d"""
+        return "hand-written"
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_wrong_param_type
+"""REJECTED (macro system S4 + macro hardening MHF-S4, docs/macro-hardening-
+design.md DEC-MHF-4): an item macro's FIRST parameter must be typed exactly
+`StructDecl` from the `ast` module -- `bad_macro` declares `Expr` instead.
+Checked by macro_item_param_ok, the same "exactly" narrowing macro_ast_
+expr_type_ok (S3) already uses for a procedural macro's Expr-only
+parameters, applied to an item macro's leading StructDecl parameter
+instead."""
+from ast import *
+
+@macro
+task bad_macro(sd: Expr) -> List[TaskDecl]:
+    """d"""
+    return @quote:
+        def greet(self) -> str:
+            return "hi"
+
+@bad_macro
+struct Point:
+    """d"""
+    x: int
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_wrong_return_type
+"""REJECTED (macro system S4, docs/macros-design.md DEC-MACRO-6): a
+PROCEDURAL item macro's return type must be exactly `List[TaskDecl]` --
+`bad_macro` declares `Expr` instead (a plausible mistake: `Expr` IS a valid procedural
+macro return type for the S3 expression/statement tiers, just not for an
+item macro). Checked by macro_ast_decllist_type_ok, read only once the
+template-shape test (macro_task_shape's `return @quote…` check) has already
+ruled OUT the template tier, so this never fires for `add_greet`-style
+macros."""
+from ast import *
+
+@macro
+task bad_macro(sd: StructDecl) -> Expr:
+    """d"""
+    return Ident("x")
+
+@bad_macro
+struct Point:
+    """d"""
+    x: int
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_wrong_position_expr
+"""REJECTED, by name (macro system S4, docs/macros-design.md DEC-MACRO-6):
+`add_greet` is an ITEM macro (its `@quote:` holds a decl, so `quote->b` --
+the ordinary statement-quote slot expand_macro_expr's fallthrough would
+otherwise splice from -- is NULL). Misusing it as an EXPRESSION
+(`@add_greet(1)`) must be refused BY NAME (macro_shape_t's `is_item` flag,
+checked before macro_expand_dispatch ever runs) -- review-planted
+(neutering the flag): this particular misuse happens to still be caught by
+the PRE-EXISTING `!shape.is_expr` check right after it (a decl-shaped
+quote's `flag` reads `true`, same as the ordinary statement shape), so
+without `is_item` this case would still error, just with the wrong message
+("produces statements", not "produces a declaration") -- naming the actual
+misuse is what this guard buys here, not crash-safety by itself (see the
+STATEMENT-position twin below, where it is)."""
+from ast import *
+
+@macro
+task add_greet(sd: StructDecl) -> List[TaskDecl]:
+    """d"""
+    return @quote:
+        def greet(self) -> str:
+            return "hi"
+
+task main() -> int:
+    """d"""
+    x: int = @add_greet(1)
+    return x
+
+# @case error_macro_item_wrong_position_stmt
+"""REJECTED, by name — the STATEMENT-position twin of
+error_macro_item_wrong_position_expr (macro system S4): try_expand_macro_stmt
+must refuse an item macro's decl-shaped quote by name BEFORE reaching
+macro_expand's statement-splice path, which assumes the same `quote->b` is
+always populated (a decl-shaped quote leaves it NULL). Review-planted
+(neutering the guard): unlike the EXPRESSION case above, nothing else here
+catches the misuse first — the program still does not crash, but reports a
+misleading "out of memory" instead of naming what actually went wrong."""
+from ast import *
+
+@macro
+task add_greet(sd: StructDecl) -> List[TaskDecl]:
+    """d"""
+    return @quote:
+        def greet(self) -> str:
+            return "hi"
+
+task main() -> int:
+    """d"""
+    @add_greet(1)
+    return 0
+
+# @case error_macro_item_bracket_args
+"""REJECTED (macro hardening MHF-S4, docs/macro-hardening-design.md
+DEC-MHF-4): `add_greet` is a TEMPLATE item macro (`@quote: def ...:`), and a
+template's quote cannot name a bracket argument any more than it can name
+the decorated struct -- bracket args stay refused for this tier regardless
+of how many Expr parameters a template macro's own signature happens to
+declare. (A PROCEDURAL item macro now admits bracket arguments -- see
+macro_item_bracket_arg in codegen.velo -- so this case's refusal is
+specifically the template tier's, not S4's original blanket one.)"""
+from ast import *
+
+@macro
+task add_greet(sd: StructDecl) -> List[TaskDecl]:
+    """d"""
+    return @quote:
+        def greet(self) -> str:
+            return "hi"
+
+@add_greet[1, 2]
+struct Point:
+    """d"""
+    x: int
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_bracket_arity
+"""REJECTED (macro hardening MHF-S4, DEC-MHF-4; gitea #145 DEC-MACRO-11):
+`describe` declares one `Expr` parameter past its `StructDecl`, so
+`@describe[1, 2]` (two bracket arguments) is an arity mismatch, refused BY
+NAME. Since #145 the message is `velo_ast_bind_call`'s own -- literally the
+one an ordinary call gives for the same mistake, prefixed with the macro's
+name -- which is the point of routing both through one binding rule rather
+than a second arity guard here."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, prefix: Expr) -> List[TaskDecl]:
+    """d"""
+    return []
+
+@describe[1, 2]
+struct Widget:
+    """d"""
+    name: str
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_bracket_unknown_kwarg
+"""REJECTED (gitea #145, DEC-MACRO-11): a keyword bracket argument is now
+LEGAL and binds the macro's parameter of that name (macro_item_bracket_
+keyword_vararg in codegen.velo) -- so the refusal that remains is the
+ordinary call's: a keyword naming NO parameter. `describe` declares
+`prefix`, not `nope`. Refused by name through `velo_ast_bind_call`, which is
+where an ordinary call's identical mistake is reported. (This case replaced
+MHF-S4's blanket "takes only positional bracket arguments", which #145
+retired.)"""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, prefix: Expr) -> List[TaskDecl]:
+    """d"""
+    return []
+
+@describe[nope=1]
+struct Widget:
+    """d"""
+    name: str
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_bracket_positional_after_kwarg
+"""REJECTED (gitea #145, DEC-MACRO-11): the bracket's argument ORDER is the
+ordinary call's -- every positional precedes every keyword. Refused by name
+rather than accepted in some second, macro-only order."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, prefix: Expr, suffix: Expr) -> List[TaskDecl]:
+    """d"""
+    return []
+
+@describe[prefix=1, 2]
+struct Widget:
+    """d"""
+    name: str
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_bracket_duplicate_kwarg
+"""REJECTED (gitea #145, DEC-MACRO-11): one parameter, two values -- the
+ordinary call's "multiple values for parameter" refusal, reached through the
+same one binding rule. The positional-plus-same-keyword spelling is the same
+error and the same message, so this case pins the keyword-twice half."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, prefix: Expr) -> List[TaskDecl]:
+    """d"""
+    return []
+
+@describe[prefix=1, prefix=2]
+struct Widget:
+    """d"""
+    name: str
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_bracket_missing_arg
+"""REJECTED (gitea #145, DEC-MACRO-11): a bracket parameter with NO default
+is still required, so a bare `@describe` over a macro that declares one is
+"missing argument for parameter" -- the ordinary call's own message. This is
+the case that proves a DEFAULT is what makes a bracket argument optional
+(macro_item_bracket_default in codegen.velo), rather than every bracket
+parameter silently becoming optional at once."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, prefix: Expr) -> List[TaskDecl]:
+    """d"""
+    return []
+
+@describe
+struct Widget:
+    """d"""
+    name: str
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_param0_default
+"""REJECTED (gitea #145, DEC-MACRO-11, review-caught): an item macro's FIRST
+parameter is bound from the DECORATED DECLARATION at every invocation --
+never from a bracket argument -- so a default for it can never be reached.
+It is not caught by anything else: `StructDecl("Bogus", [])` is a perfectly
+well-formed `StructDecl` VALUE, and the macro-syntax-default rule keys on
+`ast.Expr`, so the ordinary default check accepts it and the program
+compiles with a piece of dead, meaningless code in its signature. Refused by
+name."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl = StructDecl("Bogus", []),
+              prefix: Expr = "<") -> List[TaskDecl]:
+    """d"""
+    return []
+
+@describe
+struct Widget:
+    """d"""
+    name: str
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_bracket_kwonly_positional
+"""REJECTED (gitea #145, DEC-MACRO-11): `suffix` follows a bare `*`, so it
+is KEYWORD-ONLY and `@describe[1, 2]`'s second positional has no parameter
+to land on. The ordinary call's own refusal, reached through the one binding
+rule -- a macro's parameter list is an ordinary task parameter list, bare
+`*` included (the positive pin is macro_item_bracket_mixed_kw in
+codegen.velo)."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, prefix: Expr, *,
+              suffix: Expr = "!") -> List[TaskDecl]:
+    """d"""
+    return []
+
+@describe[1, 2]
+struct Widget:
+    """d"""
+    name: str
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_bracket_kwargs_param
+"""REJECTED (gitea #145, DEC-MACRO-11): a `**kwargs` PARAMETER has no macro
+argument form. A macro argument is a piece of SYNTAX reflected into an
+`ast.Expr`, and there is no curated keyword-dictionary reflection to collect
+unmatched keywords into -- so the parameter shape is refused BY NAME at the
+invocation rather than left to bind and reflect as nothing. A `*rest: Expr`
+VARIADIC is the supported collecting shape."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, **kw: Expr) -> List[TaskDecl]:
+    """d"""
+    return []
+
+@describe[a=1]
+struct Widget:
+    """d"""
+    name: str
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_template_vararg
+"""REJECTED (gitea #145, DEC-MACRO-11): a TEMPLATE macro fills each hole in
+its quotation with ONE argument tree; a `*rest` parameter's value is a LIST
+of trees and a quotation has no form that splices one. Refused by name at
+the INVOCATION rather than at the signature, because the identical signature
+is legal for the PROCEDURAL tier (macro_arg_default_keyword_vararg in
+codegen.velo), where the list is an ordinary `List[Expr]` value."""
+from ast import *
+
+@macro
+task scale(x: Expr, *rest: Expr) -> Expr:
+    """d"""
+    return @quote(x * 2)
+
+task main() -> int:
+    """d"""
+    return @scale(1, 2)
+
+# @case error_macro_syntax_default_ordinary_call
+"""REJECTED (gitea #145, DEC-MACRO-11): a macro-syntax default belongs to
+MACRO INVOCATIONS. `helper` is a `@macro` task called ORDINARILY from
+another macro's body (the `_ag_synthesize` shape), and it omits `extra` --
+whose default `Ident("x")` happens to be a legal `Expr` VALUE as well as
+legal syntax, so binding it here would silently give this call a DIFFERENT
+value (the constructed `Ident`) from the one a macro invocation's omission
+gives (the reflected CALL `Ident("x")`). Refused by name; pass it
+explicitly."""
+from ast import *
+
+@macro
+task helper(a: Expr, extra: Expr = Ident("x")) -> Expr:
+    """d"""
+    return Binary(BinOp.ADD, a, extra)
+
+@macro
+task outer(a: Expr) -> Expr:
+    """d"""
+    return helper(a)
+
+task main() -> int:
+    """d"""
+    return @outer(1)
+
+# @case error_macro_item_bracket_functype
+"""REJECTED (macro hardening MHF-S4, DEC-MHF-4): the parser admits a
+function-type literal inside a `[...]` bracket (the `@has_method` shape,
+`(int) -> int`), but no curated `Expr` form exists for one either — refused
+BY NAME, the same posture as the kwarg case above."""
+from ast import *
+
+@macro
+task describe(sd: StructDecl, prefix: Expr) -> List[TaskDecl]:
+    """d"""
+    return []
+
+@describe[(int) -> int]
+struct Widget:
+    """d"""
+    name: str
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_task_wrong_param_type
+"""REJECTED (task item macros, gitea #50 TM-S3, docs/tensor-macro-design.md
+DEC-TM-7): `bad_macro`'s first parameter is `StructDecl` -- the S4 shape --
+but it decorates a TASK, whose item-macro signature must take `TaskDecl`
+instead (macro_item_param_ok's decorated_kind dispatch). A plausible
+mistake: `StructDecl` IS a valid item-macro first parameter, just not for a
+task-decorating one."""
+from ast import *
+
+@macro
+task bad_macro(sd: StructDecl) -> List[TaskDecl]:
+    """d"""
+    return []
+
+@bad_macro
+task foo() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_task_generic
+"""REJECTED (gitea #50 TM-S3, docs/tensor-macro-design.md DEC-TM-7): an item
+macro cannot decorate a GENERIC task -- its own type parameters have no way
+to reach the macro's pre-Pass-1 sub-VM, the same boundary a procedural
+macro's own `Expr`-only parameters already draw."""
+from ast import *
+
+@macro
+task inject_double(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    return []
+
+@inject_double
+task foo[T](x: T) -> T:
+    """d"""
+    return x
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_task_keyword_only_reify
+"""`Param.keyword_only`'s REIFY half (gitea #50 TM-S7, docs/tensor-macro-
+design.md DEC-TM-9): a NEW Param constructed with `keyword_only=True` must
+mint a real keyword-only parameter (`op = VELO_TOK_STAR`,
+`reify_param_list_into`'s own marking), not a silently-ordinary positional
+one -- proven by a CONSEQUENCE only the correct reify produces, the same
+technique `Param.mutable`'s own reify pin (TM-S3,
+`macro_item_task_mutable_param_reify`) uses. `mint_kwonly` builds a sibling
+whose ONE parameter is freshly constructed with `keyword_only=True` and no
+other parameters. If reify correctly marks it keyword-only, calling the
+sibling POSITIONALLY is refused (it has zero POSITIONAL slots); if reify
+silently dropped the flag, the call would compile as an ordinary
+positional one instead, and this case would wrongly pass."""
+from ast import *
+
+@macro
+task mint_kwonly(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    p: Param = Param("x", Type("int", []), False, True)
+    body: List[Stmt] = [Return(True, Ident("x"))]
+    sib: TaskDecl = TaskDecl(td.name + "_kw", [p], True, Type("int", []),
+                             body)
+    return [sib]
+
+@mint_kwonly
+task anchor_kw() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """A POSITIONAL call to anchor_kw_kw, whose one parameter is
+    keyword-only: refused as too many positional arguments."""
+    return anchor_kw_kw(5)
+
+# @case error_macro_item_task_has_default_reify
+"""`Param.has_default`'s REIFY refusal (gitea #50 TM-S7, DEC-TM-9): a NEW
+Param constructed with `has_default=True` carries no default VALUE to
+reify an initializer from -- ast.velo's own `Param` doc has the full
+argument. Reification must refuse it with a SPECIFIC diagnostic naming the
+field (astvalue.c's `ctx->reify_err`), never silently mint a parameter
+with no default at all (which would make a REQUIRED parameter masquerade
+as one the caller thinks is optional) and never fall back to the generic
+"could not be reified" message that gives no hint which field or
+parameter was the problem."""
+from ast import *
+
+@macro
+task mint_defaulted(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    p: Param = Param("x", Type("int", []), False, False, True)
+    body: List[Stmt] = [Return(True, Ident("x"))]
+    sib: TaskDecl = TaskDecl(td.name + "_def", [p], True, Type("int", []),
+                             body)
+    return [sib]
+
+@mint_defaulted
+task anchor_def() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_task_wrong_return_type
+"""REJECTED -- the task-decorating twin of error_macro_item_wrong_return_type
+above: a PROCEDURAL item macro decorating a task must still return exactly
+`List[TaskDecl]` (macro_item_return_type_ok, shared with the struct tier)."""
+from ast import *
+
+@macro
+task bad_macro(td: TaskDecl) -> Expr:
+    """d"""
+    return Ident("x")
+
+@bad_macro
+task foo() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_item_task_template
+"""REJECTED (gitea #50 TM-S3, docs/tensor-macro-design.md DEC-TM-7): a
+TEMPLATE item macro (`@quote: def ...:`) cannot decorate a task -- its
+single quoted decl cannot express `List[TaskDecl]`'s "zero or more
+siblings" contract; only a PROCEDURAL item macro may decorate a task."""
+from ast import *
+
+@macro
+task add_greet(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    return @quote:
+        def greet(self) -> str:
+            return "hi"
+
+@add_greet
+task foo() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_repeated_effect_expression
+"""REJECTED (gitea #918): an expression template has no statement ahead of it
+to bind an argument in, so an effectful argument read twice is refused."""
+
+@macro
+task double_it(x: int) -> int:
+    """Expr."""
+    return @quote(x + x)
+
+task tick() -> int:
+    """Effect."""
+    return 7
+
+task main() -> int:
+    """Refused."""
+    return @double_it(tick())
+
+# @case error_macro_repeated_effect_assigned
+"""REJECTED (gitea #918): a hole that is assigned cannot be a bound copy, so
+an effectful place argument read twice is refused."""
+
+@macro
+task swap(a: int, b: int) -> int:
+    """Places."""
+    return @quote:
+        tmp = a
+        a = b
+        b = tmp
+
+task idx() -> int:
+    """Effect."""
+    return 0
+
+task main() -> int:
+    """Refused."""
+    mut xs: List[int] = [1]
+    mut b: int = 2
+    @swap(xs[idx()], b)
+    return b
+
+# @case error_macro_repeated_effect_captured
+"""REJECTED (gitea #918): the argument reads a name the template binds through
+`@capture`, so no local ahead of the template can evaluate it."""
+
+@macro
+task t(body: int) -> int:
+    """d"""
+    return @quote:
+        @capture(it) = 5
+        print(body)
+        print(body)
+
+task f(n: int) -> int:
+    """d"""
+    return n + 1
+
+task main() -> int:
+    """d"""
+    @t(f(it))
+    return 0
+
+# @case macro_repeated_pure_builtin_accepted
+"""gitea #918: every builtin ruled pure may repeat, nested too, in an
+expression template."""
+
+@macro
+task double_it(x: int) -> int:
+    """d"""
+    return @quote(x + x)
+
+task main() -> int:
+    """d"""
+    xs: List[int] = [1, 2]
+    a: int = @double_it(len(xs))
+    b: int = @double_it(abs(min(a, 2)) + max(a, 1) + round(1.5))
+    c: int = @double_it(ord(chr(65)))
+    d: int = @double_it(len(str(a)) + len(format(a, "d")))
+    return a + b + c + d
+
+# @case error_macro_repeated_impure_builtin
+"""REJECTED (gitea #918): a builtin that touches the world stays an effect."""
+
+@macro
+task double_it(x: int) -> int:
+    """d"""
+    return @quote(x + x)
+
+task main() -> int:
+    """d"""
+    return @double_it(len(read(stdin(), 4)))
+
+# @case error_macro_repeated_shadowed_builtin
+"""REJECTED (gitea #918): a task of the same name is a user call."""
+
+@macro
+task double_it(x: int) -> int:
+    """d"""
+    return @quote(x + x)
+
+task abs(n: int) -> int:
+    """d"""
+    print(n)
+    return n
+
+task main() -> int:
+    """d"""
+    return @double_it(abs(1))
+
+# @case error_macro_repeated_shadowed_builtin_local
+"""REJECTED (gitea #918): so is a local of the same name."""
+
+@macro
+task double_it(x: int) -> int:
+    """d"""
+    return @quote(x + x)
+
+task bump(n: int) -> int:
+    """d"""
+    print(n)
+    return n
+
+task main() -> int:
+    """d"""
+    abs: (int) -> int = bump
+    return @double_it(abs(1))
+
+# @case error_macro_repeated_dunder_builtin
+"""REJECTED (gitea #918): `len` may run a user's `__len__`."""
+
+@macro
+task double_it(x: int) -> int:
+    """d"""
+    return @quote(x + x)
+
+struct Noisy:
+    n: int
+
+    def __len__(self) -> int:
+        """d"""
+        print("len")
+        return self.n
+
+task main() -> int:
+    """d"""
+    v: Noisy = Noisy(1)
+    return @double_it(len(v))
+
+# @case error_macro_repeated_enum_dunder_builtin
+"""REJECTED (gitea #918): `str` may run an enum's `__str__`."""
+
+@macro
+task double_it(x: str) -> str:
+    """d"""
+    return @quote(x + x)
+
+enum E:
+    A = 1
+
+    def __str__(self) -> str:
+        """d"""
+        print("str")
+        return "e"
+
+task main() -> int:
+    """d"""
+    v: E = E.A
+    return len(@double_it(str(v)))
+
+# @case error_macro_repeated_shadowed_builtin_struct
+"""REJECTED (gitea #918): a struct of the same name is a constructor, which
+mints an object per run."""
+
+@macro
+task double_it(x: int) -> int:
+    """d"""
+    return @quote(x + x)
+
+struct max:
+    n: int
+
+task main() -> int:
+    """d"""
+    return @double_it(max(1))
+
+# @case error_macro_repeated_pure_over_user_call
+"""REJECTED (gitea #918): a pure builtin does not launder its argument."""
+
+@macro
+task double_it(x: int) -> int:
+    """d"""
+    return @quote(x + x)
+
+task tick() -> int:
+    """d"""
+    return 1
+
+task main() -> int:
+    """d"""
+    return @double_it(abs(tick()))
+
+# @case error_macro_fail_message
+"""REJECTED (macro hardening MHF-S1, docs/macro-hardening-design.md
+DEC-MHF-5): a PROCEDURAL macro declared `-> Expr ! MacroError` that
+actually `fail`s becomes a compile error at the INVOCATION, naming the
+macro's own message text verbatim -- replacing the generic "could not be
+reified" fallback DEC-MHF-5 exists to give a name to. `require_column`
+fails whenever its argument is not a string literal; `42` is not one."""
+from ast import *
+
+@macro
+task require_column(name: Expr) -> Expr ! MacroError:
+    """d"""
+    match name:
+        case Str(text, pos):
+            pass
+        case _:
+            fail MacroError("bad SQL: no such column")
+    return name
+
+task main() -> int:
+    """d"""
+    return @require_column(42)
+
+# @case error_macro_fail_at_pos
+"""REJECTED (gitea #1133): a `fail MacroError(msg, pos)` that passes the
+offending argument's own `pos` is reported THERE -- the `42` on the line
+after the invocation, at its column -- not at the invocation."""
+from ast import *
+
+@macro
+task need_str(e: Expr) -> Expr ! MacroError:
+    """d"""
+    match e:
+        case Int(text, pos):
+            fail MacroError("need a string, got an int", pos)
+        case _:
+            return e
+
+task main() -> int:
+    """d"""
+    return len(@need_str(
+            42))
+
+# @case error_macro_fail_at_pos_in_template
+"""REJECTED (gitea #1133): inside a template expansion a reflected `pos` is
+the outer call site, so a MacroError carrying one is reported as if it had
+none: at the inner invocation in the template, with the "in expansion of"
+note naming the outer macro's call."""
+from ast import *
+
+@macro
+task need_str(e: Expr) -> Expr ! MacroError:
+    """d"""
+    match e:
+        case Int(text, pos):
+            fail MacroError("need a string, got an int", pos)
+        case _:
+            return e
+
+@macro
+task outer(x: int) -> int:
+    """d"""
+    return @quote(len(@need_str(x)))
+
+task main() -> int:
+    """d"""
+    return @outer(7)
+
+# @case error_macro_item_fail_at_pos
+"""REJECTED (gitea #1133): an item macro's `fail MacroError(msg, pos)` with
+a position it built itself (`SourcePos("", 15, 5)`, the field line) is
+reported there, not at the decorated struct."""
+from ast import *
+
+@macro
+task refuse_fields(sd: StructDecl) -> List[TaskDecl] ! MacroError:
+    """d"""
+    fail MacroError("refused here", [SourcePos("", 15, 5)])
+
+@refuse_fields
+struct Thing:
+    """d"""
+
+    x: int
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_fail_wrong_error
+"""REJECTED (docs/macro-hardening-design.md DEC-MHF-5): a `@macro`'s
+fallible signature may name only 'MacroError' as its error type --
+`! SqlParseError` (an unrelated, real stdlib error struct, not a made-up
+name) is refused BY NAME at the SIGNATURE, before the body is ever
+type-checked or run."""
+from ast import *
+from sqlparse import SqlParseError
+
+@macro
+task bad_error_macro(e: Expr) -> Expr ! SqlParseError:
+    """d"""
+    return e
+
+task main() -> int:
+    """d"""
+    return @bad_error_macro(1)
+
+# @case error_macro_item_fail_message
+"""REJECTED -- DEC-MHF-5's ITEM-macro twin (docs/macro-hardening-design.md):
+a PROCEDURAL item macro declared `-> List[TaskDecl] ! MacroError` that `fail`s
+must become a compile error at the decorator site, naming the macro's own
+message -- the same MacroError detection macro_expand_procedural uses,
+reused after macro_item_expand_procedural's own velo_lang_macro_run."""
+from ast import *
+
+@macro
+task require_fields(sd: StructDecl) -> List[TaskDecl] ! MacroError:
+    """d"""
+    fail MacroError("struct must declare at least one field")
+
+@require_fields
+struct Empty:
+    """d"""
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_macro_fail_message_truncated
+"""DEC-MHF-5 point 4 (docs/macro-hardening-design.md): a `fail
+MacroError(...)` message longer than VELO_ASTVALUE_MACRO_ERROR_MSG_MAX is
+cut with a trailing '...' -- a VISIBLE truncation -- rather than silently
+chopped, or left to overflow tc_fail's own 160-byte message buffer on top of
+it. `msg` is built past the cap at compile time (a `while` loop appending
+one character per iteration), so this case need not hardcode a 100+
+character literal to reach it. The macro's own NAME is deliberately kept
+long (review-caught): a short name did not exercise the bug where tc_fail's
+"macro '<name>': " prefix ate into the 160-byte message buffer enough to
+silently swallow the "..." this pin checks for -- macro_error_msg_budget
+(typecheck.c) sizes the copy against each call site's own prefix so this
+stays visible regardless of the macro's name length."""
+from ast import *
+
+@macro
+task very_long_macro_name_for_truncation_pin(e: Expr) -> Expr ! MacroError:
+    """d"""
+    mut msg: str = "HEAD-"
+    while len(msg) < 200:
+        msg = msg + "x"
+    fail MacroError(msg + "-TAIL")
+
+task main() -> int:
+    """d"""
+    return @very_long_macro_name_for_truncation_pin(1)
+
+# @case error_macro_structdecl_local_shadow
+"""REJECTED (macro hardening MHF-S2, docs/macro-hardening-design.md
+DEC-MHF-2 step 2): a `StructDecl`-typed parameter's argument must NAME a
+struct, and hygiene comes first -- a bare name shadowed by a LOCAL at the
+use site is never silently resolved past the shadow (DEC-MACRO-5's
+would-be-capture posture applied to a type name). `Kayttaja` is reassigned
+as a plain int local before the invocation, so `@field_names(Kayttaja)`
+must be refused BY NAME, never resolve to the struct declared below. Teeth:
+drop the sym_find check in macro_resolve_structdecl_arg -- this case must
+then pass wrongly (the local silently ignored)."""
+from ast import *
+
+@macro
+task field_names(row: StructDecl) -> Expr:
+    """d"""
+    return Str("\"x\"")
+
+struct Kayttaja:
+    """d"""
+    id: int
+
+task main() -> int:
+    """d"""
+    Kayttaja = 5
+    print(@field_names(Kayttaja))
+    return Kayttaja
+
+# @case error_macro_structdecl_unknown
+"""REJECTED: a `StructDecl`-slot argument naming nothing visible here at
+all -- `Nonexistent` is not a struct, an enum, a sum, a protocol, a
+refinement, a task, a const, or a local. macro_resolve_structdecl_arg's
+"not found in any of those" fallthrough."""
+from ast import *
+
+@macro
+task field_names(row: StructDecl) -> Expr:
+    """d"""
+    return Str("\"x\"")
+
+task main() -> int:
+    """d"""
+    print(@field_names(Nonexistent))
+    return 0
+
+# @case error_macro_structdecl_not_a_struct
+"""REJECTED, BY THE RIGHT NAME: `Color` resolves to a real declaration, just
+the wrong KIND -- an enum, not a struct. macro_resolve_structdecl_arg
+reports the actual kind rather than the generic "no struct visible here" a
+plain not-found would get, the same courtesy declared_kind_of_except
+extends to a name-collision diagnostic elsewhere in this file."""
+from ast import *
+
+@macro
+task field_names(row: StructDecl) -> Expr:
+    """d"""
+    return Str("\"x\"")
+
+enum Color:
+    """d"""
+    RED
+    BLUE
+
+task main() -> int:
+    """d"""
+    print(@field_names(Color))
+    return 0
+
+# @case error_macro_structdecl_not_a_name
+"""REJECTED: a `StructDecl`-slot argument that is not a NAME at all (a call
+expression) -- macro_resolve_structdecl_arg admits only a bare IDENT or a
+dotted `mod.Name` (an ATTR over an IDENT base), refusing every other
+expression kind BY NAME rather than mis-resolving it."""
+from ast import *
+
+@macro
+task field_names(row: StructDecl) -> Expr:
+    """d"""
+    return Str("\"x\"")
+
+struct Kayttaja:
+    """d"""
+    id: int
+
+task make() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    print(@field_names(make()))
+    return 0
+
+# @case error_macro_structdecl_dotted_shadow
+"""REJECTED (review-caught, macro hardening MHF-S2): the DOTTED twin of
+error_macro_structdecl_local_shadow -- a local `p` shadowing what would
+otherwise be a module qualifier must never be read as one. `p.x` (an
+ordinary field access on the local `Point`) must fall through to the
+generic "must be the NAME of a struct" refusal, exactly the posture the
+dotted struct-constructor call (`:9188-9189`) already takes for itself.
+An earlier version of macro_resolve_structdecl_arg skipped the `sym_find`
+check on the ATTR's base, so this misdiagnosed as "unknown module 'p' --
+did you `import` it?" instead."""
+from ast import *
+
+struct Point:
+    """d"""
+    x: int
+    y: int
+
+@macro
+task field_names(row: StructDecl) -> Expr:
+    """d"""
+    return Str("\"x\"")
+
+task main() -> int:
+    """d"""
+    p: Point = Point(1, 2)
+    print(@field_names(p.x))
+    return 0
+
+# @case error_macro_multiindex_reify_generic_bracket_refused
+"""Tensor macro TM-S2 (docs/tensor-macro-design.md DEC-TM-5's own nuance):
+a reflected-then-reified multi-argument bracket on a NON-ARRAY base stays
+REFUSED, byte-for-byte identically to the SOURCE form -- `MultiIndex`
+introduces no new ambiguity. `identity` reflects its `Expr` argument
+(`x[8, 4]`, a plain `int` local subscripted with two indices -- no array,
+no generic task) and returns it unchanged, forcing BOTH reflect_expr
+(an INDEX with 2 items, no kwarg -> `MultiIndex`) and reify_expr
+(`MultiIndex` -> an ordinary INDEX with `items`) on the exact same node.
+The reified subscript then reaches `reject_multi_arg_bracket`
+(typecheck.c) exactly the way the hand-written source form `x[8, 4]`
+would (same base type, same item count) and is refused with the SAME
+message -- verified directly against the un-macroed source form too, in
+test_lang_typecheck.c."""
+from ast import *
+
+@macro
+task identity(e: Expr) -> Expr:
+    """d"""
+    return e
+
+task main() -> int:
+    """d"""
+    mut x: int = 5
+    return @identity(x[8, 4])
+
+# @case error_query_as_selecti
+"""Macro codegen MC-S2 (gitea #39 dogfood closer, docs/macro-codegen-
+design.md): `@query_as`'s compile-time SQL parse (the design's ruled step
+1) rejects a mistyped `SELECTi` keyword through the macro's OWN message --
+`sqlparse.SqlParseError` is caught inside `query_as`'s body and re-raised
+as `MacroError` (a procedural macro may fail only with `MacroError`,
+MHF-S1/DEC-MHF-5), never a generic VM fault naming the accidental
+mechanism. RE-POINTED to the statement form (DEC-MC-7): the SQL parse
+fails during the macro's own compile-time execution, before it ever
+builds a `Stmt` to splice, so the enclosing task need not itself be
+fallible for this pin -- unchanged text, unchanged validation."""
+from queryas import query_as
+import pq
+
+error struct DbError:
+    """d"""
+    msg: str
+
+struct Kayttaja:
+    """d"""
+    id: int
+    nimi: str
+
+task main() -> int:
+    """d"""
+    conn: pq.Conn = pq.connect_raw("host=127.0.0.1 port=1")
+    @query_as(Kayttaja, DbError, conn,
+        "SELECTi id, nimi FROM kayttajat WHERE id = $1", 1)
+    return 0
+
+# @case error_query_as_field_mismatch
+"""Macro codegen MC-S2 (gitea #39 dogfood closer): `@query_as`'s
+field-match check (the design's ruled step 4) rejects a SELECTed column
+('nmii') that names no matching struct field ('nimi' at the same
+position), through the macro's OWN message naming both the mismatched
+column and field -- the driving example's headline property (a typo
+caught at compile time, no database). RE-POINTED to the statement form
+(DEC-MC-7), same text."""
+from queryas import query_as
+import pq
+
+error struct DbError:
+    """d"""
+    msg: str
+
+struct Kayttaja:
+    """d"""
+    id: int
+    nimi: str
+
+task main() -> int:
+    """d"""
+    conn: pq.Conn = pq.connect_raw("host=127.0.0.1 port=1")
+    @query_as(Kayttaja, DbError, conn,
+        "SELECT id, nmii FROM kayttajat WHERE id = $1", 1)
+    return 0
+
+# @case error_query_as_param_count
+"""Macro codegen MC-S2 (gitea #39 dogfood closer): `@query_as` v1's
+signature scope -- exactly ONE trailing `arg: Expr` (a procedural macro
+cannot take a `List[Expr]`/variadic parameter, macros-design.md's "v1
+scope AS ACTUALLY SHIPPED") -- rejects SQL that references a DIFFERENT
+number of bound parameters (here two, `$1` and `$2`) through the macro's
+OWN message naming the count, rather than silently binding the wrong
+placeholder or leaving one unbound. RE-POINTED to the statement form
+(DEC-MC-7), same text."""
+from queryas import query_as
+import pq
+
+error struct DbError:
+    """d"""
+    msg: str
+
+struct Kayttaja:
+    """d"""
+    id: int
+    nimi: str
+
+task main() -> int:
+    """d"""
+    conn: pq.Conn = pq.connect_raw("host=127.0.0.1 port=1")
+    @query_as(Kayttaja, DbError, conn,
+        "SELECT id, nimi FROM kayttajat WHERE id = $1 AND nimi = $2", 1)
+    return 0
+
+# @case error_query_as_column_count
+"""Macro codegen MC-S2 (gitea #39 dogfood closer): `@query_as`'s
+field-match check's COUNT half (`_check_columns` checks length before
+the per-name walk) -- a SELECT naming FEWER columns (one) than the
+struct has fields (two) is rejected through the macro's OWN message
+naming both counts, distinct from the per-name mismatch
+(error_query_as_field_mismatch) and the $N-count check
+(error_query_as_param_count) already pinned above. RE-POINTED to the
+statement form (DEC-MC-7), same text."""
+from queryas import query_as
+import pq
+
+error struct DbError:
+    """d"""
+    msg: str
+
+struct Kayttaja:
+    """d"""
+    id: int
+    nimi: str
+
+task main() -> int:
+    """d"""
+    conn: pq.Conn = pq.connect_raw("host=127.0.0.1 port=1")
+    @query_as(Kayttaja, DbError, conn,
+        "SELECT id FROM kayttajat WHERE id = $1", 1)
+    return 0
+
+# @case error_query_as_unsupported_field_type
+"""Macro codegen MC-S2 (docs/macro-codegen-design.md §4): the v1 column-
+type table refuses a field type it does not map (`bool`, here) -- naming
+the field and its type, and the exact v1 boundary ("int, float, str and
+each of those '| None'") in the macro's OWN message, never a silent drop or a
+boxed fallback. `active`'s SELECT column matches the struct's field name
+one for one (this is a TYPE-table refusal, not a name-match one), so the
+error surfaces only once column dispatch actually inspects the field's
+declared type."""
+from queryas import query_as
+import pq
+
+error struct DbError:
+    """d"""
+    msg: str
+
+struct Kayttaja:
+    """d"""
+    id: int
+    active: bool
+
+task main() -> int:
+    """d"""
+    conn: pq.Conn = pq.connect_raw("host=127.0.0.1 port=1")
+    @query_as(Kayttaja, DbError, conn,
+        "SELECT id, active FROM kayttajat WHERE id = $1", 1)
+    return 0
+
+# @case error_query_as_err_not_struct
+"""Macro codegen MC-S2 (DEC-MC-5): `err` is resolved as a `StructDecl`
+argument through the SAME `macro_resolve_structdecl_arg` `row` already
+uses -- an enum in `err`'s position hits that existing, unmodified "is an
+enum, not a struct" refusal, with no `query_as`-specific check needed."""
+from queryas import query_as
+import pq
+
+enum SomeEnum:
+    """d"""
+    A = 0
+
+struct Kayttaja:
+    """d"""
+    id: int
+    nimi: str
+
+task main() -> int:
+    """d"""
+    conn: pq.Conn = pq.connect_raw("host=127.0.0.1 port=1")
+    @query_as(Kayttaja, SomeEnum, conn,
+        "SELECT id, nimi FROM kayttajat WHERE id = $1", 1)
+    return 0
+
+# @case error_query_as_err_first_field_not_str
+"""Macro codegen MC-S2 (DEC-MC-5's own precondition): `query_as` builds
+`err(<message>)` itself, so `err`'s FIRST field must be `str` -- checked
+by `_check_err_struct` at expansion (`queryas.velo`'s own comment), naming
+the struct and the field type it actually found, rather than surfacing as
+an opaque type error deep inside the reified body."""
+from queryas import query_as
+import pq
+
+error struct BadErr:
+    """d"""
+    code: int
+
+struct Kayttaja:
+    """d"""
+    id: int
+    nimi: str
+
+task main() -> int:
+    """d"""
+    conn: pq.Conn = pq.connect_raw("host=127.0.0.1 port=1")
+    @query_as(Kayttaja, BadErr, conn,
+        "SELECT id, nimi FROM kayttajat WHERE id = $1", 1)
+    return 0
+
+# @case query_as_int_column_needs_valueerror
+"""Macro codegen MC-S2: an `int` column's generated read is `Let(qa_c0,
+Propagate(int(pq.get_value(...))))` -- an ordinary postfix `!`, checked by
+the SAME existing arm a hand-written one is. `hae`'s declared error set is
+`! DbError` only (missing `ValueError`, the error `int()` of a runtime
+string can carry), so the reified `Propagate` hits the ordinary "does not
+include every error it can carry" diagnostic at the invocation --
+`query_as` performs no separate check for this (its own header comment:
+"no separate check in this macro"), which this case proves by showing the
+diagnostic is the EXISTING propagate one, not a `query_as`-authored
+message."""
+from queryas import query_as
+import pq
+
+error struct DbError:
+    """d"""
+    msg: str
+
+struct Kayttaja:
+    """d"""
+    id: int
+    nimi: str
+
+task hae(conn: pq.Conn, id: int) -> Kayttaja ! DbError:
+    """d"""
+    @query_as(Kayttaja, DbError, conn,
+        "SELECT id, nimi FROM kayttajat WHERE id = $1", id)
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case error_query_as_err_too_many_fields
+"""Macro codegen MC-S2 (DEC-MC-5's own precondition, review-caught): the
+macro builds `err(<message>)` itself, a ONE-ARGUMENT constructor call, so
+`err` must declare EXACTLY ONE field, not merely have a `str` first field
+-- `BadErr` here has two (the stdlib's own `ValueError` is exactly this
+shape, so a caller reaching for it is plausible). Before this fix,
+`_check_err_struct` checked only the first field's type and let a
+two-field struct through to the reified `Call`, which then failed with
+the compiler's own arity message ("has 2 field(s), got 1"), naming
+nothing about `query_as`; this case pins the macro's OWN message instead."""
+from queryas import query_as
+import pq
+
+error struct BadErr:
+    """d"""
+    msg: str
+    code: int
+
+struct Kayttaja:
+    """d"""
+    id: int
+    nimi: str
+
+task main() -> int:
+    """d"""
+    conn: pq.Conn = pq.connect_raw("host=127.0.0.1 port=1")
+    @query_as(Kayttaja, BadErr, conn,
+        "SELECT id, nimi FROM kayttajat WHERE id = $1", 1)
+    return 0
+
+# @case error_query_as_nullable_unsupported_inner
+"""Macro codegen MC-S2 (docs/macro-codegen-design.md §4): the v1 column-
+type table's `T | None` row refuses a held type `T` it does not map
+(`bool`, here) -- distinct from a bare unsupported type
+(error_query_as_unsupported_field_type): this exercises the `fail
+MacroError` in the `| None` branch, naming the `bool | None` shape and the
+field, not just `bool` alone."""
+from queryas import query_as
+import pq
+
+error struct DbError:
+    """d"""
+    msg: str
+
+struct Kayttaja:
+    """d"""
+    id: int
+    active: bool | None
+
+task main() -> int:
+    """d"""
+    conn: pq.Conn = pq.connect_raw("host=127.0.0.1 port=1")
+    @query_as(Kayttaja, DbError, conn,
+        "SELECT id, active FROM kayttajat WHERE id = $1", 1)
+    return 0
+
+# @case error_macro_expansion_unmangled_name
+"""gitea #273: a diagnostic raised inside a macro's `@quote` body must
+name the LOCAL as the programmer wrote it, never the checker's own
+hygienic rename (`n___X___<id>`) -- and must point at the read INSIDE
+the template, not the invocation."""
+
+@macro
+task bogus(cond: bool) -> int:
+    """d"""
+    return @quote:
+        if cond:
+            n = 1
+        print(f"{n}")
+        return 0
+
+task main() -> int:
+    """d"""
+    @bogus(True)
+    return 0
+
+# @case error_macro_expansion_nested_notes
+"""gitea #273: nested expansion -- a macro invoking another macro invoking
+another. The notes trail one frame per level, innermost first, so the
+line the programmer wrote is always the LAST note."""
+
+@macro
+task level_c(cond: bool) -> int:
+    """d"""
+    return @quote:
+        if cond:
+            n = 1
+        print(f"{n}")
+        return 0
+
+@macro
+task level_b(cond: bool) -> int:
+    """d"""
+    return @quote:
+        @level_c(cond)
+        return 0
+
+@macro
+task level_a(cond: bool) -> int:
+    """d"""
+    return @quote:
+        @level_b(cond)
+        return 0
+
+task main() -> int:
+    """d"""
+    @level_a(True)
+    return 0
+
+# @case error_macro_expansion_cross_module_path
+"""gitea #273: process_files_with_arguments (the `wc`-shaped macro,
+docs/macros-design.md) lives in stdlib fileutils.velo; process_file is
+user-defined HERE. The failing read is in THIS file (process_file's own
+template), the innermost expansion note is in fileutils.velo (a DIFFERENT
+file -- its own `@process_file(...)` call, inside the stdlib macro's own
+quoted body), and the outermost note is back in THIS file, at the real
+invocation the programmer wrote."""
+from argparse import ArgError, Args, Parser, flag, format_help, parse, parser
+from fileutils import process_files_with_arguments
+
+@macro
+task process_file(filename: str, file: File, args: Args):
+    """Buggy: reads `n`, only conditionally assigned."""
+    return @quote:
+        mut flag_lines: bool = args.get_flag("lines")
+        if flag_lines:
+            n = "x"
+        print(f"{n}{filename}")
+
+task main(args: List[str]) -> int:
+    """Docstring."""
+    p: Parser = parser("t", "t", [flag("lines", "l", "l")])
+    @process_files_with_arguments("t", "0.1", args, p)
+
+# @case error_macro_expansion_type_mismatch
+"""gitea #273: the fix is not specific to #272's definite-assignment
+message -- ANY diagnostic raised on a node inside a macro expansion gets
+the same treatment. Here a plain binary-operator type mismatch."""
+
+@macro
+task bogus() -> int:
+    """d"""
+    return @quote:
+        badsum = "x" + 5
+        return badsum
+
+task main() -> int:
+    """d"""
+    @bogus()
+    return 0
+
+# @case macro_expansion_note_absent_when_clean
+"""gitea #273 control: the SAME macro shape as error_macro_expansion_
+unmangled_name, but `n` is assigned on every path -- no error, so no
+expansion note either. A note is attached only alongside an error, so a
+program that type-checks cleanly gains nothing for --notes-as-errors to
+promote."""
+
+@macro
+task ok(cond: bool) -> int:
+    """d"""
+    return @quote:
+        mut n: int = 0
+        if cond:
+            n = 1
+        print(f"{n}")
+        return 0
+
+task main() -> int:
+    """d"""
+    @ok(True)
+    return 0
+
+# @case macro_template_valued_return_in_generator
+"""m"""
+@macro
+task ret(v: int) -> int:
+    """d"""
+    return @quote:
+        return v
+
+task g(n: int) -> yields int:
+    """d"""
+    yield 1
+    @ret(n)
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case macro_procedural_valued_return_in_generator
+"""m"""
+from ast import *
+
+@macro
+task ret(v: Expr) -> Stmt:
+    """d"""
+    return Return(True, v)
+
+task g(n: int) -> yields int:
+    """d"""
+    yield 1
+    @ret(n)
+
+task main() -> int:
+    """d"""
+    return 0
+
+# ...while a macro with a BARE return (exhaustion) is still a generator body.
+# (A quotation cannot hold `yield`: the parser rejects it outside a generator
+# task, and the curated `ast` Stmt sum has no Yield arm.)
+# @case macro_template_bare_return_in_generator_ok
+"""m"""
+@macro
+task stop() -> int:
+    """d"""
+    return @quote:
+        return
+
+task g(n: int) -> yields int:
+    """d"""
+    yield n
+    @stop()
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case macro_template_defer_in_defer
+"""m"""
+@macro
+task inner() -> int:
+    """d"""
+    return @quote:
+        defer:
+            print(2)
+
+task main() -> int:
+    """d"""
+    defer:
+        print(1)
+        @inner()
+    return 0
+
+# @case macro_template_multi_stmt_defer_in_defer
+"""m"""
+@macro
+task inner() -> int:
+    """d"""
+    return @quote:
+        print(5)
+        defer:
+            print(2)
+        print(6)
+
+task main() -> int:
+    """d"""
+    defer:
+        print(1)
+        @inner()
+    return 0
+
+# @case macro_procedural_defer_in_defer
+"""m"""
+from ast import *
+
+@macro
+task inner() -> Stmt:
+    """d"""
+    return Defer([Pass()], False)
+
+task main() -> int:
+    """d"""
+    defer:
+        print(1)
+        @inner()
+    return 0
+
+# ...while the same macro spliced OUTSIDE a defer body is fine (see the
+# codegen case macro_quoted_defer_outside_defer).
+# @case macro_template_defer_outside_defer_ok
+"""m"""
+@macro
+task inner() -> int:
+    """d"""
+    return @quote:
+        defer:
+            print(2)
+
+task main() -> int:
+    """d"""
+    @inner()
+    return 0
+
+# @case macro_lit_str_unquoted
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Str("hello")
+
+task main() -> int:
+    """d"""
+    x: str = @bad()
+    return 0
+
+# @case macro_lit_str_empty
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Str("")
+
+task main() -> int:
+    """d"""
+    x: str = @bad()
+    return 0
+
+# @case macro_lit_str_unterminated
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Str("\"abc")
+
+task main() -> int:
+    """d"""
+    x: str = @bad()
+    return 0
+
+# @case macro_lit_char_two_cps
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Char("'ab'")
+
+task main() -> int:
+    """d"""
+    x: char = @bad()
+    return 0
+
+# @case macro_lit_char_unquoted
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Char("c")
+
+task main() -> int:
+    """d"""
+    x: char = @bad()
+    return 0
+
+# @case macro_lit_bytes_unquoted
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Bytes("abc")
+
+task main() -> int:
+    """d"""
+    x: bytes = @bad()
+    return 0
+
+# @case macro_lit_bytes_non_ascii
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Bytes("b\"é\"")
+
+task main() -> int:
+    """d"""
+    x: bytes = @bad()
+    return 0
+
+# @case macro_lit_int_empty
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Int("")
+
+task main() -> int:
+    """d"""
+    x: int = @bad()
+    return 0
+
+# @case macro_lit_int_two_tokens
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Int("1 2")
+
+task main() -> int:
+    """d"""
+    x: int = @bad()
+    return 0
+
+# @case macro_lit_float_malformed
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Float("1.5x")
+
+task main() -> int:
+    """d"""
+    x: float = @bad()
+    return 0
+
+# gitea #751: only ONE leading `-` is a sign, for a float as for an int.
+# @case macro_lit_float_double_minus
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Float("--2.5")
+
+task main() -> int:
+    """d"""
+    x: float = @bad()
+    return 0
+
+# @case macro_lit_float_bare_minus
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Float("-")
+
+task main() -> int:
+    """d"""
+    x: float = @bad()
+    return 0
+
+# @case macro_lit_float_negative_ok
+"""m"""
+from ast import *
+
+@macro
+task neg() -> Expr:
+    """d"""
+    return Float("-2.5")
+
+task main() -> int:
+    """d"""
+    x: float = @neg()
+    return 0
+
+# @case macro_lit_well_formed_ok
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Str("\"hi\"")
+
+task main() -> int:
+    """d"""
+    x: str = @bad()
+    return 0
+
+# ...and one macro per kind builds each well-formed lexeme.
+# @case macro_lit_all_kinds_ok
+"""m"""
+from ast import *
+
+@macro
+task s() -> Expr:
+    """d"""
+    return Str("r\"a\\b\"")
+
+@macro
+task c() -> Expr:
+    """d"""
+    return Char("'x'")
+
+@macro
+task b() -> Expr:
+    """d"""
+    return Bytes("b\"ab\"")
+
+@macro
+task i() -> Expr:
+    """d"""
+    return Int("42")
+
+@macro
+task f() -> Expr:
+    """d"""
+    return Float("1.5")
+
+@macro
+task ng() -> Expr:
+    """d"""
+    return Int(str(0 - 3))
+
+task main() -> int:
+    """d"""
+    a: str = @s()
+    b: char = @c()
+    y: bytes = @b()
+    n: int = @i()
+    z: float = @f()
+    m: int = @ng()
+    return n
+
+# gitea #744: the parser requires a match to have a case; a procedural
+# `Match(subject, [])` never went through it.
+# @case macro_procedural_empty_match
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Stmt:
+    """d"""
+    return Match(Int("1"), [])
+
+task main() -> int:
+    """d"""
+    @bad()
+    return 0
+
+# ...one arm is fine.
+# @case macro_procedural_one_arm_match_ok
+"""m"""
+from ast import *
+
+@macro
+task good() -> Stmt:
+    """d"""
+    return Match(Int("1"), [MatchArm(Pattern(PatKind.WILDCARD, "", [], []), False, Bool(True), [Pass()])])
+
+task main() -> int:
+    """d"""
+    @good()
+    return 0
+
+# gitea #744: an item macro reuses a generator's body (its yields reflect as
+# Opaque) in a sibling built WITHOUT is_generator; the parser's `yield`
+# context check never ran (the VM aborted).
+# @case macro_item_yield_outside_generator
+"""m"""
+from ast import *
+
+@macro
+task cp(mut td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    mut b: List[Stmt] = td.body
+    b.append(Return(True, Int("0")))
+    return [TaskDecl(td.name + "_copy", td.params, True, Type("int", []), b, "\"\"\"d\"\"\"", False, True, False)]
+
+@cp
+task gen(n: int) -> yields int:
+    """d"""
+    yield n
+    yield n + 1
+
+task main() -> int:
+    """d"""
+    return 0
+
+# ...and the same body wrapped in a Defer inside a generator sibling:
+# `yield` inside a defer body.
+# @case macro_item_yield_in_defer
+"""m"""
+from ast import *
+
+@macro
+task cp(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    return [TaskDecl(td.name + "_copy", td.params, True, td.ret_type, [Defer(td.body, False)], "\"\"\"d\"\"\"", False, True, True)]
+
+@cp
+task gen(n: int) -> yields int:
+    """d"""
+    yield n
+    yield n + 1
+
+task main() -> int:
+    """d"""
+    return 0
+
+# ...while the same body in a sibling that IS a generator is fine.
+# @case macro_item_generator_sibling_ok
+"""m"""
+from ast import *
+
+@macro
+task cp(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    return [TaskDecl(td.name + "_copy", td.params, True, td.ret_type, td.body, "\"\"\"d\"\"\"", False, True, True)]
+
+@cp
+task gen(n: int) -> yields int:
+    """d"""
+    yield n
+    yield n + 1
+
+task main() -> int:
+    """d"""
+    return 0
+
+# gitea #744: a reified TaskDecl(is_generator=True, has_body=False) is a
+# generator with no body.
+# @case macro_item_generator_bodyless
+"""m"""
+from ast import *
+
+@macro
+task cp(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    return [TaskDecl(td.name + "_copy", td.params, True, td.ret_type, [], "\"\"\"d\"\"\"", False, False, True)]
+
+@cp
+task gen(n: int) -> yields int:
+    """d"""
+    yield n
+    yield n + 1
+
+task main() -> int:
+    """d"""
+    return 0
+
+# ...and a generator whose return annotation is not the parser's `List[T]`
+# rewrite.
+# @case macro_item_generator_not_list
+"""m"""
+from ast import *
+
+@macro
+task cp(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    return [TaskDecl(td.name + "_copy", td.params, True, Type("int", []), td.body, "\"\"\"d\"\"\"", False, True, True)]
+
+@cp
+task gen(n: int) -> yields int:
+    """d"""
+    yield n
+    yield n + 1
+
+task main() -> int:
+    """d"""
+    return 0
+
+# gitea #497: a macro-built str / char lexeme meets the lexer's escape rule
+# (gitea #484 / #495) at reify, so an unknown escape it carries is a compile
+# error at expansion, not a silently dropped backslash. Controls: the known
+# escapes are accepted.
+# @case macro_lit_str_unknown_escape
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Str("\"a\\qb\"")
+
+task main() -> int:
+    """d"""
+    x: str = @bad()
+    return 0
+
+# @case macro_lit_char_unknown_escape
+"""m"""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Char("'\\q'")
+
+task main() -> int:
+    """d"""
+    x: char = @bad()
+    return 0
+
+# @case macro_lit_str_known_escapes_ok
+"""m"""
+from ast import *
+
+@macro
+task good() -> Expr:
+    """d"""
+    return Str("\"a\\nb\\t\\\\\\\"\"")
+
+task main() -> int:
+    """d"""
+    x: str = @good()
+    print(len(x))
+    return 0
+
+# @case macro_ident_builtin_on_user_name_refused
+"""A macro that sets `builtin=True` on a USER name is refused at reify (it
+would opt that name out of the shadow checks)."""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Ident("x", [], True)
+
+task main() -> int:
+    """d"""
+    x: int = 1
+    y: int = @bad()
+    return y
+
+# @case macro_ident_builtin_on_method_only_name_refused
+"""A tensor-method-only name (`mean`) is not a bare builtin either."""
+from ast import *
+
+@macro
+task bad() -> Expr:
+    """d"""
+    return Ident("mean", [], True)
+
+task main() -> int:
+    """d"""
+    y: int = @bad()
+    return y
+
+# @case macro_ident_builtin_on_builtin_name_ok
+"""`builtin=True` on a real builtin name (`len`) still reifies and type-checks
+a call even though a local `len` is in scope."""
+from ast import *
+
+@macro
+task good(e: Expr) -> Expr:
+    """d"""
+    return Call(Ident("len", [], True), [e])
+
+task main() -> int:
+    """d"""
+    len: int = 5
+    n: int = @good("abc")
+    print(n)
+    return 0
+
+# @case pmacro_open_positional_perm_refused
+"""REJECTED: a procedural macro that builds `open(p, "w", 1)` with the
+callee pinned to the builtin is still a third positional, not the checker's
+rewrite of `perm=`, so it is refused like the written form."""
+from ast import *
+
+@macro
+task mk(e: Expr) -> Expr:
+    """d"""
+    return Call(Ident("open", [], True), [e, Str("\"w\""), Int("1")])
+
+task main() -> int ! IoError:
+    """d"""
+    f = @mk("tc_macro_open.tmp") !
+    close(f)
+    return 0
+
+# @case macro_helper_pops_reflected_body
+"""MM v4 T0 (gitea #1526): a helper the macro calls pops, in a rewinding
+pass, a list it aliases from the reflected argument. The macro run binds its
+arguments as copies in its own pools (velo_lang_macro_run), so the pop's
+copy-on-write never re-copies the list into the pass's scratch, where the
+rewind would free it under the outer binding."""
+from ast import *
+
+task drain(mut b: List[Stmt]) -> int:
+    """Pops every statement; each pass mints a str."""
+    mut i: int = 0
+    while len(b) > 0:
+        s = f"pass{i}-{len(b)}"
+        i = i + len(s)
+        _ = b.pop()
+    return i
+
+@macro
+task twin(mut td: TaskDecl) -> List[TaskDecl]:
+    """A sibling `<name>_twin` with the decorated task's body."""
+    keep: List[Stmt] = td.body.copy()
+    mut b: List[Stmt] = td.body
+    n = drain(b)
+    if n == 0:
+        return []
+    return [TaskDecl(f"{td.name}_twin", td.params, td.has_ret, td.ret_type,
+                     keep)]
+
+@twin
+task five() -> int:
+    """d"""
+    x = 2
+    y = 3
+    z = x + y
+    return z
+
+task main() -> int:
+    """d"""
+    print(five_twin())
+    return 0
+
+# A sibling's empty type-parameter name is refused at reify (gitea #1329).
+# @case macro_item_type_param_empty
+"""m"""
+from ast import *
+
+@macro
+task gen(td: TaskDecl) -> List[TaskDecl]:
+    """d"""
+    body: List[Stmt] = [Return(True, Int("0"))]
+    return [TaskDecl("g", [], True, Type("int", []), body, type_params=["T", ""])]
+
+@gen
+task anchor() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """d"""
+    return 0
+
+# @case macro_rebinds_loop_var_rejected
+"""A statement macro that assigns its place argument, given the loop
+variable: the loop-variable rule sees the expanded body."""
+@macro
+task reset(a: int) -> int:
+    """Assigns its place argument."""
+    return @quote:
+        a = 100
+
+task main() -> int:
+    """d"""
+    mut t = 0
+    for i in range(5):
+        @reset(i)
+        t += i
+    return t
+
+# @case macro_rebinds_unpacked_loop_var_rejected
+"""The same through a destructured loop variable (the body opens with the
+rewrite's `b = <tmp>[1]`)."""
+@macro
+task reset(a: int) -> int:
+    """Assigns its place argument."""
+    return @quote:
+        a = 100
+
+task main() -> int:
+    """d"""
+    mut t = 0
+    for a, b in [(1, 2), (3, 4)]:
+        @reset(b)
+        t += a + b
+    return t
+
+# @case macro_rebinds_dict_key_rejected
+"""The same through the key of a `for k, v` over a Dict."""
+@macro
+task reset(a: int) -> int:
+    """Assigns its place argument."""
+    return @quote:
+        a = 100
+
+task main() -> int:
+    """d"""
+    mut t = 0
+    for k, v in {1: 2, 3: 4}:
+        @reset(k)
+        t += k + v
+    return t
+
+# @case macro_rebinds_loop_var_nested_rejected
+"""The same from a nested block of the body."""
+@macro
+task reset(a: int) -> int:
+    """Assigns its place argument."""
+    return @quote:
+        a = 100
+
+task main() -> int:
+    """d"""
+    mut t = 0
+    for i in range(2):
+        if i > 0:
+            @reset(i)
+        t += i
+    return t
+
+# @case macro_rebinds_coop_loop_var_rejected
+"""The same in a `coop for`, which takes the same path."""
+@macro
+task reset(a: int) -> int:
+    """Assigns its place argument."""
+    return @quote:
+        a = 100
+
+task main() -> int:
+    """d"""
+    mut t = 0
+    coop for i in range(3):
+        @reset(i)
+        t += i
+    return t
+
+# @case macro_rebinds_other_name_in_loop_ok
+"""A macro assigning a body local, in a plain and a destructured loop; a
+body opening with an index read of the element is no rewrite."""
+@macro
+task reset(a: int) -> int:
+    """Assigns its place argument."""
+    return @quote:
+        a = 100
+
+task main() -> int:
+    """d"""
+    mut t = 0
+    for i in range(2):
+        mut j = i
+        @reset(j)
+        t += j
+    for a, b in [(1, 2), (3, 4)]:
+        mut c = a
+        @reset(c)
+        t += c + b
+    for row in [[1, 2], [3, 4]]:
+        mut x = row[0]
+        x = x + 1
+        t += x
+    return t
+
+# @case macro_pfor_result_name_leak_rejected
+"""A template's parallel for result is its own binder: renamed, so the
+caller cannot read it."""
+@macro
+task fill(n: int) -> int:
+    """Binds a parallel for result inside the template."""
+    return @quote:
+        out: Array[I64] = parallel for j in range(3):
+            j + n
+        print(out[2])
+
+task main() -> int:
+    """d"""
+    @fill(10)
+    return len(out)
+
+# @case macro_pfor_result_name_shadow_ok
+"""A template's parallel for result does not collide with the caller's
+local of the same name."""
+@macro
+task fill(n: int) -> int:
+    """Binds a parallel for result inside the template."""
+    return @quote:
+        out: Array[I64] = parallel for j in range(3):
+            j + n
+        print(out[2])
+
+task main() -> int:
+    """d"""
+    out = 7
+    @fill(10)
+    return out
+
+# @case error_macro_domain_cancel_ambiguous
+"""A template that binds a local `d` BEFORE opening `with Domain() as d` and
+cancels `d`: hygiene renames the Domain's name with the local, so the
+expansion is the inline program, which the checker refuses as ambiguous."""
+@macro
+task stop(ms: int) -> int:
+    """d"""
+    return @quote:
+        d = ms
+        with Domain() as d:
+            d.cancel()
+
+task main() -> int:
+    """d"""
+    @stop(5)
+    return 0
+
+# @case macro_beside_ambient_error_method_ok
+"""gitea #24: a procedural macro (`@template`) beside a struct method whose
+timed recv mints the ambient `TimeoutError`: the macro's subprogram mints its
+own instead of cloning the parent's as a user struct"""
+import html
+from htmltemplate import template
+
+
+struct Poller:
+    """waits on a channel with a deadline"""
+    ch: Chan[int]
+
+    def poll(self) -> str:
+        """one timed recv"""
+        c: Chan[int] = self.ch
+        match recv(c, timeout=1ms):
+            case TimeoutError(w):
+                return "timed out"
+            case v:
+                return f"got {v}"
+
+
+task main() -> int:
+    """d"""
+    print(Poller(Chan(1)).poll())
+    e: html.Element = @template("<p>{}</p>", "a&b")
+    print(html.render(e))
+    return 0
+
+# @case macro_beside_ambient_error_union_ok
+"""gitea #24: a procedural macro beside an `! IoError | Mine` union: the
+minted union is not cloned without the ambient struct it names"""
+import html
+from htmltemplate import template
+
+error struct Mine:
+    """m"""
+    k: int
+
+task f(p: str, bad: bool) -> int ! IoError | Mine:
+    """multi"""
+    if bad:
+        fail Mine(3)
+    h = open(p)!
+    close(h)
+    return 1
+
+task main() -> int:
+    """d"""
+    match f("nope_y.txt", True):
+        case Mine(k):
+            print(k)
+        case IoError(path, code):
+            print("io")
+        case v:
+            print(v)
+    e: html.Element = @template("<p>{}</p>", "a")
+    print(html.render(e))
+    return 0
+
+# @case macro_beside_user_error_union_method_ok
+"""gitea #24: a procedural macro beside a struct method matching an
+`! Other | Mine` union: a cloned union's variants would resolve to the
+parent's structs"""
+import html
+from htmltemplate import template
+
+error struct Mine:
+    """m"""
+    k: int
+
+error struct Other:
+    """o"""
+    j: int
+
+task f(bad: bool) -> int ! Other | Mine:
+    """multi"""
+    if bad:
+        fail Mine(3)
+    return 1
+
+struct R:
+    """r"""
+    b: bool
+    def get(self) -> int:
+        """calls f"""
+        match f(self.b):
+            case Other(j):
+                return j
+            case Mine(k):
+                return k
+            case v:
+                return v
+
+task main() -> int:
+    """d"""
+    print(R(True).get())
+    e: html.Element = @template("<p>{}</p>", "a")
+    print(html.render(e))
+    return 0

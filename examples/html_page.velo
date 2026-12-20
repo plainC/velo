@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: 0BSD
+# A first web service: one page of HTML and one JSON route over the same typed
+# data. `GET /` renders the catalog with the `html` module (gitea #56): every
+# name and note goes in as text, so the `<b>` in one of them reaches the page
+# escaped, never as markup. `GET /api/items` answers the same structs as JSON
+# through `@derive[json]`. Each request prints one log line, flushed, so it
+# shows at once even when stdout is a pipe.
+#
+# SELF-CONTAINED, like json_orders.velo: a client task under the same Domain
+# fetches both routes and a missing one over loopback, and prints each reply's
+# status line, content type and body. `max_conns=3` bounds the accept loop.
+# Run it:  velo examples/html_page.velo
+"""A web page and a JSON route over the same typed data."""
+
+import html
+import json
+from http import Request, Response, response_error, response_html
+from http import response_json, serve_ready
+
+
+@derive[json]
+struct Item:
+    """One thing the shop sells."""
+    name: str
+    price: float
+    stock: int
+    note: str
+
+
+@derive[json]
+struct Catalog:
+    """What `GET /api/items` answers."""
+    items: List[Item]
+
+
+task row(it: Item) -> html.Element:
+    """One table row; an item out of stock is marked by a class."""
+    mut tr = html.tr()
+    if it.stock == 0:
+        tr.cls("sold-out")
+    tr.add(html.td().text(it.name))
+    tr.add(html.td().text(f"{it.price:.2f}"))
+    tr.add(html.td().text(str(it.stock)))
+    tr.add(html.td().text(it.note))
+    return tr
+
+
+task page(items: List[Item]) -> str:
+    """The catalog as a whole HTML page."""
+    mut head = html.tr()
+    for h in ["Name", "Price", "Stock", "Note"]:
+        head.add(html.th().text(h))
+    mut body = html.tbody()
+    for it in items:
+        body.add(row(it))
+    mut table = html.table().add(html.thead().add(head)).add(body)
+    mut content = html.main_().add(html.h1().text("Catalog")).add(table)
+    content.add(html.p().add(html.a().attr("href", "/api/items")
+                           .text("as JSON")))
+    return html.document("Catalog", content, lang="en")
+
+
+struct Shop:
+    """`GET /` is the page, `GET /api/items` the JSON; anything else 404."""
+    items: List[Item]
+
+    def handle(self, req: Request) -> Response:
+        """Answer one request and log it."""
+        mut r: Response = response_error(404)
+        if req.method == "GET" and req.path == "/":
+            r = response_html(200, page(self.items))
+        elif req.method == "GET" and req.path == "/api/items":
+            r = response_json(200, json.encode(Catalog(self.items)))
+        print(f"log: {req.method} {req.path} {r.status}", flush=True)
+        return r
+
+
+task fetch(port: int, path: str) -> int:
+    """`GET path`; prints the reply's status line, content type and body.
+    1 when a reply came back."""
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            return 0
+        case c:
+            _ = sock_write(c, f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            resp = sock_read(c, 65536)
+            close(c)
+            match resp:
+                case IoError(ep2, code2):
+                    return 0
+                case text:
+                    lines = text.split("\r\n")
+                    print(lines[0])
+                    for l in lines:
+                        if l.startswith("content-type:"):
+                            print(l)
+                    print(lines[len(lines) - 1])
+                    return 1
+
+
+task client(ready: Chan[int]) -> int:
+    """Waits for the server's port, then fetches both routes and a miss."""
+    port: int = recv(ready)
+    return fetch(port, "/") + fetch(port, "/api/items") + fetch(port, "/nope")
+
+
+task main() -> int:
+    """The server (three connections, then its accept loop ends) and the
+    client, under one Domain; returns how many replies came back."""
+    items: List[Item] = [Item("Tea", 3.5, 12, "green & black"),
+                         Item("Cup", 8.0, 0, "<b>bold</b> claims"),
+                         Item("Pot", 20.0, 3, "")]
+    h = Shop(items)
+    ready: Chan[int] = Chan()
+    mut got: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, h, ready, 3) inside d
+        cli = spawn client(ready) inside d
+        got = await cli
+        rs = await srv
+    return got

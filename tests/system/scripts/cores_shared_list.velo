@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# --cores N (gitea #68 S5): A SHARED LIST UNDER PLACED APPENDERS. Eight placed
+# children each append 64 elements one at a time, then run 16 transaction blocks
+# that each append the same element twice and add one to xs[0] (DEC-68-31: the
+# appends are deferred to the commit, the keyed read and write validated), then
+# extend by 8 runs of three equal elements (one commit each), each followed by
+# an atomic `xs[0] += 2` outside any block. Each element is child * 1000 + its
+# round, so the checksum is exact: every index holds one element (8 * (64 + 32 +
+# 24) + 1 = 961), each child's single appends and runs keep their order, each
+# block's two appends and each run's three sit side by side, xs[0] counts every
+# block and every `+= 2` (8 * 16 + 8 * 8 * 2 = 256), and the sum of the elements
+# is fixed. A ninth child reads the List whole while they write, by `copy()`
+# and by iteration, until it sees the final length: each read is one snapshot,
+# so no pair or run is cut and xs[0] agrees with the pairs and runs it holds.
+# Small on purpose: TSan under load (gitea #1173).
+# The tsan_cores rung runs this at 8 cores, VM and native.
+"""Placed children appending to one shared List, singly and in blocks."""
+import time
+task fill(xs: shared List[int], k: int) -> int:
+    """64 single appends, 16 blocks of two appends and a counter bump, then
+    8 runs of three, each with a counter bump outside a block."""
+    for r in range(64):
+        xs.append(k * 1000 + r)
+    for r in range(16):
+        with xs.transaction():
+            xs.append(k * 1000 + 500 + r)
+            xs.append(k * 1000 + 500 + r)
+            xs[0] = xs[0] + 1
+    for r in range(8):
+        v = k * 1000 + 700 + r
+        xs.extend([v, v, v])
+        xs[0] += 2
+    return 0
+
+task whole(snap: List[int]) -> bool:
+    """Every block's pair and every run's three sit whole in one snapshot,
+    and the counter agrees with them: a block bumps it in the commit that
+    adds its pair, and each child bumps it by 2 after each run (so at most
+    one run per child, 8 in all, is not counted yet)."""
+    mut ok = True
+    mut pairs = 0
+    mut runs = 0
+    mut i = 1
+    while i < len(snap):
+        v = snap[i]
+        r = v % 1000
+        if r >= 700:
+            ok = (ok and i + 2 < len(snap) and snap[i + 1] == v and
+                  snap[i + 2] == v)
+            runs += 1
+            i += 3
+        elif r >= 500:
+            ok = ok and i + 1 < len(snap) and snap[i + 1] == v
+            pairs += 1
+            i += 2
+        else:
+            i += 1
+    counted = pairs + 2 * runs
+    return ok and snap[0] <= counted and snap[0] + 16 >= counted
+
+task watch(xs: shared List[int]) -> bool:
+    """Reads the List whole while the children write, by copy() and by
+    iteration, each one snapshot, until it has seen the final length (the
+    writers always finish; capped at 20000 reads)."""
+    mut ok = True
+    mut reads = 0
+    mut done = False
+    while not done and reads < 20000:
+        snap = xs.copy()
+        ok = ok and whole(snap)
+        seen: List[int] = [v for v in xs]
+        ok = ok and whole(seen)
+        done = len(snap) == 961
+        reads += 1
+        time.sleep(0ms)
+    return ok and done
+
+task main() -> int:
+    """Prints the length, the counter, the sum, whether the order held and
+    whether every whole read saw one snapshot."""
+    xs: shared List[int] = []
+    xs.append(0)
+    mut seen_whole = False
+    with Domain() as g:
+        w = spawn watch(xs) inside g
+        for k in range(1, 9):
+            spawn fill(xs, k) inside g
+        seen_whole = await w
+    mut next: List[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut runs: List[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    mut ordered = True
+    mut sum = 0
+    mut i = 1
+    while i < len(xs):
+        v = xs[i]
+        sum += v
+        k = v // 1000
+        r = v % 1000
+        if r >= 700:
+            ordered = (ordered and i + 2 < len(xs) and xs[i + 1] == v and
+                       xs[i + 2] == v and r - 700 == runs[k])
+            runs[k] = r - 699
+            sum += 2 * v
+            i += 3
+        elif r >= 500:
+            ordered = ordered and i + 1 < len(xs) and xs[i + 1] == v
+            sum += v
+            i += 2
+        else:
+            ordered = ordered and r == next[k]
+            next[k] = r + 1
+            i += 1
+    print(len(xs), xs[0], sum, ordered, seen_whole)
+    return 0

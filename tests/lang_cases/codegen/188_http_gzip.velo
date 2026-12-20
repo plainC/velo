@@ -1,0 +1,440 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; a case name is unique across it).
+# Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_zlib.c. This file: HTTP Content-Encoding on
+# the server side (docs/zlib-design.md section 6, Z3a): compress_response,
+# serve(compress=True), request_body_decoded, with curl and Python as
+# clients. Every row is ABSOLUTE; files are relative.
+
+# @case http_gzip_rules
+"""m"""
+import http
+import zlib
+
+
+task req(accept: str, method: str) -> http.Request:
+    """A request with `Accept-Encoding: accept`."""
+    mut hs: List[http.Header] = []
+    if accept != "-":
+        hs.append(http.Header("accept-encoding", accept))
+    return http.Request(method, "/", "HTTP/1.1", hs, "")
+
+
+task resp(status: int, ctype: str, n: int) -> http.Response:
+    """A text response of `n` bytes."""
+    mut r: http.Response = http.response(status, "a" * n)
+    if ctype != "":
+        http.response_set_header(r, "content-type", ctype)
+    return r
+
+
+task gz(rq: http.Request, r: http.Response, *,
+       min_bytes: int = 1024) -> http.Response:
+    """`r` through compress_response."""
+    return http.compress_response(rq, r, min_bytes=min_bytes)
+
+
+task coding(r: http.Response) -> str:
+    """The response's Content-Encoding and Vary."""
+    mut ce: str = "-"
+    mut vary: str = "-"
+    for h in r.headers:
+        if h.name == "content-encoding":
+            ce = h.value
+        if h.name == "vary":
+            vary = h.value
+    return f"{ce} {vary}"
+
+
+task main() -> None:
+    """Which requests and responses compress."""
+    for a in ["gzip", "GZIP;q=0.5", "x-gzip", "deflate, gzip;q=0",
+              "gzip;q=0.000", "*", "*;q=0", "gzip;q=0, *", "br", "", "-",
+              "identity", "br;q=1, gzip;q=0.001", "x-gzip;q=0, gzip",
+              "gzip;q=0, x-gzip;q=0, *"]:
+        print(f"[{a}]", coding(gz(req(a, "GET"),
+                                                      resp(200, "text/plain", 2000))))
+    for t in ["text/html; charset=utf-8", "application/json",
+              "image/svg+xml", "text/csv", "application/javascript",
+              "image/png", "application/octet-stream", ""]:
+        print(f"[{t}]", coding(gz(req("gzip", "GET"),
+                                                      resp(200, t, 2000))))
+    print("HEAD", coding(gz(req("gzip", "HEAD"),
+                                                resp(200, "text/plain", 2000))))
+    for st in [204, 304, 404]:
+        print(st, coding(gz(req("gzip", "GET"),
+                                                resp(st, "text/plain", 2000))))
+    print("small", coding(gz(req("gzip", "GET"),
+                                                 resp(200, "text/plain", 1023))))
+    print("min_bytes", coding(gz(
+        req("gzip", "GET"), resp(200, "text/plain", 10), min_bytes=0)))
+    mut v: http.Response = resp(200, "text/plain", 2000)
+    http.response_set_header(v, "vary", "Origin")
+    print("vary", coding(gz(req("gzip", "GET"), v)))
+    mut e: http.Response = resp(200, "text/plain", 2000)
+    http.response_set_header(e, "content-encoding", "br")
+    print("encoded", coding(gz(req("gzip", "GET"), e)))
+
+# @case http_gzip_bodies
+"""m"""
+import http
+import zlib
+
+
+struct Src:
+    """Two pieces of data, then the end."""
+    data: bytes
+    n: int
+
+    def next_chunk_bytes(mut self) -> bytes:
+        """The next piece; b"" after two."""
+        if self.n >= 2:
+            return b""
+        self.n += 1
+        return self.data
+
+
+struct Lines:
+    """`n` text lines, then the end."""
+    i: int
+    n: int
+
+    def next_chunk(mut self) -> str:
+        """The next line; "" after `n`."""
+        if self.i >= self.n:
+            return ""
+        self.i += 1
+        return f"line {self.i}\n"
+
+
+task streamed(mut src: http.BytesChunkSource) -> str:
+    """A gzipped pulled body read as a client would: the first wire chunk
+    alone decodes to the first line (each piece is flushed), then the
+    rest, the member ending."""
+    mut inf = zlib.inflater(format=zlib.Format.GZIP)
+    inf.feed(src.next_chunk_bytes())
+    mut first: bytes = b""
+    match inf.next():
+        case zlib.ZlibError(m, c, o):
+            return f"error {c}"
+        case b:
+            first = b
+    mut n: int = len(first)
+    mut chunks: int = 1
+    while True:
+        p: bytes = src.next_chunk_bytes()
+        if len(p) == 0:
+            break
+        chunks += 1
+        inf.feed(p)
+        mut more: bool = True
+        while more:
+            match inf.next():
+                case zlib.ZlibError(m2, c2, o2):
+                    return f"error {c2}"
+                case b2:
+                    more = len(b2) > 0
+                    n += len(b2)
+    match inf.finish():
+        case zlib.ZlibError(m3, c3, o3):
+            return f"error {c3}"
+        case _:
+            pass
+    mut head: str = "?"
+    match first.decode():
+        case ValueError(t, c4):
+            head = "?"
+        case txt:
+            head = txt.strip()
+    return f"{head} | {chunks} chunks {n} bytes {inf.is_done()}"
+
+
+task req() -> http.Request:
+    """A request that accepts gzip."""
+    return http.Request("GET", "/", "HTTP/1.1",
+                        [http.Header("accept-encoding", "gzip")], "")
+
+
+task gz(rq: http.Request, r: http.Response, *,
+       min_bytes: int = 1024) -> http.Response:
+    """`r` through compress_response."""
+    return http.compress_response(rq, r, min_bytes=min_bytes)
+
+
+task drain(mut src: http.BytesChunkSource) -> bytes:
+    """Every piece of a pulled body."""
+    mut out: bytes = b""
+    while True:
+        p: bytes = src.next_chunk_bytes()
+        if len(p) == 0:
+            break
+        out = out + p
+    return out
+
+
+task show(name: str, mut r: http.Response) -> None:
+    """The response's coding, Vary, ETag and its body decoded."""
+    mut body: bytes = b""
+    match r.body:
+        case http.Bytes(data):
+            body = data
+        case http.ChunksBytes(pieces):
+            for p in pieces:
+                body = body + p
+        case http.PulledBytes(src):
+            body = drain(src)
+        case _:
+            body = b""
+    mut hs: List[str] = []
+    for h in r.headers:
+        if h.name == "content-encoding" or h.name == "vary" or h.name == "etag":
+            hs.append(f"{h.name}={h.value}")
+    if len(hs) == 0:
+        print(name, "as it is", len(body), zlib.crc32(body))
+        return None
+    match zlib.decompress(body, format=zlib.Format.GZIP):
+        case zlib.ZlibError(m, c, o):
+            print(name, hs, "error", c)
+        case out:
+            print(name, hs, len(out), zlib.crc32(out))
+
+
+task main() -> None:
+    """Each body shape through compress_response."""
+    data: bytes = ("payload " * 1000).encode()
+    mut b: http.Response = http.response_bytes(200, data)
+    http.response_set_header(b, "content-type", "application/json")
+    http.response_set_header(b, "etag", "\"v1\"")
+    show("bytes", gz(req(), b))
+    text: str = "payload " * 1000
+    mut c: http.Response = http.response_stream(200, [text, "", text])
+    http.response_set_header(c, "content-type", "text/plain")
+    show("chunks", gz(req(), c))
+    mut cb: http.Response = http.response_stream_bytes(200, [data, b"", data])
+    http.response_set_header(cb, "content-type", "text/csv")
+    show("chunks-bytes", gz(req(), cb))
+    mut p: http.Response = http.response_source_bytes(200, Src(data, 0))
+    http.response_set_header(p, "content-type", "image/svg+xml")
+    show("pulled-bytes", gz(req(), p))
+    for n in [3, 0]:
+        mut t: http.Response = http.response_source(200, Lines(0, n))
+        http.response_set_header(t, "content-type", "text/plain")
+        match gz(req(), t).body:
+            case http.PulledBytes(src):
+                print("pulled", n, streamed(src))
+            case _:
+                print("pulled", n, "not pulled")
+    mut v: http.Response = http.response_bytes(200, data)
+    http.response_set_header(v, "content-type", "text/plain")
+    v.headers.append(http.Header("vary", "Origin"))
+    v.headers.append(http.Header("vary", "Cookie"))
+    show("two varies", gz(req(), v))
+    mut rg: http.Response = http.response_bytes(206, data)
+    http.response_set_header(rg, "content-type", "text/plain")
+    print("206", len(gz(req(), rg).headers) == len(rg.headers))
+
+# @case http_gzip_body_decoded
+"""m"""
+import fs
+import http
+import zlib
+
+
+task raw(b: bytes) -> str ! IoError:
+    """`b` as a raw str, as a request body holds it (through a file)."""
+    with open("velo_hgz_raw.tmp", "w") ! as w:
+        write(w, b)
+    with open("velo_hgz_raw.tmp") ! as f:
+        return read(f)
+
+
+task decode(coding: str, b: bytes) -> str ! IoError:
+    """`request_body_decoded` of a request with that coding: the length, or
+    the error."""
+    mut hs: List[http.Header] = []
+    if coding != "-":
+        hs.append(http.Header("content-encoding", coding))
+    rq = http.Request("POST", "/", "HTTP/1.1", hs, raw(b) !)
+    match http.request_body_decoded(rq):
+        case http.HttpError(msg, status, pos):
+            return f"{status} {msg}"
+        case out:
+            return f"ok {len(out)} {zlib.crc32(out)}"
+    return ""
+
+
+task two_lines(b: bytes) -> str ! IoError:
+    """Two Content-Encoding lines, gzip then br: one coding list."""
+    body: str = raw(b) !
+    rq = http.Request("POST", "/", "HTTP/1.1",
+                      [http.Header("content-encoding", "gzip"),
+                       http.Header("content-encoding", "br")], body)
+    match http.request_body_decoded(rq):
+        case http.HttpError(msg, status, pos):
+            return f"{status} {msg}"
+        case out:
+            return f"ok {len(out)}"
+    return ""
+
+
+task main() -> None ! IoError:
+    """Each coding, a corrupt body, an unknown coding and a bomb."""
+    data: bytes = ("payload " * 1000).encode()
+    print(zlib.crc32(data))
+    print("-", decode("-", data) !)
+    print("identity", decode("identity", data) !)
+    print("gzip", decode("gzip", zlib.compress(data, format=zlib.Format.GZIP)) !)
+    print("x-gzip", decode("X-Gzip", zlib.compress(data, format=zlib.Format.GZIP)) !)
+    print("deflate", decode("deflate", zlib.compress(data)) !)
+    print("raw deflate", decode("deflate", zlib.compress(data, format=zlib.Format.RAW)) !)
+    print("corrupt", decode("gzip", b"\x1f\x8b\x08\x00garbage") !)
+    print("br", decode("br", data) !)
+    print("gzip then br", two_lines(zlib.compress(data, format=zlib.Format.GZIP)) !)
+    print("two", decode("gzip, gzip", data) !)
+    mut zeros: bytes = b"\x00"
+    while len(zeros) < 4194304:
+        zeros = zeros + zeros
+    print("bomb", decode("gzip", zlib.compress(zeros, format=zlib.Format.GZIP)) !)
+    fs.remove_file("velo_hgz_raw.tmp") !
+
+# @case http_gzip_serve
+"""m"""
+import http
+import subprocess
+
+
+struct Big:
+    """Text, or the length of a request body it decodes. It parks (a send)
+    on every request: serve(compress=True) with a parking handler lowers
+    natively."""
+    n: int
+    seen: Chan[int]
+
+    def handle(self, req: http.Request) -> http.Response:
+        """/up decodes the body; anything else is n greetings."""
+        send(self.seen, 1)
+        if req.path == "/up":
+            match http.request_body_decoded(req):
+                case http.HttpError(m, st, p):
+                    return http.response(st, m)
+                case b:
+                    return http.response(200, f"{len(b)}")
+        mut r: http.Response = http.response(200, "hello world " * self.n)
+        http.response_set_header(r, "content-type", "text/plain")
+        return r
+
+
+task sh(cmd: str) -> str ! IoError:
+    """`cmd`'s stdout under sh."""
+    c = subprocess.run(["sh", "-c", cmd]) !
+    return c.stdout
+
+
+task client(ready: Chan[int], stop: Chan[int]) -> None ! IoError:
+    """curl and Python against the server."""
+    port: int = recv(ready)
+    u: str = f"http://127.0.0.1:{port}"
+    print(sh(f"curl -s --compressed -D - -o velo_hgz_body.tmp {u}/ | " +
+             "tr -d '\\r' | grep -i -E '^(content-encoding|vary)'; " +
+             "wc -c < velo_hgz_body.tmp; rm -f velo_hgz_body.tmp") !, end="")
+    print(sh(f"curl -s -D - -o /dev/null {u}/ | tr -d '\\r' | " +
+             "grep -i -c '^content-encoding'") !, end="")
+    print(sh(f"curl -s -I -H 'Accept-Encoding: gzip' {u}/ | tr -d '\\r' | " +
+             "grep -i -E '^(content-encoding|content-length)'") !, end="")
+    print(sh("python3 -c \"import urllib.request,gzip; " +
+             f"r=urllib.request.urlopen(urllib.request.Request('{u}/', " +
+             "headers={'Accept-Encoding': 'gzip'})); " +
+             "print(r.headers.get('Content-Encoding'), " +
+             "len(gzip.decompress(r.read())))\"") !, end="")
+    print(sh(f"printf 'hello there' | gzip -c | curl -s --data-binary @- " +
+             f"-H 'Content-Encoding: gzip' {u}/up; echo; " +
+             "head -c 3000000 /dev/zero | gzip -c | curl -s -o /dev/null " +
+             f"-w '%{{http_code}}' --data-binary @- " +
+             f"-H 'Content-Encoding: gzip' {u}/up; echo") !, end="")
+    send(stop, 1)
+
+
+task main() -> None ! IoError:
+    """serve(compress=True): curl --compressed and Python get gzip, a client
+    that asks for none gets none; a gzipped upload decodes and a bomb
+    answers 413."""
+    ready: Chan[int] = Chan(1)
+    stop: Chan[int] = Chan(1)
+    with Domain() as d:
+        srv = spawn http.serve_ready(0, Big(1000, Chan(64)), ready, stop=stop,
+                                     host="127.0.0.1", compress=True) inside d
+        cl = spawn client(ready, stop) inside d
+        (await cl) !
+        rs = await srv
+
+# @case http_gzip_streamed
+"""m"""
+import http
+import subprocess
+
+
+struct Count:
+    """A pulled CSV body of 200 lines."""
+    n: int
+
+    def next_chunk(mut self) -> str:
+        """The next line; "" after 200."""
+        if self.n >= 200:
+            return ""
+        self.n += 1
+        return f"chunk {self.n} " * 50 + "\n"
+
+
+struct H:
+    """A pulled body through compress_response."""
+    k: int
+
+    def handle(self, req: http.Request) -> http.Response:
+        """/small is under min_bytes; anything else streams."""
+        if req.path == "/small":
+            mut t: http.Response = http.response(200, "tiny")
+            http.response_set_header(t, "content-type", "text/plain")
+            return http.compress_response(req, t)
+        mut r: http.Response = http.response_source(200, Count(0))
+        http.response_set_header(r, "content-type", "text/csv")
+        return http.compress_response(req, r, level=1)
+
+
+task sh(cmd: str) -> str ! IoError:
+    """`cmd`'s stdout under sh."""
+    c = subprocess.run(["sh", "-c", cmd]) !
+    return c.stdout
+
+
+task client(ready: Chan[int], stop: Chan[int]) -> None ! IoError:
+    """curl and Python against the server."""
+    port: int = recv(ready)
+    u: str = f"http://127.0.0.1:{port}"
+    print(sh(f"curl -s --compressed -D - -o velo_hgz_csv.tmp {u}/ | " +
+             "tr -d '\\r' | grep -i -E '^(content-encoding|vary|transfer)'; " +
+             "wc -c < velo_hgz_csv.tmp; rm -f velo_hgz_csv.tmp") !, end="")
+    print(sh(f"curl -s -D - -H 'Accept-Encoding: gzip' -o /dev/null " +
+             f"{u}/small | tr -d '\\r' | grep -i -c '^content-encoding'") !,
+          end="")
+    print(sh("python3 -c \"import urllib.request; " +
+             f"r=urllib.request.urlopen(urllib.request.Request('{u}/', " +
+             "headers={'Accept-Encoding': 'gzip;q=0, *'})); " +
+             "print(r.headers.get('Content-Encoding'), len(r.read()))\"") !,
+          end="")
+    send(stop, 1)
+
+
+task main() -> None ! IoError:
+    """A pulled body is gzipped and stays streamed (chunked, its 94800
+    bytes for curl --compressed); a body under min_bytes and a client that
+    refuses gzip get no coding."""
+    ready: Chan[int] = Chan(1)
+    stop: Chan[int] = Chan(1)
+    with Domain() as d:
+        srv = spawn http.serve_ready(0, H(0), ready, stop=stop,
+                                     host="127.0.0.1") inside d
+        cl = spawn client(ready, stop) inside d
+        (await cl) !
+        rs = await srv

@@ -1,0 +1,883 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `fs` standard-library module: every filesystem operation beyond opening
+# a stream (docs/file-api-design.md section 4.5), as free functions over `str`
+# paths and `File` handles. `path` stays the lexical module.
+#
+# Velo over private `@native` registry rows (velo/lang/fslang.h): the VM calls
+# each row's C function and the emitted C calls the same one, so the module
+# runs on the VM without libffi. A row answers a scalar: below 0 a programmer
+# error this wrapper faults on, 1400 and up an IoError code it fails with.
+# Outside world -> `T ! IoError`; a programmer error -> a fault (the table in
+# section 4.4).
+"""fs: whole-file reads and writes, seek and tell on a File, sync and a
+checked close, stat, error kinds, and the filesystem beyond opening a
+stream.
+
+@author Velo"""
+
+import path
+import time
+
+# The row answers below 0, spelled as fslang.h's VELO_FSLANG_* macros.
+const _closed: int = -1
+const _append: int = -2
+const _negative: int = -3
+const _oom: int = -4
+const _not_readable: int = -5
+const _not_writable: int = -6
+const _bad_count: int = -7
+const _append_at: int = -8
+
+@native[module="fs", name="seek"]
+task _seek(f: File, pos: int) -> int
+
+@native[module="fs", name="tell"]
+task _tell(f: File) -> int
+
+# `_read_at` answers the bytes ("" on a failure) and records its answer in
+# the File, which `_at_status` reads at once: no park comes between.
+@native[module="fs", name="read_at"]
+task _read_at(f: File, pos: int, n: int) -> str
+
+@native[module="fs", name="at_status"]
+task _at_status(f: File) -> int
+
+@native[module="fs", name="write_at"]
+task _write_at(f: File, pos: int, data: str) -> int
+
+# `_stat` and `_stat_file` answer a whole Stat as one str: "0 <type> <size>
+# <modified_ns> <perm>", or the failure's answer alone (DEC-FILE-45).
+@native[module="fs", name="stat"]
+task _stat(p: str, follow: int) -> str
+
+@native[module="fs", name="stat_file"]
+task _stat_file(f: File) -> str
+
+# `_list_dir` answers a whole listing as one str: "0", then per entry
+# (sorted by name bytes) a NUL, its type's digit and its name.
+@native[module="fs", name="list_dir"]
+task _list_dir(p: str) -> str
+
+# `_walk` answers as `_list_dir` does, one record per entry beneath `p` in
+# pre-order, each name relative to `p` and joined by `/`.
+@native[module="fs", name="walk"]
+task _walk(p: str) -> str
+
+# The mutations answer 0, an IoError code, or below 0 a fault; a rename's or
+# copy_file's code is `_dst_side` higher when the destination failed.
+@native[module="fs", name="make_dir"]
+task _make_dir(p: str, parents: int, perm: int) -> int
+
+@native[module="fs", name="remove_dir"]
+task _remove_dir(p: str) -> int
+
+@native[module="fs", name="remove_file"]
+task _remove_file(p: str) -> int
+
+@native[module="fs", name="rename"]
+task _rename(src: str, dst: str) -> int
+
+@native[module="fs", name="copy_file"]
+task _copy_file(src: str, dst: str) -> int
+
+@native[module="fs", name="remove_tree"]
+task _remove_tree(p: str) -> int
+
+@native[module="fs", name="chmod"]
+task _chmod(p: str, perm: int) -> int
+
+# The path queries answer "0 " and their text (the bytes free, the link's
+# target, the canonical path), or an IoError code / below 0 a fault alone.
+@native[module="fs", name="disk_free"]
+task _disk_free(p: str) -> str
+
+@native[module="fs", name="readlink"]
+task _readlink(p: str) -> str
+
+@native[module="fs", name="resolve"]
+task _resolve(p: str) -> str
+
+# `_try_lock` answers 0 (taken), `_busy`, an IoError code or below 0 a
+# fault; it never waits. `_unlock` answers 0, an IoError code or a fault.
+@native[module="fs", name="try_lock"]
+task _try_lock(f: File, shared: int) -> int
+
+@native[module="fs", name="unlock"]
+task _unlock(f: File) -> int
+
+const _busy: int = 1
+
+# `_map_file` and `_unmap` answer 0, an IoError code or below 0 a fault.
+@native[module="fs", name="map_file"]
+task _map_file(f: File, writable: int) -> int
+
+@native[module="fs", name="unmap"]
+task _unmap(f: File) -> int
+
+const _dst_side: int = 10000
+
+# `_read_all` answers the rest of the File ("" on a failure) and records its
+# answer in the File for `_at_status`, as `_read_at` does.
+@native[module="fs", name="read_all"]
+task _read_all(f: File) -> str
+
+# `_read_all` stopped past `max` bytes (> 0): its answer is then 1413.
+@native[module="fs", name="read_all_max"]
+task _read_all_max(f: File, max: int) -> str
+
+# `_write_file`'s `how`, fslang.h's VELO_FSLANG_WRITE_*: an atomic replace,
+# a write in place, an append, an empty file created where none is.
+@native[module="fs", name="write_file"]
+task _write_file(p: str, data: str, perm: int, how: int) -> int
+
+# The File's latched write error first (consumed), then what fsync or close
+# reports: 0 or an IoError code; `_sync` faults on a closed File.
+@native[module="fs", name="sync"]
+task _sync(f: File) -> int
+
+@native[module="fs", name="close_checked"]
+task _close_checked(f: File) -> int
+
+const _atomic: int = 0
+const _in_place: int = 1
+const _at_end: int = 2
+const _exclusive: int = 3
+
+task _fault_on(call: str, rc: int) -> None:
+    """Fault for a row's programmer-error answer `rc`, named for `call`."""
+    if rc == _closed:
+        fault(f"fs.{call}(): the File is closed")
+    if rc == _append:
+        fault(f"fs.{call}(): an \"a\" File always writes at its end")
+    if rc == _negative:
+        fault(f"fs.{call}(): the position must not be negative")
+    if rc == _oom:
+        fault(f"fs.{call}(): out of memory")
+    if rc == _not_readable:
+        fault(f"fs.{call}(): the File is not open for reading")
+    if rc == _not_writable:
+        fault(f"fs.{call}(): the File is not open for writing")
+    if rc == _bad_count:
+        fault(f"fs.{call}(): the count must be positive")
+    if rc == _append_at:
+        fault(f"fs.{call}(): an \"a\" or \"a+\" File writes only at its end")
+
+task seek(f: File, pos: int) -> None ! IoError:
+    """Move `f` to `pos` bytes from the start of the file: the next read or
+    write happens there, and a read after the end of input reads again. Past
+    the end is allowed. A File with no position (a pipe, a terminal) answers
+    IoError; a negative `pos`, an "a" File or a closed File faults. Relative
+    is `seek(f, tell(f) + n)`."""
+    rc: int = _seek(f, pos)
+    if rc < 0:
+        _fault_on("seek", rc)
+    if rc > 0:
+        fail IoError("", rc)
+    return None
+
+task read_at(f: File, pos: int, n: int) -> str ! IoError:
+    """Up to `n` bytes of `f` from `pos` bytes into the file ("" at or past
+    its end; at most 1 MiB a call, as `read(f, n)`), without moving the
+    File's offset or what it has buffered. A negative `pos`, `n <= 0`, a
+    write-only File or a closed File faults; a File with no position (a
+    pipe) answers IoError 1410."""
+    data: str = _read_at(f, pos, n)
+    rc: int = _at_status(f)
+    if rc < 0:
+        _fault_on("read_at", rc)
+    if rc > 0:
+        fail IoError("", rc)
+    return data
+
+# `read_into(f, pos, a) -> int ! IoError`: the bytes of `f` from `pos` stored
+# straight into the elements of `a`, an Array or a Tensor of ANY storage
+# format (the `Array[U8]` below only marks the position: the checker types
+# the call), each element's bytes little-endian in its format's own bits, as
+# `a.to_le_bytes()` writes them. One call fills the whole Array, with no bytes
+# value in between and no 1 MiB cap. The answer is the bytes stored: a whole
+# number of elements, fewer than the Array holds when the file ends first
+# (the elements it does not reach keep their values), 0 at or past its end.
+# Neither the File's offset nor what it buffered moves. A negative `pos`, a
+# write-only File or a closed File faults; a File with no position answers
+# IoError 1410. `a` is held to a `mut` parameter's rule.
+@native[module="fs", name="read_into"]
+task read_into(f: File, pos: int, mut a: Array[U8]) -> int ! IoError
+
+task write_at(f: File, pos: int, data: str) -> None ! IoError:
+    """Write all of `data` at `pos` bytes into the file, without moving the
+    File's offset. A negative `pos`, a read-only File, an "a" or "a+" File
+    (its writes land at the end whatever the position) or a closed File
+    faults; a File with no position answers IoError 1410, a full disk 1409.
+    """
+    rc: int = _write_at(f, pos, data)
+    if rc < 0:
+        _fault_on("write_at", rc)
+    if rc > 0:
+        fail IoError("", rc)
+    return None
+
+enum FileType:
+    """What a path names: `Stat.kind`. SYMLINK only from
+    `stat(p, follow=False)`; OTHER is a device, a FIFO, a socket or a pipe.
+    """
+    FILE = 0
+    DIR = 1
+    SYMLINK = 2
+    OTHER = 3
+
+struct Stat:
+    """One stat of a path or a File. `modified_ns` is nanoseconds since the
+    Unix epoch; `perm` the permission bits (0o644), which Windows reports as
+    0o444 or 0o666, plus 0o111 for a directory."""
+    kind: FileType
+    size: int
+    modified_ns: int
+    perm: int
+
+task _field(call: str, text: str) -> int:
+    """One decimal field of a row's answer; the C side writes only these."""
+    match int(text):
+        case ValueError(_, _):
+            fault(f"fs.{call}(): a malformed answer")
+        case v:
+            return v
+    return 0
+
+struct Entry:
+    """One name in a directory: `kind` is the entry's own type, never what
+    a link points at."""
+    name: str
+    kind: FileType
+
+task _file_type(t: int) -> FileType:
+    """The FileType a row's type digit names."""
+    if t == 0:
+        return FileType.FILE
+    if t == 1:
+        return FileType.DIR
+    if t == 2:
+        return FileType.SYMLINK
+    return FileType.OTHER
+
+task _stat_of(call: str, p: str, answer: str) -> Stat ! IoError:
+    """The Stat `answer` spells, a row's failure failed or faulted."""
+    parts: List[str] = answer.split(" ")
+    rc: int = _field(call, parts[0])
+    if rc < 0:
+        _fault_on(call, rc)
+    if rc > 0:
+        fail IoError(p, rc)
+    if len(parts) != 5:
+        fault(f"fs.{call}(): a malformed answer")
+    kind: FileType = _file_type(_field(call, parts[1]))
+    return Stat(kind, _field(call, parts[2]), _field(call, parts[3]),
+                _field(call, parts[4]))
+
+task stat(p: str, follow: bool = True) -> Stat ! IoError:
+    """What `p` names: its kind, size, modification time and permission
+    bits, in one call. `follow=False` reports a symbolic link itself rather
+    than what it points at. A missing path answers IoError 1403 (NOT_FOUND),
+    a path the --file-root sandbox refuses 1402 (SANDBOX)."""
+    flag: int = 0
+    if follow:
+        flag = 1
+    answer: str = _stat(p, flag)
+    return _stat_of("stat", p, answer) !
+
+task stat_file(f: File) -> Stat ! IoError:
+    """What the open File `f` names (`fstat`): a pipe or a terminal is
+    FileType.OTHER. For `stdout()` or `stderr()`, bytes their stream has not
+    flushed yet are not counted. A closed File faults."""
+    answer: str = _stat_file(f)
+    return _stat_of("stat_file", "", answer) !
+
+task list_dir(p: str) -> List[Entry] ! IoError:
+    """Every name in the directory `p` but "." and "..", sorted by name
+    bytes, so the order is the same on every filesystem and platform. There
+    is no cap. An Entry's `kind` is the entry itself: a link is SYMLINK.
+    A missing directory answers IoError 1403, a file 1406, a directory the
+    --file-root sandbox refuses 1402."""
+    answer: str = _list_dir(p)
+    return _entries("list_dir", p, answer) !
+
+task _entries(call: str, p: str, answer: str) -> List[Entry] ! IoError:
+    """The Entries a `_list_dir` or `_walk` answer spells, a row's failure
+    failed or faulted."""
+    parts: List[str] = answer.split("\x00")
+    rc: int = _field(call, parts[0])
+    if rc < 0:
+        _fault_on(call, rc)
+        fault(f"fs.{call}(): a malformed answer")
+    if rc > 0:
+        fail IoError(p, rc)
+    mut out: List[Entry] = []
+    for rec in parts[1:]:
+        out.append(Entry(rec[1:], _file_type(_field(call, rec[0:1]))))
+    return out
+
+task walk(p: str) -> List[Entry] ! IoError:
+    """Every entry beneath the directory `p`, in one list: pre-order (a
+    directory before what it holds), sorted by name bytes within each
+    directory, so the order is the same everywhere. An Entry's `name` is
+    its path RELATIVE to `p`, joined by `/` on every platform
+    ("lang/parser.c"); its `kind` is the entry itself. A link is SYMLINK and
+    never entered. A directory beneath `p` that cannot be read fails the
+    walk (no silent holes); `p` itself fails as in `list_dir`. A huge tree
+    is a big list, and each level of depth holds a descriptor while it is
+    walked; a cancelled call stops at its next step."""
+    answer: str = _walk(p)
+    return _entries("walk", p, answer) !
+
+task _mutated(call: str, p: str, q: str, rc: int) -> None ! IoError:
+    """A mutation row's answer `rc`: a fault, an IoError naming `p`, or `q`
+    when the destination failed, or nothing."""
+    if rc < 0:
+        _fault_on(call, rc)
+        fault(f"fs.{call}(): a malformed answer")
+    if rc > _dst_side:
+        fail IoError(q, rc - _dst_side)
+    if rc > 0:
+        fail IoError(p, rc)
+    return None
+
+task make_dir(p: str, parents: bool = False,
+              perm: int = 0o755) -> None ! IoError:
+    """Make the directory `p` with permission `perm` (less the umask;
+    Windows has none). An existing `p` answers IoError 1405 (EXISTS), a
+    missing parent 1403, unless `parents=True`, which makes every missing
+    ancestor too (each with `perm`) and succeeds when `p` is already a
+    directory. A `perm` outside 0o0..0o777 faults. A cancelled call may
+    still have made it."""
+    if perm < 0 or perm > 0o777:
+        fault("fs.make_dir(): perm must be within 0o0..0o777")
+    flag: int = 0
+    if parents:
+        flag = 1
+    rc: int = _make_dir(p, flag, perm)
+    return _mutated("make_dir", p, "", rc) !
+
+task remove_dir(p: str) -> None ! IoError:
+    """Remove the empty directory `p`: one with entries answers IoError
+    1408 (NOT_EMPTY), a file or a link 1406 (NOT_DIR). A cancelled call may
+    still have removed it."""
+    rc: int = _remove_dir(p)
+    return _mutated("remove_dir", p, "", rc) !
+
+task remove_file(p: str) -> None ! IoError:
+    """Remove the file `p`, or the link `p` itself (never what it points
+    at): a directory answers IoError 1407 (IS_DIR). Windows answers 1404
+    (PERMISSION) for a file another handle holds open, or a read-only one.
+    A cancelled call may still have removed it."""
+    rc: int = _remove_file(p)
+    return _mutated("remove_file", p, "", rc) !
+
+task rename(src: str, dst: str) -> None ! IoError:
+    """Rename `src` to `dst`, replacing an existing `dst`. Across file
+    systems it answers IoError 1400 (OTHER) and moves nothing: it never
+    copies. Windows cannot replace a directory (1404). The IoError names
+    `dst` when its directory failed. A cancelled call may still have renamed
+    it."""
+    rc: int = _rename(src, dst)
+    return _mutated("rename", src, dst, rc) !
+
+task copy_file(src: str, dst: str) -> None ! IoError:
+    """Copy the file `src`'s bytes to `dst`, created or replaced, and give
+    `dst` `src`'s permission bits. A directory `src` answers IoError 1407
+    (IS_DIR), a device or a FIFO 1400, as does a copy onto itself (which
+    keeps the file whole); the IoError names the path that failed. A copy
+    that fails part way leaves `dst` partly written; a cancelled one still
+    runs to its end."""
+    rc: int = _copy_file(src, dst)
+    return _mutated("copy_file", src, dst, rc) !
+
+task remove_tree(p: str) -> None ! IoError:
+    """Remove the directory `p` and everything beneath it. It never follows
+    a link: a link inside the tree is removed as a link, its target
+    untouched, and on POSIX a directory swapped for a link while the call
+    runs is removed as the link. Windows removes a junction without
+    entering it and clears a read-only file's attribute before removing it;
+    there a junction swapped in for a directory in the instant between its
+    check and its listing is still followed (it walks by path). `p` a file
+    or a link answers IoError 1406 (NOT_DIR; use `remove_file`), a missing
+    `p` 1403; `.`, `..` and a file system's root are refused (1400). The
+    first failure stops it and answers; what was removed stays removed, and
+    an entry already gone is not a failure. Each level of depth holds a
+    descriptor while it is removed. A cancelled call stops at its next
+    step."""
+    rc: int = _remove_tree(p)
+    return _mutated("remove_tree", p, "", rc) !
+
+task chmod(p: str, perm: int) -> None ! IoError:
+    """Set the permission bits of what `p` names to `perm` (0o644), a final
+    link followed. Windows keeps only the owner-write bit: without it the
+    file is made read-only, with it writable, and a link there is changed
+    itself. Under --file-root a link leading out of the root answers IoError
+    1402 (SANDBOX) and nothing outside changes. A `perm` outside
+    0o0..0o7777 faults. A cancelled call may still have changed it."""
+    if perm < 0 or perm > 0o7777:
+        fault("fs.chmod(): perm must be within 0o0..0o7777")
+    rc: int = _chmod(p, perm)
+    return _mutated("chmod", p, "", rc) !
+
+task _queried(call: str, p: str, answer: str) -> str ! IoError:
+    """The text a path query's `answer` carries, a row's failure failed or
+    faulted."""
+    if answer.startswith("0 "):
+        return answer[2:]
+    rc: int = _field(call, answer)
+    if rc <= 0:
+        _fault_on(call, rc)
+        fault(f"fs.{call}(): a malformed answer")
+    fail IoError(p, rc)
+
+task disk_free(p: str) -> int ! IoError:
+    """The bytes free to this program on the file system holding `p`, which
+    must exist (a file answers for its file system too). A missing `p`
+    answers IoError 1403."""
+    answer: str = _disk_free(p)
+    text: str = _queried("disk_free", p, answer) !
+    return _field("disk_free", text)
+
+task readlink(p: str) -> str ! IoError:
+    """The target the symbolic link `p` holds, as written, never followed
+    (it may be relative, or name nothing). Anything but a link answers
+    IoError 1400 (OTHER); on Windows a junction too."""
+    answer: str = _readlink(p)
+    return _queried("readlink", p, answer) !
+
+task resolve(p: str) -> path.Path ! IoError:
+    """The canonical absolute path `p` names: every link and `..` resolved,
+    so it must exist (a missing one answers IoError 1403). `path.absolute`
+    is the lexical twin. Under --file-root the answer is the path beneath
+    the root led by `/` ("/" for the root), as `os.getcwd()` reads there:
+    where the root lies is never told, and a path leading out of it answers
+    1402 (SANDBOX) whether or not its target exists. That answer names a
+    place, not a path to open there (an absolute one is refused): drop the
+    leading `/` for a root-relative one."""
+    answer: str = _resolve(p)
+    text: str = _queried("resolve", p, answer) !
+    return path.make(text)
+
+task _has_magic(pat: str) -> bool:
+    """Does the pattern component `pat` hold a wildcard?"""
+    return "*" in pat or "?" in pat or "[" in pat
+
+task _joined(a: str, b: str) -> str:
+    """`a` and `b` joined by one `/` (`b` alone when `a` is empty)."""
+    if len(a) == 0:
+        return b
+    if a.endswith("/"):
+        return a + b
+    return a + "/" + b
+
+task _gone(answer: str) -> bool:
+    """A row's answer for a glob's path that is missing or not a directory:
+    no match there. `glob` calls the rows, not `walk`, `list_dir` and
+    `stat`, so a caller of `glob` never keeps those from parking."""
+    lead: str = answer.split(" ")[0].split("\x00")[0]
+    return lead == "1403" or lead == "1406"
+
+task _glob_root(pattern: str, first: str) -> str:
+    """Where a pattern's names start: "/" for an absolute one, "//" for a
+    UNC one, "C:/" for a drive's root, else "" (relative)."""
+    if pattern.startswith("//"):
+        return "//"
+    if pattern.startswith("/"):
+        return "/"
+    if first.endswith(":") and pattern.startswith(first + "/"):
+        return first + "/"
+    return ""
+
+task glob(pattern: str) -> List[str] ! IoError:
+    """The paths matching `pattern`, sorted. In each `/`-separated name `*`
+    matches any run of bytes, `?` one byte, `[abc]`, `[a-z]` and `[!abc]`
+    one byte of a set; `*`, `?` and a set never match a leading `.` (write
+    it: `.*`). `**` as a whole name matches zero or more directories (not
+    hidden ones), so `src/**/*.c` finds every `.c` beneath `src` and
+    `src/**` everything beneath it (not `src` itself). No braces, no `~`,
+    no escape (`[*]` is a literal `*`); write `/` on every platform. The
+    pattern's leading names without a wildcard are where the search starts,
+    so `src/**/*.c` reads only `src`; below it a link is never followed,
+    and a name without a wildcard after one (`*/..`, `*/lib`) is looked up
+    as itself. A pattern ending in `/` matches directories only (answered
+    without the `/`). No match is an empty list, not an error; a directory
+    that cannot be read fails, as does one that vanishes during a `**`
+    walk."""
+    mut parts: List[str] = []
+    for c in pattern.split("/"):
+        if len(c) > 0:
+            parts.append(c)
+    mut out: List[str] = []
+    if len(parts) == 0:
+        if pattern.startswith("/"):
+            out.append("/")
+        return out
+    dirs_only: bool = pattern.endswith("/")
+    mut root: str = _glob_root(pattern, parts[0])
+    mut lead: int = 0
+    if root.endswith(":/"):
+        lead = 1
+    while lead < len(parts) and not _has_magic(parts[lead]):
+        root = _joined(root, parts[lead])
+        lead = lead + 1
+    if lead == len(parts):
+        mut follow: int = 0
+        if dirs_only:
+            follow = 1
+        stat_answer: str = _stat(root, follow)
+        if _gone(stat_answer):
+            return out
+        st: Stat = _stat_of("glob", root, stat_answer) !
+        if not dirs_only or st.kind == FileType.DIR:
+            out.append(root)
+        return out
+    rest: List[str] = parts[lead:]
+    top: str = root
+    if len(top) == 0:
+        top = "."
+    if "**" in rest:
+        rest_pattern: str = "/".join(rest)
+        top_answer: str = _stat(top, 1)
+        if _gone(top_answer):
+            return out
+        top_st: Stat = _stat_of("glob", top, top_answer) !
+        if top_st.kind != FileType.DIR:
+            return out
+        walk_answer: str = _walk(top)
+        entries: List[Entry] = _entries("glob", top, walk_answer) !
+        for e in entries:
+            if dirs_only and e.kind != FileType.DIR:
+                continue
+            if path.fullmatch(rest_pattern, e.name):
+                out.append(_joined(root, e.name))
+        return sorted(out)
+    mut found: List[str] = [""]
+    mut k: int = 0
+    while k < len(rest):
+        last: bool = k == len(rest) - 1
+        want_dir: bool = not last or dirs_only
+        comp: str = rest[k]
+        mut next_found: List[str] = []
+        for rel in found:
+            here: str = top
+            if len(rel) > 0:
+                here = _joined(top, rel)
+            if not _has_magic(comp):
+                at: str = _joined(here, comp)
+                one: str = _stat(at, 0)
+                if not _gone(one):
+                    st1: Stat = _stat_of("glob", at, one) !
+                    if not want_dir or st1.kind == FileType.DIR:
+                        next_found.append(_joined(rel, comp))
+                continue
+            list_answer: str = _list_dir(here)
+            if not _gone(list_answer):
+                names: List[Entry] = _entries("glob", here, list_answer) !
+                for e in names:
+                    if want_dir and e.kind != FileType.DIR:
+                        continue
+                    if path.fullmatch(comp, e.name):
+                        next_found.append(_joined(rel, e.name))
+        found = next_found
+        k = k + 1
+    for rel in found:
+        out.append(_joined(root, rel))
+    return sorted(out)
+
+task read_file(p: str, max_bytes: int = 0) -> str ! IoError:
+    """The whole of the file `p` (its bytes: str is bytes), read in one
+    call. `max_bytes` caps it: a file (or a device or a FIFO) holding more
+    answers IoError 1413 (TOO_LARGE) once more than `max_bytes` bytes are
+    read, so an endless one stops there. 0, the default, is no cap: the file must fit in
+    memory, so a path a client names wants a cap (docs/dos-census.md row
+    F1). A negative `max_bytes` faults. A missing file answers IoError 1403
+    (NOT_FOUND), a directory 1407 (IS_DIR), a path the --file-root sandbox
+    refuses 1402 (SANDBOX)."""
+    if max_bytes < 0:
+        fault("fs.read_file(): max_bytes must be >= 0")
+    f: File = open(p) !
+    mut data: str = ""
+    if max_bytes > 0:
+        data = _read_all_max(f, max_bytes)
+    else:
+        data = _read_all(f)
+    rc: int = _at_status(f)
+    close(f)
+    if rc < 0:
+        _fault_on("read_file", rc)
+    if rc > 0:
+        fail IoError(p, rc)
+    return data
+
+task write_file(p: str, data: str, perm: int = 0o644,
+                atomic: bool = True) -> None ! IoError:
+    """Make `data` the whole content of the file `p`. `atomic=True` writes a
+    temporary `.<name>.<random>.tmp` beside `p`, syncs it and renames it
+    over `p`, so a reader sees the old content or the new, never part, and a
+    failed write leaves `p` as it was; it replaces a link rather than
+    writing through it, and refuses a device or a FIFO (IoError 1400).
+    `atomic=False` truncates `p` and writes in place (a FIFO, a device, a
+    hard-linked file, a link's target). A new file gets `perm` (less the
+    umask); a replaced one keeps its own. A directory answers 1407 (IS_DIR).
+    A `perm` outside 0o0..0o777 faults. A cancelled call may still have
+    written."""
+    if perm < 0 or perm > 0o777:
+        fault("fs.write_file(): perm must be within 0o0..0o777")
+    how: int = _atomic
+    if not atomic:
+        how = _in_place
+    rc: int = _write_file(p, data, perm, how)
+    return _mutated("write_file", p, "", rc) !
+
+task append_file(p: str, data: str) -> None ! IoError:
+    """Write `data` at the end of the file `p`, made (0o644 less the umask)
+    when absent. A directory answers IoError 1407 (IS_DIR). A cancelled
+    call may still have written."""
+    rc: int = _write_file(p, data, 0o644, _at_end)
+    return _mutated("append_file", p, "", rc) !
+
+task sync(f: File) -> None ! IoError:
+    """Make what was written to `f` durable: its bytes reach the disk
+    (fsync; Windows `_commit`) before this returns. A write to a File from
+    `open` that failed earlier (a full disk) did not fault there: it is
+    answered here, IoError 1409 (NO_SPACE) and the like, and so not again at
+    `close`. A read-only File, a pipe or a terminal has nothing to sync. A
+    closed File faults.
+    """
+    rc: int = _sync(f)
+    if rc < 0:
+        _fault_on("sync", rc)
+    if rc > 0:
+        fail IoError("", rc)
+    return None
+
+task close_checked(f: File) -> None ! IoError:
+    """Close `f` as `close` does, but answer what `close` would not: a
+    write to it that failed earlier (a full disk: IoError 1409), else what
+    closing the file itself reports. Either way `f` is closed. A closed File
+    answers nothing, as `close` stays quiet on one."""
+    rc: int = _close_checked(f)
+    if rc < 0:
+        _fault_on("close_checked", rc)
+    if rc > 0:
+        fail IoError("", rc)
+    return None
+
+task try_lock(f: File, shared: bool = False) -> bool ! IoError:
+    """Take an ADVISORY lock on the whole file `f` names, exclusive unless
+    `shared=True`, without waiting: True when taken, False at once when
+    another holder has a conflicting one. The lock belongs to this open
+    File, not to the program: two Files on one path exclude each other, and
+    closing `f` (or `unlock`) drops it. A lock `f` already holds converts,
+    not atomically: a conversion that answers False leaves `f` holding none.
+    Advisory: it binds only programs that lock too. On Windows it covers one
+    byte far past any data, so it blocks no read or write. Only a File from
+    `open()` locks: `stdin()`, `stdout()`, `stderr()` and a `pipe()` end
+    answer IoError 1400; a closed File faults."""
+    mut flag: int = 0
+    if shared:
+        flag = 1
+    rc: int = _try_lock(f, flag)
+    if rc < 0:
+        _fault_on("try_lock", rc)
+    if rc == _busy:
+        return False
+    if rc > 0:
+        fail IoError("", rc)
+    return True
+
+task lock(f: File, shared: bool = False) -> None ! IoError:
+    """Take the lock `try_lock` takes, waiting until no other holder has a
+    conflicting one. The wait is a try, then a sleep of 1 ms doubling to 50
+    ms between tries, so the task parks (a cancel or a deadline ends it as
+    any sleep) and no helper thread is held; there is no queue, so a waiter
+    may take up to 50 ms to see a release, and waiters are not served in
+    order. Converts a lock `f` holds as `try_lock` does."""
+    mut flag: int = 0
+    if shared:
+        flag = 1
+    mut ms: int = 1
+    while True:
+        rc: int = _try_lock(f, flag)
+        if rc < 0:
+            _fault_on("lock", rc)
+        if rc == 0:
+            return None
+        if rc != _busy:
+            fail IoError("", rc)
+        time.sleep(ms * 1ms)
+        ms = min(ms * 2, 50)
+    return None
+
+task unlock(f: File) -> None ! IoError:
+    """Drop the lock `f` holds; none held does nothing. A closed File
+    faults."""
+    rc: int = _unlock(f)
+    if rc < 0:
+        _fault_on("unlock", rc)
+    if rc > 0:
+        fail IoError("", rc)
+    return None
+
+task map_file(f: File, writable: bool = False) -> None ! IoError:
+    """Map the whole file `f` names into memory, at its size now, shared
+    with every other program that maps it: `read_at` and `write_at` wholly
+    inside the mapped length then copy through it, on the task's own
+    thread (a page fault blocks the thread; it never parks), and the rest
+    take the descriptor path as before, so the answers do not change.
+    `writable=True` needs a read-write File ("r+", "w+") and makes
+    `write_at` store into the mapping; `sync` then writes it back. A
+    mapping `f` holds is dropped first, so mapping again picks up a new
+    size; an empty file maps nothing. A file another program truncates
+    under the mapping answers IoError 1400 where a read or write touches
+    the lost part past its last kept page (inside that page the lost bytes
+    read as zeros). Only a File from `open()` maps (IoError 1400 for
+    `stdin()`, `stdout()`, `stderr()`, a `pipe()` end); `unmap` and `close`
+    drop it; a closed File faults."""
+    mut flag: int = 0
+    if writable:
+        flag = 1
+    rc: int = _map_file(f, flag)
+    if rc < 0:
+        _fault_on("map_file", rc)
+    if rc > 0:
+        fail IoError("", rc)
+    return None
+
+task unmap(f: File) -> None ! IoError:
+    """Drop the mapping `f` holds; none does nothing. A closed File
+    faults."""
+    rc: int = _unmap(f)
+    if rc < 0:
+        _fault_on("unmap", rc)
+    if rc > 0:
+        fail IoError("", rc)
+    return None
+
+# `_temp_dir` answers temp_dir()'s text; `_temp_name(prefix)` a fresh
+# candidate beneath it, `<dir>/<prefix>-<12 random hex digits>`.
+@native[module="fs", name="temp_dir"]
+task _temp_dir() -> str
+
+@native[module="fs", name="temp_name"]
+task _temp_name(prefix: str) -> str
+
+# A candidate taken by another answers EXISTS: the next one is tried, up to
+# this many.
+const _temp_tries: int = 100
+
+task temp_dir() -> str:
+    """The directory temporary files go in: `$TMPDIR`, else `/tmp`
+    (POSIX); `%TMP%`, `%TEMP%`, `%USERPROFILE%`, else the Windows
+    directory (Windows), read from the current session's environment,
+    without a trailing separator. Nothing is checked or made."""
+    return _temp_dir()
+
+task _temp_prefix(call: str, prefix: str) -> None:
+    """Fault on a prefix that names a directory."""
+    if "/" in prefix or "\\" in prefix:
+        fault(f"fs.{call}(): the prefix must not hold a separator")
+    if "\x00" in prefix:
+        fault(f"fs.{call}(): the prefix must not hold a NUL")
+
+task make_temp_dir(prefix: str = "velo") -> str ! IoError:
+    """Make a new, empty directory under temp_dir() with permission 0o700
+    and answer its path, `<temp_dir()>/<prefix>-<12 random hex digits>`;
+    it is never one that existed. Under --file-root an absolute temp_dir()
+    answers IoError 1402 (SANDBOX): set `TMPDIR` to a path beneath the
+    root. A prefix holding a separator or a NUL faults. Removing it is the
+    caller's (`remove_tree`). A cancelled call may still have made it, and
+    then its name is lost."""
+    _temp_prefix("make_temp_dir", prefix)
+    mut name: str = ""
+    mut tries: int = 0
+    while tries < _temp_tries:
+        tries = tries + 1
+        name = _temp_name(prefix)
+        if len(name) == 0:
+            fail IoError(prefix, 1400)
+        # Bound where it is made, so the row's call is a park site.
+        rc: int = _make_dir(name, 0, 0o700)
+        if rc != 1405:
+            _mutated("make_temp_dir", name, "", rc) !
+            return name
+    fail IoError(name, 1405)
+
+task make_temp_file(prefix: str = "velo") -> str ! IoError:
+    """Create a new, empty file under temp_dir() with permission 0o600 and
+    answer its path, named as make_temp_dir names a directory; it is never
+    one that existed, nor a link followed. Open it to write it. Under
+    --file-root as make_temp_dir; a prefix holding a separator or a NUL
+    faults. A cancelled call may still have made it, and then its name is
+    lost."""
+    _temp_prefix("make_temp_file", prefix)
+    mut name: str = ""
+    mut tries: int = 0
+    while tries < _temp_tries:
+        tries = tries + 1
+        name = _temp_name(prefix)
+        if len(name) == 0:
+            fail IoError(prefix, 1400)
+        rc: int = _write_file(name, "", 0o600, _exclusive)
+        if rc != 1405:
+            _mutated("make_temp_file", name, "", rc) !
+            return name
+    fail IoError(name, 1405)
+
+task tell(f: File) -> int:
+    """The offset of `f`'s next read or write, in bytes from the start; on a
+    File with no position (a pipe), the bytes read or written so far. A
+    closed File faults."""
+    off: int = _tell(f)
+    if off < 0:
+        _fault_on("tell", off)
+    return off
+
+enum ErrorKind:
+    """Why an operation on the outside world failed: `error_kind(e)` of its
+    IoError. OTHER is every failure without a kind of its own (an I/O error,
+    a socket's failure)."""
+    NOT_FOUND = 0
+    PERMISSION = 1
+    EXISTS = 2
+    NOT_DIR = 3
+    IS_DIR = 4
+    NOT_EMPTY = 5
+    NO_SPACE = 6
+    NOT_SEEKABLE = 7
+    SANDBOX = 8
+    OTHER = 9
+    SIMULATED = 10
+    TOO_LARGE = 11
+
+task error_kind(e: IoError) -> ErrorKind:
+    """The kind of `e`, read off its code: 1403 NOT_FOUND, 1404 PERMISSION,
+    1405 EXISTS, 1406 NOT_DIR, 1407 IS_DIR, 1408 NOT_EMPTY, 1409 NO_SPACE,
+    1410 NOT_SEEKABLE, 1402 SANDBOX (the --file-root refusal), 1412 SIMULATED
+    (refused by the World the task runs in, `sim`), 1413 TOO_LARGE (past a
+    `max_bytes` or `max_output` cap), anything else OTHER."""
+    c: int = e.code
+    if c == 1402:
+        return ErrorKind.SANDBOX
+    if c == 1403:
+        return ErrorKind.NOT_FOUND
+    if c == 1404:
+        return ErrorKind.PERMISSION
+    if c == 1405:
+        return ErrorKind.EXISTS
+    if c == 1406:
+        return ErrorKind.NOT_DIR
+    if c == 1407:
+        return ErrorKind.IS_DIR
+    if c == 1408:
+        return ErrorKind.NOT_EMPTY
+    if c == 1409:
+        return ErrorKind.NO_SPACE
+    if c == 1410:
+        return ErrorKind.NOT_SEEKABLE
+    if c == 1412:
+        return ErrorKind.SIMULATED
+    if c == 1413:
+        return ErrorKind.TOO_LARGE
+    return ErrorKind.OTHER

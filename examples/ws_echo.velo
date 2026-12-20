@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: 0BSD
+# A WebSocket echo server on the `http` stdlib server (gitea #206 S1;
+# docs/websocket-design.md). `serve_ready(..., ws=Echo())` opts the server in
+# to the RFC 6455 upgrade: `Echo.accept` decides per request (101 for /echo,
+# pass-through for everything else, which then reaches the ordinary
+# `Handler`), and `Echo.session` drives the upgraded connection with the
+# `websocket` module's free functions over the BORROWED socket -- `ws_recv`
+# answers pings and echoes the Close itself, so the session only echoes
+# messages until a Close arrives.
+#
+# SELF-CONTAINED, like examples/http_hello.velo: a client task under the same
+# Domain connects, performs the handshake (`ws_connect`), sends a text and a
+# binary message, and closes, so the example runs (and lowers natively) with
+# no browser. Point a browser at a long-running copy instead with
+# `new WebSocket("ws://127.0.0.1:<port>/echo")`.
+# Run it:  velo examples/ws_echo.velo
+#          -> prints "echo: hello, websocket", "3 bytes", "closed 1000", then 1
+"""Echo WebSocket messages over the http server, with a built-in client."""
+
+from http import Request, Response, response, response_error, pass_through, serve_ready
+from websocket import ws_recv, ws_send_text, ws_send_binary, ws_close, ws_connect
+from websocket import WsError, TEXT, BINARY, CLOSE
+
+
+struct Pages:
+    """The ordinary HTTP side: every plain request gets a 404."""
+    def handle(self, req: Request) -> Response:
+        """404 for everything; WebSocket requests never get here."""
+        return response_error(404)
+
+
+struct Echo:
+    """The WebSocket side (an `http.WsHandler`)."""
+    def accept(self, req: Request) -> Response:
+        """Upgrade `/echo`; leave every other request to `Pages`."""
+        if req.path == "/echo":
+            return response(101, "")
+        return pass_through()
+
+    def session(self, s: Socket, req: Request) -> int:
+        """Echo each message back until the peer closes; return the code."""
+        while True:
+            m = ws_recv(s)
+            match m:
+                case WsError(msg, close_code, io_code):
+                    return close_code
+                case got:
+                    if got.kind == CLOSE:
+                        return got.close_code
+                    if got.kind == TEXT:
+                        t = ws_send_text(s, "echo: " + got.text)
+                    else:
+                        b = ws_send_binary(s, got.data)
+        return 0
+
+
+task client(port: int) -> int:
+    """Handshake, one text and one binary round trip, then a clean close."""
+    cn = ws_connect("127.0.0.1", port, "/echo")
+    match cn:
+        case WsError(hm, hc, hio):
+            print(hm)
+            return 0
+        case s:
+            w1 = ws_send_text(s, "hello, websocket", mask=True)
+            m1 = ws_recv(s, expect_masked=False)
+            match m1:
+                case WsError(e1, c1, i1):
+                    print(e1)
+                case got1:
+                    print(got1.text)
+            w2 = ws_send_binary(s, b"\x01\x02\x03", mask=True)
+            m2 = ws_recv(s, expect_masked=False)
+            match m2:
+                case WsError(e2, c2, i2):
+                    print(e2)
+                case got2:
+                    print(len(got2.data), "bytes")
+            w3 = ws_close(s, 1000, "done", mask=True)
+            m3 = ws_recv(s, expect_masked=False, closing=True)
+            mut ok: int = 0
+            match m3:
+                case WsError(e3, c3, i3):
+                    print(e3)
+                case got3:
+                    print("closed", got3.close_code)
+                    ok = int(got3.kind == CLOSE and got3.close_code == 1000)
+            close(s)
+            return ok
+
+
+task main() -> int:
+    """Serve one connection on an ephemeral port and drive it."""
+    ready: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, Pages(), ready, 1, ws=Echo()) inside d
+        mut port: int = 0
+        with Domain(5000ms) as w:
+            port = recv(ready)
+        c = spawn client(port) inside d
+        ok = await c
+        served = await srv
+    return ok

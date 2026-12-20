@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+"""An `@extern` HANDLE through EVERY channel mover, on the VM (gitea #716).
+
+A handle is statically a STRUCT but rides the VM's operand stack as a
+two-slot cell (slot kind ANY, `velo_lang_slot_kind_of_type`). The #72
+S4d flip baked the channel element's raw TYPE kind into the movers, so
+each one moved ONE slot of the two: the Debug kind walker aborted
+("a two-slot any but the arm reads a one-slot struct") and a Release
+build segfaulted. Every mover reads the element's SLOT kind now
+(compiler.c's `chan_slot_kind`), and the arm sends a cell in an
+envelope (`velo_lang_chan_elem_rides_envelope`), so the handle's tag
+survives the crossing.
+
+One shape per mover, each answering its own digit group: `send` + a
+bare `recv` (CHAN_SEND / CHAN_RECV), `for x in ch` (CHAN_FOR_NEXT), a
+`select` over a child that received the handle and returns it (the
+child-result edge), and a request channel whose request AND reply are
+handles (CHAN_ASK / CHAN_RECV_CALL / CHAN_REPLY). Each read goes
+through the handle (`seen`), so a wrong pointer cannot print the right
+number and a wrong TAG trips the Debug lane. The C backend lowers every one
+of these shapes since gitea #732 (the bare / List / struct-field / ask-reply
+ones since #720,
+`extern_handle_chan_native.velo`; `for x in ch` and the select capture in
+#732, `extern_handle_chan_forin_select.velo`), so this program is both a VM
+row (`lang_extern_handle_chan_movers`, whose Debug walker is the pin) and a
+codegen-parity row (`lang_extern_handle_chan_movers_native`).
+"""
+
+@extern[header="<locale.h>", name="struct lconv *"]
+struct Lconv:
+    decimal_point: str
+
+@extern[header="<locale.h>", name="localeconv", lib="c"]
+task _localeconv() -> Lconv
+
+task seen(x: Lconv) -> int:
+    """Read through a received handle: 1 in the C locale. The `None`
+    test NARROWs the cell, whose Debug lane check reads the payload TAG:
+    a mover that packed the handle as raw bits instead of riding the
+    envelope hands back an INT-tagged pointer (the right address, a
+    wrong value), which no field read can see."""
+    if x == None:
+        return 0
+    return len(x.decimal_point)
+
+async task producer(ch: Chan[Lconv], k: int) -> int:
+    """Send `k` handles, then close (the for-loop's end)."""
+    mut i: int = 0
+    while i < k:
+        send(ch, _localeconv())
+        i += 1
+    close(ch)
+    return k
+
+async task one(ch: Chan[Lconv]) -> Lconv:
+    """Receive one handle and hand it back as the task's result."""
+    x: Lconv = recv(ch)
+    return x
+
+async task server(rq: Chan[Lconv, Lconv], k: int) -> int:
+    """Answer `k` calls, replying with the handle each one carried."""
+    mut i: int = 0
+    while i < k:
+        x: Lconv = recv(rq)
+        reply(rq, x)
+        i += 1
+    return k
+
+async task asker(rq: Chan[Lconv, Lconv]) -> int:
+    """Ask with a handle; read through the handle the reply carries."""
+    r: Lconv = ask(rq, _localeconv())
+    return seen(r)
+
+task main() -> int:
+    """Prints 3 (bare recv), 4 (for), 1 (select), 2 (ask/reply)."""
+    ch: Chan[Lconv] = Chan(4)
+    send(ch, _localeconv())
+    send(ch, _localeconv())
+    send(ch, _localeconv())
+    mut bare: int = 0
+    mut i: int = 0
+    while i < 3:
+        v: Lconv = recv(ch)
+        bare += seen(v)
+        i += 1
+    print(bare)
+    fc: Chan[Lconv] = Chan(2)
+    mut looped: int = 0
+    with Domain() as g:
+        spawn producer(fc, 4) inside g
+        for x in fc:
+            looped += seen(x)
+    print(looped)
+    sc: Chan[Lconv] = Chan(1)
+    send(sc, _localeconv())
+    mut picked: int = 0
+    with Domain() as g2:
+        h = spawn one(sc) inside g2
+        select:
+            case got = await h:
+                picked = seen(got)
+    print(picked)
+    rq: Chan[Lconv, Lconv] = Chan(2)
+    mut asked: int = 0
+    with Domain() as g3:
+        spawn server(rq, 2) inside g3
+        q1 = spawn asker(rq) inside g3
+        q2 = spawn asker(rq) inside g3
+        a1: int = await q1
+        a2: int = await q2
+        asked = a1 + a2
+    print(asked)
+    return 0

@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# shared Dict against its controls, enum keys (gitea #1031): bench_dict.velo's
+# contenders and workload over a 20-member enum, 16 members stored and 4
+# never (the misses). Every task writes the same 16 keys, so the write mix is
+# a replace and a `+= 1`; del and re-insert, which need keys a task owns,
+# have no enum row. Arguments as bench_dict.velo's (n is ignored: 16), no
+# mem_ contenders.
+"""shared Dict against an owner-task Dict, enum keys."""
+
+import sys
+from datetime import monotonic_ns
+from bench_common import arg_int, arg_str, keyset_id, hist_new
+from bench_common import hist_kinds, bucket, print_lat, clock_cost
+
+
+enum Key:
+    """Sixteen stored members, then four never stored."""
+    K0
+    K1
+    K2
+    K3
+    K4
+    K5
+    K6
+    K7
+    K8
+    K9
+    K10
+    K11
+    K12
+    K13
+    K14
+    K15
+    M0
+    M1
+    M2
+    M3
+
+
+task all_keys() -> List[Key]:
+    """Every member in order: index 0-15 stored, 16-19 absent."""
+    return [Key.K0, Key.K1, Key.K2, Key.K3, Key.K4, Key.K5, Key.K6, Key.K7,
+            Key.K8, Key.K9, Key.K10, Key.K11, Key.K12, Key.K13, Key.K14,
+            Key.K15, Key.M0, Key.M1, Key.M2, Key.M3]
+
+
+task plan(mut st: List[int], ks: int, n: int, w: int, rpct: int) -> int:
+    """The next op of task w as `index * 8 + kind`, index into all_keys();
+    st as bench_dict.velo's. Reads as there (the absent member for a miss);
+    writes alternate a replace and a `+= 1`."""
+    j: int = st[5]
+    st[5] = j + 1
+    if ks == 2:
+        mut i: int = st[1] + 1
+        if i >= 16:
+            i = 0
+        st[1] = i
+    else:
+        r: int = (st[0] * 48271) % 2147483647
+        st[0] = r
+        st[1] = r % 16
+    if j % 100 < rpct:
+        rc: int = st[2]
+        st[2] = rc + 1
+        sel: int = rc % 4
+        if sel < 2:
+            return st[1] * 8
+        if sel == 2:
+            return st[1] * 8 + 1
+        return (16 + st[1] % 4) * 8 + 2
+    wc: int = st[3]
+    st[3] = wc + 1
+    return st[1] * 8 + 3 + wc % 2
+
+
+task new_state(w: int, n: int) -> List[int]:
+    """Task w's starting plan state: its own generator seed and index."""
+    return [w * 7919 + 17, w % 16, 0, 0, 0, 0]
+
+
+task apply_dict(mut d: Dict[Key, int], keys: List[Key], kind: int, ki: int,
+                v: int) -> int:
+    """One op on a Dict: the value read, 1/0 for a membership test, else 0."""
+    k: Key = keys[ki]
+    if kind == 0:
+        return d[k]
+    if kind < 3:
+        if k in d:
+            return 1
+        return 0
+    if kind == 4:
+        d[k] += 1
+    else:
+        d[k] = v
+    return 0
+
+
+task apply_shared(d: shared Dict[Key, int], keys: List[Key], kind: int,
+                  ki: int, v: int) -> int:
+    """One op on a shared Dict, as apply_dict."""
+    k: Key = keys[ki]
+    if kind == 0:
+        return d[k]
+    if kind < 3:
+        if k in d:
+            return 1
+        return 0
+    if kind == 4:
+        d[k] += 1
+    else:
+        d[k] = v
+    return 0
+
+
+task build_dict(mut d: Dict[Key, int], keys: List[Key]) -> int:
+    """The 16 stored members."""
+    for i in range(16):
+        d[keys[i]] = i
+    return len(d)
+
+
+task build_shared(d: shared Dict[Key, int], keys: List[Key]) -> int:
+    """As build_dict, into a shared Dict."""
+    for i in range(16):
+        d[keys[i]] = i
+    return len(d)
+
+
+task shared_client(d: shared Dict[Key, int], ks: int, n: int, w: int,
+                   rpct: int, ops: int, timed: bool,
+                   out: Chan[List[int]]) -> int:
+    """ops ops on the shared Dict; timed, every op lands in a histogram.
+    Sends the histogram (empty untimed) with the checksum appended."""
+    mut st: List[int] = new_state(w, n)
+    keys: List[Key] = all_keys()
+    mut h: List[int] = []
+    if timed:
+        h = hist_new(hist_kinds())
+    mut acc: int = 0
+    coop for c in range(ops):
+        req: int = plan(st, ks, n, w, rpct)
+        kind: int = req % 8
+        if timed:
+            t0: int = monotonic_ns()
+            acc += apply_shared(d, keys, kind, req // 8, st[5])
+            b: int = kind * 5120 + bucket(monotonic_ns() - t0)
+            h[b] = h[b] + 1
+        else:
+            acc += apply_shared(d, keys, kind, req // 8, st[5])
+    h.append(acc)
+    send(out, h)
+    return acc
+
+
+task dict_client(mut d: Dict[Key, int], ks: int, n: int, w: int, rpct: int,
+                 ops: int, timed: bool) -> List[int]:
+    """The floor: shared_client's loop over a task-local Dict, called
+    synchronously. Returns the histogram with the checksum appended."""
+    mut st: List[int] = new_state(w, n)
+    keys: List[Key] = all_keys()
+    mut h: List[int] = []
+    if timed:
+        h = hist_new(hist_kinds())
+    mut acc: int = 0
+    coop for c in range(ops):
+        req: int = plan(st, ks, n, w, rpct)
+        kind: int = req % 8
+        if timed:
+            t0: int = monotonic_ns()
+            acc += apply_dict(d, keys, kind, req // 8, st[5])
+            b: int = kind * 5120 + bucket(monotonic_ns() - t0)
+            h[b] = h[b] + 1
+        else:
+            acc += apply_dict(d, keys, kind, req // 8, st[5])
+    h.append(acc)
+    return h
+
+
+task owner(inbox: Chan[int, int], ks: int, n: int, w: int) -> int:
+    """Holds the Dict and answers one op per request; `7` (key 0, kind 7)
+    answers the size once the build is done, `15` stops it."""
+    keys: List[Key] = all_keys()
+    mut d: Dict[Key, int] = {}
+    build_dict(d, keys)
+    mut v: int = 0
+    mut run: bool = True
+    while run:
+        req: int = recv(inbox)
+        kind: int = req % 8
+        if kind == 7:
+            if req == 15:
+                run = False
+            reply(inbox, len(d))
+        else:
+            v += 1
+            reply(inbox, apply_dict(d, keys, kind, req // 8, v))
+    return 0
+
+
+task owner_client(inbox: Chan[int, int], ks: int, n: int, w: int, rpct: int,
+                  ops: int, timed: bool,
+                  out: Chan[List[int]]) -> int:
+    """shared_client's loop, each op one request to the owner."""
+    mut st: List[int] = new_state(w, n)
+    mut h: List[int] = []
+    if timed:
+        h = hist_new(hist_kinds())
+    mut acc: int = 0
+    coop for c in range(ops):
+        req: int = plan(st, ks, n, w, rpct)
+        if timed:
+            t0: int = monotonic_ns()
+            acc += ask(inbox, req)
+            b: int = (req % 8) * 5120 + bucket(monotonic_ns() - t0)
+            h[b] = h[b] + 1
+        else:
+            acc += ask(inbox, req)
+    h.append(acc)
+    send(out, h)
+    return acc
+
+
+task batch_owner(inbox: Chan[List[int], List[int]], ks: int, n: int,
+                 w: int) -> int:
+    """owner, a request carrying a batch of ops and the reply their answers;
+    an empty request answers the size, a [15] stops it."""
+    keys: List[Key] = all_keys()
+    mut d: Dict[Key, int] = {}
+    build_dict(d, keys)
+    mut v: int = 0
+    mut run: bool = True
+    while run:
+        reqs: List[int] = recv(inbox)
+        mut rep: List[int] = []
+        if len(reqs) == 0:
+            rep.append(len(d))
+        elif reqs[0] == 15:
+            run = False
+        else:
+            for req in reqs:
+                v += 1
+                rep.append(apply_dict(d, keys, req % 8, req // 8, v))
+        reply(inbox, rep)
+    return 0
+
+
+task batch_client(inbox: Chan[List[int], List[int]], ks: int, n: int, w: int,
+                  rpct: int, ops: int, bsz: int, timed: bool,
+                  out: Chan[List[int]]) -> int:
+    """shared_client's loop, bsz ops per request; timed, each round trip
+    lands in the batch kind (7)."""
+    mut st: List[int] = new_state(w, n)
+    mut h: List[int] = []
+    if timed:
+        h = hist_new(hist_kinds())
+    mut acc: int = 0
+    mut reqs: List[int] = []
+    coop for c in range(ops):
+        reqs.append(plan(st, ks, n, w, rpct))
+        if len(reqs) >= bsz:
+            t0: int = monotonic_ns()
+            rep: List[int] = ask(inbox, reqs)
+            if timed:
+                b: int = 7 * 5120 + bucket(monotonic_ns() - t0)
+                h[b] = h[b] + 1
+            for x in rep:
+                acc += x
+            reqs = []
+    if len(reqs) > 0:
+        rep2: List[int] = ask(inbox, reqs)
+        for x in rep2:
+            acc += x
+    h.append(acc)
+    send(out, h)
+    return acc
+
+
+task merge(mut into: List[int], h: List[int]) -> int:
+    """Adds histogram h into `into` (both hist_new-sized, h checksum-ended);
+    returns h's checksum."""
+    last: int = len(h) - 1
+    if len(into) > 0:
+        for i in range(last):
+            into[i] = into[i] + h[i]
+    return h[last]
+
+
+task tput(contender: str, ksname: str, n: int, w: int, rpct: int, ops: int,
+          ns: int) -> int:
+    """The TPUT row: total ops over the phase's wall time."""
+    total: int = w * ops
+    mut kops: int = 0
+    if ns > 0:
+        kops = (total * 1000000) // ns
+    print("TPUT", "contender=" + contender, "keys=" + ksname, "n=" + str(n),
+          "w=" + str(w), "mix=" + str(rpct), "ops=" + str(total),
+          "ns=" + str(ns), "kops=" + str(kops))
+    return kops
+
+
+task run_shared(ksname: str, ks: int, n: int, w: int, rpct: int, ops: int,
+                lops: int) -> int:
+    """The shared contender: a throughput phase, then a timed phase."""
+    d: shared Dict[Key, int] = {}
+    build_shared(d, all_keys())
+    mut h: List[int] = hist_new(hist_kinds())
+    mut acc: int = 0
+    with Domain() as g:
+        out: Chan[List[int]] = Chan()
+        t0: int = monotonic_ns()
+        for i in range(w):
+            spawn shared_client(d, ks, n, i, rpct, ops, False, out) inside g
+        for i in range(w):
+            acc += merge(h, recv(out))
+        t1: int = monotonic_ns()
+        tput("shared", ksname, n, w, rpct, ops, t1 - t0)
+        for i in range(w):
+            spawn shared_client(d, ks, n, i, rpct, lops, True, out) inside g
+        for i in range(w):
+            acc += merge(h, recv(out))
+    print_lat(h, hist_kinds())
+    return acc
+
+
+task run_owner(ksname: str, ks: int, n: int, w: int, rpct: int, ops: int,
+               lops: int) -> int:
+    """The owner contender, phases as run_shared."""
+    mut h: List[int] = hist_new(hist_kinds())
+    mut acc: int = 0
+    with Domain() as g:
+        inbox: Chan[int, int] = Chan()
+        out: Chan[List[int]] = Chan()
+        spawn owner(inbox, ks, n, w) inside g
+        acc += ask(inbox, 7)
+        t0: int = monotonic_ns()
+        for i in range(w):
+            spawn owner_client(inbox, ks, n, i, rpct, ops, False, out) inside g
+        for i in range(w):
+            acc += merge(h, recv(out))
+        t1: int = monotonic_ns()
+        tput("owner", ksname, n, w, rpct, ops, t1 - t0)
+        for i in range(w):
+            spawn owner_client(inbox, ks, n, i, rpct, lops, True, out) inside g
+        for i in range(w):
+            acc += merge(h, recv(out))
+        acc += ask(inbox, 15)
+    print_lat(h, hist_kinds())
+    return acc
+
+
+task run_batch(ksname: str, ks: int, n: int, w: int, rpct: int, ops: int,
+               lops: int, bsz: int) -> int:
+    """The batching owner, phases as run_shared."""
+    mut h: List[int] = hist_new(hist_kinds())
+    mut acc: int = 0
+    with Domain() as g:
+        inbox: Chan[List[int], List[int]] = Chan()
+        out: Chan[List[int]] = Chan()
+        spawn batch_owner(inbox, ks, n, w) inside g
+        size: List[int] = ask(inbox, [])
+        acc += size[0]
+        t0: int = monotonic_ns()
+        for i in range(w):
+            spawn batch_client(inbox, ks, n, i, rpct, ops, bsz, False, out) inside g
+        for i in range(w):
+            acc += merge(h, recv(out))
+        t1: int = monotonic_ns()
+        tput("batch", ksname, n, w, rpct, ops, t1 - t0)
+        for i in range(w):
+            spawn batch_client(inbox, ks, n, i, rpct, lops, bsz, True, out) inside g
+        for i in range(w):
+            acc += merge(h, recv(out))
+        stop: List[int] = ask(inbox, [15])
+        acc += len(stop)
+    print_lat(h, hist_kinds())
+    return acc
+
+
+task run_floor(ksname: str, ks: int, n: int, rpct: int, ops: int,
+              lops: int) -> int:
+    """One task, a local Dict: the floor every contender is read against."""
+    mut d: Dict[Key, int] = {}
+    build_dict(d, all_keys())
+    t0: int = monotonic_ns()
+    first: List[int] = dict_client(d, ks, n, 0, rpct, ops, False)
+    t1: int = monotonic_ns()
+    tput("floor", ksname, n, 1, rpct, ops, t1 - t0)
+    h: List[int] = dict_client(d, ks, n, 0, rpct, lops, True)
+    print_lat(h, hist_kinds())
+    return first[len(first) - 1] + h[len(h) - 1]
+
+
+task run_floor_shared(ksname: str, ks: int, n: int, rpct: int, ops: int,
+                      lops: int) -> int:
+    """One task, a shared Dict, no spawn: the trie's own single-task cost."""
+    d: shared Dict[Key, int] = {}
+    build_shared(d, all_keys())
+    out: Chan[List[int]] = Chan()
+    t0: int = monotonic_ns()
+    shared_client(d, ks, n, 0, rpct, ops, False, out)
+    t1: int = monotonic_ns()
+    first: List[int] = recv(out)
+    tput("floor_shared", ksname, n, 1, rpct, ops, t1 - t0)
+    shared_client(d, ks, n, 0, rpct, lops, True, out)
+    h: List[int] = recv(out)
+    print_lat(h, hist_kinds())
+    return first[len(first) - 1] + h[len(h) - 1]
+
+
+task main() -> int:
+    """Runs the contender the arguments name; prints its rows."""
+    a: List[str] = sys.args()
+    contender: str = arg_str(a, 0, "shared")
+    ksname: str = arg_str(a, 1, "seq")
+    ks: int = keyset_id(ksname)
+    n: int = 16
+    w: int = arg_int(a, 3, 1)
+    rpct: int = arg_int(a, 4, 99)
+    ops: int = arg_int(a, 5, 100000)
+    lops: int = arg_int(a, 6, 10000)
+    bsz: int = arg_int(a, 7, 64)
+    if ks < 0 or n < 1 or w < 1 or bsz < 1:
+        print("usage: bench_enum.velo contender keyset n w mix ops lat_ops",
+              "batch")
+        return 2
+    print("CLOCK", "p50=" + str(clock_cost()))
+    mut acc: int = 0
+    if contender == "shared":
+        acc = run_shared(ksname, ks, n, w, rpct, ops, lops)
+    elif contender == "owner":
+        acc = run_owner(ksname, ks, n, w, rpct, ops, lops)
+    elif contender == "batch":
+        acc = run_batch(ksname, ks, n, w, rpct, ops, lops, bsz)
+    elif contender == "floor":
+        acc = run_floor(ksname, ks, n, rpct, ops, lops)
+    elif contender == "floor_shared":
+        acc = run_floor_shared(ksname, ks, n, rpct, ops, lops)
+    else:
+        print("bench_enum: unknown contender", contender)
+        return 2
+    print("CHECK", "acc=" + str(acc % 1000003))
+    return 0

@@ -1,0 +1,4680 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: `@grad` over every Tensor
+# parameter, the `model` and `datasets` stdlib modules.
+
+# ---------------------------------------------------------------------------
+# `@grad` differentiates EVERY Tensor parameter (gitea #114, classifier C8,
+# docs/tensor-macro-design.md DEC-TM-14). Until this slice the FIRST Tensor
+# parameter was differentiated and every further one rode as a silent
+# CONSTANT -- so an MLP's second layer, or any bias at all, had no gradient
+# and no diagnostic said so. The default is now "differentiate everything"
+# and `@grad[constants=[x, y]]` is the explicit opt-out for the ones a training
+# loss never wants (the batch, the targets). These six cases pin the new
+# rule; every pre-existing `grad_*`/`autograd_*` case above is UNCHANGED
+# except that the nine with more than one Tensor parameter now SAY
+# `@grad[constants=[...]]` for what they always silently got. (Spelled
+# `@grad_const[[...]]` until gitea #145 made one macro's argument optional;
+# the case NAMES still read "grad constants ...", which is what they are.)
+# ---------------------------------------------------------------------------
+
+# @case grad_multi_matmul_both_fd
+"""gitea #114 (classifier C8): BOTH matmul operands differentiated in one
+sibling. Until this slice `q` rode as a silent constant and `loss_grad(p,
+q, g)` had one out-parameter; now every Tensor parameter is tracked unless
+`constants` names it, so the sibling is `loss_grad(p, q, p_grad,
+q_grad)` and the second operand's adjoint (`A^T dC`, the product the
+matmul VJP has always built but only ever accumulated into a DEAD
+adjoint) is finally observable.
+
+L = sum(p @ q) is bilinear, so a central difference is exact up to
+rounding: dL/dp[i,j] = sum_k q[j,k] and dL/dq[j,k] = sum_i p[i,j].
+p[i,j] = i + j + 1 and q[j,k] = 2j + k + 0.5, so dL/dp[0,0] = q[0,0] +
+q[0,1] = 1.5, dL/dp[1,2] = q[2,0] + q[2,1] = 9.0, dL/dq[0,0] = p[0,0] +
+p[1,0] = 3.0 and dL/dq[2,1] = p[0,2] + p[1,2] = 7.0.
+
+Encoding (set on FAILURE): 2/4 = p probe 0/1, 8/16 = q probe 0/1."""
+from autograd import grad
+
+
+@grad
+task loss(p: Tensor[F32, [2, 3]], q: Tensor[F32, [3, 2]]) -> float:
+    """L(p, q) = sum(p @ q)."""
+    c = p.matmul(q)
+    s = c.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut p = Tensor[F32, [2, 3]]()
+    mut q = Tensor[F32, [3, 2]]()
+    for i in range(2):
+        for j in range(3):
+            p[i, j] = float(i + j) + 1.0
+    for j in range(3):
+        for k in range(2):
+            q[j, k] = float(2 * j + k) + 0.5
+    mut gp = Tensor[F32, [2, 3]]()
+    mut gq = Tensor[F32, [3, 2]]()
+    loss_grad(p, q, gp, gq)
+    eps: float = 0.25
+    mut bad = 0
+    mut bit = 2
+    for t in range(2):
+        mut ii = 0
+        mut jj = 0
+        if t == 1:
+            ii = 1
+            jj = 2
+        orig: float = p[ii, jj]
+        p[ii, jj] = orig + eps
+        lp = loss(p, q)
+        p[ii, jj] = orig - eps
+        lm = loss(p, q)
+        p[ii, jj] = orig
+        fd = (lp - lm) / (2.0 * eps)
+        if abs(gp[ii, jj] - fd) > 0.001:
+            bad = bad + bit
+        bit = bit * 2
+    for t2 in range(2):
+        mut jq = 0
+        mut kq = 0
+        if t2 == 1:
+            jq = 2
+            kq = 1
+        orig2: float = q[jq, kq]
+        q[jq, kq] = orig2 + eps
+        lp2 = loss(p, q)
+        q[jq, kq] = orig2 - eps
+        lm2 = loss(p, q)
+        q[jq, kq] = orig2
+        fd2 = (lp2 - lm2) / (2.0 * eps)
+        if abs(gq[jq, kq] - fd2) > 0.001:
+            bad = bad + bit
+        bit = bit * 2
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_multi_logreg_64x32_fd
+"""gitea #114 (classifier C8): THE SLICE'S FLAGSHIP SHAPE -- the dream's own
+`loss(x, w, b)` from `docs/classifier-app-design.md` §1.4, with the batch
+`x` marked constant and BOTH model parameters differentiated in one
+sibling: `loss_grad(x, w, b, w_grad, b_grad)`. Until this slice `w` alone
+was differentiated (it is the first Tensor parameter) and `b` silently was
+not, so a bias -- which every real model has, even a logistic regression --
+simply had no gradient.
+
+L(x, w, b) = sum(relu(x @ w + b)), the op set gitea #115 (C9) will widen to
+the true log-loss. The construction is `grad_loop_logreg_64x32_fd`'s (read
+that case's docstring for the relu-kink argument the step size rests on),
+with a zero bias added before the kink so `b`'s own probes sit at the same
+comfortable margin: x[i,p] = 1 + 0.5*(p mod 3) and w[p,q] = +/-0.1 by the
+parity of q, so the pre-activation is +/-9.55 and eps = 0.5 perturbs it by
+at most 1.0.
+
+The loss is piecewise LINEAR in each parameter, so the central difference
+is exact up to rounding. dL/dw[p,q] is 8*x[.,p] at an even q (the mask is
+1 for all eight rows) and 0 at an odd one: 8 at p = 0, 12 at p = 1, 16 at
+p = 2. dL/db[i,q] is the mask itself: 1 at an even q, 0 at an odd one --
+INDEPENDENT of x, which is what makes a wrong b-adjoint (one scaled by the
+activation, say, or accumulated through the matmul) visible as a number
+rather than as a plausible one.
+
+Encoding (set on FAILURE): 2/4/8/16 = w probe 0/1/2/3, 32/64/128 = b probe
+0/1/2."""
+from autograd import grad
+
+
+@grad[constants=[x]]
+task loss(x: Tensor[F32, [8, 64]], w: Tensor[F32, [64, 32]],
+          b: Tensor[F32, [8, 32]]) -> float:
+    """L(x, w, b) = sum(relu(x @ w + b)); `x` is the batch, held constant."""
+    h = x.matmul(w)
+    z = h + b
+    r = z.relu()
+    s = r.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut x = Tensor[F32, [8, 64]]()
+    mut w = Tensor[F32, [64, 32]]()
+    mut b = Tensor[F32, [8, 32]]()
+    for p in range(64):
+        mut xv: float = 1.0
+        if p % 3 == 1:
+            xv = 1.5
+        elif p % 3 == 2:
+            xv = 2.0
+        for i in range(8):
+            x[i, p] = xv
+        for q in range(32):
+            if q % 2 == 0:
+                w[p, q] = 0.1
+            else:
+                w[p, q] = -0.1
+    mut gw = Tensor[F32, [64, 32]]()
+    mut gb = Tensor[F32, [8, 32]]()
+    loss_grad(x, w, b, gw, gb)
+    eps: float = 0.5
+    mut bad = 0
+    mut bit = 2
+    for k in range(4):
+        mut pp = 0
+        mut qq = 0
+        if k == 1:
+            pp = 1
+            qq = 2
+        elif k == 2:
+            pp = 2
+            qq = 4
+        elif k == 3:
+            pp = 3
+            qq = 5
+        orig: float = w[pp, qq]
+        w[pp, qq] = orig + eps
+        lp = loss(x, w, b)
+        w[pp, qq] = orig - eps
+        lm = loss(x, w, b)
+        w[pp, qq] = orig
+        fd = (lp - lm) / (2.0 * eps)
+        if abs(gw[pp, qq] - fd) > 0.05:
+            bad = bad + bit
+        bit = bit * 2
+    for k2 in range(3):
+        mut ii = 0
+        mut qb = 0
+        if k2 == 1:
+            ii = 7
+            qb = 30
+        elif k2 == 2:
+            ii = 3
+            qb = 5
+        orig2: float = b[ii, qb]
+        b[ii, qb] = orig2 + eps
+        lp2 = loss(x, w, b)
+        b[ii, qb] = orig2 - eps
+        lm2 = loss(x, w, b)
+        b[ii, qb] = orig2
+        fd2 = (lp2 - lm2) / (2.0 * eps)
+        if abs(gb[ii, qb] - fd2) > 0.05:
+            bad = bad + bit
+        bit = bit * 2
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_multi_logreg_1000x64_fd
+"""gitea #114 (classifier C8): the dream's `loss(x, w, b)` AT THE
+CLASSIFIER'S OWN SHAPE -- a [1000, 64] weight matrix and a [32, 64] bias
+against a 32-document batch, both differentiated in one sibling
+(`loss_grad(x, w, b, w_grad, b_grad)`), with the [32, 1000] batch marked
+constant. `grad_loop_logreg_1000x64_fd` is the same forward at the same
+scale with the bias absent and only `w` tracked; this case is the one that
+says the epic's target program gets BOTH of its gradients.
+
+Construction, step size and relu-kink argument: see
+`grad_multi_logreg_64x32_fd` and `grad_loop_logreg_1000x64_fd`. x[i,p] =
+1 + 0.5*(p mod 3), w[p,q] = +/-0.1 by the parity of q, b = 0, so the
+pre-activation is +/-149.95 and eps = 1.0 perturbs it by at most 2.0. The
+loss is ~1.5e5, whose F32 rounding is ~0.5 absolute, which is why the step
+is 1.0 rather than 0.5 (a smaller one measures cancellation noise); being
+piecewise LINEAR in each parameter, the larger step costs no truncation
+error.
+
+dL/dw[p,q] = 32*x[.,p] at an even q: 32 at p = 0 and 48 at p = 1. dL/db =
+the mask: 1 at an even q, 0 at an odd one. THE LAST ROW OF EACH GRADIENT
+IS PROBED WITH A NON-ZERO EXPECTATION -- w at (999, 0) = 32 and b at
+(31, 62) = 1 -- because a copy-out loop that stops one short leaves that
+row at zero, and a zero-valued probe cannot tell that apart from the
+correct answer (the review finding `grad_loop_logreg_1000x64_fd`'s own
+docstring records, applied here to both out-parameters).
+
+Encoding (set on FAILURE): 2/4/8 = w probe 0/1/2, 16/32 = b probe 0/1."""
+from autograd import grad
+
+
+@grad[constants=[x]]
+task loss(x: Tensor[F32, [32, 1000]], w: Tensor[F32, [1000, 64]],
+          b: Tensor[F32, [32, 64]]) -> float:
+    """L(x, w, b) = sum(relu(x @ w + b)); `x` is the batch, held constant."""
+    h = x.matmul(w)
+    z = h + b
+    r = z.relu()
+    s = r.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut x = Tensor[F32, [32, 1000]]()
+    mut w = Tensor[F32, [1000, 64]]()
+    mut b = Tensor[F32, [32, 64]]()
+    for p in range(1000):
+        mut xv: float = 1.0
+        if p % 3 == 1:
+            xv = 1.5
+        elif p % 3 == 2:
+            xv = 2.0
+        for i in range(32):
+            x[i, p] = xv
+        for q in range(64):
+            if q % 2 == 0:
+                w[p, q] = 0.1
+            else:
+                w[p, q] = -0.1
+    mut gw = Tensor[F32, [1000, 64]]()
+    mut gb = Tensor[F32, [32, 64]]()
+    loss_grad(x, w, b, gw, gb)
+    eps: float = 1.0
+    mut bad = 0
+    mut bit = 2
+    for k in range(3):
+        mut pp = 0
+        mut qq = 0
+        if k == 1:
+            pp = 1
+            qq = 2
+        elif k == 2:
+            pp = 999
+            qq = 0
+        orig: float = w[pp, qq]
+        w[pp, qq] = orig + eps
+        lp = loss(x, w, b)
+        w[pp, qq] = orig - eps
+        lm = loss(x, w, b)
+        w[pp, qq] = orig
+        fd = (lp - lm) / (2.0 * eps)
+        if abs(gw[pp, qq] - fd) > 0.05:
+            bad = bad + bit
+        bit = bit * 2
+    for k2 in range(2):
+        mut ii = 31
+        mut qb = 62
+        if k2 == 1:
+            ii = 0
+            qb = 1
+        orig2: float = b[ii, qb]
+        b[ii, qb] = orig2 + eps
+        lp2 = loss(x, w, b)
+        b[ii, qb] = orig2 - eps
+        lm2 = loss(x, w, b)
+        b[ii, qb] = orig2
+        fd2 = (lp2 - lm2) / (2.0 * eps)
+        if abs(gb[ii, qb] - fd2) > 0.05:
+            bad = bad + bit
+        bit = bit * 2
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_multi_mlp_fd
+"""gitea #114 (classifier C8): the dream's MLP variant --
+`loss(x, w1, b1, w2, b2)` with a relu hidden layer, FOUR differentiated
+parameters and one constant batch, so the sibling is
+`loss_grad(x, w1, b1, w2, b2, w1_grad, b1_grad, w2_grad, b2_grad)`. It is
+the case that says the out-parameters are one per TRACKED parameter IN
+PARAMETER ORDER rather than one per anything else: swap any two and the
+four probes below disagree, because no two of the four gradients are the
+same number.
+
+L = sum(relu(x @ w1 + b1) @ w2 + b2). x[i,p] = 1 + 0.5*(p mod 3) (so each
+row sums to 9), w1[p,j] = +/-0.1 by the parity of j and b1 = 0, so the
+hidden pre-activation is +/-0.9 -- the relu mask is genuinely mixed, and
+eps = 0.2 perturbs it by at most 0.4, well inside one linear piece.
+w2[j,k] = 0.25*(j+1) + 0.5*k; the second layer is linear, so its own
+probes are exact whatever the step.
+
+Hand derivation: h[i,j] = 0.9 at an even j, 0 at an odd one.
+dL/db2 = 1 everywhere. dL/dw2[j,k] = sum_i h[i,j] = 3.6 at an even j, 0 at
+an odd one. dL/dh[i,j] = sum_k w2[j,k], which is 2.25 at j = 0, and the
+mask zeroes it at an odd j; so dL/db1[i,j] = 2.25 at j = 0 and 0 at j = 1,
+and dL/dw1[p,j] = sum_i x[i,p]*dL/dh[i,j] = 4*x[.,p]*2.25 at j = 0 -- 9.0
+at p = 0. Four DIFFERENT nonzero numbers (9.0, 2.25, 3.6, 1.0), one per
+out-parameter, plus a zero probe per layer where the mask closes.
+
+Encoding (set on FAILURE): 2/4 = w1 probe 0/1, 8/16 = b1 probe 0/1,
+32/64 = w2 probe 0/1, 128 = b2 probe 0; 256/512/1024/2048 = the
+absolute w1/b1/w2/b2 value."""
+from autograd import grad
+
+
+@grad[constants=[x]]
+task loss(x: Tensor[F32, [4, 6]], w1: Tensor[F32, [6, 5]],
+          b1: Tensor[F32, [4, 5]], w2: Tensor[F32, [5, 3]],
+          b2: Tensor[F32, [4, 3]]) -> float:
+    """L = sum(relu(x @ w1 + b1) @ w2 + b2); `x` is the batch."""
+    h0 = x.matmul(w1)
+    h1 = h0 + b1
+    h = h1.relu()
+    o0 = h.matmul(w2)
+    o = o0 + b2
+    s = o.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut x = Tensor[F32, [4, 6]]()
+    mut w1 = Tensor[F32, [6, 5]]()
+    mut b1 = Tensor[F32, [4, 5]]()
+    mut w2 = Tensor[F32, [5, 3]]()
+    mut b2 = Tensor[F32, [4, 3]]()
+    for p in range(6):
+        mut xv: float = 1.0
+        if p % 3 == 1:
+            xv = 1.5
+        elif p % 3 == 2:
+            xv = 2.0
+        for i in range(4):
+            x[i, p] = xv
+        for j in range(5):
+            if j % 2 == 0:
+                w1[p, j] = 0.1
+            else:
+                w1[p, j] = -0.1
+    for j2 in range(5):
+        for k in range(3):
+            w2[j2, k] = 0.25 * float(j2 + 1) + 0.5 * float(k)
+    mut gw1 = Tensor[F32, [6, 5]]()
+    mut gb1 = Tensor[F32, [4, 5]]()
+    mut gw2 = Tensor[F32, [5, 3]]()
+    mut gb2 = Tensor[F32, [4, 3]]()
+    loss_grad(x, w1, b1, w2, b2, gw1, gb1, gw2, gb2)
+    eps: float = 0.2
+    mut bad = 0
+    mut bit = 2
+    for t in range(2):
+        mut pp = 0
+        mut jj = 0
+        if t == 1:
+            pp = 2
+            jj = 1
+        orig: float = w1[pp, jj]
+        w1[pp, jj] = orig + eps
+        lp = loss(x, w1, b1, w2, b2)
+        w1[pp, jj] = orig - eps
+        lm = loss(x, w1, b1, w2, b2)
+        w1[pp, jj] = orig
+        fd = (lp - lm) / (2.0 * eps)
+        if abs(gw1[pp, jj] - fd) > 0.01:
+            bad = bad + bit
+        bit = bit * 2
+    for t2 in range(2):
+        mut ii = 0
+        mut j3 = 0
+        if t2 == 1:
+            ii = 3
+            j3 = 3
+        orig2: float = b1[ii, j3]
+        b1[ii, j3] = orig2 + eps
+        lp2 = loss(x, w1, b1, w2, b2)
+        b1[ii, j3] = orig2 - eps
+        lm2 = loss(x, w1, b1, w2, b2)
+        b1[ii, j3] = orig2
+        fd2 = (lp2 - lm2) / (2.0 * eps)
+        if abs(gb1[ii, j3] - fd2) > 0.01:
+            bad = bad + bit
+        bit = bit * 2
+    for t3 in range(2):
+        mut j4 = 0
+        mut k4 = 0
+        if t3 == 1:
+            j4 = 1
+            k4 = 2
+        orig3: float = w2[j4, k4]
+        w2[j4, k4] = orig3 + eps
+        lp3 = loss(x, w1, b1, w2, b2)
+        w2[j4, k4] = orig3 - eps
+        lm3 = loss(x, w1, b1, w2, b2)
+        w2[j4, k4] = orig3
+        fd3 = (lp3 - lm3) / (2.0 * eps)
+        if abs(gw2[j4, k4] - fd3) > 0.01:
+            bad = bad + bit
+        bit = bit * 2
+    orig4: float = b2[2, 1]
+    b2[2, 1] = orig4 + eps
+    lp4 = loss(x, w1, b1, w2, b2)
+    b2[2, 1] = orig4 - eps
+    lm4 = loss(x, w1, b1, w2, b2)
+    b2[2, 1] = orig4
+    fd4 = (lp4 - lm4) / (2.0 * eps)
+    if abs(gb2[2, 1] - fd4) > 0.01:
+        bad = bad + bit
+    bit = bit * 2
+    # The four ABSOLUTE numbers the docstring derives by hand, one per
+    # out-parameter: no two are equal, so a copy-out that wrote the right
+    # gradients into the WRONG out-parameters (a swapped order, a reused
+    # index) fails here even where a finite difference of the same program
+    # would not.
+    if abs(gw1[0, 0] - 9.0) > 0.0001:
+        bad = bad + bit
+    bit = bit * 2
+    if abs(gb1[0, 0] - 2.25) > 0.0001:
+        bad = bad + bit
+    bit = bit * 2
+    if abs(gw2[0, 0] - 3.6) > 0.0001:
+        bad = bad + bit
+    bit = bit * 2
+    if gb2[2, 1] != 1.0:
+        bad = bad + bit
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_multi_unread_param_zero
+"""gitea #114 (classifier C8): a differentiated parameter the body NEVER
+READS gets a gradient of ZERO -- written, not left alone. `u` appears only
+in the signature, so no VJP ever contributes to its adjoint; the sibling
+still declares that adjoint (a zero tensor), still runs the copy-out loop
+over it, and so still writes every element of `u_grad`.
+
+The distinction is the whole case: the caller's `gu` is filled with 99.0
+BEFORE the call, so "the gradient is zero" and "the out-parameter was
+never touched" are different observable outcomes here. Zero is the
+mathematically right answer (dL/du = 0 for a `u` that cannot reach the
+loss) and it is also what a training loop needs -- an untouched
+out-parameter would silently feed the previous step's gradient, or garbage,
+into the update.
+
+w = [7, 0]; loss = w[0] = 7. dloss/dw = [1, 0], dloss/du = [0, 0, 0].
+
+Encoding (set on FAILURE): 2 = the loss, 4/8 = w's gradient, 16 = one of
+u's three elements is not zero."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]], u: Tensor[F32, [3]]) -> float:
+    """loss = w[0]; `u` is differentiated but never read."""
+    a = w[0]
+    return a
+
+task main() -> int:
+    """See the case's own docstring."""
+    mut w = Tensor[F32, [2]]()
+    mut u = Tensor[F32, [3]]()
+    w[0] = 7.0
+    mut gw = Tensor[F32, [2]]()
+    mut gu = Tensor[F32, [3]]()
+    for i in range(3):
+        gu[i] = 99.0
+    l = loss_grad(w, u, gw, gu)
+    mut bad = 0
+    if l != 7.0:
+        bad = bad + 2
+    if gw[0] != 1.0:
+        bad = bad + 4
+    if gw[1] != 0.0:
+        bad = bad + 8
+    for j in range(3):
+        if gu[j] != 0.0:
+            bad = bad + 16
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_const_vs_default_exact
+"""gitea #114 (classifier C8): what the constant marking changes, and what
+it does not. The SAME body is decorated twice -- once bare `@grad` (every
+Tensor parameter differentiated) and once `@grad[constants=[k]]` -- and the two
+siblings are called side by side. The marking changes exactly ONE thing:
+whether a `k_grad` out-parameter exists. It does not change the value of
+`w`'s gradient, which both siblings must produce bit-for-bit identically.
+
+THE ARITY IS PINNED BY COMPILATION ITSELF: `loss_all_grad` takes two
+out-parameters and `loss_const_grad` takes one, so this program does not
+compile at all if the marking stops removing an out-parameter (or starts
+removing the wrong one) -- the `missing argument for parameter 'k_grad'`
+class. That is the only way a NEGATIVE ("no gradient is produced for `k`")
+can be pinned, since there is no out-parameter left to inspect.
+
+c = w * k with w = [2, 5] and k = [3, 7]: c = [6, 35], loss = 41,
+dloss/dw = k = [3, 7] and dloss/dk = w = [2, 5].
+
+Encoding (set on FAILURE): 2 = a loss, 4/8 = the default sibling's w
+gradient, 16/32 = its k gradient, 64/128 = the const sibling's w gradient,
+256 = the two w gradients are not identical."""
+from autograd import grad
+
+
+@grad
+task loss_all(w: Tensor[F32, [2]], k: Tensor[F32, [2]]) -> float:
+    """c = w * k; loss = c[0] + c[1]. Both parameters differentiated."""
+    c = w * k
+    d = c[0]
+    e = c[1]
+    t = d + e
+    return t
+
+@grad[constants=[k]]
+task loss_const(w: Tensor[F32, [2]], k: Tensor[F32, [2]]) -> float:
+    """The same body with `k` held constant."""
+    c = w * k
+    d = c[0]
+    e = c[1]
+    t = d + e
+    return t
+
+task main() -> int:
+    """See the case's own docstring."""
+    mut w = Tensor[F32, [2]]()
+    mut k = Tensor[F32, [2]]()
+    w[0] = 2.0
+    w[1] = 5.0
+    k[0] = 3.0
+    k[1] = 7.0
+    mut gw_all = Tensor[F32, [2]]()
+    mut gk_all = Tensor[F32, [2]]()
+    mut gw_const = Tensor[F32, [2]]()
+    l1 = loss_all_grad(w, k, gw_all, gk_all)
+    l2 = loss_const_grad(w, k, gw_const)
+    mut bad = 0
+    if l1 != 41.0 or l2 != 41.0:
+        bad = bad + 2
+    if gw_all[0] != 3.0:
+        bad = bad + 4
+    if gw_all[1] != 7.0:
+        bad = bad + 8
+    if gk_all[0] != 2.0:
+        bad = bad + 16
+    if gk_all[1] != 5.0:
+        bad = bad + 32
+    if gw_const[0] != 3.0:
+        bad = bad + 64
+    if gw_const[1] != 7.0:
+        bad = bad + 128
+    if gw_all[0] != gw_const[0] or gw_all[1] != gw_const[1]:
+        bad = bad + 256
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_div_exact
+"""gitea #115 (classifier C9): tensor/tensor `/`'s VJP -- `da += dy / b`;
+`db -= dy * y / b` (`y` = the division's own output, reused from the tape
+rather than recomputing `a / b^2`, one fewer temporary -- see
+`_ag_emit_div`'s own doc). Values are powers of two throughout so every
+intermediate is EXACTLY representable in F32 and the check is bit-exact,
+not a tolerance.
+
+a = [8, 8], b = [2, 4]: y = a / b = [4, 2], loss = y[0] + y[1] = 6.
+da/db is 1/b element-wise = [0.5, 0.25]. db/db is -a/b^2 = [-8/4, -8/16] =
+[-2, -0.5]. `a` and `b` are DIFFERENT operands, so a dropped or swapped
+`db` term shows up as a distinct wrong number rather than an accident that
+happens to match `da`.
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong da[0]/[1], 16/32 =
+wrong db[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(a: Tensor[F32, [2]], b: Tensor[F32, [2]]) -> float:
+    """L(a, b) = (a / b)[0] + (a / b)[1]."""
+    y = a / b
+    p = y[0]
+    q = y[1]
+    r = p + q
+    return r
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut a = Tensor[F32, [2]]()
+    a[0] = 8.0
+    a[1] = 8.0
+    mut b = Tensor[F32, [2]]()
+    b[0] = 2.0
+    b[1] = 4.0
+    mut ga = Tensor[F32, [2]]()
+    mut gb = Tensor[F32, [2]]()
+    loss_val = loss_grad(a, b, ga, gb)
+    mut bad = 0
+    if loss_val != 6.0:
+        bad = bad + 2
+    if ga[0] != 0.5:
+        bad = bad + 4
+    if ga[1] != 0.25:
+        bad = bad + 8
+    if gb[0] != 0.0 - 2.0:
+        bad = bad + 16
+    if gb[1] != 0.0 - 0.5:
+        bad = bad + 32
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_broadcast_add_sub_exact
+"""gitea #115 (classifier C9): tensor<->scalar broadcast `+`/`-`, BOTH
+operand orders (`t OP s` and `s OP t` -- gitea #116 made both legal velo).
+ADD commutes (`t + s` and `s + t` share one VJP, `dt += dy`); SUB does not
+(`t - s`: `dt += dy`; `s - t`: `dt -= dy`, the SIGN FLIP that is the whole
+reason `_ag_classify_rhs` keeps `sub_ts`/`sub_st` apart). Every operand is
+an integer, so every intermediate stays exact in F32.
+
+w = [4, 5]: a1 = w+2 = [6,7], a2 = 3+w = [7,8], a3 = w-2 = [2,3],
+a4 = 3-w = [-1,-2]; loss = sum of all eight elements = 6+7+7+8+2+3-1-2 = 30.
+Per-element gradient: d(t+s)/dt = 1, d(s+t)/dt = 1, d(t-s)/dt = 1,
+d(s-t)/dt = -1, total = 1+1+1-1 = 2 -- IDENTICAL for both elements of `w`,
+which is what makes a dropped SIGN on the `s - t` term visible as 4 rather
+than 2 (the only one of the four whose sign matters).
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong grad[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = (w+2)[0]+(w+2)[1] + (3+w)[0]+(3+w)[1] + (w-2)[0]+(w-2)[1] +
+    (3-w)[0]+(3-w)[1]."""
+    a1 = w + 2.0
+    a2 = 3.0 + w
+    a3 = w - 2.0
+    a4 = 3.0 - w
+    p1 = a1[0]
+    q1 = a1[1]
+    p2 = a2[0]
+    q2 = a2[1]
+    p3 = a3[0]
+    q3 = a3[1]
+    p4 = a4[0]
+    q4 = a4[1]
+    s1 = p1 + q1
+    s2 = p2 + q2
+    s3 = p3 + q3
+    s4 = p4 + q4
+    t1 = s1 + s2
+    t2 = t1 + s3
+    t3 = t2 + s4
+    return t3
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 4.0
+    w[1] = 5.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 30.0:
+        bad = bad + 2
+    if g[0] != 2.0:
+        bad = bad + 4
+    if g[1] != 2.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_broadcast_mul_div_exact
+"""gitea #115 (classifier C9): tensor<->scalar broadcast `*`/`/`, both
+operand orders. MUL commutes (`t * s`/`s * t` share one VJP, `dt += dy *
+s`); DIV does not (`t / s`: `dt += dy / s`; `s / t`: `dt -= dy * y / t`,
+`y` = that instruction's own output). `w = [4, 8]` keeps every division
+exact in F32 (denominators and results are all powers of two).
+
+a5 = w*2 = [8,16], a6 = 3*w = [12,24], a7 = w/2 = [2,4], a8 = 8/w = [2,1];
+loss = sum of all eight = 8+16+12+24+2+4+2+1 = 69.
+Per-element gradient at w0=4: d(t*2)/dt=2, d(3*t)/dt=3, d(t/2)/dt=0.5,
+d(8/t)/dt = -8/t^2 = -8/16 = -0.5; total = 2+3+0.5-0.5 = 5.0. At w1=8:
+-8/64 = -0.125, total = 2+3+0.5-0.125 = 5.375 -- a DIFFERENT number at each
+element (unlike the add/sub case above), which is what makes a `t/s`
+formula accidentally applied to `s/t` (or the reverse) show up as a wrong
+number at BOTH probes rather than by accident matching one.
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong grad[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = (w*2)[0]+(w*2)[1] + (3*w)[0]+(3*w)[1] + (w/2)[0]+(w/2)[1] +
+    (8/w)[0]+(8/w)[1]."""
+    a5 = w * 2.0
+    a6 = 3.0 * w
+    a7 = w / 2.0
+    a8 = 8.0 / w
+    p5 = a5[0]
+    q5 = a5[1]
+    p6 = a6[0]
+    q6 = a6[1]
+    p7 = a7[0]
+    q7 = a7[1]
+    p8 = a8[0]
+    q8 = a8[1]
+    s5 = p5 + q5
+    s6 = p6 + q6
+    s7 = p7 + q7
+    s8 = p8 + q8
+    t1 = s5 + s6
+    t2 = t1 + s7
+    t3 = t2 + s8
+    return t3
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 4.0
+    w[1] = 8.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 69.0:
+        bad = bad + 2
+    if g[0] != 5.0:
+        bad = bad + 4
+    if g[1] != 5.375:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_broadcast_param_exact
+"""gitea #115 (classifier C9): the scalar operand of a broadcast is an
+ordinary scalar PARAMETER (`lr`), not a literal -- `_ag_classify_rhs`'s
+broadcast arm admits both, and `_ag_is_instr_name` refuses only a scalar
+that is itself a body-local (see this case's sibling refusal pin,
+`grad_body_scalar_derived`, and `stdlib/autograd.velo`'s header). `lr` is
+never differentiated (scalar parameters ride unchanged, same as before
+#115); only `w`'s gradient is checked.
+
+w = [4, 8], lr = 2: a9 = w*lr = [8,16], a10 = lr-w = [-2,-6],
+a11 = w/lr = [2,4], a12 = lr/w = [0.5,0.25]; loss = sum of all eight =
+8+16-2-6+2+4+0.5+0.25 = 22.75.
+Per-element gradient at w0=4: d(t*lr)/dt=lr=2, d(lr-t)/dt=-1,
+d(t/lr)/dt=1/lr=0.5, d(lr/t)/dt=-lr/t^2=-2/16=-0.125; total =
+2-1+0.5-0.125 = 1.375. At w1=8: -2/64=-0.03125, total =
+2-1+0.5-0.03125 = 1.46875.
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong grad[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]], lr: float) -> float:
+    """L(w, lr) = (w*lr)[0]+(w*lr)[1] + (lr-w)[0]+(lr-w)[1] +
+    (w/lr)[0]+(w/lr)[1] + (lr/w)[0]+(lr/w)[1]."""
+    a9 = w * lr
+    a10 = lr - w
+    a11 = w / lr
+    a12 = lr / w
+    p9 = a9[0]
+    q9 = a9[1]
+    p10 = a10[0]
+    q10 = a10[1]
+    p11 = a11[0]
+    q11 = a11[1]
+    p12 = a12[0]
+    q12 = a12[1]
+    s9 = p9 + q9
+    s10 = p10 + q10
+    s11 = p11 + q11
+    s12 = p12 + q12
+    t1 = s9 + s10
+    t2 = t1 + s11
+    t3 = t2 + s12
+    return t3
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 4.0
+    w[1] = 8.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, 2.0, g)
+    mut bad = 0
+    if loss_val != 22.75:
+        bad = bad + 2
+    if g[0] != 1.375:
+        bad = bad + 4
+    if g[1] != 1.46875:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_broadcast_literal_local_exact
+"""gitea #115 (classifier C9), review finding: the scalar operand of a
+broadcast may be a body-local bound from a LITERAL (`c = 2.0`) or a
+body-local that plainly ALIASES a parameter (`d = lr`) -- NEITHER can carry
+a hidden gradient contribution (a literal has none; an alias of a
+parameter IS that parameter), so `_ag_scalar_broadcast_source_ok` accepts
+both, unlike a value genuinely DERIVED from tracked data
+(`grad_body_scalar_derived`, meta.velo, refuses that one). This is the
+positive twin of that refusal.
+
+w = [4, 8], lr = 3: c = 2.0 (literal-bound local), d = lr (alias-bound
+local); a = w*c = [8,16], b = w+d = [7,11]; loss = sum of all four =
+8+16+7+11 = 42. Per-element gradient: d(t*c)/dt = c = 2 (the literal's
+VALUE, read from the tape exactly like a direct `w * 2.0` would be); d(t+d)
+/dt = 1 (an ADD broadcast never reads the scalar's value at all); total =
+2+1 = 3 for both elements.
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong grad[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]], lr: float) -> float:
+    """L(w, lr) = (w*c)[0]+(w*c)[1] + (w+d)[0]+(w+d)[1], c a literal-bound
+    local and d a local aliasing the parameter lr."""
+    c: float = 2.0
+    d: float = lr
+    a = w * c
+    b = w + d
+    p = a[0]
+    q = a[1]
+    r = b[0]
+    s = b[1]
+    t1 = p + q
+    t2 = r + s
+    t3 = t1 + t2
+    return t3
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 4.0
+    w[1] = 8.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, 3.0, g)
+    mut bad = 0
+    if loss_val != 42.0:
+        bad = bad + 2
+    if g[0] != 3.0:
+        bad = bad + 4
+    if g[1] != 3.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_div_scalar_chain_exact
+"""gitea #115 (classifier C9): a chain MIXING tensor/tensor `/` with a
+scalar broadcast, per the slice brief's own example: `(t * 2.0 + 1.0) / s`.
+Every value is a power-of-two-denominator fraction, so the check is
+bit-exact.
+
+w = [3, 5], s = [2, 4]: a = w*2 = [6,10], b = a+1 = [7,11], c = b/s =
+[3.5, 2.75], loss = c[0]+c[1] = 6.25.
+dc/dw = 2/s (chain rule through the `*2` and `+1`): [2/2, 2/4] =
+[1.0, 0.5]. dc/ds = -b/s^2: [-7/4, -11/16] = [-1.75, -0.6875] -- computed
+by `_ag_emit_div`'s `-dy*y/b` form, so a dropped `y` (the division's own
+output) or a wrong sign shows up here, not in `dw` (which never reads
+`y`).
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong gw[0]/[1], 16/32 =
+wrong gs[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]], s: Tensor[F32, [2]]) -> float:
+    """L(w, s) = ((w*2+1)/s)[0] + ((w*2+1)/s)[1]."""
+    a = w * 2.0
+    b = a + 1.0
+    c = b / s
+    p = c[0]
+    q = c[1]
+    r = p + q
+    return r
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 3.0
+    w[1] = 5.0
+    mut s = Tensor[F32, [2]]()
+    s[0] = 2.0
+    s[1] = 4.0
+    mut gw = Tensor[F32, [2]]()
+    mut gs = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, s, gw, gs)
+    mut bad = 0
+    if loss_val != 6.25:
+        bad = bad + 2
+    if gw[0] != 1.0:
+        bad = bad + 4
+    if gw[1] != 0.5:
+        bad = bad + 8
+    if gs[0] != 0.0 - 1.75:
+        bad = bad + 16
+    if gs[1] != 0.0 - 0.6875:
+        bad = bad + 32
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_transpose_exact
+"""gitea #115 (classifier C9): `transpose()`'s VJP -- `dx += transpose(dy)`
+(`_ag_emit_transpose`). `w` is [2, 3], non-square on purpose: a wrong-axis
+or no-op adjoint (the same class the matmul-transpose-drop plant caught,
+docs/tensor-macro-design.md's TM-S6 census) would mismatch [3, 2] against
+[2, 3] and FAIL TO COMPILE -- a stronger failure mode than a wrong number,
+exactly like `grad_matmul_nonsquare_exact`'s own reasoning. Chained with
+`relu()` and `sum()` so the transposed MASK POSITION, not merely the
+transposed shape, must be right.
+
+w = [[1,-2,3],[-4,5,-6]]; wt = transpose(w) = [[1,-4],[-2,5],[3,-6]];
+relu(wt) = [[1,0],[0,5],[3,0]]; loss = sum = 1+5+3 = 9. The mask in wt's
+coordinates is TRUE at wt[0,0]/[1,1]/[2,0] -- transposed back, that is
+w[0,0]/[1,1]/[0,2], so grad(w) = [[1,0,1],[0,1,0]].
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8/16/32/64/128 = wrong
+grad[0,0]/[0,1]/[0,2]/[1,0]/[1,1]/[1,2]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2, 3]]) -> float:
+    """L(w) = sum(relu(transpose(w)))."""
+    wt = w.transpose()
+    y = wt.relu()
+    s = y.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2, 3]]()
+    w[0, 0] = 1.0
+    w[0, 1] = 0.0 - 2.0
+    w[0, 2] = 3.0
+    w[1, 0] = 0.0 - 4.0
+    w[1, 1] = 5.0
+    w[1, 2] = 0.0 - 6.0
+    mut g = Tensor[F32, [2, 3]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 9.0:
+        bad = bad + 2
+    if g[0, 0] != 1.0:
+        bad = bad + 4
+    if g[0, 1] != 0.0:
+        bad = bad + 8
+    if g[0, 2] != 1.0:
+        bad = bad + 16
+    if g[1, 0] != 0.0:
+        bad = bad + 32
+    if g[1, 1] != 1.0:
+        bad = bad + 64
+    if g[1, 2] != 0.0:
+        bad = bad + 128
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_exp_fd
+"""gitea #115 (classifier C9): `exp()`'s VJP -- `dx += dy * y` (`y` =
+`exp`'s own output, reused from the tape -- `_ag_emit_exp`). `exp` is
+irrational at every non-zero input, so (unlike the rational-valued cases
+above) the independent oracle here is the project's own CENTRAL-DIFFERENCE
+convention (`grad_elementwise_fd`'s own evidence-rule paragraph): parity
+cannot see a wrong VJP, and a central difference shares not one line with
+the transform it checks. `w = [0.3, -0.5, 1.2]` sits on both sides of
+zero so a dropped `* y` factor (which would make every gradient exactly
+1.0, the `alias` VJP) is visible at every probe, not just one.
+
+Encoding (set on FAILURE): 2/4/8 = probe 0/1/2 outside tolerance."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [3]]) -> float:
+    """L(w) = exp(w)[0] + exp(w)[1] + exp(w)[2]."""
+    y = w.exp()
+    a = y[0]
+    b = y[1]
+    c = y[2]
+    d = a + b
+    e = d + c
+    return e
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w = Tensor[F32, [3]]()
+    w[0] = 0.3
+    w[1] = 0.0 - 0.5
+    w[2] = 1.2
+    mut g = Tensor[F32, [3]]()
+    loss_grad(w, g)
+    eps: float = 0.001
+    mut bad = 0
+    mut bit = 2
+    mut i: int = 0
+    while i < 3:
+        mut wp = Tensor[F32, [3]]()
+        mut wm = Tensor[F32, [3]]()
+        wp[0] = w[0]
+        wp[1] = w[1]
+        wp[2] = w[2]
+        wm[0] = w[0]
+        wm[1] = w[1]
+        wm[2] = w[2]
+        if i == 0:
+            wp[0] = w[0] + eps
+            wm[0] = w[0] - eps
+        elif i == 1:
+            wp[1] = w[1] + eps
+            wm[1] = w[1] - eps
+        else:
+            wp[2] = w[2] + eps
+            wm[2] = w[2] - eps
+        fd = (loss(wp) - loss(wm)) / (2.0 * eps)
+        if abs(g[i] - fd) > 0.01:
+            bad = bad + bit
+        bit = bit * 2
+        i = i + 1
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_log_fd
+"""gitea #115 (classifier C9): `log()`'s VJP -- `dx += dy / x` (`x` = the
+FORWARD operand, "the tape is the locals" -- `_ag_emit_log`). `w =
+[0.3, 2.5, 1.2]`, all positive (log's domain), spans values well above and
+below 1 so a dropped reciprocal (which would make every gradient 1.0) is
+visible at every probe.
+
+Encoding (set on FAILURE): 2/4/8 = probe 0/1/2 outside tolerance."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [3]]) -> float:
+    """L(w) = log(w)[0] + log(w)[1] + log(w)[2]."""
+    y = w.log()
+    a = y[0]
+    b = y[1]
+    c = y[2]
+    d = a + b
+    e = d + c
+    return e
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w = Tensor[F32, [3]]()
+    w[0] = 0.3
+    w[1] = 2.5
+    w[2] = 1.2
+    mut g = Tensor[F32, [3]]()
+    loss_grad(w, g)
+    eps: float = 0.0005
+    mut bad = 0
+    mut bit = 2
+    mut i: int = 0
+    while i < 3:
+        mut wp = Tensor[F32, [3]]()
+        mut wm = Tensor[F32, [3]]()
+        wp[0] = w[0]
+        wp[1] = w[1]
+        wp[2] = w[2]
+        wm[0] = w[0]
+        wm[1] = w[1]
+        wm[2] = w[2]
+        if i == 0:
+            wp[0] = w[0] + eps
+            wm[0] = w[0] - eps
+        elif i == 1:
+            wp[1] = w[1] + eps
+            wm[1] = w[1] - eps
+        else:
+            wp[2] = w[2] + eps
+            wm[2] = w[2] - eps
+        fd = (loss(wp) - loss(wm)) / (2.0 * eps)
+        if abs(g[i] - fd) > 0.01:
+            bad = bad + bit
+        bit = bit * 2
+        i = i + 1
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_sigmoid_fd
+"""gitea #115 (classifier C9): `sigmoid()`'s VJP -- `dx += dy * y * (1 -
+y)` (`y` = sigmoid's own output -- `_ag_emit_sigmoid`). This is the case
+FROM THE FENCE-LIFT BASELINE (design doc, method step 1): with sigmoid
+misclassified as `relu` and NO `sigmoid` VJP at all, this same body's FD
+check failed 3 (both `g[0]` and `g[1]` outside tolerance: `g[0] = 1.0`
+against `fd0 = 0.244`, `g[1] = 0.0` against `fd1 = 0.235`) -- a missing VJP
+is a WRONG gradient, not a crash, exactly per the slice's own doctrine.
+`w = [0.3, -0.5, 1.2]` straddles zero so relu's mask (0 or 1) and
+sigmoid's true derivative (never 0 or 1) disagree at every probe.
+
+Encoding (set on FAILURE): 2/4/8 = probe 0/1/2 outside tolerance."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [3]]) -> float:
+    """L(w) = sigmoid(w)[0] + sigmoid(w)[1] + sigmoid(w)[2]."""
+    y = w.sigmoid()
+    a = y[0]
+    b = y[1]
+    c = y[2]
+    d = a + b
+    e = d + c
+    return e
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w = Tensor[F32, [3]]()
+    w[0] = 0.3
+    w[1] = 0.0 - 0.5
+    w[2] = 1.2
+    mut g = Tensor[F32, [3]]()
+    loss_grad(w, g)
+    eps: float = 0.001
+    mut bad = 0
+    mut bit = 2
+    mut i: int = 0
+    while i < 3:
+        mut wp = Tensor[F32, [3]]()
+        mut wm = Tensor[F32, [3]]()
+        wp[0] = w[0]
+        wp[1] = w[1]
+        wp[2] = w[2]
+        wm[0] = w[0]
+        wm[1] = w[1]
+        wm[2] = w[2]
+        if i == 0:
+            wp[0] = w[0] + eps
+            wm[0] = w[0] - eps
+        elif i == 1:
+            wp[1] = w[1] + eps
+            wm[1] = w[1] - eps
+        else:
+            wp[2] = w[2] + eps
+            wm[2] = w[2] - eps
+        fd = (loss(wp) - loss(wm)) / (2.0 * eps)
+        if abs(g[i] - fd) > 0.01:
+            bad = bad + bit
+        bit = bit * 2
+        i = i + 1
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_tanh_fd
+"""gitea #115 (classifier C9): `tanh()`'s VJP -- `dx += dy * (1 - y * y)`
+(`y` = tanh's own output -- `_ag_emit_tanh`). `w = [0.3, -0.5, 1.2]` again
+straddles zero and includes a value (1.2) far enough out that `1 - y^2` is
+well below 1, so a dropped `(1 - y^2)` factor (leaving the `alias` VJP,
+gradient exactly 1.0 everywhere) is visible at every probe.
+
+Encoding (set on FAILURE): 2/4/8 = probe 0/1/2 outside tolerance."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [3]]) -> float:
+    """L(w) = tanh(w)[0] + tanh(w)[1] + tanh(w)[2]."""
+    y = w.tanh()
+    a = y[0]
+    b = y[1]
+    c = y[2]
+    d = a + b
+    e = d + c
+    return e
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w = Tensor[F32, [3]]()
+    w[0] = 0.3
+    w[1] = 0.0 - 0.5
+    w[2] = 1.2
+    mut g = Tensor[F32, [3]]()
+    loss_grad(w, g)
+    eps: float = 0.001
+    mut bad = 0
+    mut bit = 2
+    mut i: int = 0
+    while i < 3:
+        mut wp = Tensor[F32, [3]]()
+        mut wm = Tensor[F32, [3]]()
+        wp[0] = w[0]
+        wp[1] = w[1]
+        wp[2] = w[2]
+        wm[0] = w[0]
+        wm[1] = w[1]
+        wm[2] = w[2]
+        if i == 0:
+            wp[0] = w[0] + eps
+            wm[0] = w[0] - eps
+        elif i == 1:
+            wp[1] = w[1] + eps
+            wm[1] = w[1] - eps
+        else:
+            wp[2] = w[2] + eps
+            wm[2] = w[2] - eps
+        fd = (loss(wp) - loss(wm)) / (2.0 * eps)
+        if abs(g[i] - fd) > 0.01:
+            bad = bad + bit
+        bit = bit * 2
+        i = i + 1
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_logreg_sigmoid_logloss_64x32_fd
+"""gitea #115 (classifier C9): THE DREAM'S OWN SHAPE --
+`docs/classifier-app-design.md` section 1.4's `logistic_loss(w, b, x, y)`:
+`sigmoid(matmul(x, w) + b)` and the log-loss `-(y*log(p) + (1-y)*log(1-p))`
+averaged over the batch, `n = 64` documents against `D = 32` features. This
+is the case that says every op #115 adds composes into the SAME loss the
+epic exists to make differentiable, not merely in isolation. `b` is an
+ordinary scalar (a tensor<->scalar broadcast add, `z + b`); `x`/`y` are
+held CONSTANT (the batch and its labels are never differentiated).
+
+x[i,p] = ((i+p) mod 7)*0.1 - 0.3 and w[p] = 0.05 uniformly keeps every
+pre-activation `z` small (sigmoid stays away from saturation, where its
+gradient would vanish and a wrong VJP could hide). Probes at p = 0, 15, 31
+(first, middle, last feature) against a central difference (eps = 1e-3);
+the loss and gradients are both O(1) so a 0.02 absolute tolerance is
+generous against the F32 kernels' own rounding (measured gaps ~1e-6).
+
+Encoding (set on FAILURE): 2/4/8 = probe 0/1/2 outside tolerance."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task loss(w: Tensor[F32, [32, 1]], x: Tensor[F32, [64, 32]],
+         y: Tensor[F32, [64, 1]], b: float, n: float) -> float:
+    """L(w, x, y, b, n) = mean binary cross-entropy of
+    sigmoid(x @ w + b) against y, per docs/classifier-app-design.md's
+    dream `logistic_loss`."""
+    z = x.matmul(w)
+    zb = z + b
+    p = zb.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    result = m / n
+    return result
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w = Tensor[F32, [32, 1]]()
+    mut x = Tensor[F32, [64, 32]]()
+    mut y = Tensor[F32, [64, 1]]()
+    for p in range(32):
+        w[p, 0] = 0.05
+    for i in range(64):
+        for p in range(32):
+            xv: float = float((i + p) % 7) * 0.1 - 0.3
+            x[i, p] = xv
+        if i % 2 == 0:
+            y[i, 0] = 1.0
+        else:
+            y[i, 0] = 0.0
+    mut g = Tensor[F32, [32, 1]]()
+    loss_grad(w, x, y, 0.1, 64.0, g)
+    eps: float = 0.001
+    mut bad = 0
+    mut bit = 2
+    for pp in [0, 15, 31]:
+        orig: float = w[pp, 0]
+        w[pp, 0] = orig + eps
+        lp2 = loss(w, x, y, 0.1, 64.0)
+        w[pp, 0] = orig - eps
+        lm2 = loss(w, x, y, 0.1, 64.0)
+        w[pp, 0] = orig
+        fd = (lp2 - lm2) / (2.0 * eps)
+        if abs(g[pp, 0] - fd) > 0.02:
+            bad = bad + bit
+        bit = bit * 2
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_logreg_sigmoid_logloss_1000x64_fd
+"""gitea #115 (classifier C9): the SAME sigmoid/log-loss shape as
+`grad_logreg_sigmoid_logloss_64x32_fd` above (read that case's docstring
+first), scaled up to `classifier_train.velo`'s OWN dimensions --
+1000 vocabulary terms (`D`) against 64 hidden units (`w`'s own [64, 1]
+column here is the classifier's per-class weight), driven by a [32, 1000]
+batch of 32 documents. 64000 elements, the same total gitea #113 (C7) first
+proved the loop-emission VJPs handle -- this case says the FULL log-loss,
+not just `sum(relu(matmul))`, scales the same way.
+
+Same construction as the 64x32 case, `x[i,p] = ((i+p) mod 7)*0.05 - 0.15`,
+`w[p] = 0.02`; probes at p = 0, 33 (mid), 63 (last).
+
+Encoding (set on FAILURE): 2/4/8 = probe 0/1/2 outside tolerance."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task loss(w: Tensor[F32, [64, 1]], x: Tensor[F32, [32, 64]],
+         y: Tensor[F32, [32, 1]], b: float, n: float) -> float:
+    """L(w, x, y, b, n) = mean binary cross-entropy of
+    sigmoid(x @ w + b) against y, at the classifier's own shape."""
+    z = x.matmul(w)
+    zb = z + b
+    p = zb.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    result = m / n
+    return result
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w = Tensor[F32, [64, 1]]()
+    mut x = Tensor[F32, [32, 64]]()
+    mut y = Tensor[F32, [32, 1]]()
+    for p in range(64):
+        w[p, 0] = 0.02
+    for i in range(32):
+        for p in range(64):
+            xv: float = float((i + p) % 7) * 0.05 - 0.15
+            x[i, p] = xv
+        if i % 2 == 0:
+            y[i, 0] = 1.0
+        else:
+            y[i, 0] = 0.0
+    mut g = Tensor[F32, [64, 1]]()
+    loss_grad(w, x, y, 0.1, 32.0, g)
+    eps: float = 0.001
+    mut bad = 0
+    mut bit = 2
+    for pp in [0, 33, 63]:
+        orig: float = w[pp, 0]
+        w[pp, 0] = orig + eps
+        lp2 = loss(w, x, y, 0.1, 32.0)
+        w[pp, 0] = orig - eps
+        lm2 = loss(w, x, y, 0.1, 32.0)
+        w[pp, 0] = orig
+        fd = (lp2 - lm2) / (2.0 * eps)
+        if abs(g[pp, 0] - fd) > 0.02:
+            bad = bad + bit
+        bit = bit * 2
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_mlp_tanh_hidden_fd
+"""gitea #115 (classifier C9): the dream's MLP variant, `mlp_loss` from
+`docs/classifier-app-design.md` section 1.4, but with a TANH hidden layer
+(`--hidden`'s counterpart the dream shows as an alternative to relu) rather
+than the relu one `grad_multi_mlp_fd` already pins: `sigmoid(tanh(x @ w1 +
+b1) @ w2 + b2)` under the log-loss. Both biases are scalar broadcasts.
+Small shapes ([4, 6] batch, 5 hidden units) so the FD probes run fast; two
+DIFFERENT parameters (`w1`, `w2`) are checked so a gradient that only
+reaches one of them is visible.
+
+Encoding (set on FAILURE): 2/4 = w1/w2 probe outside tolerance."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task loss(w1: Tensor[F32, [6, 5]], b1: float, w2: Tensor[F32, [5, 1]],
+         b2: float, x: Tensor[F32, [4, 6]], y: Tensor[F32, [4, 1]],
+         n: float) -> float:
+    """L = mean binary cross-entropy of
+    sigmoid(tanh(x @ w1 + b1) @ w2 + b2) against y."""
+    h0 = x.matmul(w1)
+    h1 = h0 + b1
+    h = h1.tanh()
+    o0 = h.matmul(w2)
+    o1 = o0 + b2
+    p = o1.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    result = m / n
+    return result
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w1 = Tensor[F32, [6, 5]]()
+    mut w2 = Tensor[F32, [5, 1]]()
+    mut x = Tensor[F32, [4, 6]]()
+    mut y = Tensor[F32, [4, 1]]()
+    for i in range(4):
+        for p in range(6):
+            xv: float = float((i + p) % 5) * 0.1 - 0.2
+            x[i, p] = xv
+        if i % 2 == 0:
+            y[i, 0] = 1.0
+        else:
+            y[i, 0] = 0.0
+    for p in range(6):
+        for j in range(5):
+            w1[p, j] = 0.05 * float(p + 1) - 0.02 * float(j)
+    for j in range(5):
+        w2[j, 0] = 0.1 * float(j + 1) - 0.25
+    mut gw1 = Tensor[F32, [6, 5]]()
+    mut gw2 = Tensor[F32, [5, 1]]()
+    loss_grad(w1, 0.05, w2, 0.0 - 0.1, x, y, 4.0, gw1, gw2)
+    eps: float = 0.001
+    mut bad = 0
+
+    orig1: float = w1[2, 3]
+    w1[2, 3] = orig1 + eps
+    lp1 = loss(w1, 0.05, w2, 0.0 - 0.1, x, y, 4.0)
+    w1[2, 3] = orig1 - eps
+    lm1 = loss(w1, 0.05, w2, 0.0 - 0.1, x, y, 4.0)
+    w1[2, 3] = orig1
+    fd1 = (lp1 - lm1) / (2.0 * eps)
+    if abs(gw1[2, 3] - fd1) > 0.02:
+        bad = bad + 2
+
+    orig2: float = w2[3, 0]
+    w2[3, 0] = orig2 + eps
+    lp2 = loss(w1, 0.05, w2, 0.0 - 0.1, x, y, 4.0)
+    w2[3, 0] = orig2 - eps
+    lm2 = loss(w1, 0.05, w2, 0.0 - 0.1, x, y, 4.0)
+    w2[3, 0] = orig2
+    fd2 = (lp2 - lm2) / (2.0 * eps)
+    if abs(gw2[3, 0] - fd2) > 0.02:
+        bad = bad + 4
+
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_dynamic_elementwise_cross_oracle
+"""gitea #173 (DEC-TM-16): THE CROSS-ORACLE FOR RUN-TIME EXTENTS -- the same
+data through a LITERAL-shaped `@grad` and a RUN-TIME-shaped one, required
+bit-for-bit equal. This is the pattern the whole slice is pinned on, and it
+is the same one TM-S6 used against the retired C builtin: a synthesized
+gradient has no independent reference to compare against, but a shape this
+macro ALREADY computed correctly is one, so every run-time-extent case here
+that has a literal twin asserts EQUALITY rather than a tolerance. It is a
+real property and not a coincidence of structure: the two siblings emit the
+same ops in the same order and differ only in where each extent COMES from
+(an `Int` literal, or a `len()` read off the argument), so any drift in the
+new path is a changed number.
+
+This case covers the elementwise half of the #115 op set at a dynamic shape:
+tensor-tensor `+ - * /`, a tensor<->scalar broadcast in BOTH operand orders
+for all four operators, and `sum()`. Both parameters are differentiated, so
+both out-parameters are allocated from run-time extents. Operands are chosen
+so no divisor is ever zero (`v` and the derived `q` are non-zero at every
+element, hand-checked in this docstring's own derivation: w = 2,4,6,8 and
+v = 1,2,3,4 give d = 3,6,9,12 and q = -1.125,-2.625,-4.125,-5.625).
+
+Encoding (set on FAILURE): 2 = the losses differ, 4 = a `w` gradient element
+differs, 8 = a `v` gradient element differs."""
+from autograd import grad
+
+
+@grad
+task loss_lit(w: Tensor[F32, [2, 2]], v: Tensor[F32, [2, 2]]) -> float:
+    """The LITERAL-shaped twin -- the oracle."""
+    a = w + v
+    b = w - v
+    c = a * b
+    d = c / v
+    e = d * 2.0
+    f = 1.0 + e
+    g = f - 0.5
+    h = 2.0 - g
+    q = h / 4.0
+    z = 8.0 / q
+    k = z.sum()
+    return k
+
+
+@grad
+task loss_dyn(w: Tensor[F32], v: Tensor[F32]) -> float:
+    """The RUN-TIME-shaped twin -- a character-identical body over a bare
+    `Tensor[F32]` (rank 2, both extents dynamic; DEC-T-DYN-2)."""
+    a = w + v
+    b = w - v
+    c = a * b
+    d = c / v
+    e = d * 2.0
+    f = 1.0 + e
+    g = f - 0.5
+    h = 2.0 - g
+    q = h / 4.0
+    z = 8.0 / q
+    k = z.sum()
+    return k
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut wl = Tensor[F32, [2, 2]]()
+    mut vl = Tensor[F32, [2, 2]]()
+    mut wd: Tensor[F32] = Tensor[F32](2, 2)
+    mut vd: Tensor[F32] = Tensor[F32](2, 2)
+    for r in range(2):
+        for c in range(2):
+            wv: float = float(r * 2 + c + 1) * 2.0
+            vv: float = float(r * 2 + c + 1)
+            wl[r, c] = wv
+            vl[r, c] = vv
+            wd[r, c] = wv
+            vd[r, c] = vv
+    mut gwl = Tensor[F32, [2, 2]]()
+    mut gvl = Tensor[F32, [2, 2]]()
+    mut gwd: Tensor[F32] = Tensor[F32](2, 2)
+    mut gvd: Tensor[F32] = Tensor[F32](2, 2)
+    ll = loss_lit_grad(wl, vl, gwl, gvl)
+    ld = loss_dyn_grad(wd, vd, gwd, gvd)
+    mut bad = 0
+    if ll != ld:
+        bad = bad + 2
+    mut wbad = 0
+    mut vbad = 0
+    for r2 in range(2):
+        for c2 in range(2):
+            if gwl[r2, c2] != gwd[r2, c2]:
+                wbad = 1
+            if gvl[r2, c2] != gvd[r2, c2]:
+                vbad = 1
+    if wbad == 1:
+        bad = bad + 4
+    if vbad == 1:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_dynamic_kernels_cross_oracle
+"""gitea #173 (DEC-TM-16): the KERNEL half of the op set at a run-time
+shape, against its literal twin (read `grad_dynamic_elementwise_cross_
+oracle`'s docstring first for why equality is the right assertion here).
+`matmul` -> `relu` -> `exp` -> `log` -> `sigmoid` -> `tanh` -> `transpose`
+-> `sum`, which is every named kernel `@grad` admits in one chain, at a
+NON-SQUARE shape ([2, 3] @ [3, 2]) so a rows/cols transposition in the
+manufactured matmul result shape is visible rather than symmetric. Both
+operands are differentiated, so both adjoints -- and the transposed
+products that feed them -- are allocated from run-time extents.
+
+`log()` is safe by construction: its operand is `exp(relu(...))`, which is
+>= 1 everywhere.
+
+Encoding (set on FAILURE): 2 = the losses differ, 4 = an `x` gradient
+element differs, 8 = a `w` gradient element differs."""
+from autograd import grad
+
+
+@grad
+task loss_lit(x: Tensor[F32, [2, 3]], w: Tensor[F32, [3, 2]]) -> float:
+    """The LITERAL-shaped twin -- the oracle."""
+    h = x.matmul(w)
+    r = h.relu()
+    ex = r.exp()
+    lg = ex.log()
+    sg = lg.sigmoid()
+    th = sg.tanh()
+    tp = th.transpose()
+    s = tp.sum()
+    return s
+
+
+@grad
+task loss_dyn(x: Tensor[F32], w: Tensor[F32]) -> float:
+    """The RUN-TIME-shaped twin -- a character-identical body."""
+    h = x.matmul(w)
+    r = h.relu()
+    ex = r.exp()
+    lg = ex.log()
+    sg = lg.sigmoid()
+    th = sg.tanh()
+    tp = th.transpose()
+    s = tp.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut xl = Tensor[F32, [2, 3]]()
+    mut wl = Tensor[F32, [3, 2]]()
+    mut xd: Tensor[F32] = Tensor[F32](2, 3)
+    mut wd: Tensor[F32] = Tensor[F32](3, 2)
+    for i in range(2):
+        for p in range(3):
+            xv: float = float((i + p) % 3) * 0.5 + 0.25
+            xl[i, p] = xv
+            xd[i, p] = xv
+    for p2 in range(3):
+        for c in range(2):
+            wv: float = float(p2 + c) * 0.25 - 0.25
+            wl[p2, c] = wv
+            wd[p2, c] = wv
+    mut gxl = Tensor[F32, [2, 3]]()
+    mut gwl = Tensor[F32, [3, 2]]()
+    mut gxd: Tensor[F32] = Tensor[F32](2, 3)
+    mut gwd: Tensor[F32] = Tensor[F32](3, 2)
+    ll = loss_lit_grad(xl, wl, gxl, gwl)
+    ld = loss_dyn_grad(xd, wd, gxd, gwd)
+    mut bad = 0
+    if ll != ld:
+        bad = bad + 2
+    mut xbad = 0
+    for i2 in range(2):
+        for p3 in range(3):
+            if gxl[i2, p3] != gxd[i2, p3]:
+                xbad = 1
+    if xbad == 1:
+        bad = bad + 4
+    mut wbad = 0
+    for p4 in range(3):
+        for c2 in range(2):
+            if gwl[p4, c2] != gwd[p4, c2]:
+                wbad = 1
+    if wbad == 1:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_dynamic_rank1_cross_oracle
+"""gitea #173 (DEC-TM-16): RANK 1 at a run-time extent -- `Tensor[F32, [_]]`
+against its `Tensor[F32, [4]]` twin. Rank 1 is a separate arm everywhere in
+this macro (one loop instead of two; `Index` instead of `MultiIndex`; the
+element-read op, which only a rank-1 tensor admits), so a run-time extent
+reaching it is its own case rather than a smaller version of the rank-2 one.
+The body reaches the element read (`y[0]`, `y[3]`), `relu()` and `sum()`,
+which between them are every per-element loop nest the reverse sweep emits.
+
+Encoding (set on FAILURE): 2 = the losses differ, 4 = a gradient element
+differs."""
+from autograd import grad
+
+
+@grad
+task loss_lit(w: Tensor[F32, [4]]) -> float:
+    """The LITERAL-shaped twin -- the oracle."""
+    y = w.relu()
+    a = y[0]
+    b = y[3]
+    c = a + b
+    t = y.sum()
+    d = c + t
+    return d
+
+
+@grad
+task loss_dyn(w: Tensor[F32, [_]]) -> float:
+    """The RUN-TIME-shaped twin -- a character-identical body."""
+    y = w.relu()
+    a = y[0]
+    b = y[3]
+    c = a + b
+    t = y.sum()
+    d = c + t
+    return d
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut wl = Tensor[F32, [4]]()
+    mut wd: Tensor[F32, [_]] = Tensor[F32, [_]](4)
+    for i in range(4):
+        wv: float = float(i) * 1.5 - 2.0
+        wl[i] = wv
+        wd[i] = wv
+    mut gl = Tensor[F32, [4]]()
+    mut gd: Tensor[F32, [_]] = Tensor[F32, [_]](4)
+    ll = loss_lit_grad(wl, gl)
+    ld = loss_dyn_grad(wd, gd)
+    mut bad = 0
+    if ll != ld:
+        bad = bad + 2
+    mut gbad = 0
+    for i2 in range(4):
+        if gl[i2] != gd[i2]:
+            gbad = 1
+    if gbad == 1:
+        bad = bad + 4
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_dynamic_mixed_extents_cross_oracle
+"""gitea #173 (DEC-TM-16): ONE PARAMETER LITERAL, ONE MIXED -- `w:
+Tensor[F32, [3, 2]]` (both extents fixed) beside `x: Tensor[F32, [_, 3]]`
+(axis 0 run-time, axis 1 fixed), against a fully literal twin. The mixed
+annotation is the shape that proves the rule is PER AXIS rather than
+per parameter: the synthesized `x_grad` is allocated `Tensor[F32, [_, 3]]
+(len(x))`, one constructor argument for the one open axis, while `w_grad`
+takes none at all and its loops keep their `Int` bounds.
+
+Encoding (set on FAILURE): 2 = the losses differ, 4 = a `w` gradient
+element differs, 8 = an `x` gradient element differs."""
+from autograd import grad
+
+
+@grad
+task loss_lit(w: Tensor[F32, [3, 2]], x: Tensor[F32, [2, 3]]) -> float:
+    """The fully LITERAL twin -- the oracle."""
+    h = x.matmul(w)
+    r = h.relu()
+    s = r.sum()
+    return s
+
+
+@grad
+task loss_mix(w: Tensor[F32, [3, 2]], x: Tensor[F32, [_, 3]]) -> float:
+    """The MIXED twin -- a character-identical body."""
+    h = x.matmul(w)
+    r = h.relu()
+    s = r.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut wl = Tensor[F32, [3, 2]]()
+    mut xl = Tensor[F32, [2, 3]]()
+    mut wm = Tensor[F32, [3, 2]]()
+    mut xm: Tensor[F32, [_, 3]] = Tensor[F32, [_, 3]](2)
+    for p in range(3):
+        for c in range(2):
+            wv: float = float(p) * 0.5 - float(c) * 0.25
+            wl[p, c] = wv
+            wm[p, c] = wv
+    for i in range(2):
+        for p2 in range(3):
+            xv: float = float(i + p2) * 0.75 - 1.0
+            xl[i, p2] = xv
+            xm[i, p2] = xv
+    mut gwl = Tensor[F32, [3, 2]]()
+    mut gxl = Tensor[F32, [2, 3]]()
+    mut gwm = Tensor[F32, [3, 2]]()
+    mut gxm: Tensor[F32, [_, 3]] = Tensor[F32, [_, 3]](2)
+    ll = loss_lit_grad(wl, xl, gwl, gxl)
+    lm = loss_mix_grad(wm, xm, gwm, gxm)
+    mut bad = 0
+    if ll != lm:
+        bad = bad + 2
+    mut wbad = 0
+    for p3 in range(3):
+        for c2 in range(2):
+            if gwl[p3, c2] != gwm[p3, c2]:
+                wbad = 1
+    if wbad == 1:
+        bad = bad + 4
+    mut xbad = 0
+    for i2 in range(2):
+        for p4 in range(3):
+            if gxl[i2, p4] != gxm[i2, p4]:
+                xbad = 1
+    if xbad == 1:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_dynamic_constants_cross_oracle
+"""gitea #173 (DEC-TM-16): `@grad[constants=[x, y]]` where the CONSTANTS
+carry the run-time extents -- the classifier's own arrangement, where the
+batch and the labels are the large, dynamically shaped tensors and the
+weights are what gets a gradient. A constant's shape is parsed by the same
+`_ag_parse_shape` a tracked parameter's is (they always shared it), so this
+case is what says the lift reaches the constant arm too: `x` and `y` get no
+adjoint and no out-parameter, but `x`'s extents are still read at run time
+where the forward pass needs them.
+
+Encoding (set on FAILURE): 2 = the losses differ, 4 = a `w` gradient element
+differs."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task loss_lit(w: Tensor[F32, [3, 1]], x: Tensor[F32, [2, 3]],
+             y: Tensor[F32, [2, 1]], b: float) -> float:
+    """The LITERAL-shaped twin -- the oracle."""
+    z = x.matmul(w)
+    zb = z + b
+    r = zb.relu()
+    e = r * y
+    s = e.sum()
+    return s
+
+
+@grad[constants=[x, y]]
+task loss_dyn(w: Tensor[F32], x: Tensor[F32], y: Tensor[F32],
+             b: float) -> float:
+    """The RUN-TIME-shaped twin -- a character-identical body."""
+    z = x.matmul(w)
+    zb = z + b
+    r = zb.relu()
+    e = r * y
+    s = e.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut wl = Tensor[F32, [3, 1]]()
+    mut xl = Tensor[F32, [2, 3]]()
+    mut yl = Tensor[F32, [2, 1]]()
+    mut wd: Tensor[F32] = Tensor[F32](3, 1)
+    mut xd: Tensor[F32] = Tensor[F32](2, 3)
+    mut yd: Tensor[F32] = Tensor[F32](2, 1)
+    for p in range(3):
+        wv: float = float(p) * 0.5 - 0.25
+        wl[p, 0] = wv
+        wd[p, 0] = wv
+    for i in range(2):
+        for p2 in range(3):
+            xv: float = float(i + p2 + 1) * 0.5
+            xl[i, p2] = xv
+            xd[i, p2] = xv
+        yv: float = float(i) + 1.0
+        yl[i, 0] = yv
+        yd[i, 0] = yv
+    mut gl = Tensor[F32, [3, 1]]()
+    mut gd: Tensor[F32] = Tensor[F32](3, 1)
+    ll = loss_lit_grad(wl, xl, yl, 0.5, gl)
+    ld = loss_dyn_grad(wd, xd, yd, 0.5, gd)
+    mut bad = 0
+    if ll != ld:
+        bad = bad + 2
+    mut gbad = 0
+    for p3 in range(3):
+        if gl[p3, 0] != gd[p3, 0]:
+            gbad = 1
+    if gbad == 1:
+        bad = bad + 4
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_dynamic_linear_bias_exact
+"""gitea #173 (DEC-TM-16): the ABSOLUTE pin -- a classifier-shaped forward
+(`sum(x @ w + b)`) over a batch whose extents are read with `len()` at the
+CALL SITE, checked against a gradient computed by hand rather than against
+another run of this compiler. The cross-oracle cases above compare two
+`@grad` expansions to each other and so are blind, by construction, to a
+wrong answer both would share; this one is not.
+
+d(sum(x @ w + b))/dw[p, 0] is the COLUMN SUM of `x` at feature `p`, and
+every value here is a power of two, so the answer is exact in F32 rather
+than within a tolerance. x = [[1, 2, 4], [8, 16, 32]] gives column sums
+[9, 18, 36]; w = [1, 2, 4] gives z = [21, 168] and, with b = 0.5 added to
+each of the 2 rows, loss = 21 + 168 + 1 = 190.
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8/16 = wrong grad[0]/[1]/[2],
+32 = `n`/`d` were not read back as 2 and 3."""
+from autograd import grad
+
+
+@grad[constants=[x]]
+task loss(w: Tensor[F32], x: Tensor[F32], b: float) -> float:
+    """L(w, x, b) = sum(x @ w + b)."""
+    z = x.matmul(w)
+    zb = z + b
+    s = zb.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut x: Tensor[F32] = Tensor[F32](2, 3)
+    x[0, 0] = 1.0
+    x[0, 1] = 2.0
+    x[0, 2] = 4.0
+    x[1, 0] = 8.0
+    x[1, 1] = 16.0
+    x[1, 2] = 32.0
+    n: int = len(x)
+    d: int = len(x[0])
+    mut w: Tensor[F32] = Tensor[F32](d, 1)
+    w[0, 0] = 1.0
+    w[1, 0] = 2.0
+    w[2, 0] = 4.0
+    mut g: Tensor[F32] = Tensor[F32](d, 1)
+    loss_val = loss_grad(w, x, 0.5, g)
+    mut bad = 0
+    if loss_val != 190.0:
+        bad = bad + 2
+    if g[0, 0] != 9.0:
+        bad = bad + 4
+    if g[1, 0] != 18.0:
+        bad = bad + 8
+    if g[2, 0] != 36.0:
+        bad = bad + 16
+    if n != 2 or d != 3:
+        bad = bad + 32
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_dynamic_logreg_fd
+"""gitea #173 (DEC-TM-16): THE CONSUMER -- `docs/classifier-app-design.md`
+section 1.4's `logistic_loss(w, b, x, y)` with a SCALAR bias, over a batch
+whose `n` and `d` are read with `len(x)` / `len(x[0])` at the call site and
+never written as literals anywhere. This is the shape gitea #173 exists
+for, and until this slice it was refused by name; `examples/classifier_
+train.velo` padded its vocabulary and its batch to literal extents to get
+around it (D-CT7/8/9), which is the workaround this case retires.
+
+Same oracle as `grad_logreg_sigmoid_logloss_64x32_fd` (read that case's
+docstring for the design): a central difference over the UNCHANGED `loss`
+task, at inputs kept away from sigmoid's saturation. Probes at the first,
+middle and last feature.
+
+Encoding (set on FAILURE): 2/4/8 = probe 0/1/2 outside tolerance, 16 =
+`n`/`d` were not read back as 64 and 32."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task loss(w: Tensor[F32], x: Tensor[F32], y: Tensor[F32], b: float,
+         n: float) -> float:
+    """L(w, x, y, b, n) = mean binary cross-entropy of
+    sigmoid(x @ w + b) against y -- the dream's `logistic_loss`, at a
+    run-time batch shape."""
+    z = x.matmul(w)
+    zb = z + b
+    p = zb.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    result = m / n
+    return result
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut x: Tensor[F32] = Tensor[F32](64, 32)
+    mut y: Tensor[F32] = Tensor[F32](64, 1)
+    for i in range(64):
+        for p in range(32):
+            xv: float = float((i + p) % 7) * 0.1 - 0.3
+            x[i, p] = xv
+        if i % 2 == 0:
+            y[i, 0] = 1.0
+        else:
+            y[i, 0] = 0.0
+    n: int = len(x)
+    d: int = len(x[0])
+    mut w: Tensor[F32] = Tensor[F32](d, 1)
+    for p2 in range(d):
+        w[p2, 0] = 0.05
+    nf: float = float(n)
+    mut g: Tensor[F32] = Tensor[F32](d, 1)
+    loss_grad(w, x, y, 0.1, nf, g)
+    eps: float = 0.001
+    mut bad = 0
+    mut bit = 2
+    for pp in [0, 15, 31]:
+        orig: float = w[pp, 0]
+        w[pp, 0] = orig + eps
+        lp2 = loss(w, x, y, 0.1, nf)
+        w[pp, 0] = orig - eps
+        lm2 = loss(w, x, y, 0.1, nf)
+        w[pp, 0] = orig
+        fd = (lp2 - lm2) / (2.0 * eps)
+        if abs(g[pp, 0] - fd) > 0.02:
+            bad = bad + bit
+        bit = bit * 2
+    if n != 64 or d != 32:
+        bad = bad + 16
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_dynamic_mlp_fd
+"""gitea #173 (DEC-TM-16): the MLP loss at run-time extents -- the same
+`sigmoid(tanh(x @ w1 + b1) @ w2 + b2)` under log-loss that
+`grad_mlp_tanh_hidden_fd` pins at literal shapes, with EVERY tensor
+parameter dynamically shaped. Two differentiated parameters of DIFFERENT
+ranks-of-extent (`w1` is [d, h], `w2` is [h, 1]) so an adjoint allocated
+from the wrong value's extents would not merely be wrong, it would fault;
+both are FD-probed so a gradient that reaches only one layer is visible.
+
+Encoding (set on FAILURE): 2/4 = w1/w2 probe outside tolerance."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task loss(w1: Tensor[F32], b1: float, w2: Tensor[F32], b2: float,
+         x: Tensor[F32], y: Tensor[F32], n: float) -> float:
+    """L = mean binary cross-entropy of
+    sigmoid(tanh(x @ w1 + b1) @ w2 + b2) against y."""
+    h0 = x.matmul(w1)
+    h1 = h0 + b1
+    h = h1.tanh()
+    o0 = h.matmul(w2)
+    o1 = o0 + b2
+    p = o1.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    result = m / n
+    return result
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut x: Tensor[F32] = Tensor[F32](4, 6)
+    mut y: Tensor[F32] = Tensor[F32](4, 1)
+    for i in range(4):
+        for p in range(6):
+            xv: float = float((i + p) % 5) * 0.1 - 0.2
+            x[i, p] = xv
+        if i % 2 == 0:
+            y[i, 0] = 1.0
+        else:
+            y[i, 0] = 0.0
+    d: int = len(x[0])
+    hidden: int = 5
+    mut w1: Tensor[F32] = Tensor[F32](d, hidden)
+    mut w2: Tensor[F32] = Tensor[F32](hidden, 1)
+    for p2 in range(d):
+        for j in range(hidden):
+            w1[p2, j] = 0.05 * float(p2 + 1) - 0.02 * float(j)
+    for j2 in range(hidden):
+        w2[j2, 0] = 0.1 * float(j2 + 1) - 0.25
+    nf: float = float(len(x))
+    mut gw1: Tensor[F32] = Tensor[F32](d, hidden)
+    mut gw2: Tensor[F32] = Tensor[F32](hidden, 1)
+    loss_grad(w1, 0.05, w2, 0.0 - 0.1, x, y, nf, gw1, gw2)
+    eps: float = 0.001
+    mut bad = 0
+
+    orig1: float = w1[2, 3]
+    w1[2, 3] = orig1 + eps
+    lp1 = loss(w1, 0.05, w2, 0.0 - 0.1, x, y, nf)
+    w1[2, 3] = orig1 - eps
+    lm1 = loss(w1, 0.05, w2, 0.0 - 0.1, x, y, nf)
+    w1[2, 3] = orig1
+    fd1 = (lp1 - lm1) / (2.0 * eps)
+    if abs(gw1[2, 3] - fd1) > 0.02:
+        bad = bad + 2
+
+    orig2: float = w2[3, 0]
+    w2[3, 0] = orig2 + eps
+    lp2 = loss(w1, 0.05, w2, 0.0 - 0.1, x, y, nf)
+    w2[3, 0] = orig2 - eps
+    lm2 = loss(w1, 0.05, w2, 0.0 - 0.1, x, y, nf)
+    w2[3, 0] = orig2
+    fd2 = (lp2 - lm2) / (2.0 * eps)
+    if abs(gw2[3, 0] - fd2) > 0.02:
+        bad = bad + 4
+
+    if bad == 0:
+        return 1
+    return bad
+
+# @case autograd_literal_binds_len_ok
+"""gitea #173 (DEC-TM-16): the ACCEPTED twin of
+`autograd_dynamic_binds_len` (meta.velo) -- a decorated task that binds its
+own `len` local is left alone when every extent is a LITERAL, because the
+synthesized sibling then emits no `len()` at all and there is nothing for
+the author's binding to collide with. Written as a value case rather than
+a "compiles" case so that a future change which starts emitting `len()`
+unconditionally shows up as a mangled-name compile failure here instead of
+as an unexplained refusal in the other one.
+
+L(w) = sum(w) + 3.0 over w = [[1, 2], [4, 8]]: loss = 15 + 3 = 18, and
+d(sum(w))/dw is 1 at every element.
+
+Encoding (set on FAILURE): 2 = wrong loss, 4 = a gradient element is not
+1."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2, 2]]) -> float:
+    """L(w) = sum(w) + 3.0, with a local deliberately named `len`."""
+    len = 3.0
+    s = w.sum()
+    b = s + len
+    return b
+
+task main() -> int:
+    """See the case's own docstring."""
+    mut w = Tensor[F32, [2, 2]]()
+    w[0, 0] = 1.0
+    w[0, 1] = 2.0
+    w[1, 0] = 4.0
+    w[1, 1] = 8.0
+    mut g = Tensor[F32, [2, 2]]()
+    v = loss_grad(w, g)
+    mut bad = 0
+    if v != 18.0:
+        bad = bad + 2
+    mut gbad = 0
+    for r in range(2):
+        for c in range(2):
+            if g[r, c] != 1.0:
+                gbad = 1
+    if gbad == 1:
+        bad = bad + 4
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_dynamic_out_param_mismatch
+"""gitea #173 (DEC-TM-16): A RUN-TIME SHAPE DISAGREEMENT IS A POSITIONED
+FAULT, not a silent wrong answer and not a compile error it cannot be. The
+caller hands `loss_grad` a gradient out-parameter shaped [2, 1] for a
+weight shaped [3, 1]; both are `Tensor[F32]`, so there is nothing for the
+checker to compare and the language's own rule applies -- DEC-T-DYN's
+second sentence, inherited by the synthesized sibling with no code of its
+own: an agreement between two extents is a compile error where both are
+constants and a positioned run-time fault where either is not.
+
+The fault surfaces on the copy-out, whose loop is bounded by the
+DIFFERENTIATED PARAMETER's extents, and its position is the decorated task's
+own declaration line -- every statement this macro mints inherits that
+position, since it exists in no source file. That is what `assert_fault_
+position` pins here, on BOTH backends -- its needle is the decorated
+declaration below, which is why this docstring does not spell that line out
+a second time and so leave two candidate sites in the case."""
+from autograd import grad
+
+
+@grad[constants=[x]]
+task loss(w: Tensor[F32], x: Tensor[F32]) -> float:
+    """L(w, x) = sum(x @ w)."""
+    h = x.matmul(w)
+    s = h.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring."""
+    mut x: Tensor[F32] = Tensor[F32](2, 3)
+    mut w: Tensor[F32] = Tensor[F32](3, 1)
+    mut g: Tensor[F32] = Tensor[F32](2, 1)
+    v = loss_grad(w, x, g)
+    print(str(v))
+    return 0
+
+# @case grad_dynamic_forward_mismatch
+"""gitea #173 (DEC-TM-16): the OTHER half of the same rule -- a disagreement
+between two extents inside the FORWARD pass, which the sibling runs
+verbatim. `x` is [2, 3] and `w` is [2, 1], so `x @ w`'s inner dimensions
+disagree; both are `Tensor[F32]`, so this is a run-time fault rather than a
+compile error, and its message is the tensor rule's own ("tensor shapes
+disagree") rather than the copy-out's out-of-range.
+
+ITS POSITION IS NOW THE FORWARD PASS'S OWN MATMUL LINE BELOW (the one
+assigning to `h`) -- the author's own line, not the decorated declaration
+(gitea #358: a reified statement that was REFLECTED from real source,
+never minted from nothing, now carries that source's own position through
+reify, rather than every statement in the sibling flattening onto the
+invocation's). Before #358 this read "ITS POSITION IS THE DECORATED
+TASK'S DECLARATION LINE, THE SAME AS THE COPY-OUT'S" and predicted exactly
+this: "the day a macro expansion carries its spliced statements' own
+positions, this case fails and gets read rather than silently improving."
+`grad_dynamic_out_param_mismatch`'s own
+copy-out is MINTED, not spliced -- no original position ever existed for
+it, so it still reports the declaration line, unchanged."""
+from autograd import grad
+
+
+@grad[constants=[x]]
+task loss(w: Tensor[F32], x: Tensor[F32]) -> float:
+    """L(w, x) = sum(x @ w)."""
+    h = x.matmul(w)
+    s = h.sum()
+    return s
+
+task main() -> int:
+    """See the case's own docstring."""
+    mut x: Tensor[F32] = Tensor[F32](2, 3)
+    mut w: Tensor[F32] = Tensor[F32](2, 1)
+    mut g: Tensor[F32] = Tensor[F32](2, 1)
+    v = loss_grad(w, x, g)
+    print(str(v))
+    return 0
+
+# @case macro_358_echo_tensor_mismatch
+"""gitea #358's own repro: a zero-transform ECHO item macro (no logic at
+all, mirroring macro_355's own `_echo355`) whose sibling reuses the
+decorated task's body verbatim. The body's dynamic tensor shape
+mismatch -- an axis that is neither equal nor 1, DEC-T-BCAST's own
+run-time half (see tensor_bcast_dynamic_mismatch_faults, same shapes) --
+faults the sibling the same way a hand-written task would, and now (the
+fix) reports the SAME line too: the sibling's own elementwise-add
+assignment, not the `@_echo358`/`task mismatch358(` decorator line every
+macro-generated sibling's statements used to collapse onto before reify
+carried real positions. Pinned on BOTH backends via
+assert_fault_position."""
+from ast import *
+
+@macro
+task _echo358(td: TaskDecl) -> List[TaskDecl]:
+    """Echoes td into a `<name>_sib` sibling with every field unchanged."""
+    sib: TaskDecl = TaskDecl(td.name + "_sib", td.params, td.has_ret,
+                             td.ret_type, td.body, td.doc)
+    return [sib]
+
+
+@_echo358
+task mismatch358() -> int:
+    """d"""
+    n = 3
+    m = 2
+    mut a = Tensor[F32](n, 4)
+    mut b = Tensor[F32](m, 1)
+    c = a + b
+    return len(c)
+
+task main() -> int:
+    """d"""
+    return mismatch358_sib()
+
+# @case macro_358_wrap_stmt_keeps_inner_line
+"""gitea #358: a macro that WRAPS one of the decorated task's own
+statements inside a freshly minted container -- the wrapper has no
+original position of its own (MINTED, anchored at the invocation), but
+the statement inside it was REFLECTED from the decorated task's body
+verbatim, so it keeps its own real line one level deeper than the plain
+echo case above. Pinned on the INNER faulting statement's own line, not
+the wrapper's and not the decorator's, on both backends.
+
+The `else: return 0` arm is NEEDED for the sibling to type-check at all --
+unrelated to the position fix, and not merely decorative: `if True:
+<body>` with NO else is a live, non-terminating path as far as the
+checker's definite-return analysis is concerned (typecheck_decl.c's
+block_terminates has no special case for a literal `True` condition), so
+an `-> int` sibling whose WHOLE body is that one `if` would otherwise be
+refused for possibly falling off the end without returning -- caught
+empirically: an earlier draft of this case without the `else` compiled
+clean through velo_case_load (which does not itself re-run this check)
+but failed inside velo_lang_run_vm's own fresh check, surfacing as a
+coherent-looking but WRONG want-line/got-line mismatch that was actually
+a swallowed compile error, not a position regression."""
+from ast import *
+
+@macro
+task _wrap358(td: TaskDecl) -> List[TaskDecl]:
+    """Wraps td's whole body in a fresh `if True: ... else: return 0`
+    block -- the `else` arm is dead at runtime (the condition is always
+    True) but keeps the sibling's definite-return analysis satisfied;
+    see this case's own docstring for why that arm is required."""
+    wrapped: Stmt = If(Bool(True), td.body, [Return(True, Int("0"))])
+    sib: TaskDecl = TaskDecl(td.name + "_wrapsib", td.params, td.has_ret,
+                             td.ret_type, [wrapped], td.doc)
+    return [sib]
+
+
+@_wrap358
+task divider358(n: int) -> int:
+    """d"""
+    k: int = 10 // n
+    return k
+
+task main() -> int:
+    """d"""
+    return divider358_wrapsib(0)
+
+# @case model_round_trip
+"""model.save/model.load round trip (gitea #121, classifier epic slice C13):
+a rank-1 F32 bias (`b1`) and a rank-2 F32 weight matrix of DYNAMIC extents
+(`w1`, one row per vocabulary term), plus a vocabulary -- exactly
+`docs/classifier-app-design.md`'s `Classifier` shape, through the
+`.safetensors` file `save` writes. Every element must come back
+BIT-IDENTICAL, which this case holds the format to across the exponent range -- an overflow-adjacent `1e30`, a subnormal-adjacent `1e-30`,
+and an ordinary non-terminating binary fraction (`0.1 + 0.2`).
+
+`Classifier.vocab` is a real `datasets.Vocab` (gitea #179), so this also
+asserts the RELOADED `Vocab` transforms a text IDENTICALLY to the fitted
+one -- not merely "the two agree with each other" (a shared bug could make
+both wrong the same way) but against ABSOLUTE known counts, since
+`load`'s own `vocab_from_terms` rebuild is exactly the crossing #179 added.
+
+Encoding (set on FAILURE): 1 = vocab mismatch, 2 = w1 mismatch,
+4 = b1 mismatch, 8 = hidden-flag mismatch, 16 = a transform count is wrong
+(on either the fitted or the reloaded Vocab), 64 = a ModelError fired,
+128 = an IoError fired. 0 means every check passed."""
+from datasets import vocab_from_terms
+from model import Classifier, save, load, ModelError
+
+
+task _model_round_trip_build() -> Classifier:
+    """The fixture model."""
+    mut w1 = Tensor[F32](3, 1)
+    w1[0, 0] = 0.1 + 0.2
+    w1[1, 0] = 1.0e30
+    w1[2, 0] = -1.0e-30
+    mut b1 = Tensor[F32](1, 1)
+    b1[0, 0] = 9.25
+    mut w2 = Tensor[F32](1, 1)
+    mut b2 = Tensor[F32](1, 1)
+    vocab = vocab_from_terms(["win", "cash", "now"])
+    return Classifier(vocab, 0, w1, b1, w2, b2)
+
+
+task _model_round_trip_run() -> int ! ModelError | IoError:
+    """Save, load, compare every element."""
+    m: Classifier = _model_round_trip_build()
+    wrote: int = save("velo_model_rt.tmp", m)!
+    m2: Classifier = load("velo_model_rt.tmp")!
+    mut bits: int = 0
+    if (len(m2.vocab.terms) != 3 or m2.vocab.terms[0] != "win" or
+        m2.vocab.terms[1] != "cash" or m2.vocab.terms[2] != "now"):
+        bits = bits + 1
+    mut i: int = 0
+    while i < 3:
+        mut j: int = 0
+        while j < 1:
+            if m2.w1[i, j] != m.w1[i, j]:
+                bits = bits + 2
+            j = j + 1
+        i = i + 1
+    if m2.b1[0, 0] != m.b1[0, 0]:
+        bits = bits + 4
+    if m2.hidden != m.hidden:
+        bits = bits + 8
+    xf: Tensor[F32] = m.vocab.transform(["win win cash unseen"])
+    xf2: Tensor[F32] = m2.vocab.transform(["win win cash unseen"])
+    if (xf[0, 0] != 2.0 or xf[0, 1] != 1.0 or xf[0, 2] != 0.0 or
+        xf2[0, 0] != 2.0 or xf2[0, 1] != 1.0 or xf2[0, 2] != 0.0):
+        bits = bits + 16
+    return bits
+
+
+task main() -> int:
+    """0 on a clean round trip; see the case docstring for the bit encoding."""
+    match _model_round_trip_run():
+        case ModelError(msg, line):
+            print(msg, line)
+            return 64
+        case IoError(path, code):
+            print(path, code)
+            return 128
+        case bits:
+            return bits
+
+
+# @case model_round_trip_f16
+"""The same round trip over an `F16` rank-2 tensor (DEC-CLS-2's "F32/F64/
+F16/BF16 all supported"). Every F16 value is exactly representable in
+binary64, so `str()` on the widened read round-trips exactly -- this case
+is what would notice if a narrowing crept into `save_tensor_f16`/
+`load_tensor_f16`. Values probe both signs, a subnormal-adjacent small
+magnitude, and F16's own max finite value (65504).
+
+Returns 0 on a clean round trip, 1 otherwise."""
+from model import ModelError, save_tensor_f16, load_tensor_f16
+
+
+task _run() -> int ! ModelError | IoError:
+    """Save, load, compare."""
+    mut t = Tensor[F16](2, 2)
+    t[0, 0] = 1.5
+    t[0, 1] = -3.0
+    t[1, 0] = 0.000060976
+    t[1, 1] = 65504.0
+    with open("velo_model_f16.tmp", "w") ! as f:
+        wrote: int = save_tensor_f16(f, "h", t)!
+    fin: File = open("velo_model_f16.tmp") !
+    all: List[str] = lines(fin)
+    t2: Tensor[F16] = load_tensor_f16(all, 0, "h")!
+    if (t2[0, 0] != t[0, 0] or t2[0, 1] != t[0, 1] or
+        t2[1, 0] != t[1, 0] or t2[1, 1] != t[1, 1]):
+        return 1
+    return 0
+
+
+task main() -> int:
+    """Report a fault distinctly from a mismatch."""
+    match _run():
+        case ModelError(msg, line):
+            return 2
+        case IoError(path, code):
+            return 3
+        case n:
+            return n
+
+# @case model_round_trip_bf16
+"""The same round trip over a `BF16` rank-2 tensor. Returns 0 on a clean
+round trip, 1 otherwise."""
+from model import ModelError, save_tensor_bf16, load_tensor_bf16
+
+
+task _run() -> int ! ModelError | IoError:
+    """Save, load, compare."""
+    mut t = Tensor[BF16](2, 2)
+    t[0, 0] = 1.5
+    t[0, 1] = -3.0
+    t[1, 0] = 0.0
+    t[1, 1] = 3.3895e38
+    with open("velo_model_bf16.tmp", "w") ! as f:
+        wrote: int = save_tensor_bf16(f, "h", t)!
+    fin: File = open("velo_model_bf16.tmp") !
+    all: List[str] = lines(fin)
+    t2: Tensor[BF16] = load_tensor_bf16(all, 0, "h")!
+    if (t2[0, 0] != t[0, 0] or t2[0, 1] != t[0, 1] or
+        t2[1, 0] != t[1, 0] or t2[1, 1] != t[1, 1]):
+        return 1
+    return 0
+
+
+task main() -> int:
+    """Report a fault distinctly from a mismatch."""
+    match _run():
+        case ModelError(msg, line):
+            return 2
+        case IoError(path, code):
+            return 3
+        case n:
+            return n
+
+# @case model_round_trip_f64
+"""The same round trip over an `F64` rank-2 tensor -- the one dtype whose
+element already IS the format `str`/`float` round-trip natively. Returns 0
+on a clean round trip, 1 otherwise."""
+from model import ModelError, save_tensor_f64, load_tensor_f64
+
+
+task _run() -> int ! ModelError | IoError:
+    """Save, load, compare."""
+    mut t = Tensor[F64](2, 2)
+    t[0, 0] = 0.1 + 0.2
+    t[0, 1] = -1.0e300
+    t[1, 0] = 1.0e-300
+    t[1, 1] = 7.0
+    with open("velo_model_f64.tmp", "w") ! as f:
+        wrote: int = save_tensor_f64(f, "h", t)!
+    fin: File = open("velo_model_f64.tmp") !
+    all: List[str] = lines(fin)
+    t2: Tensor[F64] = load_tensor_f64(all, 0, "h")!
+    if (t2[0, 0] != t[0, 0] or t2[0, 1] != t[0, 1] or
+        t2[1, 0] != t[1, 0] or t2[1, 1] != t[1, 1]):
+        return 1
+    return 0
+
+
+task main() -> int:
+    """Report a fault distinctly from a mismatch."""
+    match _run():
+        case ModelError(msg, line):
+            return 2
+        case IoError(path, code):
+            return 3
+        case n:
+            return n
+
+# @case model_empty_vocab
+"""A `Classifier` with an EMPTY vocabulary (`dim == 0`) still round-trips:
+zero vocabulary lines is a legal, common case (a model that classifies on
+structural features alone), and it is the edge `_next_line`'s bounds check
+must not stumble on (`1 + 0` vocabulary lines, i.e. the very next line after
+the header is already `w1`'s section). Returns 0 on a clean round trip."""
+from datasets import vocab_from_terms
+from model import Classifier, save_vtm, load, ModelError
+
+
+task _run() -> int ! ModelError | IoError:
+    """Save, load, compare -- vocab and one tensor."""
+    mut w1 = Tensor[F32](1, 2)
+    w1[0, 0] = 1.25
+    w1[0, 1] = -2.5
+    mut b1 = Tensor[F32](1, 1)
+    b1[0, 0] = 0.75
+    mut w2 = Tensor[F32](1, 1)
+    mut b2 = Tensor[F32](1, 1)
+    vocab = vocab_from_terms([])
+    m = Classifier(vocab, 0, w1, b1, w2, b2)
+    wrote: int = save_vtm("velo_model_empty_vocab.tmp", m)!
+    m2: Classifier = load("velo_model_empty_vocab.tmp")!
+    if len(m2.vocab.terms) != 0:
+        return 1
+    if m2.w1[0, 0] != w1[0, 0] or m2.w1[0, 1] != w1[0, 1]:
+        return 2
+    if m2.b1[0, 0] != b1[0, 0]:
+        return 3
+    return 0
+
+
+task main() -> int:
+    """Report a fault distinctly from a mismatch."""
+    match _run():
+        case ModelError(msg, line):
+            return 4
+        case IoError(path, code):
+            return 5
+        case n:
+            return n
+
+# @case model_error_missing_file
+"""`model.load` on a path that does not exist answers `IoError`, never a
+fault and never a `ModelError` -- the split this epic's own error-class list
+draws (D-M5's own argument: `IoError`/`ModelError` are SIBLINGS in one
+union, not one wrapping the other). Returns 0 when that is exactly what
+happens."""
+from model import ModelError, load
+
+
+task main() -> int:
+    """load() a path nothing ever created."""
+    match load("velo_model_does_not_exist.tmp"):
+        case ModelError(msg, line):
+            return 1
+        case IoError(path, code):
+            return 0
+        case c:
+            return 2
+
+
+# @case model_error_bad_magic
+"""A file that is neither a `.vtm` (its first line is not `model`'s magic
+token) nor a safetensors file is a `ModelError`, never a fault and never a
+silent wrong parse. Returns 0 when that is exactly what happens."""
+from model import ModelError, load
+
+
+task _bmg_write() -> int ! IoError:
+    """Write a file with the wrong magic."""
+    with open("velo_model_bad_magic.tmp", "w") ! as f:
+        write(f, "not-a-velo-model 0 0\n")
+    return 0
+
+
+task main() -> int:
+    """Write, then load and check for the ModelError."""
+    match _bmg_write():
+        case IoError(path, code):
+            return 3
+        case n:
+            pass
+    match load("velo_model_bad_magic.tmp"):
+        case ModelError(msg, line):
+            return 0
+        case IoError(path, code):
+            return 2
+        case c:
+            return 4
+
+
+# @case model_error_count_mismatch
+"""A `.vtm` file whose section header's redundant `<count>` field disagrees
+with its own `<rows> <cols>` product is a `ModelError` -- the structural
+check `load_tensor` runs BEFORE trusting either (see `model.velo`'s own
+module docstring for why the redundancy is written, not recomputed). This
+is the case `tools/teeth_run.sh` proves has teeth by REMOVING that one
+check: with it gone, this corrupted-but-otherwise-well-formed file is
+silently accepted and this case regresses from 0 to a nonzero code.
+
+Returns 0 when the ModelError fires."""
+from datasets import vocab_from_terms
+from model import Classifier, ModelError, save_vtm, load
+
+
+task _cm_build() -> Classifier:
+    """A minimal one-tensor fixture."""
+    mut w1 = Tensor[F32](1, 2)
+    w1[0, 0] = 1.0
+    w1[0, 1] = 2.0
+    mut b1 = Tensor[F32](1, 1)
+    b1[0, 0] = 0.5
+    mut w2 = Tensor[F32](1, 1)
+    mut b2 = Tensor[F32](1, 1)
+    vocab = vocab_from_terms([])
+    return Classifier(vocab, 0, w1, b1, w2, b2)
+
+
+task _cm_corrupt() -> int ! IoError | ModelError:
+    """Save a good file, then hand-corrupt w1's declared count."""
+    m: Classifier = _cm_build()
+    wrote: int = save_vtm("velo_model_cm_good.tmp", m) !
+    with open("velo_model_cm_good.tmp") ! as fin:
+        raw: str = read(fin)
+    fixed: str = raw.replace("TENSOR w1 F32 2 1 2 2", "TENSOR w1 F32 2 1 2 3")
+    with open("velo_model_cm_bad.tmp", "w") ! as fout:
+        write(fout, fixed)
+    return 0
+
+
+task main() -> int:
+    """Corrupt, then load and check for the ModelError."""
+    match _cm_corrupt():
+        case IoError(path, code):
+            return 3
+        case ModelError(msg, line):
+            return 5
+        case n:
+            pass
+    match load("velo_model_cm_bad.tmp"):
+        case ModelError(msg, line):
+            return 0
+        case IoError(path, code):
+            return 2
+        case c:
+            return 4
+
+
+# @case model_error_nonnumeric
+"""A `.vtm` file with a non-numeric element (a hand-edited value line) is a
+`ModelError`, never a silent zero and never a fault. Returns 0 when that is
+exactly what happens."""
+from datasets import vocab_from_terms
+from model import Classifier, ModelError, save_vtm, load
+
+
+task _nn_build() -> Classifier:
+    """A minimal one-tensor fixture."""
+    mut w1 = Tensor[F32](1, 2)
+    w1[0, 0] = 1.0
+    w1[0, 1] = 2.0
+    mut b1 = Tensor[F32](1, 1)
+    b1[0, 0] = 0.5
+    mut w2 = Tensor[F32](1, 1)
+    mut b2 = Tensor[F32](1, 1)
+    vocab = vocab_from_terms([])
+    return Classifier(vocab, 0, w1, b1, w2, b2)
+
+
+task _nn_corrupt() -> int ! IoError | ModelError:
+    """Save a good file, then replace one element line with garbage."""
+    m: Classifier = _nn_build()
+    wrote: int = save_vtm("velo_model_nn_good.tmp", m) !
+    with open("velo_model_nn_good.tmp") ! as fin:
+        raw: str = read(fin)
+    bad: str = raw.replace("1\n2\n", "1\nNOT_A_NUMBER\n")
+    with open("velo_model_nn_bad.tmp", "w") ! as fout:
+        write(fout, bad)
+    return 0
+
+
+task main() -> int:
+    """Corrupt, then load and check for the ModelError."""
+    match _nn_corrupt():
+        case IoError(path, code):
+            return 3
+        case ModelError(msg, line):
+            return 5
+        case n:
+            pass
+    match load("velo_model_nn_bad.tmp"):
+        case ModelError(msg, line):
+            return 0
+        case IoError(path, code):
+            return 2
+        case c:
+            return 4
+
+
+# @case model_error_truncated
+"""A `.vtm` file that ends before its declared content is a `ModelError`
+naming the line a reader expected that is not there -- never an
+out-of-bounds fault, which is what a naive `all[idx]` would give instead of
+`_next_line`'s bounds check. Returns 0 when the ModelError fires."""
+from datasets import vocab_from_terms
+from model import Classifier, ModelError, save_vtm, load
+
+
+task _tr_build() -> Classifier:
+    """A minimal one-tensor fixture."""
+    mut w1 = Tensor[F32](1, 2)
+    w1[0, 0] = 1.0
+    w1[0, 1] = 2.0
+    mut b1 = Tensor[F32](1, 1)
+    b1[0, 0] = 0.5
+    mut w2 = Tensor[F32](1, 1)
+    mut b2 = Tensor[F32](1, 1)
+    vocab = vocab_from_terms([])
+    return Classifier(vocab, 0, w1, b1, w2, b2)
+
+
+task _tr_corrupt() -> int ! IoError | ModelError:
+    """Save a good file, then cut off its last two lines."""
+    m: Classifier = _tr_build()
+    wrote: int = save_vtm("velo_model_tr_good.tmp", m) !
+    with open("velo_model_tr_good.tmp") ! as fin:
+        raw: str = read(fin)
+    lns: List[str] = raw.splitlines()
+    mut cut: str = ""
+    mut i: int = 0
+    while i < len(lns) - 2:
+        cut = cut + lns[i] + "\n"
+        i = i + 1
+    with open("velo_model_tr_bad.tmp", "w") ! as fout:
+        write(fout, cut)
+    return 0
+
+
+task main() -> int:
+    """Corrupt, then load and check for the ModelError."""
+    match _tr_corrupt():
+        case IoError(path, code):
+            return 3
+        case ModelError(msg, line):
+            return 5
+        case n:
+            pass
+    match load("velo_model_tr_bad.tmp"):
+        case ModelError(msg, line):
+            return 0
+        case IoError(path, code):
+            return 2
+        case c:
+            return 4
+
+
+# @case model_round_trip_1000x64
+"""A [1000, 64] weight matrix plus its bias -- `classifier_train.velo`'s own
+shape (`docs/classifier-app-design.md`'s C7 grad case uses the identical
+extents), the "must be seconds, not minutes" timing sanity for a text
+format that writes one `str(float)` line per element (64000 of them).
+Returns 0 on a clean round trip."""
+from datasets import vocab_from_terms
+from model import Classifier, ModelError, save_vtm, load
+
+
+task _big_build() -> Classifier:
+    """1000x64 weights + a 64-wide bias, a deterministic pattern."""
+    mut w1 = Tensor[F32](1000, 64)
+    mut i: int = 0
+    while i < 1000:
+        mut j: int = 0
+        while j < 64:
+            w1[i, j] = float(i) * 0.001 + float(j) * 0.5
+            j = j + 1
+        i = i + 1
+    mut b1 = Tensor[F32](1, 64)
+    mut k: int = 0
+    while k < 64:
+        b1[0, k] = float(k)
+        k = k + 1
+    mut w2 = Tensor[F32](1, 1)
+    mut b2 = Tensor[F32](1, 1)
+    vocab = vocab_from_terms([])
+    return Classifier(vocab, 0, w1, b1, w2, b2)
+
+
+task _big_run() -> int ! ModelError | IoError:
+    """Save, load, compare every element."""
+    m: Classifier = _big_build()
+    wrote: int = save_vtm("velo_model_big.tmp", m)!
+    m2: Classifier = load("velo_model_big.tmp")!
+    mut i: int = 0
+    while i < 1000:
+        mut j: int = 0
+        while j < 64:
+            if m2.w1[i, j] != m.w1[i, j]:
+                return 1
+            j = j + 1
+        i = i + 1
+    mut k: int = 0
+    while k < 64:
+        if m2.b1[0, k] != m.b1[0, k]:
+            return 2
+        k = k + 1
+    return 0
+
+
+task main() -> int:
+    """0 on a clean round trip."""
+    match _big_run():
+        case ModelError(msg, line):
+            print(msg, line)
+            return 3
+        case IoError(path, code):
+            print(path, code)
+            return 4
+        case n:
+            return n
+
+
+# @case model_error_zero_extent
+"""A `.vtm` section whose declared `<rows>`/`<cols>` includes a ZERO extent
+-- but whose `<count>` still agrees with the (zero) product, e.g.
+`TENSOR w1 F32 2 0 3 0` -- must be a `ModelError`, never the uncatchable
+runtime fault `Array`/`Tensor` construction itself raises on a zero length.
+`_check_extent` runs BEFORE construction for exactly this. Returns 0 when
+the ModelError fires."""
+from datasets import vocab_from_terms
+from model import Classifier, ModelError, save_vtm, load
+
+
+task _ze_build() -> Classifier:
+    """A minimal one-tensor fixture."""
+    mut w1 = Tensor[F32](1, 2)
+    w1[0, 0] = 1.0
+    w1[0, 1] = 2.0
+    mut b1 = Tensor[F32](1, 1)
+    b1[0, 0] = 0.5
+    mut w2 = Tensor[F32](1, 1)
+    mut b2 = Tensor[F32](1, 1)
+    vocab = vocab_from_terms([])
+    return Classifier(vocab, 0, w1, b1, w2, b2)
+
+
+task _ze_corrupt() -> int ! IoError | ModelError:
+    """Save a good file, then set w1's rows to 0 and its count to match."""
+    m: Classifier = _ze_build()
+    wrote: int = save_vtm("velo_model_ze_good.tmp", m) !
+    with open("velo_model_ze_good.tmp") ! as fin:
+        raw: str = read(fin)
+    fixed: str = raw.replace("TENSOR w1 F32 2 1 2 2", "TENSOR w1 F32 2 0 2 0")
+    with open("velo_model_ze_bad.tmp", "w") ! as fout:
+        write(fout, fixed)
+    return 0
+
+
+task main() -> int:
+    """Corrupt, then load and check for the ModelError."""
+    match _ze_corrupt():
+        case IoError(path, code):
+            return 3
+        case ModelError(msg, line):
+            return 5
+        case n:
+            pass
+    match load("velo_model_ze_bad.tmp"):
+        case ModelError(msg, line):
+            return 0
+        case IoError(path, code):
+            return 2
+        case c:
+            return 4
+
+
+# @case model_error_negative_extent
+"""A `.vtm` section with NEGATIVE extents whose product still agrees with
+`<count>` (`-1 * -3 == 3`, so `TENSOR w1 F32 2 -1 -3 3` passes the naive
+count check) must still be a `ModelError`, never the uncatchable runtime
+fault a negative-length `Tensor` construction raises. Returns 0 when the
+ModelError fires."""
+from datasets import vocab_from_terms
+from model import Classifier, ModelError, save_vtm, load
+
+
+task _ne_build() -> Classifier:
+    """A minimal one-tensor fixture."""
+    mut w1 = Tensor[F32](1, 3)
+    w1[0, 0] = 1.0
+    w1[0, 1] = 2.0
+    w1[0, 2] = 3.0
+    mut b1 = Tensor[F32](1, 1)
+    b1[0, 0] = 0.5
+    mut w2 = Tensor[F32](1, 1)
+    mut b2 = Tensor[F32](1, 1)
+    vocab = vocab_from_terms([])
+    return Classifier(vocab, 0, w1, b1, w2, b2)
+
+
+task _ne_corrupt() -> int ! IoError | ModelError:
+    """Save a good file, then negate w1's extents (product unchanged)."""
+    m: Classifier = _ne_build()
+    wrote: int = save_vtm("velo_model_ne_good.tmp", m) !
+    with open("velo_model_ne_good.tmp") ! as fin:
+        raw: str = read(fin)
+    fixed: str = raw.replace("TENSOR w1 F32 2 1 3 3",
+                             "TENSOR w1 F32 2 -1 -3 3")
+    with open("velo_model_ne_bad.tmp", "w") ! as fout:
+        write(fout, fixed)
+    return 0
+
+
+task main() -> int:
+    """Corrupt, then load and check for the ModelError."""
+    match _ne_corrupt():
+        case IoError(path, code):
+            return 3
+        case ModelError(msg, line):
+            return 5
+        case n:
+            pass
+    match load("velo_model_ne_bad.tmp"):
+        case ModelError(msg, line):
+            return 0
+        case IoError(path, code):
+            return 2
+        case c:
+            return 4
+
+
+# @case model_round_trip_crlf
+"""A `.vtm` file saved with CRLF (`\r\n`) line endings must load IDENTICALLY
+to the same content saved with LF -- `.vtm` itself is LF-only (`save` never
+writes a `\r`), but `_next_line`'s `_strip_cr` tolerates a file that came
+from (or was hand-edited on) a CRLF system. Builds the file BY HAND with
+`\r\n` endings (not through `save`), so this pins the LOADER's tolerance
+specifically. Returns 0 on a clean, bit-exact round trip."""
+from model import Classifier, ModelError, load
+
+
+task _crlf_write() -> int ! IoError:
+    """Hand-write a `.vtm` file with CRLF line endings."""
+    with open("velo_model_crlf.tmp", "w") ! as f:
+        write(f, "velo-model-1 2 0\r\n")
+        write(f, "win\r\n")
+        write(f, "cash\r\n")
+        write(f, "TENSOR w1 F32 2 1 2 2\r\n")
+        write(f, "1.5\r\n")
+        write(f, "-2.5\r\n")
+        write(f, "TENSOR b1 F32 1 1 1\r\n")
+        write(f, "0.75\r\n")
+    return 0
+
+
+task main() -> int:
+    """Write CRLF by hand, load, and compare every field."""
+    match _crlf_write():
+        case IoError(path, code):
+            return 6
+        case n:
+            pass
+    match load("velo_model_crlf.tmp"):
+        case ModelError(msg, line):
+            return 1
+        case IoError(path, code):
+            return 2
+        case c:
+            if (len(c.vocab.terms) != 2 or c.vocab.terms[0] != "win" or
+                c.vocab.terms[1] != "cash"):
+                return 3
+            if c.w1[0, 0] != 1.5 or c.w1[0, 1] != -2.5:
+                return 4
+            if c.b1[0, 0] != 0.75:
+                return 5
+            return 0
+
+
+# @case model_round_trip_special_values
+"""Special IEEE-754 values round-trip through `.vtm` bit-exact: NaN, +inf,
+-inf, -0.0 (sign bit only -- `==` cannot see it), an F32 DENORMAL
+(1.4e-45), and F32's own max finite value. Compared by `str()` rather than
+`==`: NaN is never `==` to itself (a `==` check would wrongly read a
+CORRECT NaN round trip as a mismatch), and `str()` is the exact channel
+this format's round trip actually goes through. Returns 0 on a clean round
+trip."""
+from model import ModelError, save_tensor, load_tensor
+
+
+task _run() -> int ! ModelError | IoError:
+    """Save, load, compare every element AS TEXT."""
+    mut t = Tensor[F32](2, 3)
+    t[0, 0] = float("nan")
+    t[0, 1] = float("inf")
+    t[0, 2] = 0.0 - float("inf")
+    t[1, 0] = -0.0
+    t[1, 1] = 1.4e-45
+    t[1, 2] = 3.4028235e38
+    with open("velo_model_special.tmp", "w") ! as f:
+        wrote: int = save_tensor(f, "s", t)!
+    fin: File = open("velo_model_special.tmp") !
+    all: List[str] = lines(fin)
+    t2: Tensor[F32] = load_tensor(all, 0, "s")!
+    mut i: int = 0
+    while i < 2:
+        mut j: int = 0
+        while j < 3:
+            if str(t2[i, j]) != str(t[i, j]):
+                return 1
+            j = j + 1
+        i = i + 1
+    return 0
+
+
+task main() -> int:
+    """Report a fault distinctly from a mismatch."""
+    match _run():
+        case ModelError(msg, line):
+            return 2
+        case IoError(path, code):
+            return 3
+        case n:
+            return n
+
+
+# @case classifier_vectorize_counts
+"""`fit_vocab` + `Vocab.transform` over a tiny, hand-computed corpus (gitea
+#122, classifier epic slice C14, docs/classifier-app-design.md's G12): four
+texts, `min_count=2`. Term frequencies across the whole corpus are
+win:2, cash:4, now:5, prize:1, hello:1, world:1 -- so the kept, SORTED
+vocabulary is exactly `["cash", "now", "win"]` (dim 3), and the exact
+per-row counts (not mere presence) are:
+
+  row 0 "win cash now"             -> cash=1 now=1 win=1
+  row 1 "cash prize now now"       -> cash=1 now=2 win=0
+  row 2 "hello world"              -> cash=0 now=0 win=0
+  row 3 "now now cash cash win"    -> cash=2 now=2 win=1
+
+Encoding (set on FAILURE): 1 = dim/term-order mismatch, 2 = index mismatch,
+4/8/16/32 = row 0/1/2/3 count mismatch. 0 means every check passed."""
+from datasets import fit_vocab, Vocab
+
+
+task main() -> int:
+    """0 exactly when the vocabulary and every row's counts match the
+    hand computation in this case's own docstring."""
+    texts: List[str] = ["win cash now", "cash prize now now",
+                        "hello world", "now now cash cash win"]
+    vocab: Vocab = fit_vocab(texts, 2)
+    mut bits: int = 0
+    if (vocab.dim() != 3 or vocab.terms[0] != "cash" or
+        vocab.terms[1] != "now" or vocab.terms[2] != "win"):
+        bits = bits + 1
+    if (vocab.index["cash"] != 0 or vocab.index["now"] != 1 or
+        vocab.index["win"] != 2):
+        bits = bits + 2
+    x: Tensor[F32] = vocab.transform(texts)
+    if x[0, 0] != 1.0 or x[0, 1] != 1.0 or x[0, 2] != 1.0:
+        bits = bits + 4
+    if x[1, 0] != 1.0 or x[1, 1] != 2.0 or x[1, 2] != 0.0:
+        bits = bits + 8
+    if x[2, 0] != 0.0 or x[2, 1] != 0.0 or x[2, 2] != 0.0:
+        bits = bits + 16
+    if x[3, 0] != 2.0 or x[3, 1] != 2.0 or x[3, 2] != 1.0:
+        bits = bits + 32
+    return bits
+
+
+# @case classifier_split_deterministic
+"""`train_test_split`'s seeded Fisher-Yates over SplitMix64 (`random.velo`)
+is deterministic and identical on both backends (DEC-CLS-6): the same seed
+always produces the same permutation. Pinned via the split's own row
+contents rather than exposing the permutation directly (the dream's own
+API has no such accessor): `x[i, 0]` is set to `float(i)` before the
+split, so an output row's value IS the original row index the split drew.
+
+For n=10, seed=7, test_frac=0.2 the permutation's first five indices are
+EXACTLY `[3, 1, 5, 8, 0]` -- computed by hand-replicating `random.velo`'s
+SplitMix64 algorithm and independently confirmed by running the tree's own
+`random.velo` directly (`tools/scratch_copy.sh` probe, not merely this
+case's own output, which would only prove self-consistency).
+
+Encoding (set on FAILURE): 1 = split sizes wrong, 2/4 = test row 0/1 index
+wrong, 8/16/32 = train row 0/1/2 index wrong. 0 means every index matched."""
+from datasets import train_test_split, Split, DataError
+
+
+task main() -> int:
+    """0 exactly when the permutation's first five entries are
+    [3, 1, 5, 8, 0], reflected through the split's row values."""
+    mut x = Tensor[F32](10, 1)
+    mut y = Tensor[F32](10, 1)
+    mut i: int = 0
+    while i < 10:
+        x[i, 0] = float(i)
+        y[i, 0] = float(i)
+        i = i + 1
+    match train_test_split(x, y, 0.2, 7):
+        case DataError(msg, line):
+            print(msg, line)
+            return 64
+        case s:
+            mut bits: int = 0
+            if len(s.x_test) != 2 or len(s.x_train) != 8:
+                bits = bits + 1
+            if s.x_test[0, 0] != 3.0:
+                bits = bits + 2
+            if s.x_test[1, 0] != 1.0:
+                bits = bits + 4
+            if s.x_train[0, 0] != 5.0:
+                bits = bits + 8
+            if s.x_train[1, 0] != 8.0:
+                bits = bits + 16
+            if s.x_train[2, 0] != 0.0:
+                bits = bits + 32
+            return bits
+
+
+# @case classifier_logistic_step_exact
+"""One SGD step of `classifier_train.velo`'s own `logistic_loss` (gitea
+#109, classifier epic slice C18), at a small, hand-inspectable literal
+shape (`[4, 1]` weights, a `[4, 4]` mini-batch) mirroring the training
+loop's own line `w = w - lr * gw`: this case pins the WEIGHT UPDATE, not
+only the gradient, which is what the real program's exact-transcript
+pin (DEC-CLS-6) ultimately depends on. Correctness of the gradient itself
+is checked the same way every C9 oracle case already does -- a central
+difference against `logistic_loss` re-evaluated at `w[p] +/- eps` -- and
+`assert_codegen_loaded_pure` (below, in test_lang_codegen.c) additionally
+proves the whole case is BIT-IDENTICAL on both backends, which is the
+property that makes an exact transcript possible for the real program at
+all: a training run only reproduces exactly if every step it takes does.
+
+Encoding (set on FAILURE): 2/4/8/16 = weight 0/1/2/3's analytic gradient
+outside the FD tolerance, 32 = the post-step weight
+`w - lr * gw` does not match bit-for-bit. 0 means every check passed."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task logistic_loss(w: Tensor[F32, [4, 1]], x: Tensor[F32, [4, 4]],
+                   y: Tensor[F32, [4, 1]], b: float, n: float) -> float:
+    """`classifier_train.velo`'s own `logistic_loss`, at this case's small
+    literal shape."""
+    z = x.matmul(w)
+    zb = z + b
+    p = zb.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    loss = m / n
+    return loss
+
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w = Tensor[F32, [4, 1]]()
+    mut x = Tensor[F32, [4, 4]]()
+    mut y = Tensor[F32, [4, 1]]()
+    w[0, 0] = 0.1
+    w[1, 0] = 0.0 - 0.2
+    w[2, 0] = 0.05
+    w[3, 0] = 0.3
+    mut i: int = 0
+    while i < 4:
+        mut j: int = 0
+        while j < 4:
+            x[i, j] = float((i + j) % 3) * 0.2 - 0.2
+            j = j + 1
+        if i % 2 == 0:
+            y[i, 0] = 1.0
+        else:
+            y[i, 0] = 0.0
+        i = i + 1
+    mut gw = Tensor[F32, [4, 1]]()
+    loss: float = logistic_loss_grad(w, x, y, 0.0, 4.0, gw)
+    eps: float = 0.001
+    mut bad: int = 0
+    mut bit: int = 2
+    mut p: int = 0
+    while p < 4:
+        orig: float = w[p, 0]
+        w[p, 0] = orig + eps
+        lp2 = logistic_loss(w, x, y, 0.0, 4.0)
+        w[p, 0] = orig - eps
+        lm2 = logistic_loss(w, x, y, 0.0, 4.0)
+        w[p, 0] = orig
+        fd: float = (lp2 - lm2) / (2.0 * eps)
+        if abs(gw[p, 0] - fd) > 0.02:
+            bad = bad + bit
+        bit = bit * 2
+        p = p + 1
+    lr: float = 0.5
+    mut w2 = w - lr * gw
+    # A hand-written `w[qq,0] - lr*gw[qq,0]` computed as pure binary64 (no
+    # intermediate narrowing) disagrees with `w - lr*gw`'s own
+    # single-narrowing-at-store semantics at the ULP level -- the exact
+    # "MEASURED discriminator" docs/tensor-design.md's own division/scalar
+    # section already names. `w3` computes the SAME single-narrow-at-store
+    # arithmetic element-by-element instead, so the comparison below is a
+    # true exactness pin, not a false ULP mismatch.
+    mut w3 = Tensor[F32, [4, 1]]()
+    mut qq: int = 0
+    while qq < 4:
+        w3[qq, 0] = w[qq, 0] - lr * gw[qq, 0]
+        qq = qq + 1
+    qq = 0
+    while qq < 4:
+        if w2[qq, 0] != w3[qq, 0]:
+            bad = bad + 32
+        qq = qq + 1
+    return bad
+
+
+# @case classifier_logistic_section14_cross_oracle
+"""Section 1.4's own `logistic_loss` body (docs/classifier-app-design.md),
+VERBATIM -- `n = float(len(x))` computed INSIDE the `@grad` body (gitea
+#185, DEC-TM-17) -- rather than passed in as a caller-computed float the
+way `examples/classifier_train.velo` (and this suite's own pre-#185
+`classifier_logistic_step_exact`, above) still do. This case IS the
+cross-oracle the issue asks for: the identical body, once with `n` a
+parameter (`logistic_loss_param`, the shape every existing pin used) and
+once with `n = float(len(x))` a DEC-TM-17 constant call
+(`logistic_loss_verbatim`, section 1.4's own text) -- same weights, same
+batch, same bias -- and the loss, every gradient element, and the
+post-SGD-step weight must come out BIT-IDENTICAL. `b` here is section
+1.4's own `Tensor[F32, [1, 1]]` (gitea #174's singleton-axis broadcast),
+unlike `classifier_logistic_step_exact`'s simpler scalar `b: float` --
+this case is the one that matches section 1.4's signature exactly, not a
+replacement for that one.
+
+Encoding (set on FAILURE): 1 = loss values differ, 2/4/8/16 = weight
+0/1/2/3's gradient differs between the two spellings, 32 = the bias
+gradient differs, 64 = the post-step weight (verbatim spelling) does not
+match bit-for-bit against the parameter spelling's own post-step weight.
+Returns 1 on success (every check passed), else the bad-bit encoding."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task logistic_loss_param(w: Tensor[F32, [4, 1]], b: Tensor[F32, [1, 1]],
+                         x: Tensor[F32, [4, 4]], y: Tensor[F32, [4, 1]],
+                         n: float) -> float:
+    """The pre-#185 shape: `n` a caller-computed parameter."""
+    z = x.matmul(w)
+    zb = z + b
+    p = zb.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    loss = m / n
+    return loss
+
+
+@grad[constants=[x, y]]
+task logistic_loss_verbatim(w: Tensor[F32, [4, 1]], b: Tensor[F32, [1, 1]],
+                            x: Tensor[F32, [4, 4]],
+                            y: Tensor[F32, [4, 1]]) -> float:
+    """Section 1.4's own text, verbatim: `n = float(len(x))` computed
+    inside the body (gitea #185, DEC-TM-17)."""
+    z = x.matmul(w)
+    zb = z + b
+    p = zb.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    n = float(len(x))
+    loss = m / n
+    return loss
+
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w = Tensor[F32, [4, 1]]()
+    mut b = Tensor[F32, [1, 1]]()
+    mut x = Tensor[F32, [4, 4]]()
+    mut y = Tensor[F32, [4, 1]]()
+    w[0, 0] = 0.1
+    w[1, 0] = 0.0 - 0.2
+    w[2, 0] = 0.05
+    w[3, 0] = 0.3
+    b[0, 0] = 0.02
+    mut i: int = 0
+    while i < 4:
+        mut j: int = 0
+        while j < 4:
+            x[i, j] = float((i + j) % 3) * 0.2 - 0.2
+            j = j + 1
+        if i % 2 == 0:
+            y[i, 0] = 1.0
+        else:
+            y[i, 0] = 0.0
+        i = i + 1
+    mut gw_p = Tensor[F32, [4, 1]]()
+    mut gb_p = Tensor[F32, [1, 1]]()
+    loss_p: float = logistic_loss_param_grad(w, b, x, y, 4.0, gw_p, gb_p)
+    mut gw_v = Tensor[F32, [4, 1]]()
+    mut gb_v = Tensor[F32, [1, 1]]()
+    loss_v: float = logistic_loss_verbatim_grad(w, b, x, y, gw_v, gb_v)
+    mut bad: int = 0
+    if loss_p != loss_v:
+        bad = bad + 1
+    mut bit: int = 2
+    mut p: int = 0
+    while p < 4:
+        if gw_p[p, 0] != gw_v[p, 0]:
+            bad = bad + bit
+        bit = bit * 2
+        p = p + 1
+    if gb_p[0, 0] != gb_v[0, 0]:
+        bad = bad + 32
+    lr: float = 0.5
+    w2 = w - lr * gw_p
+    w3 = w - lr * gw_v
+    mut qq: int = 0
+    while qq < 4:
+        if w2[qq, 0] != w3[qq, 0]:
+            bad = bad + 64
+        qq = qq + 1
+    if bad == 0:
+        return 1
+    return bad
+
+
+# @case classifier_mlp_section14_cross_oracle
+"""Section 1.4's own `mlp_loss` body, VERBATIM (gitea #185, DEC-TM-17) --
+the same cross-oracle `classifier_logistic_section14_cross_oracle` (above)
+runs for `logistic_loss`, over the one-hidden-layer shape: `n =
+float(len(x))` computed inside the body (`mlp_loss_verbatim`) against the
+identical body with `n` a caller-computed parameter (`mlp_loss_param`, the
+shape `examples/classifier_train.velo` still uses pre-#185). Same
+weights, same batch: loss, every gradient element (all four tracked
+tensors -- w1/b1/w2/b2), and the post-SGD-step `w1` must come out
+BIT-IDENTICAL between the two spellings.
+
+Encoding (set on FAILURE): 1 = loss values differ, 2 = a w1 gradient
+element differs, 4 = a b1 gradient element differs, 8 = a w2 gradient
+element differs, 16 = the b2 gradient differs, 32 = a post-step w1
+element does not match bit-for-bit. Returns 1 on success, else the
+bad-bit encoding."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task mlp_loss_param(w1: Tensor[F32, [4, 2]], b1: Tensor[F32, [1, 2]],
+                    w2: Tensor[F32, [2, 1]], b2: Tensor[F32, [1, 1]],
+                    x: Tensor[F32, [4, 4]], y: Tensor[F32, [4, 1]],
+                    n: float) -> float:
+    """The pre-#185 shape: `n` a caller-computed parameter."""
+    h0 = x.matmul(w1)
+    h1 = h0 + b1
+    h = h1.relu()
+    o0 = h.matmul(w2)
+    o1 = o0 + b2
+    p = o1.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    loss = m / n
+    return loss
+
+
+@grad[constants=[x, y]]
+task mlp_loss_verbatim(w1: Tensor[F32, [4, 2]], b1: Tensor[F32, [1, 2]],
+                       w2: Tensor[F32, [2, 1]], b2: Tensor[F32, [1, 1]],
+                       x: Tensor[F32, [4, 4]],
+                       y: Tensor[F32, [4, 1]]) -> float:
+    """Section 1.4's own text, verbatim: `n = float(len(x))` computed
+    inside the body (gitea #185, DEC-TM-17)."""
+    h0 = x.matmul(w1)
+    h1 = h0 + b1
+    h = h1.relu()
+    o0 = h.matmul(w2)
+    o1 = o0 + b2
+    p = o1.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    n = float(len(x))
+    loss = m / n
+    return loss
+
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w1 = Tensor[F32, [4, 2]]()
+    mut b1 = Tensor[F32, [1, 2]]()
+    mut w2 = Tensor[F32, [2, 1]]()
+    mut b2 = Tensor[F32, [1, 1]]()
+    mut x = Tensor[F32, [4, 4]]()
+    mut y = Tensor[F32, [4, 1]]()
+    w1[0, 0] = 0.1
+    w1[0, 1] = 0.0 - 0.1
+    w1[1, 0] = 0.2
+    w1[1, 1] = 0.05
+    w1[2, 0] = 0.0 - 0.2
+    w1[2, 1] = 0.15
+    w1[3, 0] = 0.3
+    w1[3, 1] = 0.0 - 0.05
+    b1[0, 0] = 0.01
+    b1[0, 1] = 0.0 - 0.02
+    w2[0, 0] = 0.4
+    w2[1, 0] = 0.0 - 0.3
+    b2[0, 0] = 0.02
+    mut i: int = 0
+    while i < 4:
+        mut j: int = 0
+        while j < 4:
+            x[i, j] = float((i + j) % 3) * 0.2 - 0.2
+            j = j + 1
+        if i % 2 == 0:
+            y[i, 0] = 1.0
+        else:
+            y[i, 0] = 0.0
+        i = i + 1
+    mut gw1_p = Tensor[F32, [4, 2]]()
+    mut gb1_p = Tensor[F32, [1, 2]]()
+    mut gw2_p = Tensor[F32, [2, 1]]()
+    mut gb2_p = Tensor[F32, [1, 1]]()
+    loss_p: float = mlp_loss_param_grad(w1, b1, w2, b2, x, y, 4.0,
+                                        gw1_p, gb1_p, gw2_p, gb2_p)
+    mut gw1_v = Tensor[F32, [4, 2]]()
+    mut gb1_v = Tensor[F32, [1, 2]]()
+    mut gw2_v = Tensor[F32, [2, 1]]()
+    mut gb2_v = Tensor[F32, [1, 1]]()
+    loss_v: float = mlp_loss_verbatim_grad(w1, b1, w2, b2, x, y,
+                                           gw1_v, gb1_v, gw2_v, gb2_v)
+    mut bad: int = 0
+    if loss_p != loss_v:
+        bad = bad + 1
+    mut i2: int = 0
+    while i2 < 4:
+        mut j2: int = 0
+        while j2 < 2:
+            if gw1_p[i2, j2] != gw1_v[i2, j2]:
+                bad = bad + 2
+            j2 = j2 + 1
+        i2 = i2 + 1
+    if gb1_p[0, 0] != gb1_v[0, 0] or gb1_p[0, 1] != gb1_v[0, 1]:
+        bad = bad + 4
+    if gw2_p[0, 0] != gw2_v[0, 0] or gw2_p[1, 0] != gw2_v[1, 0]:
+        bad = bad + 8
+    if gb2_p[0, 0] != gb2_v[0, 0]:
+        bad = bad + 16
+    lr: float = 0.5
+    w1a = w1 - lr * gw1_p
+    w1b = w1 - lr * gw1_v
+    mut i3: int = 0
+    while i3 < 4:
+        mut j3: int = 0
+        while j3 < 2:
+            if w1a[i3, j3] != w1b[i3, j3]:
+                bad = bad + 32
+            j3 = j3 + 1
+        i3 = i3 + 1
+    if bad == 0:
+        return 1
+    return bad
+
+
+# @case classifier_logistic_literal_scalar_cross_oracle
+"""gitea #186 (DEC-TM-18): section 1.4's `logistic_loss` body, FULLY
+VERBATIM -- `m = 0.0 - s` written directly, with no `zero: float = 0.0`
+local -- cross-checked bit-for-bit against the SAME body spelled with the
+`zero`-local workaround (`examples/classifier_train.velo`'s own pre-#186
+text, and `classifier_logistic_section14_cross_oracle`'s own
+`logistic_loss_verbatim` above). Both bodies already take `n =
+float(len(x))` computed inside (gitea #185, DEC-TM-17, unaffected by this
+slice) -- the only difference this case isolates is `m = zero - s` vs `m =
+0.0 - s`, i.e. exactly D-CT11. Same weights, same batch, same bias as the
+#185 cross-oracle above; loss, every gradient element, and the post-SGD-
+step weight must come out BIT-IDENTICAL.
+
+Encoding (set on FAILURE): 1 = loss values differ, 2/4/8/16 = weight
+0/1/2/3's gradient differs between the two spellings, 32 = the bias
+gradient differs, 64 = the post-step weight (literal spelling) does not
+match bit-for-bit against the zero-local spelling's own post-step weight.
+Returns 1 on success (every check passed), else the bad-bit encoding."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task logistic_loss_zero_local(w: Tensor[F32, [4, 1]], b: Tensor[F32, [1, 1]],
+                              x: Tensor[F32, [4, 4]],
+                              y: Tensor[F32, [4, 1]]) -> float:
+    """The `zero`-local workaround spelling D-CT11 described."""
+    z = x.matmul(w)
+    zb = z + b
+    p = zb.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    n = float(len(x))
+    loss = m / n
+    return loss
+
+
+@grad[constants=[x, y]]
+task logistic_loss_literal(w: Tensor[F32, [4, 1]], b: Tensor[F32, [1, 1]],
+                           x: Tensor[F32, [4, 4]],
+                           y: Tensor[F32, [4, 1]]) -> float:
+    """Section 1.4's own text, VERBATIM (gitea #186, DEC-TM-18): `m = 0.0 -
+    s` directly -- a bare float literal combined with the plain scalar
+    body-local `s` (`tot.sum()`'s own result), neither operand a tracked
+    Tensor."""
+    z = x.matmul(w)
+    zb = z + b
+    p = zb.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    s = tot.sum()
+    m = 0.0 - s
+    n = float(len(x))
+    loss = m / n
+    return loss
+
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w = Tensor[F32, [4, 1]]()
+    mut b = Tensor[F32, [1, 1]]()
+    mut x = Tensor[F32, [4, 4]]()
+    mut y = Tensor[F32, [4, 1]]()
+    w[0, 0] = 0.1
+    w[1, 0] = 0.0 - 0.2
+    w[2, 0] = 0.05
+    w[3, 0] = 0.3
+    b[0, 0] = 0.02
+    mut i: int = 0
+    while i < 4:
+        mut j: int = 0
+        while j < 4:
+            x[i, j] = float((i + j) % 3) * 0.2 - 0.2
+            j = j + 1
+        if i % 2 == 0:
+            y[i, 0] = 1.0
+        else:
+            y[i, 0] = 0.0
+        i = i + 1
+    mut gw_z = Tensor[F32, [4, 1]]()
+    mut gb_z = Tensor[F32, [1, 1]]()
+    loss_z: float = logistic_loss_zero_local_grad(w, b, x, y, gw_z, gb_z)
+    mut gw_l = Tensor[F32, [4, 1]]()
+    mut gb_l = Tensor[F32, [1, 1]]()
+    loss_l: float = logistic_loss_literal_grad(w, b, x, y, gw_l, gb_l)
+    mut bad: int = 0
+    if loss_z != loss_l:
+        bad = bad + 1
+    mut bit: int = 2
+    mut p: int = 0
+    while p < 4:
+        if gw_z[p, 0] != gw_l[p, 0]:
+            bad = bad + bit
+        bit = bit * 2
+        p = p + 1
+    if gb_z[0, 0] != gb_l[0, 0]:
+        bad = bad + 32
+    lr: float = 0.5
+    w2 = w - lr * gw_z
+    w3 = w - lr * gw_l
+    mut qq: int = 0
+    while qq < 4:
+        if w2[qq, 0] != w3[qq, 0]:
+            bad = bad + 64
+        qq = qq + 1
+    if bad == 0:
+        return 1
+    return bad
+
+
+# @case classifier_mlp_literal_scalar_cross_oracle
+"""gitea #186 (DEC-TM-18): section 1.4's `mlp_loss` body, FULLY VERBATIM
+-- the same cross-oracle `classifier_logistic_literal_scalar_cross_oracle`
+(above) runs for `logistic_loss`, over the one-hidden-layer shape: `m =
+0.0 - s` written directly against the `zero`-local workaround spelling.
+Both bodies already take `n = float(len(x))` computed inside (gitea #185).
+Same weights, same batch: loss, every gradient element (all four tracked
+tensors -- w1/b1/w2/b2), and the post-SGD-step `w1` must come out
+BIT-IDENTICAL between the two spellings.
+
+Encoding (set on FAILURE): 1 = loss values differ, 2 = a w1 gradient
+element differs, 4 = a b1 gradient element differs, 8 = a w2 gradient
+element differs, 16 = the b2 gradient differs, 32 = a post-step w1
+element does not match bit-for-bit. Returns 1 on success, else the
+bad-bit encoding."""
+from autograd import grad
+
+
+@grad[constants=[x, y]]
+task mlp_loss_zero_local(w1: Tensor[F32, [4, 2]], b1: Tensor[F32, [1, 2]],
+                         w2: Tensor[F32, [2, 1]], b2: Tensor[F32, [1, 1]],
+                         x: Tensor[F32, [4, 4]],
+                         y: Tensor[F32, [4, 1]]) -> float:
+    """The `zero`-local workaround spelling D-CT11 described."""
+    h0 = x.matmul(w1)
+    h1 = h0 + b1
+    h = h1.relu()
+    o0 = h.matmul(w2)
+    o1 = o0 + b2
+    p = o1.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    zero: float = 0.0
+    s = tot.sum()
+    m = zero - s
+    n = float(len(x))
+    loss = m / n
+    return loss
+
+
+@grad[constants=[x, y]]
+task mlp_loss_literal(w1: Tensor[F32, [4, 2]], b1: Tensor[F32, [1, 2]],
+                      w2: Tensor[F32, [2, 1]], b2: Tensor[F32, [1, 1]],
+                      x: Tensor[F32, [4, 4]],
+                      y: Tensor[F32, [4, 1]]) -> float:
+    """Section 1.4's own text, VERBATIM (gitea #186, DEC-TM-18): `m = 0.0 -
+    s` directly, no `zero` local."""
+    h0 = x.matmul(w1)
+    h1 = h0 + b1
+    h = h1.relu()
+    o0 = h.matmul(w2)
+    o1 = o0 + b2
+    p = o1.sigmoid()
+    lp = p.log()
+    t1 = y * lp
+    one = 1.0 - y
+    q = 1.0 - p
+    lq = q.log()
+    t2 = one * lq
+    tot = t1 + t2
+    s = tot.sum()
+    m = 0.0 - s
+    n = float(len(x))
+    loss = m / n
+    return loss
+
+
+task main() -> int:
+    """See the case's own docstring for the oracle design."""
+    mut w1 = Tensor[F32, [4, 2]]()
+    mut b1 = Tensor[F32, [1, 2]]()
+    mut w2 = Tensor[F32, [2, 1]]()
+    mut b2 = Tensor[F32, [1, 1]]()
+    mut x = Tensor[F32, [4, 4]]()
+    mut y = Tensor[F32, [4, 1]]()
+    w1[0, 0] = 0.1
+    w1[0, 1] = 0.0 - 0.1
+    w1[1, 0] = 0.2
+    w1[1, 1] = 0.05
+    w1[2, 0] = 0.0 - 0.2
+    w1[2, 1] = 0.15
+    w1[3, 0] = 0.3
+    w1[3, 1] = 0.0 - 0.05
+    b1[0, 0] = 0.01
+    b1[0, 1] = 0.0 - 0.02
+    w2[0, 0] = 0.4
+    w2[1, 0] = 0.0 - 0.3
+    b2[0, 0] = 0.02
+    mut i: int = 0
+    while i < 4:
+        mut j: int = 0
+        while j < 4:
+            x[i, j] = float((i + j) % 3) * 0.2 - 0.2
+            j = j + 1
+        if i % 2 == 0:
+            y[i, 0] = 1.0
+        else:
+            y[i, 0] = 0.0
+        i = i + 1
+    mut gw1_z = Tensor[F32, [4, 2]]()
+    mut gb1_z = Tensor[F32, [1, 2]]()
+    mut gw2_z = Tensor[F32, [2, 1]]()
+    mut gb2_z = Tensor[F32, [1, 1]]()
+    loss_z: float = mlp_loss_zero_local_grad(w1, b1, w2, b2, x, y,
+                                             gw1_z, gb1_z, gw2_z, gb2_z)
+    mut gw1_l = Tensor[F32, [4, 2]]()
+    mut gb1_l = Tensor[F32, [1, 2]]()
+    mut gw2_l = Tensor[F32, [2, 1]]()
+    mut gb2_l = Tensor[F32, [1, 1]]()
+    loss_l: float = mlp_loss_literal_grad(w1, b1, w2, b2, x, y,
+                                          gw1_l, gb1_l, gw2_l, gb2_l)
+    mut bad: int = 0
+    if loss_z != loss_l:
+        bad = bad + 1
+    mut i2: int = 0
+    while i2 < 4:
+        mut j2: int = 0
+        while j2 < 2:
+            if gw1_z[i2, j2] != gw1_l[i2, j2]:
+                bad = bad + 2
+            j2 = j2 + 1
+        i2 = i2 + 1
+    if gb1_z[0, 0] != gb1_l[0, 0] or gb1_z[0, 1] != gb1_l[0, 1]:
+        bad = bad + 4
+    if gw2_z[0, 0] != gw2_l[0, 0] or gw2_z[1, 0] != gw2_l[1, 0]:
+        bad = bad + 8
+    if gb2_z[0, 0] != gb2_l[0, 0]:
+        bad = bad + 16
+    lr: float = 0.5
+    w1a = w1 - lr * gw1_z
+    w1b = w1 - lr * gw1_l
+    mut i3: int = 0
+    while i3 < 4:
+        mut j3: int = 0
+        while j3 < 2:
+            if w1a[i3, j3] != w1b[i3, j3]:
+                bad = bad + 32
+            j3 = j3 + 1
+        i3 = i3 + 1
+    if bad == 0:
+        return 1
+    return bad
+
+
+# @case grad_literal_scalar_add_sub_exact
+"""gitea #186 (DEC-TM-18): the newly admitted scalar-scalar `+`/`-` shapes,
+hand-exact -- `_ag_classify_rhs`'s Binary arm previously admitted "literal
+OP tensor" (a broadcast) and "Ident OP Ident" (ordinary scalar arithmetic,
+neither operand a Tensor) but had no arm for "literal OP scalar Ident" at
+all, so section 1.4's own `m = 0.0 - s` (a bare float literal combined with
+the plain scalar body-local `tot.sum()` produces) was refused independently
+of gitea #185. This case sweeps all four admitted orders in one body: `0.0
+- s` (literal-first sub), `s - 1.0` (ident-first sub), `s + 0.5`
+(ident-first add), `0.5 + s` (literal-first add) -- add commutes so both
+orders contribute the identical `+1` adjoint, sub does not, so a sign flip
+on either sub order would show up here on its own bit.
+
+w = [3.0, 4.0], s = w.sum() = 7.0: m1 = 0.0-7 = -7.0, m2 = 7-1 = 6.0, m3 =
+7+0.5 = 7.5, m4 = 0.5+7 = 7.5, loss = m1+m2+m3+m4 = 14.0.
+d(loss)/ds = d(m1)/ds + d(m2)/ds + d(m3)/ds + d(m4)/ds = (-1) + 1 + 1 + 1 =
+2.0 (sub's literal-first order flips the sign the ident-first order does
+not; add's own two orders agree). `sum()`'s VJP broadcasts that into every
+element of w, so gw = [2.0, 2.0].
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong grad[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = (0.0-s) + (s-1.0) + (s+0.5) + (0.5+s), s = sum(w)."""
+    s = w.sum()
+    m1 = 0.0 - s
+    m2 = s - 1.0
+    m3 = s + 0.5
+    m4 = 0.5 + s
+    t1 = m1 + m2
+    t2 = t1 + m3
+    t3 = t2 + m4
+    return t3
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 3.0
+    w[1] = 4.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 14.0:
+        bad = bad + 2
+    if g[0] != 2.0:
+        bad = bad + 4
+    if g[1] != 2.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_literal_scalar_mul_exact
+"""gitea #186 (DEC-TM-18): the newly admitted scalar-scalar `*` shape,
+hand-exact -- MUL's reverse emitter is the one that needed a real fix past
+the classification arm (`_ag_operand_val`): its own contribution reads the
+OTHER operand's VALUE (`dt += dy * <other>`), not merely a destination
+name, so a literal operand has to reach that expression through
+`ins.scalar_expr` rather than an invalid `Ident("")`.
+
+w = [3.0, 4.0], s = w.sum() = 7.0: m1 = 2.0*s = 14.0 (literal-first), m2 =
+s*2.0 = 14.0 (ident-first), loss = m1+m2 = 28.0.
+d(loss)/ds = d(m1)/ds + d(m2)/ds = 2.0 + 2.0 = 4.0 (each contributes the
+LITERAL's own value, 2.0, regardless of which side it was written on --
+mul commutes). `sum()` broadcasts that into every element, so gw =
+[4.0, 4.0].
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong grad[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = (2.0*s) + (s*2.0), s = sum(w)."""
+    s = w.sum()
+    m1 = 2.0 * s
+    m2 = s * 2.0
+    t = m1 + m2
+    return t
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 3.0
+    w[1] = 4.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 28.0:
+        bad = bad + 2
+    if g[0] != 4.0:
+        bad = bad + 4
+    if g[1] != 4.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_literal_scalar_div_exact
+"""gitea #186 (DEC-TM-18): the newly admitted scalar-scalar `/` shape,
+hand-exact -- the ONE op where the two orders are not symmetric in shape
+(`s / <literal>` uses the DIVIDEND's own adjoint formula `da = dy / b`;
+`<literal> / s` uses the DIVISOR's, `db -= dy * y / b`, the sign-flipped
+term that reuses the division's own output `y` from the tape -- this is
+the 'divisor adjoint' the issue brief calls out by name). `s` is `sum()`'s
+result (a genuine tracked scalar), and every value is chosen as a
+power-of-two fraction so the check is bit-exact.
+
+w = [3.0, 5.0], s = w.sum() = 8.0: m1 = s/4.0 = 2.0 (dividend order), m2 =
+1.0/s = 0.125 (divisor order), loss = m1+m2 = 2.125.
+d(loss)/ds via m1 (`da = dy/b`): 1/4.0 = 0.25. Via m2 (`db -= dy*y/b`,
+`y` = m2's own value 0.125): -(1*0.125/8.0) = -0.015625. Total ds =
+0.25 - 0.015625 = 0.234375 (= 15/64, exact in binary). `sum()` broadcasts
+that into every element, so gw = [0.234375, 0.234375].
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong grad[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = (s/4.0) + (1.0/s), s = sum(w)."""
+    s = w.sum()
+    m1 = s / 4.0
+    m2 = 1.0 / s
+    t = m1 + m2
+    return t
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 3.0
+    w[1] = 5.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 2.125:
+        bad = bad + 2
+    if g[0] != 0.234375:
+        bad = bad + 4
+    if g[1] != 0.234375:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_literal_scalar_const_call_exact
+"""gitea #186 (DEC-TM-18): a literal combined with a CONSTANT local from
+gitea #185 (`n = float(len(x))`, `c = 2.0 * n`) beside a GENUINELY tracked
+scalar (`s = w.sum()`) in the same body, both reaching the return through
+ordinary `Ident OP Ident` adds -- the constant side must contribute NO
+gradient (there is nothing to differentiate; `n`'s own adjoint, if minted
+at all, is dead past its own accumulation) while the tracked side's
+gradient is unaffected by sharing the reverse sweep with it. `x` is a
+`@grad[constants=[x]]` CONSTANT, only its shape matters (`len(x) = 2`).
+
+w = [3.0, 4.0], s = sum(w) = 7.0; n = float(len(x)) = 2.0; c = 2.0*n =
+4.0; loss = s+c = 11.0. d(loss)/ds = 1 (an ordinary add), so gw = [1.0,
+1.0] -- unaffected by `c`'s own presence in the same reverse sweep.
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong grad[0]/[1]."""
+from autograd import grad
+
+
+@grad[constants=[x]]
+task loss(w: Tensor[F32, [2]], x: Tensor[F32, [2]]) -> float:
+    """L(w, x) = sum(w) + 2.0*float(len(x))."""
+    s = w.sum()
+    n = float(len(x))
+    c = 2.0 * n
+    total = s + c
+    return total
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 3.0
+    w[1] = 4.0
+    mut x = Tensor[F32, [2]]()
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, x, g)
+    mut bad = 0
+    if loss_val != 11.0:
+        bad = bad + 2
+    if g[0] != 1.0:
+        bad = bad + 4
+    if g[1] != 1.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_literal_scalar_int_widen_exact
+"""gitea #186 (DEC-TM-18): an `Int` literal combined with a `float` scalar
+body-local (`m = 2 - s`) -- `_ag_classify_rhs`'s literal-side match already
+admitted `Int` alongside `Float` for the pre-existing tensor<->scalar
+broadcast arm (`lit_ok`/`lit_ok2` both match `Int(...)` and `Float(...)`),
+so the scalar-scalar arm this slice adds inherits the SAME admitted
+literal shapes with no further change; this case pins that an `Int`
+literal widens against the `float` scalar exactly the way the checker
+already widens `Int - float` anywhere else in the language (mirrored,
+never re-decided here).
+
+w = [1.0, 4.0], s = w.sum() = 5.0: m = 2 - s = 2.0 - 5.0 = -3.0 (the
+literal widens to float; `2 - s` is not integer subtraction). d(m)/ds =
+-1 (literal-first sub), broadcast by `sum()` into every element: gw =
+[-1.0, -1.0].
+
+Encoding (set on FAILURE): 2 = wrong loss, 4/8 = wrong grad[0]/[1]."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = 2 - s, s = sum(w)."""
+    s = w.sum()
+    m = 2 - s
+    return m
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 1.0
+    w[1] = 4.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad = 0
+    if loss_val != 0.0 - 3.0:
+        bad = bad + 2
+    if g[0] != 0.0 - 1.0:
+        bad = bad + 4
+    if g[1] != 0.0 - 1.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+# @case grad_const_call_sweep_exact
+"""gitea #185 (DEC-TM-17) sweep, in one case: several admitted
+NON-DIFFERENTIABLE scalar constant call shapes at once, every step
+bit-exact by hand.
+
+w = [6, 8] (`Tensor[F32, [2]]`), x = `Tensor[F32, [4]]` (a CONSTANT, only
+its shape matters -- `len(x) = 4`).
+
+  k  = len(x)                -- a bare shape read, unused past its own
+                                 classification (a dead instruction, same
+                                 as any other body-local the return never
+                                 reaches -- `_AgPlan`'s own doc)
+  nn = float(int(len(x)))    -- a doubly-nested composition = 4.0
+  c: float = 4.0             -- an ordinary literal-bound local (already
+                                 admitted before #185)
+  a  = w * nn                -- the CALL-derived constant `nn` used as a
+                                 tensor<->scalar broadcast source
+                                 (`_ag_scalar_broadcast_source_ok` must
+                                 treat it exactly like any other
+                                 "literal"-classified local)
+  p0 = a[0], p1 = a[1]        -- two ordinary index reads (each `@grad`
+                                 statement is a single three-address
+                                 operation, so the division below cannot
+                                 read `a[0]` directly)
+  s0 = p0 / c                 -- `c` used ONCE here...
+  s1 = p1 / c                 -- ...and again here (the constant used
+                                  TWICE)
+  total = s0 + s1             -- named `total`, not `loss`: a body-local
+                                 sharing its enclosing task's own name
+                                 declines natively for an unrelated,
+                                 pre-existing reason (a plain, undecorated
+                                 task with the identical shape declines
+                                 the same way) -- worth avoiding here so
+                                 this case pins DEC-TM-17 alone
+
+a = [24.0, 32.0], s0 = 6.0, s1 = 8.0, total = 14.0. Both `c` and `nn` are
+untracked constants, so the ANALYTIC gradient is exact too:
+d(loss)/dw0 = nn/c = 1.0, d(loss)/dw1 = nn/c = 1.0 -- if either were
+WRONGLY treated as carrying a real adjoint contribution from `w`, or if
+`k`'s own (unused) classification silently perturbed anything, this
+gradient check is what would catch it; the loss value alone could not
+(the plant this case's own teeth-check reverts is exactly the admission
+this pins, not a hand-tunable coefficient).
+
+Encoding (set on FAILURE): 2/4 = wrong grad[0]/[1], 8 = wrong loss.
+Returns 1 on success, else the bad-bit encoding. `float(3)`'s own
+admission (a bare literal, no `len()` involved) is checked separately by
+`grad_const_call_float_literal_exact`, below."""
+from autograd import grad
+
+
+@grad[constants=[x]]
+task loss(w: Tensor[F32, [2]], x: Tensor[F32, [4]]) -> float:
+    """See the case's own docstring for the derivation."""
+    k = len(x)
+    nn = float(int(len(x)))
+    c: float = 4.0
+    a = w * nn
+    p0 = a[0]
+    p1 = a[1]
+    s0 = p0 / c
+    s1 = p1 / c
+    total = s0 + s1
+    return total
+
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 6.0
+    w[1] = 8.0
+    mut x = Tensor[F32, [4]]()
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, x, g)
+    mut bad: int = 0
+    if g[0] != 1.0:
+        bad = bad + 2
+    if g[1] != 1.0:
+        bad = bad + 4
+    if loss_val != 14.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+
+# @case grad_const_call_float_literal_exact
+"""`c = float(3)` -- gitea #185 (DEC-TM-17)'s simplest admitted shape, a
+bare int LITERAL wrapped in `float()`, with no `len()` involved at all.
+
+w = [5, 7], c = float(3) = 3.0, loss = (w*c)[0] + (w*c)[1] = 15+21 = 36;
+d(loss)/dw = c = 3.0 for both elements -- `grad_broadcast_literal_local_
+exact`'s own shape (above), except `c` now comes from an ADMITTED CALL
+rather than a bare `2.0`/`3.0` token.
+
+Encoding (set on FAILURE): 2/4 = wrong grad[0]/[1], 8 = wrong loss.
+Returns 1 on success, else the bad-bit encoding."""
+from autograd import grad
+
+
+@grad
+task loss(w: Tensor[F32, [2]]) -> float:
+    """L(w) = (w*c)[0] + (w*c)[1], c = float(3)."""
+    c = float(3)
+    a = w * c
+    p = a[0]
+    q = a[1]
+    r = p + q
+    return r
+
+
+task main() -> int:
+    """See the case's own docstring for the hand-computed derivation."""
+    mut w = Tensor[F32, [2]]()
+    w[0] = 5.0
+    w[1] = 7.0
+    mut g = Tensor[F32, [2]]()
+    loss_val = loss_grad(w, g)
+    mut bad: int = 0
+    if g[0] != 3.0:
+        bad = bad + 2
+    if g[1] != 3.0:
+        bad = bad + 4
+    if loss_val != 36.0:
+        bad = bad + 8
+    if bad == 0:
+        return 1
+    return bad
+
+
+# @case datasets_read_delimited_basic
+"""`read_delimited` on a small, no-header TSV: exact row count and the
+first/last row's label -- the reader's basic contract (gitea #122). There
+is no quoting (see `datasets_read_delimited_ragged_row`): this fixture's
+texts never contain the separator, so every row's field count agrees.
+
+Returns 0 when the row count is 4 and both labels are exactly right."""
+from datasets import read_delimited, column, Table, DataError
+
+
+task _rdb_write() -> int ! IoError:
+    """A 4-row, no-header TSV fixture."""
+    with open("velo_datasets_rdb.tmp", "w") ! as f:
+        write(f, "ham\twin cash now\n")
+        write(f, "spam\tcash prize now now\n")
+        write(f, "ham\thello world\n")
+        write(f, "spam\tfree entry now\n")
+    return 0
+
+
+task _rdb_run() -> int ! DataError | IoError:
+    """Read it back and check the shape."""
+    t: Table = read_delimited("velo_datasets_rdb.tmp", "\t", False)!
+    labels: List[str] = column(t, 0)
+    mut bits: int = 0
+    if len(t.rows) != 4:
+        bits = bits + 1
+    if labels[0] != "ham":
+        bits = bits + 2
+    if labels[3] != "spam":
+        bits = bits + 4
+    return bits
+
+
+task main() -> int:
+    """0 on the exact expected shape; see the docstring for the bit
+    encoding."""
+    match _rdb_write():
+        case IoError(path, code):
+            return 128
+        case n:
+            pass
+    match _rdb_run():
+        case DataError(msg, line):
+            print(msg, line)
+            return 64
+        case IoError(path, code):
+            print(path, code)
+            return 65
+        case bits:
+            return bits
+
+
+# @case datasets_read_delimited_crlf
+"""`read_delimited` tolerates CRLF (gitea #122 review, delta D-DS5): the
+SAME four rows as `datasets_read_delimited_basic`, but every line ends
+`\r\n` instead of `\n`. Without stripping the `\r` the LAST field of every
+row would carry a trailing `\r` byte (probed: `"hello world\r"`, len 12),
+which `column()` would hand a caller unmodified -- wrong for a general
+reader even though `tokenize` happens not to mind. An ABSOLUTE pin (not
+merely "matches the LF version" re-read at runtime): every field is
+checked against its exact expected text and length.
+
+Returns 0 when every row, label, and text is exactly right and no field
+carries a trailing `\r`."""
+from datasets import read_delimited, column, Table, DataError
+
+
+task _rdc_write() -> int ! IoError:
+    """The `datasets_read_delimited_basic` fixture, CRLF-terminated."""
+    with open("velo_datasets_rdc.tmp", "w") ! as f:
+        write(f, "ham\twin cash now\r\n")
+        write(f, "spam\tcash prize now now\r\n")
+        write(f, "ham\thello world\r\n")
+        write(f, "spam\tfree entry now\r\n")
+    return 0
+
+
+task _rdc_run() -> int ! DataError | IoError:
+    """Read it back; every field must match exactly, with no stray `\r`."""
+    t: Table = read_delimited("velo_datasets_rdc.tmp", "\t", False)!
+    labels: List[str] = column(t, 0)
+    texts: List[str] = column(t, 1)
+    mut bits: int = 0
+    if len(t.rows) != 4:
+        bits = bits + 1
+    if (labels[0] != "ham" or labels[1] != "spam" or labels[2] != "ham" or
+        labels[3] != "spam"):
+        bits = bits + 2
+    if (texts[0] != "win cash now" or len(texts[0]) != 12):
+        bits = bits + 4
+    if (texts[1] != "cash prize now now" or len(texts[1]) != 18):
+        bits = bits + 8
+    if (texts[2] != "hello world" or len(texts[2]) != 11):
+        bits = bits + 16
+    if (texts[3] != "free entry now" or len(texts[3]) != 14):
+        bits = bits + 32
+    return bits
+
+
+task main() -> int:
+    """0 on the exact expected shape; see the docstring for the bit
+    encoding."""
+    match _rdc_write():
+        case IoError(path, code):
+            return 128
+        case n:
+            pass
+    match _rdc_run():
+        case DataError(msg, line):
+            print(msg, line)
+            return 64
+        case IoError(path, code):
+            print(path, code)
+            return 65
+        case bits:
+            return bits
+
+
+# @case datasets_read_delimited_ragged_row_no_header
+"""The ragged-row check now fires WITHOUT a header too (gitea #122 review,
+delta D-DS6): a headerless corpus's first data row sets the baseline field
+count, so a later row whose text happens to contain the separator is still
+a `DataError`, naming the line -- previously (with no header) such a row
+silently produced extra fields instead, which `datasets_read_delimited_
+ragged_row` only pinned for the WITH-header path.
+
+Returns 0 when the DataError fires at line 2 exactly, with NO header."""
+from datasets import read_delimited, Table, DataError
+
+
+task _rrn_write() -> int ! IoError:
+    """No header; the second row's text contains a literal separator."""
+    with open("velo_datasets_rrn.tmp", "w") ! as f:
+        write(f, "ham\thello world\n")
+        write(f, "spam\thello\tworld\n")
+    return 0
+
+
+task _rrn_run() -> int ! DataError | IoError:
+    """Read it; the ragged row must fault even with has_header=False."""
+    t: Table = read_delimited("velo_datasets_rrn.tmp", "\t", False)!
+    return 99
+
+
+task main() -> int:
+    """0 exactly when the DataError fires at line 2."""
+    match _rrn_write():
+        case IoError(path, code):
+            return 128
+        case n:
+            pass
+    match _rrn_run():
+        case DataError(msg, line):
+            if line == 2:
+                return 0
+            return 1
+        case IoError(path, code):
+            return 2
+        case n:
+            return 3
+
+
+# @case datasets_tokenize_utf8_bytewise
+"""`tokenize` splits non-ASCII UTF-8 BYTE-WISE, not at the codepoint
+boundary (gitea #122 review, `tokenize`'s own docstring): `isalnum()` is
+ASCII-only (README's byte/codepoint two-level rule), so an accented
+character's own UTF-8 continuation bytes each answer `isalnum() == False`
+and are dropped like any other non-alphanumeric run. Written from raw
+bytes (`chr()`, README's byte-level `chr`/`ord` pair) so the source text
+of this case stays plain ASCII: 0xC3 0xA9 is the accented `e`'s two-byte
+UTF-8 encoding.
+
+Returns 0 exactly when the two continuation bytes are dropped and the
+surrounding words survive as `["caf", "rocks"]`."""
+from datasets import tokenize
+
+
+task main() -> int:
+    """0 exactly when tokenize() matches this docstring."""
+    text: str = "caf" + chr(0xC3) + chr(0xA9) + " rocks"
+    a: List[str] = tokenize(text)
+    if len(a) != 2 or a[0] != "caf" or a[1] != "rocks":
+        return 1
+    return 0
+
+
+# @case datasets_read_delimited_ragged_row
+"""No quoting (`datasets.velo`'s own module docstring, delta D-DS1): with a
+HEADER present, a row whose text happens to contain the separator inside
+what LOOKS like quotes still splits on it, producing more fields than the
+header declared -- and that disagreement is exactly the ragged-row
+`DataError` the reader's field-count check exists to catch. (Without a
+header the same row would silently produce extra fields instead, since the
+check is skipped when there is no header to disagree with --
+`datasets_read_delimited_basic` exercises the no-header path.)
+
+Returns 0 when the DataError fires naming line 2 exactly."""
+from datasets import read_delimited, Table, DataError
+
+
+task _rrr_write() -> int ! IoError:
+    """A header, then a row whose text contains a literal separator."""
+    with open("velo_datasets_rrr.tmp", "w") ! as f:
+        write(f, "label\ttext\n")
+        write(f, "ham\t\"hello\tworld\"\n")
+    return 0
+
+
+task _rrr_run() -> int ! DataError | IoError:
+    """Read it; the ragged row must fault."""
+    t: Table = read_delimited("velo_datasets_rrr.tmp", "\t", True)!
+    return 99
+
+
+task main() -> int:
+    """0 exactly when the DataError fires at line 2."""
+    match _rrr_write():
+        case IoError(path, code):
+            return 128
+        case n:
+            pass
+    match _rrr_run():
+        case DataError(msg, line):
+            if line == 2:
+                return 0
+            return 1
+        case IoError(path, code):
+            return 2
+        case n:
+            return 3
+
+
+# @case datasets_read_delimited_missing_file
+"""`read_delimited` on a path that does not exist answers `IoError`, never
+a fault and never a `DataError` -- the same split `model.velo`'s own D-M5
+argument makes: `IoError`/`DataError` are SIBLINGS in one returned union,
+not one wrapping the other.
+
+Returns 0 when that is exactly what happens."""
+from datasets import read_delimited, DataError
+
+
+task main() -> int:
+    """read_delimited() a path nothing ever created."""
+    match read_delimited("velo_datasets_does_not_exist.tmp", "\t", False):
+        case DataError(msg, line):
+            return 1
+        case IoError(path, code):
+            return 0
+        case t:
+            return 2
+
+
+# @case datasets_tokenize_edges
+"""`tokenize` on punctuation, case, repeated whitespace, and the empty
+string -- the tokenizer's whole contract in one case (gitea #122):
+lowercasing (`"WIN CASH now!"` -> `["win", "cash", "now"]`), collapsing
+runs of whitespace (`"  a   b  "` -> `["a", "b"]`), an empty text
+(`""` -> `[]`), and digits counting as alphanumeric
+(`"hello, world!! 123"` -> `["hello", "world", "123"]`).
+
+Encoding: 1 = case/punctuation mismatch, 2 = repeated-space mismatch,
+4 = empty-string mismatch, 8 = digits-are-alnum mismatch. 0 means every
+check passed."""
+from datasets import tokenize
+
+
+task _tok_eq(a: List[str], b: List[str]) -> bool:
+    """Element-wise equality (no built-in `List[str] == List[str]`)."""
+    if len(a) != len(b):
+        return False
+    mut i: int = 0
+    while i < len(a):
+        if a[i] != b[i]:
+            return False
+        i = i + 1
+    return True
+
+
+task main() -> int:
+    """0 exactly when every tokenize() case matches this docstring."""
+    mut bits: int = 0
+    a: List[str] = tokenize("WIN CASH now!")
+    if not _tok_eq(a, ["win", "cash", "now"]):
+        bits = bits + 1
+    b: List[str] = tokenize("  a   b  ")
+    if not _tok_eq(b, ["a", "b"]):
+        bits = bits + 2
+    c: List[str] = tokenize("")
+    if len(c) != 0:
+        bits = bits + 4
+    d: List[str] = tokenize("hello, world!! 123")
+    if not _tok_eq(d, ["hello", "world", "123"]):
+        bits = bits + 8
+    return bits
+
+
+# @case datasets_encode_labels
+"""`encode_labels` assigns codes in FIRST-SEEN order, not sorted order --
+the dream's own contract (a caller looks "spam"/"ham" up by a Label's name,
+whichever showed up first in the corpus). `label_column` then reads those
+codes against a chosen positive class.
+
+Returns 0 when the labels, `classes()`, `code_of` (and its DataError for
+an absent name) and the label tensor all match exactly for
+`["spam", "ham", "ham", "spam", "ham"]` (spam is first-seen, so it gets
+code 0)."""
+from datasets import encode_labels, label_column, Labels, Label, DataError
+
+
+task code(labels: Labels, name: str) -> int:
+    """`labels.code_of(name)`, -1 for its DataError."""
+    match labels.code_of(name):
+        case DataError(msg, line):
+            return -1
+        case c:
+            return c
+
+
+task main() -> int:
+    """0 exactly when the encoding matches this docstring."""
+    raw: List[str] = ["spam", "ham", "ham", "spam", "ham"]
+    labels: Labels = encode_labels(raw)
+    ls: List[Label] = labels.labels
+    mut bits: int = 0
+    if (len(ls) != 5 or ls[0].name != "spam" or ls[1].name != "ham" or
+        ls[4].name != "ham"):
+        bits = bits + 1
+    if (ls[0].code != 0 or ls[1].code != 1 or ls[2].code != 1 or
+        ls[3].code != 0 or ls[4].code != 1):
+        bits = bits + 2
+    cs: List[Label] = labels.classes()
+    if (len(cs) != 2 or cs[0].name != "spam" or cs[0].code != 0 or
+        cs[1].name != "ham" or cs[1].code != 1):
+        bits = bits + 8
+    if code(labels, "ham") != 1 or code(labels, "eggs") != -1:
+        bits = bits + 16
+    y: Tensor[F32] = label_column(ls, 0)
+    if (y[0, 0] != 1.0 or y[1, 0] != 0.0 or y[2, 0] != 0.0 or
+        y[3, 0] != 1.0 or y[4, 0] != 0.0):
+        bits = bits + 4
+    return bits
+
+
+# @case datasets_split_test_frac_empties_a_side
+"""`train_test_split` faults into a `DataError`, never an uncaught runtime
+crash, when `test_frac` would leave one side with zero rows -- both
+directions: too small (`n_test` rounds down to 0) and too large (`n_test`
+reaches `n`).
+
+Returns 0 when BOTH directions raise a `DataError`."""
+from datasets import train_test_split, Split, DataError
+
+
+task _stf_mk(n: int) -> Tensor[F32]:
+    """A tiny `[n, 1]` feature matrix; the values do not matter here."""
+    mut x = Tensor[F32](n, 1)
+    mut i: int = 0
+    while i < n:
+        x[i, 0] = float(i)
+        i = i + 1
+    return x
+
+
+task _stf_small() -> int ! DataError:
+    """test_frac so small n_test rounds down to 0."""
+    x: Tensor[F32] = _stf_mk(10)
+    y: Tensor[F32] = _stf_mk(10)
+    s: Split = train_test_split(x, y, 0.01, 7)!
+    return 99
+
+
+task _stf_large() -> int ! DataError:
+    """test_frac so large n_test reaches n."""
+    x: Tensor[F32] = _stf_mk(10)
+    y: Tensor[F32] = _stf_mk(10)
+    s: Split = train_test_split(x, y, 1.0, 7)!
+    return 99
+
+
+task main() -> int:
+    """0 exactly when both directions raise a DataError."""
+    mut bits: int = 0
+    match _stf_small():
+        case DataError(msg, line):
+            pass
+        case n:
+            bits = bits + 1
+    match _stf_large():
+        case DataError(msg, line):
+            pass
+        case n:
+            bits = bits + 2
+    return bits
+
+
+# @case datasets_pipeline_end_to_end
+"""The whole pipeline in one case: `read_delimited` -> `encode_labels` +
+`fit_vocab` -> `Vocab.transform` -> `train_test_split`, over a small
+10-row embedded corpus (never the vendored sample -- a ctest case is
+self-contained; `examples/datasets_demo.velo` runs the same pipeline
+against `examples/data/sms_sample.tsv`).
+
+Hand-computed (verified by running this exact fixture through the tree
+before this case was written): `min_count=2` keeps 11 terms
+(`at,cash,claim,free,game,lunch,now,prize,the,win,you`, sorted), `seed=7`
++ `test_frac=0.2` puts row 3 ("free cash prize now", spam) and row 1
+("win cash now click now", spam) into the 2-row test set, and the sum of
+every test-row feature count plus its label is EXACTLY 10 (row 3
+contributes 4 term counts + 1.0 label = 5; row 1 contributes
+win=1+cash=1+now=2 = 4 term counts + 1.0 label = 5).
+
+Encoding (set on FAILURE): 1 = vocab dim wrong, 2 = split sizes wrong,
+4 = checksum wrong. 0 means every check passed."""
+from datasets import read_delimited, column, fit_vocab, encode_labels
+from datasets import label_column, train_test_split, DataError
+from datasets import Table, Labels, Vocab, Split
+
+
+task _e2e_write() -> int ! IoError:
+    """The 10-row embedded corpus."""
+    with open("velo_datasets_e2e.tmp", "w") ! as f:
+        write(f, "ham\twin the game tonight\n")
+        write(f, "spam\twin cash now click now\n")
+        write(f, "ham\tlets meet for lunch\n")
+        write(f, "spam\tfree cash prize now\n")
+        write(f, "ham\tcall me when you can\n")
+        write(f, "spam\tclaim your free prize now\n")
+        write(f, "ham\tthe meeting is at noon\n")
+        write(f, "spam\turgent claim cash now\n")
+        write(f, "ham\tsee you at the game\n")
+        write(f, "ham\tlunch was great today\n")
+    return 0
+
+
+task _e2e_run() -> int ! DataError | IoError:
+    """Run the full pipeline and check dim, split sizes, and checksum."""
+    t: Table = read_delimited("velo_datasets_e2e.tmp", "\t", False)!
+    labels: Labels = encode_labels(column(t, 0))
+    vocab: Vocab = fit_vocab(column(t, 1), 2)
+    x: Tensor[F32] = vocab.transform(column(t, 1))
+    y: Tensor[F32] = label_column(labels.labels, 1)
+    mut bits: int = 0
+    if vocab.dim() != 11:
+        bits = bits + 1
+    s: Split = train_test_split(x, y, 0.2, 7)!
+    if len(s.x_train) != 8 or len(s.x_test) != 2:
+        bits = bits + 2
+    mut checksum: float = 0.0
+    mut i: int = 0
+    while i < len(s.x_test):
+        mut j: int = 0
+        while j < vocab.dim():
+            checksum = checksum + s.x_test[i, j]
+            j = j + 1
+        checksum = checksum + s.y_test[i, 0]
+        i = i + 1
+    if int(checksum) != 10:
+        bits = bits + 4
+    return bits
+
+
+task main() -> int:
+    """0 on the exact expected pipeline result; see the docstring for the
+    bit encoding."""
+    match _e2e_write():
+        case IoError(path, code):
+            return 128
+        case n:
+            pass
+    match _e2e_run():
+        case DataError(msg, line):
+            print(msg, line)
+            return 64
+        case IoError(path, code):
+            print(path, code)
+            return 65
+        case bits:
+            return bits
+
+# @case native_park_loop_in_match_arm
+"""A PARK LOOP NESTED IN A `match` ARM (gitea #131).
+
+`async_branch_ok` -- the walker's gate for an `if` branch, a `match` arm and a
+loop body outside a Domain -- had no arm for a plain `while`/`for` whose body
+parks, where its Domain-body sibling `domain_branch_ok` has had one since
+CPLX-LOOP-ROOT. So `while i < 3: time.sleep(1ms)` lowered at a task's TOP LEVEL and
+declined the moment it moved inside an arm, with "an async construct not at a
+top-level park position".
+
+The nesting is not a style choice in the programs that need it: unwrapping a
+`Socket ! IoError` from `listen()` with a `match` puts every following statement
+-- the accept loop included -- inside an arm. `native_accept_loop_in_match_arm`
+below is that shape; this case is its cheap, network-free twin, which is what
+makes it the one to read first.
+
+THE EMITTER NEEDED NOTHING. `emit_async_branch` already routes a park-bearing
+loop to `emit_async_loop` wherever it meets one -- established by lifting the
+fence in a throwaway copy and emitting, before any emitter change was designed
+(CLAUDE.md's rule), rather than reasoned about."""
+import time
+task worker(on: int) -> int:
+    """Park in a loop nested in a match arm."""
+    mut n: int = 0
+    match on:
+        case 0:
+            n = 99
+        case k:
+            mut i: int = 0
+            while i < k:
+                time.sleep(1ms)
+                n = n + i
+                i = i + 1
+    return n
+
+task main() -> int:
+    """6 -- 0 + 1 + 2 + 3 over four parked turns."""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn worker(4) inside d
+        r = await h
+    print(r)
+    return 0
+

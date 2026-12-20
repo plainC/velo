@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# MM v3 §2.4, a loop whose pass leaves the task by `return`, `fail` or `!`
+# carrying a value it made still rewinds every other pass: no rewind runs on
+# a frame-ending edge. Each value leaves after hundreds of rewound passes,
+# and the caller allocates before it reads the value, so a rewind on the
+# edge would hand the caller's allocations the value's bytes.
+# The `scope_rewind_` prefix runs each under codegen_parity_asan;
+# tests/unit/test_lang_codegen_long_lived.c holds the absolute output and
+# tests/unit/test_lang_escape.c the verdicts.
+
+# @case scope_rewind_exit_edge_values
+"""A List, a str from a nested loop, a struct, a failed error holding a
+List, and a `!` out of the pass."""
+
+error struct Bad:
+    msg: str
+    parts: List[str]
+
+struct Hit:
+    name: str
+    tags: List[str]
+
+task find(n: int, want: int) -> List[str]:
+    """A list made in the pass."""
+    mut i: int = 0
+    while i < n:
+        row = [f"r{i}", f"s{i * 2}", "x" * (i % 7)]
+        if i == want:
+            return row
+        i = i + 1
+    return []
+
+task find_str(n: int, want: int) -> str:
+    """A str made in an inner pass."""
+    for j in range(n):
+        for k in range(n):
+            s = f"<{j}:{k}>" + str(j * k)
+            if j * n + k == want:
+                return s
+    return ""
+
+task hit(want: int) -> Hit:
+    """A struct made in the pass."""
+    mut i: int = 0
+    while True:
+        h = Hit(f"h{i}", [f"t{i}", f"u{i}"])
+        if i >= want:
+            return h
+        i = i + 1
+    return Hit("", [])
+
+task check(n: int, bad: int) -> int ! Bad:
+    """Fails with a value made in the pass."""
+    for i in range(n):
+        parts = [f"p{i}", f"q{i}"]
+        if i == bad:
+            fail Bad(f"bad{i}", parts)
+    return n
+
+task step(i: int, bad: int) -> int ! Bad:
+    """Fails at bad."""
+    if i == bad:
+        fail Bad(f"step{i}", [f"a{i}", f"b{i}"])
+    return i
+
+task run(n: int, bad: int) -> int ! Bad:
+    """Propagates out of the pass."""
+    mut total: int = 0
+    for i in range(n):
+        junk = f"junk{i}" * 3
+        v = step(i, bad)!
+        total = total + v + len(junk)
+    return total
+
+task noise(k: int) -> int:
+    """Allocates over whatever a wrong rewind gave back."""
+    mut out: List[str] = []
+    for q in range(k):
+        out.append(f"noise-{q}-noise")
+    return len(out)
+
+task main():
+    """Every value read back after the caller allocated."""
+    xs = find(1000, 600)
+    n1 = noise(50)
+    s = find_str(40, 1234)
+    n2 = noise(50)
+    h = hit(300)
+    n3 = noise(50)
+    print(xs, s, h.name, h.tags, n1 + n2 + n3)
+    match check(500, 444):
+        case Bad(m, ps):
+            n4 = noise(50)
+            print(m, ps, n4)
+        case v:
+            print(v)
+    match run(500, 333):
+        case Bad(m, ps):
+            n5 = noise(50)
+            print(m, ps, n5)
+        case v:
+            print(v)
+
+# @case scope_rewind_exit_edge_parks
+"""A parking loop returning out of a Domain, a per-call region that fails
+and returns, and a defer reading the pass at the edge."""
+import time
+error struct Gone:
+    why: str
+
+task piece(i: int) -> str:
+    """A child's result."""
+    time.sleep(0ms)
+    return f"piece{i}"
+
+task gather(n: int, want: int) -> List[str]:
+    """Parks every pass; returns from inside a Domain's pass."""
+    mut i: int = 0
+    while i < n:
+        mut got: str = ""
+        with Domain() as d:
+            h = spawn piece(i) inside d
+            got = await h
+        row = [got, f"#{i}", got + "!"]
+        if i == want:
+            return row
+        i = i + 1
+    return []
+
+task keeper(n: int, want: int) -> str ! Gone:
+    """Keeps 1 in 10 in its region, fails with a value made in the pass."""
+    mut kept: List[str] = []
+    for i in range(n):
+        s = f"k{i}"
+        if i % 10 == 0:
+            kept.append(s)
+        if i == want:
+            fail Gone(f"gone at {i} after {len(kept)} " + kept[len(kept) - 1])
+    return kept[len(kept) - 1]
+
+task keeper2(n: int, want: int) -> List[str]:
+    """Keeps into its region, returns a list made in the pass."""
+    mut kept: List[str] = []
+    for i in range(n):
+        s = f"k{i}"
+        if i % 10 == 0:
+            kept.append(s)
+        if i == want:
+            return [s, kept[0], f"{len(kept)}"]
+    return kept
+
+task deferred(n: int, want: int) -> str:
+    """A defer of the leaving pass reads the pass's value."""
+    for i in range(n):
+        s = f"d{i}" + "-" * (i % 5)
+        defer:
+            if i == want:
+                print("defer saw", s)
+        if i == want:
+            return s + "|"
+    return ""
+
+task main():
+    """Every result read back."""
+    xs = gather(30, 25)
+    mut ys: List[str] = []
+    for q in range(40):
+        ys.append(f"y{q}")
+    print(xs, len(ys))
+    match keeper(300, 250):
+        case Gone(w):
+            print(w)
+        case v:
+            print(v)
+    print(keeper2(300, 299))
+    print(deferred(50, 40))
+
+# @case scope_rewind_exit_edge_scopes
+"""A CALL-scoped task over a loop that returns (a List the call keeps, a
+str it carries), a return out of an inner loop under a rewinding outer one,
+and a labelled break beside a return."""
+
+task pair_at(n: int) -> List[str]:
+    """The last pass's pair: the loop rewinds, the call keeps its result."""
+    mut i: int = 0
+    while i < n:
+        row = [f"r{i}", f"s{i}"]
+        if i == n - 1:
+            return row
+        i = i + 1
+    return []
+
+task label_at(n: int) -> str:
+    """The last pass's label, carried across the call's own rewind."""
+    mut i: int = 0
+    while i < n:
+        s = f"label{i}"
+        if i == n - 1:
+            return s
+        i = i + 1
+    return ""
+
+task cell(n: int, want: int) -> str:
+    """Returns out of the inner loop; the outer one rewinds too."""
+    mut j: int = 0
+    while j < n:
+        row = f"row{j}"
+        for k in range(n):
+            s = row + f":{k}"
+            if j * n + k == want:
+                return s
+        j = j + 1
+    return ""
+
+task pick(n: int, stop: int, want: int) -> List[str]:
+    """Breaks the outer loop by label, or returns from the inner one."""
+    mut j: int = 0
+    while j < n as outer:
+        for k in range(n):
+            pr = [f"{j}", f"{k}"]
+            if j * n + k == stop:
+                break outer
+            if j * n + k == want:
+                return pr
+        j = j + 1
+    return [f"stopped at {j}"]
+
+task main():
+    """Each read back in a loop that rewinds too."""
+    mut total: int = 0
+    for r in range(20):
+        a = pair_at(200 + r)
+        b = label_at(300 + r)
+        c = cell(30, 400 + r)
+        total = total + len(a[0]) + len(a[1]) + len(b) + len(c)
+    print(total, pair_at(500), label_at(700), cell(30, 899))
+    print(pick(30, 899, 555), pick(30, 77, 555))

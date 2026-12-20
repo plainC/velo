@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_load: each box's load as numbers and its own page, `/box/<id>`
+# (gitea #1689). A module of apps-velo/loopboard.velo, not a program.
+#
+# THE SAMPLES are the board's own (loopboard_stats.velo): a box's 1-minute
+# load and free memory at most every 5 minutes, this box from its /proc, a
+# pushed box at its report. The board keeps them raw for `raw_keep_s` and as
+# hourly means (with the hour's lowest and highest load) for `hour_keep_s`,
+# so the month range reads the hourly ones and every shorter range the raw
+# ones. A box that pushes no report has no samples, and its page says so.
+#
+# THE NUMBERS beside each sparkline (loopboard_stats.velo) show each mean
+# with `load_text`: the load and its share of the box's cores.
+#
+# THE PAGE, stock-market style: a range (`?range=1h|6h|1d|1w|1m`, the day by
+# default) drawn as the mean and the highest load per bucket, the range's
+# lowest, mean and highest load (and per core), the free memory per bucket,
+# and below it what ran on the box then, per bucket: lane ladders, landings
+# and nightlies, so a spike lines up with its cause. The board's `Span`s
+# come from the ladder runs of ITS OWN box (ladder-stats.tsv), the Mac's
+# nightly ladder rows the Linux nightly merges, and the Windows nightly's
+# kept reports: another box's lane ladders reach no file here, and the
+# page says so.
+"""loopboard_load: per-box load numbers and the per-box page."""
+
+import chart
+import html
+import math
+from loopboard_lanes import table_of
+from loopboard_page import page
+
+# The raw samples kept, and the hourly means kept.
+const raw_keep_s: int = 8 * 86400
+const hour_keep_s: int = 35 * 86400
+
+
+struct Sample:
+    """One reading of a box: when (epoch seconds), its 1-minute load and its
+    free memory in GB (below 0 for none); an hourly mean carries its hour's
+    lowest and highest load too (both the load itself for a raw one)."""
+    at: int
+    load: float
+    low: float
+    high: float
+    mem: float
+
+
+struct Span:
+    """Something that ran on a box: its kind (`lane`, `landing` or
+    `nightly`) and its start and end (epoch seconds)."""
+    kind: str
+    start: int
+    end: int
+
+
+struct Range:
+    """A page range: its name, span in seconds and bucket count."""
+    name: str
+    span: int
+    buckets: int
+
+
+task ranges() -> List[Range]:
+    """The page's ranges, shortest first."""
+    return [Range("1h", 3600, 12), Range("6h", 21600, 72), Range("1d", 86400, 96), Range("1w", 604800, 168), Range("1m", 2592000, 180)]
+
+
+task range_of(name: str) -> Range:
+    """The range `name` names; the day for anything else."""
+    for r in ranges():
+        if r.name == name:
+            return r
+    return Range("1d", 86400, 96)
+
+
+task load_text(load: float, cores: int) -> str:
+    """A load with its share of `cores` in percent: `3.20 (10%)`; "-" for
+    NaN, the load alone without cores."""
+    if load != load:
+        return "-"
+    if cores <= 0:
+        return f"{load:.2f}"
+    return f"{load:.2f} ({load * 100.0 / float(cores):.0f}%)"
+
+
+struct Bucket:
+    """One bucket of a range: how many samples it holds, their mean, lowest
+    and highest load and their mean free memory (NaN for none), and how
+    many of each kind of span overlap it."""
+    n: int
+    mean: float
+    low: float
+    high: float
+    mem: float
+    lanes: int
+    landings: int
+    nightlies: int
+
+
+task buckets(samples: List[Sample], spans: List[Span], r: Range, now: int) -> List[Bucket]:
+    """`r` up to `now` as its buckets, oldest first."""
+    width: int = r.span // r.buckets
+    start: int = now - r.span
+    mut sums: List[float] = [0.0 for i in range(r.buckets)]
+    mut ns: List[int] = [0 for i in range(r.buckets)]
+    mut lows: List[float] = [math.nan for i in range(r.buckets)]
+    mut highs: List[float] = [math.nan for i in range(r.buckets)]
+    mut mems: List[float] = [0.0 for i in range(r.buckets)]
+    mut mns: List[int] = [0 for i in range(r.buckets)]
+    for s in samples:
+        if s.at > start and s.at <= now and s.load >= 0.0:
+            k: int = min(r.buckets - 1, (s.at - start - 1) // width)
+            sums[k] = sums[k] + s.load
+            ns[k] = ns[k] + 1
+            lows[k] = s.low if lows[k] != lows[k] or s.low < lows[k] else lows[k]
+            highs[k] = s.high if highs[k] != highs[k] or s.high > highs[k] else highs[k]
+            if s.mem >= 0.0:
+                mems[k] = mems[k] + s.mem
+                mns[k] = mns[k] + 1
+    mut out: List[Bucket] = []
+    for k in range(r.buckets):
+        b0: int = start + k * width
+        b1: int = b0 + width
+        mut lanes: int = 0
+        mut landings: int = 0
+        mut nightlies: int = 0
+        for sp in spans:
+            if sp.start < b1 and sp.end > b0:
+                if sp.kind == "lane":
+                    lanes += 1
+                elif sp.kind == "landing":
+                    landings += 1
+                elif sp.kind == "nightly":
+                    nightlies += 1
+        out.append(Bucket(ns[k], sums[k] / float(ns[k]) if ns[k] > 0 else math.nan, lows[k], highs[k], mems[k] / float(mns[k]) if mns[k] > 0 else math.nan, lanes, landings, nightlies))
+    return out
+
+
+task range_links(box: str, current: str) -> html.Element:
+    """The range buttons; the current one is plain text."""
+    mut p = html.p().cls("ranges")
+    for r in ranges():
+        if r.name == current:
+            p.add(html.strong().text(r.name))
+        else:
+            p.add(html.a().attr("href", f"/box/{box}?range={r.name}").text(r.name))
+        p.add(html.text(" "))
+    return p
+
+
+task range_stats(bs: List[Bucket], cores: int) -> html.Element:
+    """The range's lowest, mean (over its samples) and highest load and the
+    lowest of its buckets' mean free memory."""
+    mut low: float = math.nan
+    mut high: float = math.nan
+    mut sum: float = 0.0
+    mut n: int = 0
+    mut mem_low: float = math.nan
+    for b in bs:
+        if b.n > 0:
+            sum += b.mean * float(b.n)
+            n += b.n
+        if b.low == b.low and (low != low or b.low < low):
+            low = b.low
+        if b.high == b.high and (high != high or b.high > high):
+            high = b.high
+        if b.mem == b.mem and (mem_low != mem_low or b.mem < mem_low):
+            mem_low = b.mem
+    mut body = html.tbody()
+    mut tr = html.tr()
+    tr.add(html.td().text(load_text(low, cores)))
+    tr.add(html.td().text(load_text(sum / float(n) if n > 0 else math.nan, cores)))
+    tr.add(html.td().text(load_text(high, cores)))
+    tr.add(html.td().text(f"{mem_low:.1f} GB" if mem_low == mem_low else "-"))
+    body.add(tr)
+    return table_of(["lowest load", "mean load", "highest load", "lowest mean free memory"], body)
+
+
+task bucket_labels(r: Range, now: int) -> List[str]:
+    """The x labels: six names across the range, as its age (`-6 h`)."""
+    mut out: List[str] = []
+    step: int = max(1, r.buckets // 6)
+    width: int = r.span // r.buckets
+    for k in range(r.buckets):
+        back: int = (r.buckets - k) * width
+        if k % step == 0:
+            out.append("-" + (f"{back // 86400} d" if back >= 2 * 86400 else (f"{back // 3600} h" if back >= 7200 else f"{back // 60} min")))
+        else:
+            out.append("")
+    return out
+
+
+task ran_line(spans: List[Span], r: Range, now: int) -> str:
+    """What ran on the box in the range, counted, and where the board reads
+    it from."""
+    mut lanes: int = 0
+    mut landings: int = 0
+    mut nightlies: int = 0
+    for sp in spans:
+        if sp.start < now and sp.end > now - r.span:
+            if sp.kind == "lane":
+                lanes += 1
+            elif sp.kind == "landing":
+                landings += 1
+            elif sp.kind == "nightly":
+                nightlies += 1
+    return f"ran in the last {r.name}: {lanes} lane ladders, {landings} landings, {nightlies} nightlies (from the board's own box's ladder stats, the Mac's merged nightly rows and the Windows nightly's reports; another box's lane ladders are not recorded here)"
+
+
+task ran_chart(bs: List[Bucket], labels: List[str]) -> str:
+    """What ran per bucket, stacked by kind."""
+    mut lanes: List[float] = []
+    mut landings: List[float] = []
+    mut nightlies: List[float] = []
+    for b in bs:
+        lanes.append(float(b.lanes))
+        landings.append(float(b.landings))
+        nightlies.append(float(b.nightlies))
+    mut ac = chart.bar(labels, stacked=True, title="what ran", y_label="running", width=720, height=160)
+    ac.add("lane ladders", lanes).add("landings", landings).add("nightly", nightlies)
+    return chart.render(ac)
+
+
+task box_section(box: str, label: str, cores: int, r: Range, samples: List[Sample], spans: List[Span], now: int) -> html.Element:
+    """The page's content."""
+    mut sec = html.section().id("box")
+    sec.add(html.h1().text("Box: " + label))
+    sec.add(range_links(box, r.name))
+    bs: List[Bucket] = buckets(samples, spans, r, now)
+    sec.add(html.p().cls("rec").text(ran_line(spans, r, now)))
+    if len(samples) == 0:
+        sec.add(html.p().cls("lv-warn").text("no load samples for this box: it pushes no box report, or none yet"))
+        if len(spans) > 0:
+            sec.add(html.div().cls("chart").add(html.raw(ran_chart(bs, bucket_labels(r, now)))))
+        return sec
+    sec.add(range_stats(bs, cores))
+    labels: List[str] = bucket_labels(r, now)
+    mut means: List[float] = []
+    mut highs: List[float] = []
+    mut mems: List[float] = []
+    for b in bs:
+        means.append(b.mean)
+        highs.append(b.high)
+        mems.append(b.mem)
+    mut lc = chart.line(labels, title=f"{box} load, last {r.name}", y_label="load" if cores <= 0 else f"load ({cores} cores)", width=720, height=280)
+    lc.add("mean", means).add("highest", highs)
+    sec.add(html.div().cls("chart").add(html.raw(chart.render(lc))))
+    sec.add(html.div().cls("chart").add(html.raw(ran_chart(bs, labels))))
+    mut mc = chart.line(labels, title="free memory", y_label="GB", width=720, height=180, legend=False)
+    mc.add("free", mems)
+    sec.add(html.div().cls("chart").add(html.raw(chart.render(mc))))
+    return sec
+
+
+task box_page(box: str, label: str, cores: int, r: Range, samples: List[Sample], spans: List[Span], now: int, who: str) -> str:
+    """`GET /box/<id>`: the whole page."""
+    return page("Box " + box, box_section(box, label, cores, r, samples, spans, now), who)

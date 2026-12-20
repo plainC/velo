@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_issue_test: the tests of apps-velo/loopboard_issue.velo (gitea #13).
+# `velo --test apps-velo/loopboard_issue.velo` runs them (the ctest case
+# loopboard_tests, on both backends); no build of the board carries them.
+"""loopboard_issue_test: the issue copies' writes, pages and paging."""
+
+import sqlite3
+from http import Response
+from loopboard import add_writer, create_schema
+from loopboard_issue import *
+from loopboard_store import rows, run, text_of, token_hash
+
+
+task said(r: Response) -> str:
+    """An answer as its status and body."""
+    return f"{r.status} {text_of(r)}"
+
+
+task issue_body(title: str, state: str, text: str, comments: int) -> str:
+    """A `POST /issue/<n>` body with `comments` numbered comments."""
+    mut parts: List[str] = []
+    for k in range(comments):
+        parts.append(f"{{\"author\": \"u{k}\", \"created_at\": \"2026-11-2{k % 10}T01:00:00Z\", \"body\": \"c{k}\"}}")
+    return f"{{\"title\": \"{title}\", \"state\": \"{state}\", \"body\": \"{text}\", \"comments\": [" + ", ".join(parts) + "]}"
+
+
+task hits(text: str, needle: str) -> int:
+    """How many times `needle` is in `text`."""
+    return len(text.split(needle)) - 1
+
+
+task issue_checks(db: sqlite3.Db, clock: str) -> List[str]:
+    """The copies on `db` (the board's schema with the self-test's writers):
+    each write's role limit and refusals, replacement, the comment cap, the
+    escaped page, the DECs beside it, the 404s and the listing's paging."""
+    a1: str = "acct1-token"
+    mut out: List[str] = []
+    ok: str = issue_body("loop <board>", "open", "first & <b>body</b>", 2)
+    for tok in ["", "user-token", "mac-token"]:
+        out.append(said(post_copy(db, tok, 1350, ok, clock)))
+    out.append(said(post_copy(db, a1, 1350, ok, clock)))
+    out.append(said(post_copy(db, a1, 0, ok, clock)))
+    out.append(said(post_copy(db, a1, 1351, "{\"title\": 1}", clock)))
+    out.append(said(post_copy(db, a1, 1351, issue_body("", "open", "x", 0), clock)))
+    out.append(said(post_copy(db, a1, 1351, issue_body("t", "wip", "x", 0), clock)))
+    out.append(said(issue_route(db, "POST", "/issue/12345678901", 1, 50, a1, ok, clock, "", "")))
+    out.append(rows(db, "SELECT count(*) FROM issue_copy", [])[0][0] + " copies after the refusals")
+    run(db, "DELETE FROM issue_copy", [])
+    big: str = "x" * (body_cap + 1)
+    post_copy(db, a1, 1352, issue_body("cap", "open", big, 1).replace("\"c0\"", "\"" + "y" * (comment_cap + 1) + "\""), clock)
+    capped: List[IssueCopy] = find_copy(db, 1352)
+    out.append(f"caps body={len(capped[0].body)} comment={len(capped[0].comments[0].body)} marks=" + str(capped[0].body.endswith("[cut by the board]") and capped[0].comments[0].body.endswith("[cut by the board]")))
+    run(db, "DELETE FROM issue_copy", [])
+    run(db, "DELETE FROM issue_comment", [])
+    esc: str = "{\"title\": \"\\u0074oken\", \"state\": \"open\", \"body\": \"\", \"comments\": []}"
+    out.append("escape " + str(esc.find("token") < 0) + " " + str(decoded_text(esc).find("\"title\":\"token\"") > 0) + " " + str(decoded_text("{") == ""))
+    run(db, "DELETE FROM issue_copy", [])
+    out.append(said(post_copy(db, "acct2-token", 1350, issue_body("loop board", "closed", "second", 25), "2026-11-21T00:00:00+00:00")))
+    shown: List[IssueCopy] = find_copy(db, 1350)
+    out.append(f"{shown[0].title}|{shown[0].state}|{shown[0].body}|{shown[0].fetched_by}|{shown[0].fetched_at}|{len(shown[0].comments)} first={shown[0].comments[0].body} last={shown[0].comments[19].body}")
+    out.append(rows(db, "SELECT count(*) FROM issue_comment WHERE issue = 1350", [])[0][0] + " comment rows")
+    run(db, "INSERT INTO dec(id, orchestrator, issue, question, options, recommendation, ruling, ruled_at, ruled_by, created_at, created_by) VALUES ('D-1', 'acct1', 1350, 'ship <it>?', '{\"items\": []}', 'yes', 'yes', '2026-11-21T02:00:00+00:00', 'user', '2026-11-21T01:00:00+00:00', 'acct1')", [])
+    run(db, "INSERT INTO dec(id, orchestrator, issue, question, options, recommendation, ruling, ruled_at, ruled_by, created_at, created_by) VALUES ('D-2', 'acct1', 1350, 'later?', '{\"items\": []}', 'no', '', '', '', '2026-11-21T03:00:00+00:00', 'acct1')", [])
+    run(db, "INSERT INTO dec(id, orchestrator, issue, question, options, recommendation, ruling, ruled_at, ruled_by, created_at, created_by) VALUES ('D-3', 'acct1', 7, 'other', '{\"items\": []}', 'no', '', '', '', '2026-11-21T03:00:00+00:00', 'acct1')", [])
+    out.append(said(post_copy(db, a1, 1350, ok, clock)))
+    js: Response = issue_route(db, "GET", "/issue/1350.json", 1, 50, "", "", clock, "", "")
+    out.append(f"{js.status} rulings=" + str(text_of(js).find("\"id\":\"D-1\",\"question\":\"ship <it>?\",\"ruling\":\"yes\"") > 0) + " open=" + str(text_of(js).find("\"id\":\"D-2\"") > 0) + " other=" + str(text_of(js).find("D-3") > 0) + " escaped_json=" + str(text_of(js).find("first & <b>body</b>") > 0))
+    pg: Response = issue_route(db, "GET", "/issue/1350", 1, 50, "", "", clock, "http://gitea.test/o/r/", "")
+    out.append(f"{pg.status} " + str(text_of(pg).find("<a href=\"http://gitea.test/o/r/issues/1350\">#1350</a> loop &lt;board&gt;") > 0) + " " + str(text_of(pg).find("<pre>first &amp; &lt;b&gt;body&lt;/b&gt;</pre>") > 0) + " " + str(text_of(pg).find("<td>ship &lt;it&gt;?</td><td>yes</td>") > 0) + " " + str(text_of(pg).find("<td>open</td>") > 0) + " " + str(text_of(pg).find("<time data-utc=\"2026-11-20T00:00:00Z\"") > 0) + " " + str(text_of(pg).find("data-utc") > 0 and text_of(pg).find("time[data-utc]") > 0))
+    for r in ["/issue/9999", "/issue/0", "/issue/abc", "/issue/", "/issue/-1", "/issue/1350x", "/issue/1350.JSON", "/issue/12345678901", "/issue/1350.json.json", "/issue/1350/"]:
+        out.append(r + " " + said(issue_route(db, "GET", r, 1, 50, "", "", clock, "", "")))
+    out.append(said(issue_route(db, "POST", "/issue/abc", 1, 50, a1, ok, clock, "", "")))
+    for k in range(2, 46):
+        post_copy(db, a1, 2000 + k, issue_body(f"t{k}", "open", "x", 0), f"2026-11-22T00:{k:02d}:00+00:00")
+    for q in [[1, 20], [2, 20], [3, 20], [4, 20], [1, 1000], [7, 7], [9999, 20]]:
+        r: Response = issue_route(db, "GET", "/issues.json", q[0], q[1], "", "", clock, "", "")
+        n_items: int = hits(text_of(r), "{\"issue\":")
+        out.append(f"/issues.json page={q[0]} limit={q[1]} {r.status} n={n_items} " + text_of(r)[text_of(r).find("\"page\""):])
+    html_list: Response = issue_route(db, "GET", "/issues", 3, 20, "", "", clock, "", "")
+    n_rows: int = hits(text_of(html_list), "<a href=\"/issue/")
+    out.append(f"/issues 3 {html_list.status} rows={n_rows} " + str(text_of(html_list).find("href=\"/issues?page=2#copies\">← newer") > 0) + " " + str(text_of(html_list).find("older →") < 0))
+    return out
+
+
+const issue_expected: str = """401 {"ok":false,"message":"a writer token is required"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+403 {"ok":false,"message":"an orchestrator token is required"}
+200 {"ok":true,"message":"issue 1350 copied with 2 comments"}
+400 {"ok":false,"message":"an issue number is 1 to 999999999"}
+400 {"ok":false,"message":"expected string, got number at $.title"}
+400 {"ok":false,"message":"a title is required"}
+400 {"ok":false,"message":"a state is open or closed"}
+400 {"ok":false,"message":"an issue number is 1 to 999999999"}
+1 copies after the refusals
+caps body=60019 comment=8019 marks=True
+escape True True True
+200 {"ok":true,"message":"issue 1350 copied with 20 comments"}
+loop board|closed|second|acct2|2026-11-21T00:00:00+00:00|20 first=c5 last=c24
+20 comment rows
+200 {"ok":true,"message":"issue 1350 copied with 2 comments"}
+200 rulings=True open=True other=False escaped_json=True
+200 True True True True True True
+/issue/9999 404 {"ok":false,"message":"no copy of that issue"}
+/issue/0 404 {"ok":false,"message":"no copy of that issue"}
+/issue/abc 404 {"ok":false,"message":"no copy of that issue"}
+/issue/ 404 {"ok":false,"message":"no copy of that issue"}
+/issue/-1 404 {"ok":false,"message":"no copy of that issue"}
+/issue/1350x 404 {"ok":false,"message":"no copy of that issue"}
+/issue/1350.JSON 404 {"ok":false,"message":"no copy of that issue"}
+/issue/12345678901 404 {"ok":false,"message":"no copy of that issue"}
+/issue/1350.json.json 404 {"ok":false,"message":"no copy of that issue"}
+/issue/1350/ 404 {"ok":false,"message":"no copy of that issue"}
+400 {"ok":false,"message":"an issue number is 1 to 999999999"}
+/issues.json page=1 limit=20 200 n=20 "page":1,"more":true}
+/issues.json page=2 limit=20 200 n=20 "page":2,"more":true}
+/issues.json page=3 limit=20 200 n=5 "page":3,"more":false}
+/issues.json page=4 limit=20 200 n=0 "page":4,"more":false}
+/issues.json page=1 limit=1000 200 n=45 "page":1,"more":false}
+/issues.json page=7 limit=7 200 n=3 "page":7,"more":false}
+/issues.json page=9999 limit=20 200 n=0 "page":9999,"more":false}
+/issues 3 200 rows=5 True True"""
+
+
+task _same_lines(got: List[str], want: str) -> None:
+    """`got` is `want`'s lines, in order: the first that differs fails."""
+    lines: List[str] = want.split("\n")
+    for i in range(len(got)):
+        if i < len(lines):
+            assert got[i] == lines[i]
+    assert len(got) == len(lines)
+
+
+task _board(clock: str) -> sqlite3.Db:
+    """An in-memory board with the self-test's writers: `<id>-token` is the
+    token of each."""
+    db: sqlite3.Db = sqlite3.connect(":memory:")
+    assert create_schema(db)
+    add_writer(db, "acct1", "orchestrator", token_hash("acct1-token"), clock)
+    add_writer(db, "acct2", "orchestrator", token_hash("acct2-token"), clock)
+    add_writer(db, "user", "user", token_hash("user-token"), clock)
+    add_writer(db, "mac", "box", token_hash("mac-token"), clock)
+    return db
+
+
+@test
+task the_issue_copies_hold() -> None:
+    """Each copy write's role limit and refusals, the caps, the escaped
+    page, the DECs beside it, the 404s and the paging."""
+    db: sqlite3.Db = _board("2026-11-20T00:00:00+00:00")
+    got: List[str] = issue_checks(db, "2026-11-20T00:00:00+00:00")
+    sqlite3.close(db)
+    _same_lines(got, issue_expected)

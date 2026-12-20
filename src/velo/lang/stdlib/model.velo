@@ -1,0 +1,778 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `model` standard-library module: save and load a trained classifier
+# (docs/classifier-app-design.md's G11 for the gap, DEC-CLS-2 for the `.vtm`
+# format ruling).
+#
+# THE CURRENT FORMAT IS SAFETENSORS. `save` writes a standard
+# `.safetensors` file (module `safetensors`): F32 tensors `w1` and `b1`, plus
+# `w2` and `b2` when `hidden > 0` (each bias a `[1, n]` row), and the string
+# metadata `format` = `velo-classifier-2`, `hidden` (the hidden width, 0 for
+# a logistic regression) and `vocab` (the vocabulary in column order, a JSON
+# array of strings). F32 round-trips bit for bit, so a model behaves
+# identically before and after a save and load. `load` accepts that file AND
+# a `.vtm` text file: it reads the first bytes and takes the text path when
+# they are the `.vtm` magic `velo-model-1`. `save_vtm` writes the `.vtm`
+# format. Every failure is a
+# `ModelError` (a safetensors fault carries `line` 0) or an `IoError`.
+#
+# THE `.vtm` FORMAT IS VELO'S OWN, AND IT IS TEXT (DEC-CLS-2): one header
+# line, then
+# the vocabulary one term per line, then one `TENSOR` section per parameter
+# array, each a header line followed by its elements one per line in
+# row-major order. `str(x)` on a `float` is the SHORTEST round-tripping
+# decimal repr since gitea #124 (C11 of this epic) -- measured exact on both
+# backends -- so a text file costs nothing in fidelity over a binary one, and
+# it buys a model that a human can read, a reviewer can diff, and `git` can
+# store without a filter. (The dream listing this module follows,
+# docs/classifier-app-design.md section 1.2, reaches for `f"{x:.17g}"`
+# instead -- that spelling still works, but `str(x)` is now the plainer one
+# that does the same job, so this module uses it throughout; see DELTA D-M6
+# below.)
+#
+# THE GRAMMAR:
+#   <magic> <vocab_count> <hidden>          -- header line, space-separated
+#   <term_0>
+#   ...
+#   <term_{vocab_count-1}>                  -- one line per vocabulary term
+#   TENSOR w1 F32 2 <rows> <cols> <count>   -- a rank-2 section
+#   <element_0>
+#   ...
+#   <element_{count-1}>                     -- row-major, one float per line
+#   TENSOR b1 F32 1 <n> <count>             -- a rank-1 section
+#   <element_0>
+#   ...
+#   [ TENSOR w2 ... / TENSOR b2 ...  -- only present when hidden > 0 ]
+#
+# A section header carries BOTH its extents (`<rows> <cols>` / `<n>`) AND a
+# redundant total `<count>` -- the product of the extents, written by the
+# same call that computed them. `load_tensor`/`load_array` check `count`
+# against the product before trusting either: a hand-edited or corrupted file
+# whose extents and body disagree is the "element count mismatch" `ModelError`
+# class, caught structurally rather than by re-deriving the same product a
+# second way at load time (which could only ever re-derive the SAME bug the
+# writer made, never catch it -- the whole reason for a written, checked
+# redundancy instead of a recomputed one). Section order is FIXED (w1, b1,
+# then w2, b2 iff `hidden > 0`) rather than named/sought, matching the dream
+# listing's own `save`/`load` shape (here `save_vtm`/`_load_vtm`).
+#
+# WHY A NAME TOKEN AT ALL, if order is fixed: a `ModelError` naming the
+# section ("bad tensor header for w1") is far more useful than one naming
+# only a line number, and the cost is one word per header line.
+#
+# LINE ENDINGS: `.vtm` is LF (`save_vtm` never writes a `\r`), but a load
+# TOLERATES CRLF -- `_next_line` strips one trailing `\r` from every line it
+# hands back, so a file saved or hand-edited on a CRLF system loads
+# identically to an LF one. Without this, `lines()`'s LF-only split leaves a
+# `\r` on the end of every vocabulary term and every numeric field; a
+# numeric field happens to be caught (`int`/`float` reject the stray byte,
+# a loud `ModelError`), but a vocabulary term would corrupt SILENTLY
+# (`"foo\r"` reads back as a different string than `"foo"`, no error at
+# all) -- exactly the review finding review comment #2 pins as
+# `model_round_trip_crlf`.
+#
+# EVERY EXTENT IS VALIDATED `>= 1` BEFORE CONSTRUCTION (`_check_extent`),
+# review finding #1: `Array`/`Tensor` construction itself FAULTS,
+# uncatchably, on a zero or negative length -- so a corrupted or
+# hand-edited `<rows>`/`<cols>`/`<n>` that still satisfies the count check
+# (its product with the OTHER extent still equal to `<count>`, e.g.
+# `0 3 0` or `-1 3 -3`) would otherwise crash the reader instead of
+# reporting this format's own `ModelError` class.
+#
+# DTYPE COVERAGE (DEC-CLS-2's "F32/F64/F16/BF16 all supported"): the four
+# `save_tensor_*`/`load_tensor_*` pairs below are each a COMPLETE, CONCRETE
+# copy of the same fifteen-line walk, not four instantiations of one generic
+# -- see DELTA D-M7. Every element is written as its WIDENED `float`
+# (`str(t[i, j])`, README's Array/Tensor section: "a read widens to float or
+# int"), so an F16 or BF16 element round-trips exactly for the same reason a
+# scalar `float` does: `str`/`float` round-trip the binary64 the read
+# widened to, and every F16/BF16 value is exactly representable in binary64.
+#
+# DELTAS FROM THE DREAM LISTING (docs/classifier-app-design.md section 1.2)
+# -- named per this epic's own rule (CLAUDE.md, `feedback_fix_dont_go_around`:
+# a gap is filed, never silently absorbed):
+#
+#   D-M1 `from datasets import Vocab` / `Classifier.vocab: Vocab` -- CLOSED
+#     by gitea #179. `Classifier.vocab` is now a real `datasets.Vocab`
+#     (`index`+`terms`), not a bare `List[str]`: `save_vtm` writes
+#     `m.vocab.dim()` and `m.vocab.terms` (the dream's own section 1.2
+#     spelling), and `_load_vtm` rebuilds the `Vocab` from the term lines it
+#     reads back via `datasets.vocab_from_terms` (naming.md R48) -- the
+#     file's line order already IS the column order `fit_vocab`'s own sort
+#     produced when the model was trained, so `vocab_from_terms` re-derives
+#     the SAME index from it rather than recomputing anything. This closes
+#     `examples/classifier_serve.velo`'s own D-CS3: its locally
+#     re-implemented `vectorize`/`_vocab_index` (a second copy of
+#     `Vocab.transform`'s counting rule) are gone, and `classify` there now
+#     calls `m.vocab.transform([text])` directly, same as the dream.
+#
+#     THE COST WAS PAID DELIBERATELY RATHER THAN ROUTED AROUND, AND IT HAS
+#     SINCE BEEN REFUNDED (gitea #166, DEC-LOAD-1). `model.velo` IMPORTS
+#     `datasets`, and every program that imports `model` used to merge
+#     `datasets`' own declarations too (`read_delimited`, `tokenize`,
+#     `fit_vocab`, `train_test_split`, ...) whether or not it reached them:
+#     the loader merges a whole imported module's declarations, not only the
+#     names a program uses -- the identical cost `tls.velo`'s own module
+#     docstring named for `http`'s TLS twins. MEASURED at the time (the #179
+#     review, on `examples/model_roundtrip.velo`): `--emit-c` went from 4575
+#     to 6793 lines (+2218, +48.5%). The answer was never to re-declare a
+#     narrower, `datasets`-free `Vocab` here -- that would only be a second
+#     copy of the type this delta exists to retire -- but the root fix:
+#     reachability pruning hands the C backend only what a program reaches,
+#     and `examples/model_roundtrip.velo` now emits 3260 lines, BELOW the
+#     4575 it cost before this import existed. `--link-libs` is empty
+#     throughout, since `datasets` needs no external library. See
+#     docs/loader-pruning-design.md.
+#
+#   D-M2 `w1: Tensor[F32], b1: Tensor[F32]` (dream) -- CLOSED by gitea #174
+#     (DEC-T-BCAST). `b1`/`b2` WERE `Array[F32]`, on the argument that a
+#     bias is naturally rank-1; what that argument missed is that a bias is
+#     only useful when it is ADDED to the layer output, and a rank-1 `[n]`
+#     against a `[rows, n]` is not a shape any rule here admits (the
+#     singleton-axis broadcast is per AXIS and does NOT promote rank, by
+#     name). So the bias is now the dream's `Tensor[F32]`, shaped
+#     `[1, cols]`, `x.matmul(w1) + b1` is an ordinary statement, and
+#     `predict(m: Classifier, x)` can be written at all -- which is
+#     `examples/classifier_train.velo`'s D-CT9 and
+#     `examples/classifier_serve.velo`'s D-CS4, both closed by this one
+#     change.
+#
+#     THE `.vtm` FORMAT IS UNCHANGED, deliberately and not by accident: a
+#     bias SERIALIZES as a run of numbers, which is exactly what the rank-1
+#     section already was, so a model file written before #174 still loads
+#     and the grammar above still reads true. `save_vtm` hands `save_array` the
+#     row view `m.b1[0]`; `_load_vtm` widens the run back with `_as_row`. The
+#     alternative -- a rank-2 bias SECTION -- would have broken every
+#     existing `.vtm` to record a fact the reader does not need.
+#
+#   D-M3 `write_tensor(f, t)` (dream, no name) vs `save_tensor(f, name, t)`
+#     (here) -- a `name` parameter, so a `.vtm` section carries its own
+#     identity for a `ModelError` to name (see the grammar note above) and so
+#     `save_vtm`/`_load_vtm` do not have to recompute what came in what order from
+#     memory alone -- a small, deliberate widening of the dream's signature.
+#
+#   D-M4 A BARE `write_tensor(f, m.w1)!` STATEMENT (dream) -- CLOSED by
+#     gitea #148. A bare expression-statement postfix `!` used to decline
+#     NATIVELY (probed directly against this tree at the time:
+#     `decline: <task>@<line>: this statement does not lower natively`,
+#     `codegen_gate.c:5709`) because the native backend admitted a fallible
+#     `!` only at a "root position" -- a LET, an assignment, or a `return`.
+#     The gate/emitter now admit a bare discarded root too (reusing the
+#     SAME predicate, `native_tryprop_root_ok`, the bound roots already
+#     lower through), so `save_vtm` below spells every one of its four
+#     `save_tensor`/`save_array` calls as the dream's own bare
+#     `save_tensor(f, "w1", m.w1)!` -- no binding, no `wrote1`/.../`wrote4`
+#     locals -- with the return value discarded exactly as the dream
+#     listing has it. The `.vtm` OUTPUT IS BYTE-IDENTICAL (probed): the
+#     four calls' own bodies are unchanged, only the STATEMENT that invokes
+#     them changed shape, and this module's own `model_round_trip*` codegen
+#     cases (`tests/lang_cases/codegen/`) pin the round trip natively.
+#
+#   D-M5 `-> int ! ModelError` / `-> Classifier ! ModelError` (dream) vs
+#     `-> int ! ModelError | IoError` / `-> Classifier ! ModelError | IoError`
+#     (here) -- `open(path, "w") ! as f` inside `save_vtm`, and `open(path) !`
+#     inside `_load_vtm`, each propagate `File ! IoError`; postfix `!` is the
+#     spelling that WIDENS an error set (docs/lang/README.md's fallible
+#     section), so the enclosing task's error set must already include
+#     `IoError` for that widening to type-check. The dream's narrower
+#     signature does not compile as written -- probed directly. This is
+#     also why "missing file -> IoError" (this slice's own error-class list)
+#     surfaces to a caller as `IoError` rather than a `ModelError` wrapping
+#     one: the two are siblings in the same returned union, not one wrapping
+#     the other.
+#
+#   D-M6 `f"{x:.17g}\n"` (dream) vs `str(x) + "\n"` (here) -- gitea #124
+#     (this epic's own C11) landed AFTER the dream was written and made
+#     plain `str(float)` the shortest round-tripping repr on both backends;
+#     the two spellings round-trip identically (probed), so this module
+#     uses the plainer one throughout, per this slice's own instructions.
+#
+#   D-M7 A SINGLE GENERIC `write_tensor[T](f: File, t: Tensor[T])` IS NOT
+#     EXPRESSIBLE. Probed directly: `Tensor[T]` with `T` a generic type
+#     parameter is refused --
+#     `'T' is not a storage format; a Tensor's element format is one of F64,
+#     F32, F16, BF16, I64, I32, I16, I8, U8` -- a Tensor's dtype bracket is
+#     checked against that fixed enum before generic substitution runs, so
+#     it can never bind a type PARAMETER the way an ordinary generic type
+#     position can. So `save_tensor_f32`/`load_tensor_f32`
+#     and their `_f64`/`_f16`/`_bf16` siblings below are four complete,
+#     concrete copies rather than four instantiations of one generic --
+#     LANGUAGE GAP, filed for the compiler backlog (a generic Tensor dtype
+#     parameter is the fix; it does not exist today). The three private
+#     line/int/float helpers below (`_next_line`/`_parse_int`/`_parse_float`)
+#     are dtype-agnostic and ARE shared by every one of the eight
+#     `save_*`/`load_*` pairs, which is the reuse this module can actually
+#     offer under that fence.
+"""model: save and load a trained classifier as a `.safetensors` file (an
+old `.vtm` text file still loads).
+
+@author Velo"""
+
+import fs
+import json
+import safetensors
+from datasets import Vocab, vocab_from_terms
+from random import seeded, Random
+
+error struct ModelError:
+    """A model file that is truncated or not a valid model. For a `.vtm`
+    text file: a bad magic/version, a section whose header disagrees with
+    its own element count, a non-numeric element, or content that ends
+    before its declared size; `line` is the 1-based line the fault was found
+    at. For a `.safetensors` file: a bad safetensors header, a wrong format
+    tag, missing or non-matching tensors or metadata; `line` is 0."""
+    msg: str
+    line: int
+
+
+# The `.vtm` magic/version token: a `.vtm` file's first header word.
+const magic: str = "velo-model-1"
+
+# The `format` metadata value of a `.safetensors` model `save` writes.
+const _format_tag: str = "velo-classifier-2"
+
+
+struct Classifier:
+    """A trained linear or one-hidden-layer model: the vocabulary its
+    columns were built from (a real `datasets.Vocab`, gitea #179 -- D-M1
+    CLOSED, see this module's own header note), and the parameters.
+    `hidden == 0` means a plain logistic regression -- `w2`/`b2` are then a
+    harmless 1x1 / one-element placeholder and are never written to or read
+    from a `.vtm` file."""
+    vocab: Vocab
+    hidden: int
+    w1: Tensor[F32]
+    b1: Tensor[F32]
+    w2: Tensor[F32]
+    b2: Tensor[F32]
+
+
+task init_model(vocab: Vocab, d: int, hidden: int, seed: int) -> Classifier:
+    """A freshly initialised classifier over a `d`-term vocabulary: zero
+    biases and small seeded-random weights, uniform in `[-0.1, 0.1]`. The
+    SAME seed draws the SAME weights on either backend -- `random.velo` is
+    pure velo SplitMix64, so it replays identically -- which is the
+    property `classifier_train.velo`'s exact-transcript pin (DEC-CLS-6)
+    depends on for the WHOLE run, not only the split.
+
+    `vocab` is the fitted `datasets.Vocab` (gitea #179 -- D-M1 CLOSED, see
+    this module's own header note), carried through unchanged into the
+    returned `Classifier`; `d` is `vocab.dim()` at the call site, kept as
+    its own parameter (the dream's own section 1.4 signature) rather than
+    re-derived here. `hidden == 0` builds a plain logistic regression: `w1`
+    is `[d, 1]`, `b1` is `[1, 1]`, and `w2`/`b2` are the harmless 1x1
+    placeholder `Classifier`'s own docstring already describes (never
+    written to or read from a `.vtm` file in that case). `hidden > 0`
+    builds one ReLU hidden layer: `w1` is `[d, hidden]`, `b1` is
+    `[1, hidden]`, `w2` is `[hidden, 1]`, `b2` is `[1, 1]`.
+
+    EVERY BIAS IS A ROW (gitea #174, D-M2 CLOSED): `[1, cols]` rather than
+    the rank-1 `[cols]` this module shipped before, so that `x.matmul(w1) +
+    b1` is the singleton-axis broadcast DEC-T-BCAST admits and `predict`
+    can be written over a whole `Classifier`."""
+    mut rng: Random = seeded(seed)
+    mut cols1: int = 1
+    if hidden > 0:
+        cols1 = hidden
+    mut w1 = Tensor[F32](d, cols1)
+    b1 = Tensor[F32](1, cols1)
+    mut w2 = Tensor[F32](cols1, 1)
+    b2 = Tensor[F32](1, 1)
+    mut i: int = 0
+    while i < d:
+        mut j: int = 0
+        while j < cols1:
+            w1[i, j] = (rng.random() - 0.5) * 0.2
+            j = j + 1
+        i = i + 1
+    if hidden > 0:
+        mut k: int = 0
+        while k < hidden:
+            w2[k, 0] = (rng.random() - 0.5) * 0.2
+            k = k + 1
+    return Classifier(vocab, hidden, w1, b1, w2, b2)
+
+
+task _as_row(a: Array[F32]) -> Tensor[F32]:
+    """A rank-1 `[n]` bias section, as the `[1, n]` ROW a `Classifier`
+    holds (gitea #174, D-M2). A COPY rather than a view: `reshape` takes a
+    compile-time bracket and `n` here comes off a file, so the loop is what
+    the language offers -- and `n` is a hidden width or 1, never a hot
+    path.
+
+    THE FILE FORMAT DID NOT CHANGE WITH THE STRUCT. A bias serializes as a
+    RUN of numbers, which is what a rank-1 section is, so `.vtm` still
+    writes `TENSOR b1 F32 1 <n> <n>` and a model file written before #174
+    still loads. `save_vtm` supplies the same run from the other side by
+    handing `save_array` the row view `m.b1[0]` (gitea #119's C6 run-time
+    view, which IS an `Array[F32]`), so the writer needs no copy at all."""
+    n: int = len(a)
+    mut out = Tensor[F32](1, n)
+    mut i: int = 0
+    while i < n:
+        out[0, i] = a[i]
+        i = i + 1
+    return out
+
+
+task _strip_cr(s: str) -> str:
+    """Strip one trailing `\r`, if present. `.vtm` itself is LF (a `save_vtm`d
+    file has none), but a file saved or hand-edited on a CRLF system must
+    still load identically -- without this, `lines()`'s LF-only split would
+    leave a `\r` on every vocabulary term and every numeric field, which
+    `int`/`float` happen to reject (a loud `ModelError`) but a vocabulary
+    term would corrupt SILENTLY (`"foo\r"` != `"foo"`, no error at all).
+    Applied once, in `_next_line`, so every read site -- header, vocab,
+    section header, and value -- is covered by the one call."""
+    if s.endswith("\r"):
+        return s[0:len(s) - 1]
+    return s
+
+
+task _next_line(all: List[str], idx: int) -> str ! ModelError:
+    """The line at `idx` (0-based) of a whole file already split by
+    `lines()`, or a `ModelError` naming the 1-based line a reader expected
+    that the file does not have -- the one place TRUNCATION is detected,
+    shared by every loader below. CRLF-tolerant (`_strip_cr`)."""
+    if idx >= len(all):
+        fail ModelError("truncated .vtm file", idx + 1)
+    return _strip_cr(all[idx])
+
+
+task _check_extent(v: int, line: int) -> int ! ModelError:
+    """`v` if it is a valid extent (`>= 1` -- `Array`/`Tensor` construction
+    itself faults, uncatchably, on zero or negative), else a `ModelError`
+    positioned at `line` naming the bad extent. Checked BEFORE
+    `Tensor`/`Array` construction in every loader below, so a corrupted or
+    hand-edited `<rows>`/`<cols>`/`<n>` that still satisfies the count check
+    (e.g. `0 3 0`, or `-1 3 -3`) is reported as this format's own error
+    class rather than crashing the reader."""
+    if v < 1:
+        fail ModelError("bad extent " + str(v), line)
+    return v
+
+
+task _parse_int(s: str, line: int) -> int ! ModelError:
+    """`int(s)`, or a `ModelError` positioned at `line` (1-based) when `s`
+    is not a valid integer -- the "non-numeric element" class for a header
+    field."""
+    match int(s):
+        case ValueError(text, code):
+            fail ModelError("not an integer: " + text, line)
+        case v:
+            return v
+
+
+task _parse_float(s: str, line: int) -> float ! ModelError:
+    """`float(s)`, or a `ModelError` positioned at `line` (1-based) when `s`
+    is not a valid float -- the "non-numeric element" class for a tensor
+    value."""
+    match float(s):
+        case ValueError(text, code):
+            fail ModelError("not a number: " + text, line)
+        case v:
+            return v
+
+
+task save_tensor(f: File, name: str, t: Tensor[F32]) -> int ! ModelError:
+    """Write one F32 rank-2 `.vtm` section named `name`: a header line
+    `TENSOR <name> F32 2 <rows> <cols> <count>`, then `count` elements, one
+    per line, row-major (`str(float)`, exact round trip). Returns the
+    element count written."""
+    rows: int = len(t)
+    cols: int = len(t[0])
+    count: int = rows * cols
+    write(f, "TENSOR " + name + " F32 2 " + str(rows) + " " + str(cols) +
+             " " + str(count) + "\n")
+    mut i: int = 0
+    while i < rows:
+        mut j: int = 0
+        while j < cols:
+            write(f, str(t[i, j]) + "\n")
+            j = j + 1
+        i = i + 1
+    return count
+
+
+task save_array(f: File, name: str, a: Array[F32]) -> int ! ModelError:
+    """Write one F32 rank-1 `.vtm` section named `name`: a header line
+    `TENSOR <name> F32 1 <n> <count>` (`count == n`), then `n` elements, one
+    per line. Returns the element count written."""
+    n: int = len(a)
+    write(f, "TENSOR " + name + " F32 1 " + str(n) + " " + str(n) + "\n")
+    mut i: int = 0
+    while i < n:
+        write(f, str(a[i]) + "\n")
+        i = i + 1
+    return n
+
+
+task load_tensor(all: List[str], idx: int, name: str) -> Tensor[F32] ! ModelError:
+    """Read back one F32 rank-2 section written by `save_tensor`, whose
+    header is line `idx` (0-based) of `all`. Faults into a positioned
+    `ModelError` for a mismatched header, an element count that disagrees
+    with `rows * cols`, a non-numeric element, or truncation."""
+    line: str = _next_line(all, idx)!
+    parts: List[str] = line.split(" ")
+    if (len(parts) != 7 or parts[0] != "TENSOR" or parts[1] != name or
+        parts[2] != "F32" or parts[3] != "2"):
+        fail ModelError("bad tensor header for " + name, idx + 1)
+    rows_raw: int = _parse_int(parts[4], idx + 1)!
+    rows: int = _check_extent(rows_raw, idx + 1)!
+    cols_raw: int = _parse_int(parts[5], idx + 1)!
+    cols: int = _check_extent(cols_raw, idx + 1)!
+    count: int = _parse_int(parts[6], idx + 1)!
+    if count != rows * cols:
+        fail ModelError("element count does not match its extents for " +
+                         name, idx + 1)
+    mut t = Tensor[F32](rows, cols)
+    mut cur: int = idx + 1
+    mut i: int = 0
+    while i < rows:
+        mut j: int = 0
+        while j < cols:
+            vline: str = _next_line(all, cur)!
+            v: float = _parse_float(vline, cur + 1)!
+            t[i, j] = v
+            cur = cur + 1
+            j = j + 1
+        i = i + 1
+    return t
+
+
+task load_array(all: List[str], idx: int, name: str) -> Array[F32] ! ModelError:
+    """Read back one F32 rank-1 section written by `save_array`, whose
+    header is line `idx` (0-based) of `all`."""
+    line: str = _next_line(all, idx)!
+    parts: List[str] = line.split(" ")
+    if (len(parts) != 6 or parts[0] != "TENSOR" or parts[1] != name or
+        parts[2] != "F32" or parts[3] != "1"):
+        fail ModelError("bad array header for " + name, idx + 1)
+    n_raw: int = _parse_int(parts[4], idx + 1)!
+    n: int = _check_extent(n_raw, idx + 1)!
+    count: int = _parse_int(parts[5], idx + 1)!
+    if count != n:
+        fail ModelError("element count does not match its extents for " +
+                         name, idx + 1)
+    mut a = Array[F32](n)
+    mut cur: int = idx + 1
+    mut i: int = 0
+    while i < n:
+        vline: str = _next_line(all, cur)!
+        v: float = _parse_float(vline, cur + 1)!
+        a[i] = v
+        cur = cur + 1
+        i = i + 1
+    return a
+
+
+task save_vtm(path: str, m: Classifier) -> int ! ModelError | IoError:
+    """Write `m` to `path` in the `.vtm` text format (DEC-CLS-2), which
+    `load` still reads. Returns 0."""
+    with open(path, "w") ! as f:
+        write(f, magic + " " + str(m.vocab.dim()) + " " + str(m.hidden) +
+                 "\n")
+        for term in m.vocab.terms:
+            write(f, term + "\n")
+        save_tensor(f, "w1", m.w1)!
+        save_array(f, "b1", m.b1[0])!
+        if m.hidden > 0:
+            save_tensor(f, "w2", m.w2)!
+            save_array(f, "b2", m.b2[0])!
+    return 0
+
+
+task _load_vtm(path: str) -> Classifier ! ModelError | IoError:
+    """Read a `.vtm` text file, the format `save_vtm` writes."""
+    f: File = open(path) !
+    all: List[str] = lines(f)
+    header: str = _next_line(all, 0)!
+    parts: List[str] = header.split(" ")
+    if len(parts) != 3 or parts[0] != magic:
+        fail ModelError("bad magic or version", 1)
+    dim: int = _parse_int(parts[1], 1)!
+    hidden: int = _parse_int(parts[2], 1)!
+    mut terms: List[str] = []
+    mut i: int = 0
+    while i < dim:
+        term: str = _next_line(all, 1 + i)!
+        terms.append(term)
+        i = i + 1
+    vocab: Vocab = vocab_from_terms(terms)
+    mut cursor: int = 1 + dim
+    w1: Tensor[F32] = load_tensor(all, cursor, "w1")!
+    cursor = cursor + 1 + len(w1) * len(w1[0])
+    b1row: Array[F32] = load_array(all, cursor, "b1")!
+    cursor = cursor + 1 + len(b1row)
+    b1: Tensor[F32] = _as_row(b1row)
+    mut w2 = Tensor[F32](1, 1)
+    mut b2 = Tensor[F32](1, 1)
+    if hidden > 0:
+        w2 = load_tensor(all, cursor, "w2")!
+        cursor = cursor + 1 + len(w2) * len(w2[0])
+        b2row: Array[F32] = load_array(all, cursor, "b2")!
+        cursor = cursor + 1 + len(b2row)
+        b2 = _as_row(b2row)
+    return Classifier(vocab, hidden, w1, b1, w2, b2)
+
+
+task _flat(t: Tensor[F32]) -> safetensors.FlatF32:
+    """A safetensors F32 tensor holding the rank-2 `t`, row by row."""
+    rows: int = len(t)
+    cols: int = len(t[0])
+    mut data = Array[F32](rows * cols)
+    for r in range(rows):
+        for c in range(cols):
+            data[r * cols + c] = t[r, c]
+    return safetensors.FlatF32(data, [rows, cols])
+
+
+task _matrix(st: safetensors.Safetensors, name: str) -> Tensor[F32] ! ModelError:
+    """The rank-2 F32 tensor `name` of `st`, or a `ModelError` saying what
+    is wrong with it."""
+    match st.matrix(name):
+        case safetensors.SafetensorsError(msg, pos):
+            fail ModelError(msg, 0)
+        case t:
+            return t
+
+
+task _vocab_terms(text: str) -> List[str] ! ModelError:
+    """The vocabulary `save` wrote into the `vocab` metadata entry: a JSON
+    array of strings."""
+    match json.parse(text):
+        case json.JsonError(msg, pos):
+            fail ModelError(f"bad vocab metadata: {msg}", 0)
+        case json.JArr(items):
+            mut terms: List[str] = []
+            for it in items:
+                match it:
+                    case json.JStr(term):
+                        terms.append(term)
+                    case other:
+                        fail ModelError("vocab metadata holds a non-string", 0)
+            return terms
+        case other:
+            fail ModelError("vocab metadata is not an array", 0)
+
+
+task save(path: str, m: Classifier) -> int ! ModelError | IoError:
+    """Write `m` to `path` as a `.safetensors` file: `w1`/`b1` (and
+    `w2`/`b2` when `hidden > 0`) as F32 tensors, the vocabulary as a JSON
+    array in the `vocab` metadata entry, the hidden width in `hidden`, and
+    the tag `velo-classifier-2` in `format`. Any safetensors reader opens
+    the file. Returns 0."""
+    mut st = safetensors.Safetensors({}, {})
+    st.metadata["format"] = _format_tag
+    st.metadata["hidden"] = str(m.hidden)
+    mut items: List[json.Json] = []
+    for term in m.vocab.terms:
+        items.append(json.JStr(term))
+    st.metadata["vocab"] = json.serialize(json.JArr(items))
+    st.tensors["w1"] = _flat(m.w1)
+    st.tensors["b1"] = _flat(m.b1)
+    if m.hidden > 0:
+        st.tensors["w2"] = _flat(m.w2)
+        st.tensors["b2"] = _flat(m.b2)
+    match safetensors.save(path, st):
+        case safetensors.SafetensorsError(msg, pos):
+            fail ModelError(msg, 0)
+        case IoError(p, code):
+            fail IoError(p, code)
+        case rc:
+            return 0
+
+
+task _load_safetensors(path: str) -> Classifier ! ModelError | IoError:
+    """Read a `.safetensors` model, the format `save` writes."""
+    match safetensors.load(path):
+        case safetensors.SafetensorsError(msg, pos):
+            fail ModelError(msg, 0)
+        case IoError(p, code):
+            fail IoError(p, code)
+        case st:
+            if st.metadata.get("format", "") != _format_tag:
+                fail ModelError("not a velo classifier (bad format tag)", 0)
+            if "vocab" not in st.metadata or "hidden" not in st.metadata:
+                fail ModelError("missing vocab or hidden metadata", 0)
+            hidden: int = _parse_int(st.metadata["hidden"], 0)!
+            terms: List[str] = _vocab_terms(st.metadata["vocab"])!
+            if hidden < 0:
+                fail ModelError("hidden is negative", 0)
+            w1: Tensor[F32] = _matrix(st, "w1")!
+            b1: Tensor[F32] = _matrix(st, "b1")!
+            mut width: int = hidden
+            if hidden == 0:
+                width = 1
+            if len(w1) != len(terms) or len(w1[0]) != width:
+                fail ModelError("w1 does not match the vocabulary and hidden", 0)
+            if len(b1) != 1 or len(b1[0]) != width:
+                fail ModelError("b1 does not match hidden", 0)
+            mut w2 = Tensor[F32](1, 1)
+            mut b2 = Tensor[F32](1, 1)
+            if hidden > 0:
+                w2 = _matrix(st, "w2")!
+                b2 = _matrix(st, "b2")!
+                if len(w2) != hidden or len(w2[0]) != 1:
+                    fail ModelError("w2 does not match hidden", 0)
+                if len(b2) != 1 or len(b2[0]) != 1:
+                    fail ModelError("b2 is not a 1x1 tensor", 0)
+            return Classifier(vocab_from_terms(terms), hidden, w1, b1, w2, b2)
+
+
+task load(path: str) -> Classifier ! ModelError | IoError:
+    """Read a model file: a `.vtm` text file (its first bytes are the magic
+    `velo-model-1`) or a `.safetensors` file, which is what `save` writes."""
+    mut head: str = ""
+    with open(path) ! as f:
+        head = fs.read_at(f, 0, len(magic)) !
+    if head == magic:
+        return _load_vtm(path)
+    return _load_safetensors(path)
+
+
+task save_tensor_f64(f: File, name: str, t: Tensor[F64]) -> int ! ModelError:
+    """The `save_tensor` pair, concrete for `F64` (DELTA D-M7: not a
+    generic instantiation -- Tensor's dtype bracket cannot bind a generic
+    type parameter)."""
+    rows: int = len(t)
+    cols: int = len(t[0])
+    count: int = rows * cols
+    write(f, "TENSOR " + name + " F64 2 " + str(rows) + " " + str(cols) +
+             " " + str(count) + "\n")
+    mut i: int = 0
+    while i < rows:
+        mut j: int = 0
+        while j < cols:
+            write(f, str(t[i, j]) + "\n")
+            j = j + 1
+        i = i + 1
+    return count
+
+
+task load_tensor_f64(all: List[str], idx: int, name: str) -> Tensor[F64] ! ModelError:
+    """The `load_tensor` pair, concrete for `F64`."""
+    line: str = _next_line(all, idx)!
+    parts: List[str] = line.split(" ")
+    if (len(parts) != 7 or parts[0] != "TENSOR" or parts[1] != name or
+        parts[2] != "F64" or parts[3] != "2"):
+        fail ModelError("bad tensor header for " + name, idx + 1)
+    rows_raw: int = _parse_int(parts[4], idx + 1)!
+    rows: int = _check_extent(rows_raw, idx + 1)!
+    cols_raw: int = _parse_int(parts[5], idx + 1)!
+    cols: int = _check_extent(cols_raw, idx + 1)!
+    count: int = _parse_int(parts[6], idx + 1)!
+    if count != rows * cols:
+        fail ModelError("element count does not match its extents for " +
+                         name, idx + 1)
+    mut t = Tensor[F64](rows, cols)
+    mut cur: int = idx + 1
+    mut i: int = 0
+    while i < rows:
+        mut j: int = 0
+        while j < cols:
+            vline: str = _next_line(all, cur)!
+            v: float = _parse_float(vline, cur + 1)!
+            t[i, j] = v
+            cur = cur + 1
+            j = j + 1
+        i = i + 1
+    return t
+
+
+task save_tensor_f16(f: File, name: str, t: Tensor[F16]) -> int ! ModelError:
+    """The `save_tensor` pair, concrete for `F16` (DELTA D-M7). Every F16
+    value is exactly representable in binary64, so `str(t[i, j])` on the
+    widened read round-trips exactly."""
+    rows: int = len(t)
+    cols: int = len(t[0])
+    count: int = rows * cols
+    write(f, "TENSOR " + name + " F16 2 " + str(rows) + " " + str(cols) +
+             " " + str(count) + "\n")
+    mut i: int = 0
+    while i < rows:
+        mut j: int = 0
+        while j < cols:
+            write(f, str(t[i, j]) + "\n")
+            j = j + 1
+        i = i + 1
+    return count
+
+
+task load_tensor_f16(all: List[str], idx: int, name: str) -> Tensor[F16] ! ModelError:
+    """The `load_tensor` pair, concrete for `F16`."""
+    line: str = _next_line(all, idx)!
+    parts: List[str] = line.split(" ")
+    if (len(parts) != 7 or parts[0] != "TENSOR" or parts[1] != name or
+        parts[2] != "F16" or parts[3] != "2"):
+        fail ModelError("bad tensor header for " + name, idx + 1)
+    rows_raw: int = _parse_int(parts[4], idx + 1)!
+    rows: int = _check_extent(rows_raw, idx + 1)!
+    cols_raw: int = _parse_int(parts[5], idx + 1)!
+    cols: int = _check_extent(cols_raw, idx + 1)!
+    count: int = _parse_int(parts[6], idx + 1)!
+    if count != rows * cols:
+        fail ModelError("element count does not match its extents for " +
+                         name, idx + 1)
+    mut t = Tensor[F16](rows, cols)
+    mut cur: int = idx + 1
+    mut i: int = 0
+    while i < rows:
+        mut j: int = 0
+        while j < cols:
+            vline: str = _next_line(all, cur)!
+            v: float = _parse_float(vline, cur + 1)!
+            t[i, j] = v
+            cur = cur + 1
+            j = j + 1
+        i = i + 1
+    return t
+
+
+task save_tensor_bf16(f: File, name: str, t: Tensor[BF16]) -> int ! ModelError:
+    """The `save_tensor` pair, concrete for `BF16` (DELTA D-M7). Every BF16
+    value is exactly representable in binary64, so `str(t[i, j])` on the
+    widened read round-trips exactly."""
+    rows: int = len(t)
+    cols: int = len(t[0])
+    count: int = rows * cols
+    write(f, "TENSOR " + name + " BF16 2 " + str(rows) + " " + str(cols) +
+             " " + str(count) + "\n")
+    mut i: int = 0
+    while i < rows:
+        mut j: int = 0
+        while j < cols:
+            write(f, str(t[i, j]) + "\n")
+            j = j + 1
+        i = i + 1
+    return count
+
+
+task load_tensor_bf16(all: List[str], idx: int, name: str) -> Tensor[BF16] ! ModelError:
+    """The `load_tensor` pair, concrete for `BF16`."""
+    line: str = _next_line(all, idx)!
+    parts: List[str] = line.split(" ")
+    if (len(parts) != 7 or parts[0] != "TENSOR" or parts[1] != name or
+        parts[2] != "BF16" or parts[3] != "2"):
+        fail ModelError("bad tensor header for " + name, idx + 1)
+    rows_raw: int = _parse_int(parts[4], idx + 1)!
+    rows: int = _check_extent(rows_raw, idx + 1)!
+    cols_raw: int = _parse_int(parts[5], idx + 1)!
+    cols: int = _check_extent(cols_raw, idx + 1)!
+    count: int = _parse_int(parts[6], idx + 1)!
+    if count != rows * cols:
+        fail ModelError("element count does not match its extents for " +
+                         name, idx + 1)
+    mut t = Tensor[BF16](rows, cols)
+    mut cur: int = idx + 1
+    mut i: int = 0
+    while i < rows:
+        mut j: int = 0
+        while j < cols:
+            vline: str = _next_line(all, cur)!
+            v: float = _parse_float(vline, cur + 1)!
+            t[i, j] = v
+            cur = cur + 1
+            j = j + 1
+        i = i + 1
+    return t

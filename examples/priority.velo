@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: 0BSD
+# Task priority: `@priority[BAND]` declares which of the scheduler's ready
+# queues a task's spawned instances are queued in, and a spawn site can OVERRIDE
+# it for one child with `priority <TaskPriority>`. The scheduler keeps one queue
+# per band and always runs the highest band that has work — strict priority, not
+# a weight: a ready HIGH task runs ahead of every ready NORMAL one, however long
+# that one has waited, and LOW runs only when nothing above it is ready.
+# The bands are `velo.core.TaskPriority`, SIGNED with NORMAL = 0 in the middle
+# (gitea #31): CRITICAL -4 (reserved by convention for engine/core repair),
+# URGENT -3, HIGH -2, UTILITY -1, NORMAL 0 (the default), LOW +1,
+# BACKGROUND +2, DEFERRED +3 (conditions-gated at the C API, so not shown
+# here). Watch the ORDER below: `bulk` is spawned FIRST and prints near LAST.
+# Every child is queued before any runs, so only the band decides — and
+# within one band it is the order they were queued (`urgent` and `rush` are
+# both HIGH here).
+# A running task can also re-band ITSELF with `set_priority(...)`, which takes
+# effect at its next yield or wake — a band is read when a task is QUEUED.
+# Run it:  velo examples/priority.velo
+#   ->  first, urgent, rush, steady, usual, bulk, idle, d1, s1, s2, d2, 13
+"""Task priority: the scheduler runs the highest band that has ready work."""
+
+from velo.core import TaskPriority
+import time
+
+@priority[LOW]
+task bulk() -> int:
+    """Background work: spawned first, and runs last."""
+    print("bulk")
+    return 1
+
+@priority[HIGH]
+task urgent() -> int:
+    """Latency-sensitive: runs ahead of everything below HIGH."""
+    print("urgent")
+    return 2
+
+@priority[URGENT]
+task first() -> int:
+    """The most-important tier — above HIGH; spawned LAST, prints FIRST."""
+    print("first")
+    return 1
+
+@priority[UTILITY]
+task steady() -> int:
+    """Between HIGH and NORMAL: long-running, ahead of the default."""
+    print("steady")
+    return 1
+
+task usual() -> int:
+    """The unbanded default (NORMAL = 0 by representation)."""
+    print("usual")
+    return 1
+
+@priority[BACKGROUND]
+task idle_work() -> int:
+    """Runs on idle — after even LOW."""
+    print("idle")
+    return 1
+
+# Declared LOW, like `bulk` — and that matters for what this example PROVES.
+# A NORMAL task here would print second whether or not the override applied,
+# so the file would pass with the feature switched off. Being LOW, it prints
+# LAST without the clause and SECOND with it.
+@priority[LOW]
+task rush() -> int:
+    """Bulk by declaration, urgent at one call site."""
+    print("rush")
+    return 3
+
+@priority[HIGH]
+task demoter() -> int:
+    """Drops ITSELF to LOW (the set_priority API), then sleeps LONGER than
+    `stayer` — so `s2` precedes `d2` by wake time, deterministically. The
+    original form gave both the SAME sleep and let the band decide between
+    two simultaneously-ready tasks; that proof was real but raced the timer
+    drain under heavy contention (measured: one inversion in ~15 loaded
+    ladders — the drain can catch one wake in the microsecond gap between
+    the two sleep statements). The BAND-ordering proof lives in the first
+    Domain above, which has no timers to race; this block now demonstrates
+    the self-demotion API with a time-forced tail."""
+    print("d1")
+    set_priority(TaskPriority.LOW)
+    time.sleep(6)
+    print("d2")
+    return 1
+
+@priority[HIGH]
+task stayer() -> int:
+    """Sleeps less, so it provably resumes first."""
+    print("s1")
+    time.sleep(2)
+    print("s2")
+    return 2
+
+task main() -> int:
+    """Spawn the whole ladder in ROUGHLY REVERSE band order (idle first,
+    URGENT last). Nothing runs until this task parks on its first await, so
+    every child is queued by then and the bands — not the spawn order —
+    decide: first, urgent, rush, steady, usual, bulk, idle.
+
+    Two HIGH children run in the order they were queued.
+
+    Then a second Domain demonstrates the self-re-banding API: `demoter`
+    drops itself to LOW and sleeps LONGER than `stayer`, so `s2` precedes
+    `d2` by wake time (the band-vs-band race proof was retired as a measured
+    contention flake — see demoter's docstring; the behavioral pin for
+    set_priority lives in test_priority.c, where the enqueue is driven
+    deterministically)."""
+    mut total: int = 0
+    with Domain() as d:
+        g = spawn idle_work() inside d
+        a = spawn bulk() inside d
+        h = spawn usual() inside d
+        i = spawn steady() inside d
+        b = spawn urgent() inside d
+        c = spawn rush() inside d priority TaskPriority.HIGH
+        j = spawn first() inside d
+        x: int = await a
+        y: int = await b
+        z: int = await c
+        total = x + y + z
+        total = total + await g + await h
+        total = total + await i + await j
+    # …and the self-demotion block: `s2` precedes `d2` by wake time (see
+    # demoter's docstring for why the same-sleep band-race proof was
+    # retired as a measured contention flake).
+    with Domain() as e:
+        p = spawn demoter() inside e
+        q = spawn stayer() inside e
+        m: int = await p
+        n: int = await q
+        total = total + m + n
+    return total

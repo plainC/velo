@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# gitea #1300, an append onto a stored PLACE (`b.s = b.s + e`, `xs[1] =
+# xs[1] + e`, `d["k"] = d["k"] + e`, `b.inner.s = ...`, `xs[1].s = ...`): the
+# parser stamps it like a name's `s = s + e`, so it appends on the value's
+# buffer, in the long-lived region when the store is a long-lived one. In a
+# rewinding root loop, in a called task (a `mut` parameter), in a method
+# around a called task's region adoption, across parks with a reader task and
+# C keeping a pointer into the field, on a struct with an invariant, and a
+# fault. Old values and aliases are read back after.
+# The `scope_rewind_` prefix runs each under codegen_parity_asan;
+# tests/unit/test_lang_codegen_long_lived.c holds the absolute output and
+# tests/unit/test_lang_escape.c the verdicts.
+
+# @case scope_rewind_ll_field_append_contexts
+"""m"""
+
+struct Inner:
+    """A str field one level down."""
+    s: str
+
+struct Buf:
+    """A str field and a struct field."""
+    s: str
+    inner: Inner
+
+    def add(mut self, p: str):
+        """A method appends to self.s around a called task's own
+        accumulator, whose region is adopted between the two appends."""
+        self.s = self.s + "<" + twice(p) + ">"
+
+task twice(p: str) -> str:
+    """A called task's accumulator."""
+    mut out: str = ""
+    for c in p:
+        out = out + c + c
+    return out
+
+task fill(mut b: Buf, n: int):
+    """A `mut` parameter's field, appended in the call's region."""
+    for i in range(n):
+        b.s = b.s + f"{i % 10}"
+
+task main():
+    """Field, nested field, element, element field and dict value appends in
+    one rewinding loop; old values and aliases are read back after."""
+    mut b: Buf = Buf("", Inner(""))
+    mut xs: List[Buf] = [Buf("p", Inner("")), Buf("q", Inner(""))]
+    mut ys: List[str] = ["a", "b"]
+    mut d: Dict[str, str] = {"k": ""}
+    alias: Buf = xs[1]
+    mut kept: List[str] = []
+    for i in range(3000):
+        b.s = b.s + "x" + str(i % 7)
+        ys[1] = ys[1] + "y"
+        d["k"] = d["k"] + str(i % 10)
+        if i % 1000 == 0:
+            kept.append(b.s)
+    for i in range(3000):
+        b.inner.s = b.inner.s + "n"
+        xs[1].s = xs[1].s + "z"
+        if i % 1000 == 0:
+            kept.append(alias.s)
+    old: str = b.s
+    b.s = b.s + "!"
+    fill(b, 300)
+    mut w: Buf = Buf("", Inner(""))
+    for i in range(200):
+        w.add(str(i))
+    print(len(b.s), len(old), old[5990:6000], b.s[5995:6010])
+    print(len(b.inner.s), len(xs[0].s), len(alias.s), len(ys[1]), len(d["k"]))
+    print(len(w.s), w.s[0:20], w.s[len(w.s) - 12:len(w.s)])
+    for k in kept:
+        print(len(k), k[0:4])
+
+# @case scope_rewind_ll_field_append_parks
+"""m"""
+import time
+@extern[header="<string.h>", name="const char *"]
+struct CStr
+
+@extern[header="<string.h>", name="strchr", lib="c"]
+task c_strchr(s: str, c: i32) -> CStr
+
+@extern[header="<string.h>", name="strlen", lib="c"]
+task c_rest(s: CStr) -> int
+
+struct Buf:
+    """A str field."""
+    s: str
+
+task keeper(v: str, ready: Chan[int]) -> int:
+    """Take a C pointer, let the parent append, read it."""
+    p: CStr = c_strchr(v, 55)
+    send(ready, 1)
+    time.sleep(1)
+    return c_rest(p)
+
+task reader(c: Chan[str], n: int) -> int:
+    """Reads every value sent while the field kept growing."""
+    mut tot: int = 0
+    for i in range(n):
+        v: str = recv(c)
+        tot += len(v) + ord(v[len(v) - 1])
+    return tot
+
+task main():
+    """A field appended across parks: every pass sends the field's value,
+    and C keeps a pointer into it across a spawn."""
+    mut b: Buf = Buf("")
+    c: Chan[str] = Chan(400)
+    ready: Chan[int] = Chan()
+    for i in range(300):
+        b.s = b.s + f"{i % 10}"
+        send(c, b.s)
+        time.sleep(0)
+        b.s = b.s + "x"
+        if i == 150:
+            with Domain() as d:
+                h = spawn keeper(b.s, ready) inside d
+                g: int = recv(ready)
+                b.s = b.s + "QQQ"
+                n: int = await h
+                print(n, g)
+    with Domain() as d2:
+        r = spawn reader(c, 300) inside d2
+        t: int = await r
+        print(t)
+    print(len(b.s), b.s[0:12])
+
+# @case scope_rewind_ll_field_append_invariant
+"""m"""
+
+struct Lim:
+    """A struct with an invariant, checked at every field store."""
+    s: str
+    cap: int
+    where self.cap >= 0
+
+task main():
+    """Appends to a field of a struct with an invariant; a store that breaks
+    it faults after them."""
+    mut k: Lim = Lim("x", 10)
+    for i in range(400):
+        k.s = k.s + "yy"
+    print(len(k.s), k.s[0:5])
+    k.cap = -1
+    print(k.s)
+
+# @case scope_rewind_ll_field_append_fault
+"""m"""
+
+task main():
+    """A missing key faults at the append's read, after earlier appends."""
+    mut d: Dict[str, str] = {"a": ""}
+    for i in range(5):
+        d["a"] = d["a"] + str(i)
+        print(d["a"])
+    d["b"] = d["b"] + "x"
+    print(d["a"])

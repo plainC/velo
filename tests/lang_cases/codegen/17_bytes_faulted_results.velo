@@ -1,0 +1,3947 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: HTTP stop/drain, `bytes`,
+# faulted results, tensor optimisation and macro hygiene (#438).
+
+# @case native_http_stop_stuck_handler_drain_deadline
+"""A STUCK handler (an infinite loop -- `Handler.handle` cannot be
+fallible, so this stands in for a genuine bug or a peer that never lets a
+request finish) must not keep `serve_ready` from returning: once
+`drain_timeout` elapses past `stop`, the outstanding connection is
+cooperatively ended (`d.cancel()`) and the join completes. The client
+signals `connected_ch` once its request is written (same margin reasoning
+as the in-flight-completes pin above), then blocks on its OWN read with a
+generous 5s bound -- scored SEPARATELY from the expected clean close
+(`r=1`) rather than folded into it (`r=2`): without `d.cancel()` actually
+reaching the connection, this read would eventually hit ITS OWN 5s
+timeout and also raise an `IoError`, which would make this pin pass even
+with `d.cancel()` entirely removed if both outcomes shared one code
+(review-caught by planting exactly that removal). `r * 10 + srv_n` = 11:
+the client observed a clean close (1, not 2) and the loop accepted
+exactly one connection (1)."""
+from http import Handler, Request, Response, response, serve_ready, default_read_timeout_ms, default_write_timeout_ms
+import time
+struct StuckHandler:
+    """d"""
+    def handle(self, req: Request) -> Response:
+        """Never returns."""
+        while True:
+            time.sleep(10)
+        return response(200, "unreachable")
+
+task stuck_client(port: int, connected_ch: Chan[int], result_ch: Chan[int]) -> int:
+    """d"""
+    match connect("127.0.0.1", port):
+        case IoError(cpath, ccode):
+            send(connected_ch, 0)
+            send(result_ch, -1)
+            return -1
+        case c:
+            _ = sock_write(c, "GET / HTTP/1.0\r\n\r\n")
+            send(connected_ch, 1)
+            match sock_read(c, 4096, timeout=5000):
+                case IoError(rpath, rcode):
+                    send(result_ch, 2)
+                case data:
+                    if data == "":
+                        send(result_ch, 1)
+                    else:
+                        send(result_ch, 0)
+            close(c)
+            return 0
+
+task main() -> int:
+    """d"""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    connected_ch: Chan[int] = Chan()
+    result_ch: Chan[int] = Chan()
+    mut r: int = 0
+    mut srv_n: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, StuckHandler(), ready, 0,
+                                default_read_timeout_ms,
+                                default_write_timeout_ms, stop, 300) inside d
+        port: int = recv(ready)
+        cli = spawn stuck_client(port, connected_ch, result_ch) inside d
+        conn: int = recv(connected_ch)
+        time.sleep(50)
+        send(stop, 1)
+        r = recv(result_ch)
+        got: int = await cli
+        rs = await srv
+        match rs:
+            case IoError(ep, e):
+                srv_n = 0
+            case n:
+                srv_n = n
+    return r * 10 + srv_n
+
+# @case native_http_stop_closes_idle_keepalive
+"""An IDLE keep-alive connection (its one request already fully answered,
+no second request pending) must be CLOSED once the drain window elapses
+-- stop does not leave idle connections open forever. The client signals
+`answered_ch` the instant it has the full response, so `stop` is only
+ever sent once there is genuinely nothing left in flight but an idle
+socket; its own next read, bounded generously (3s, well past
+`drain_timeout=200`), must then observe a clean close (`""`)."""
+from http import Handler, Request, Response, response, serve_ready, default_read_timeout_ms, default_write_timeout_ms
+
+struct QuickHandlerIdle:
+    """d"""
+    def handle(self, req: Request) -> Response:
+        """d"""
+        return response(200, "ok")
+
+task idle_client(port: int, answered_ch: Chan[int], result_ch: Chan[int]) -> int:
+    """d"""
+    match connect("127.0.0.1", port):
+        case IoError(cpath, ccode):
+            send(answered_ch, 0)
+            send(result_ch, -1)
+            return -1
+        case c:
+            _ = sock_write(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            mut buf: str = ""
+            mut got_body: bool = False
+            while not got_body:
+                match sock_read(c, 4096, timeout=2000):
+                    case IoError(rpath, rcode):
+                        got_body = True
+                    case data:
+                        buf = buf + data
+                        if buf.find("ok") >= 0:
+                            got_body = True
+            send(answered_ch, 1)
+            match sock_read(c, 4096, timeout=3000):
+                case IoError(epath, ecode):
+                    send(result_ch, 2)
+                case edata:
+                    if edata == "":
+                        send(result_ch, 1)
+                    else:
+                        send(result_ch, 0)
+            close(c)
+            return 0
+
+task main() -> int:
+    """d"""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    answered_ch: Chan[int] = Chan()
+    result_ch: Chan[int] = Chan()
+    mut r: int = 0
+    mut srv_n: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, QuickHandlerIdle(), ready, 0,
+                                default_read_timeout_ms,
+                                default_write_timeout_ms, stop, 200) inside d
+        port: int = recv(ready)
+        cli = spawn idle_client(port, answered_ch, result_ch) inside d
+        ans: int = recv(answered_ch)
+        send(stop, 1)
+        r = recv(result_ch)
+        got: int = await cli
+        rs = await srv
+        match rs:
+            case IoError(ep, e):
+                srv_n = 0
+            case n:
+                srv_n = n
+    return r * 10 + srv_n
+
+# @case native_http_stop_no_fd_leak
+"""FD-COUNT DISCIPLINE (gitea #246's own pattern, `native_file_spawn_move_
+closes_at_child_exit`): the number of entries in `/proc/self/fd`
+(`path.dir_request`) before anything opens must equal the count after a
+FULL stop/drain lifecycle -- the listener and the one accepted
+connection's Socket both have to be closed, not merely the common-case
+accept loop (G7's existing pin already covers a plain `max_conns` exit).
+The counts themselves are NOT compared across backends (the VM runs
+in-process under the unit harness, native as a subprocess, so their
+absolute counts legitimately differ -- only the BEFORE/AFTER equality, on
+each side independently, is the pin, exactly as #246's own case
+documents). `ok * 10 + r` = 11: the request completed (1) and the fd count
+was restored (1)."""
+from http import Handler, Request, Response, response, serve_ready, default_read_timeout_ms, default_write_timeout_ms
+from path import dir_request
+
+task fd_count() -> int:
+    """The open descriptors, /proc/self/fd's entries; -1 when unreadable."""
+    match dir_request("/proc/self/fd"):
+        case IoError(p, code):
+            return -1
+        case n:
+            return n
+
+struct FdHandler:
+    """d"""
+    def handle(self, req: Request) -> Response:
+        """d"""
+        return response(200, "ok")
+
+task fd_client(port: int, answered_ch: Chan[int]) -> int:
+    """d"""
+    match connect("127.0.0.1", port):
+        case IoError(cpath, ccode):
+            send(answered_ch, 0)
+            return -1
+        case c:
+            _ = sock_write(c, "GET / HTTP/1.0\r\n\r\n")
+            mut buf: str = ""
+            mut done: bool = False
+            while not done:
+                match sock_read(c, 4096, timeout=2000):
+                    case IoError(rpath, rcode):
+                        done = True
+                    case data:
+                        if data == "":
+                            done = True
+                        else:
+                            buf = buf + data
+            close(c)
+            send(answered_ch, 1)
+            return 0
+
+task main() -> int:
+    """d"""
+    before: int = fd_count()
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    answered_ch: Chan[int] = Chan()
+    mut ok: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, FdHandler(), ready, 0,
+                                default_read_timeout_ms,
+                                default_write_timeout_ms, stop, 500) inside d
+        port: int = recv(ready)
+        cli = spawn fd_client(port, answered_ch) inside d
+        a: int = recv(answered_ch)
+        send(stop, 1)
+        got: int = await cli
+        rs = await srv
+        match rs:
+            case IoError(ep, e):
+                ok = 0
+            case n:
+                ok = n
+    after: int = fd_count()
+    mut r: int = 0
+    if after == before:
+        r = 1
+    return ok * 10 + r
+
+
+# @case tensor_opt_cse_fires_exact
+"""gitea #204: `@tensor_opt`'s CSE pass (the ONLY pass this macro
+performs -- see stdlib/tensoropt.velo's own header for why constant
+folding and dead-code elimination were REMOVED after four review
+rounds) over a duplicated pure elementwise tensor expression. `a * b`
+is computed twice (`x`, `y`) over two explicitly `Tensor`-typed, never-
+reassigned parameters, with nothing risky anywhere in the body, so the
+opt sibling must hoist it into one shared temp. The decorated task
+returns a TENSOR (not a scalar via `.sum()`, which is not in this
+macro's closed elementwise whitelist and so would make the WHOLE body
+"risky" from that point back -- `main` calls `.sum()` itself, outside
+the decorated task, to compare). `cse_calc`/`cse_calc_opt` must agree
+bit-for-bit. Encoding (set on FAILURE): 2 = the two sums disagree."""
+from tensoropt import *
+
+
+task _topt_case_fill(mut t: Tensor[F32, [2, 2]], base: float) -> None:
+    """Write distinct, deterministic values into every cell."""
+    mut i: int = 0
+    while i < 2:
+        mut j: int = 0
+        while j < 2:
+            t[i, j] = base + float(i * 2 + j)
+            j += 1
+        i += 1
+
+
+@tensor_opt
+task cse_calc(a: Tensor[F32, [2, 2]], b: Tensor[F32, [2, 2]]) -> Tensor[F32, [2, 2]]:
+    """z = (a*b) + (a*b), computed via two textually-identical
+    statements over two Tensor-typed, never-reassigned parameters."""
+    x: Tensor[F32, [2, 2]] = a * b
+    y: Tensor[F32, [2, 2]] = a * b
+    z: Tensor[F32, [2, 2]] = x + y
+    return z
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    mut a: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    mut b: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    _topt_case_fill(a, 1.0)
+    _topt_case_fill(b, 5.0)
+    orig: float = cse_calc(a, b).sum()
+    opt: float = cse_calc_opt(a, b).sum()
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_impure_dup_not_merged_exact
+"""gitea #204 review finding B6 (and the whole reason this macro's
+whitelist admits NO call of any kind, not just no tensor methods): a
+call to a user task, however many times it is textually repeated, is
+NEVER in the closed elementwise-arithmetic whitelist, so it is never a
+CSE candidate -- both calls must still run. `impure_dup`/
+`impure_dup_opt` must agree bit-for-bit (and each call must run TWICE,
+checked by the companion absolute pin). Encoding (set on FAILURE):
+2 = the two sums disagree."""
+from tensoropt import *
+
+
+task noisy(t: Tensor[F32, [2, 2]]) -> Tensor[F32, [2, 2]]:
+    """Side-effecting on purpose."""
+    print("tensor_opt_impure_dup_not_merged_exact: tick")
+    return t
+
+
+@tensor_opt
+task impure_dup(a: Tensor[F32, [2, 2]]) -> Tensor[F32, [2, 2]]:
+    """Two textually-identical calls -- never a CSE candidate, since no
+    call is ever in the whitelist."""
+    x: Tensor[F32, [2, 2]] = noisy(a)
+    y: Tensor[F32, [2, 2]] = noisy(a)
+    return x + y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    mut a: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    a[0, 0] = 1.0
+    a[1, 1] = 2.0
+    orig: float = impure_dup(a).sum()
+    opt: float = impure_dup_opt(a).sum()
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_self_reassign_not_merged_exact
+"""gitea #204 review finding B1: a name that is ITSELF reassigned
+anywhere in the task (`x = x * 2`) is never a safe leaf
+(`_topt_safe_leaves` requires a leaf to be the target of NO `Assign`
+anywhere in the task) -- so `x`'s own reassignment statement is never
+registered as a CSE candidate at all, and a LATER textually-identical
+expression (`z = x * 2`, reading the POST-reassignment `x`) correctly
+computes a DIFFERENT value and is never merged with anything either.
+`self_reassign`/`self_reassign_opt` must agree bit-for-bit. Encoding
+(set on FAILURE): 2 = the two results disagree."""
+from tensoropt import *
+
+
+@tensor_opt
+task self_reassign(x0: int) -> int:
+    """`x = x * 2` reassigns `x`, so `x` is never a safe leaf; `z = x *
+    2` reads the POST-reassignment value, a different computation from
+    the first statement's own RHS despite the identical text."""
+    mut x: int = x0
+    x = x * 2
+    z: int = x * 2
+    return z
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    orig: int = self_reassign(3)
+    opt: int = self_reassign_opt(3)
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_mutated_not_merged_exact
+"""gitea #204 review finding B5: an in-place element write
+(`a[0, 0] = ...`) between two occurrences of a pure expression reading
+`a` must block the merge -- `_topt_stmt_is_risky` flags ANY `Assign` to
+a non-bare-identifier target (an `Index`/`MultiIndex`/`Attr` write) as
+risky, and the aliasing gate declines any merge whose candidate's first
+occurrence has a risky statement anywhere between it and the end of the
+block. `mutated`/`mutated_opt` must agree bit-for-bit. Encoding (set on
+FAILURE): 2 = the two results disagree."""
+from tensoropt import *
+
+
+@tensor_opt
+task mutated(mut a: Tensor[F32, [2, 2]], b: Tensor[F32, [2, 2]]) -> Tensor[F32, [2, 2]]:
+    """`a[0, 0]` is overwritten in place between the two `a * b`
+    occurrences -- the merge must be declined regardless of `a` itself
+    never being REASSIGNED as a whole (it is only mutated in place,
+    which `_topt_safe_leaves` does not track at all; the aliasing gate
+    is what catches this, independently)."""
+    x: Tensor[F32, [2, 2]] = a * b
+    a[0, 0] = 9.0
+    y: Tensor[F32, [2, 2]] = a * b
+    return x + y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    mut a: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    mut a2: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    mut b: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    mut i: int = 0
+    while i < 2:
+        mut j: int = 0
+        while j < 2:
+            a[i, j] = float(i * 2 + j) + 1.0
+            a2[i, j] = float(i * 2 + j) + 1.0
+            b[i, j] = float(i * 2 + j) + 5.0
+            j += 1
+        i += 1
+    orig: float = mutated(a, b).sum()
+    opt: float = mutated_opt(a2, b).sum()
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_untyped_result_declines_whole_exact
+"""gitea #204: a local with NO explicit type annotation is never a safe
+leaf (`_topt_safe_leaves` only trusts an EXPLICIT `Tensor`/primitive
+annotation -- a type is never INFERRED, the single largest source of
+the removed design's 21 findings), and the aliasing gate's
+`risky_suffix` is a BACKWARD-OR over the WHOLE rest of the block (this
+module's header, point 4) -- not merely "between the two occurrences"
+-- so a read of an untyped name ANYWHERE downstream (here, `return
+x + y`, where `x`/`y` are themselves unannotated) is conservatively
+`_topt_stmt_is_risky` (its value is not provably whitelist-pure) and
+poisons every earlier candidate in the same block, including the
+otherwise-mergeable `a * b` pair. A missed optimization, never a
+correctness concern: `untyped_result`/`untyped_result_opt` must still
+agree bit-for-bit, and the companion absolute pin confirms NO merge
+was attempted at all. Encoding (set on FAILURE): 2 = the two results
+disagree."""
+from tensoropt import *
+
+
+@tensor_opt
+task untyped_result(a: Tensor[F32, [2, 2]], b: Tensor[F32, [2, 2]]) -> Tensor[F32, [2, 2]]:
+    """`x`/`y` have no explicit type annotation, so `return x + y`
+    reads two names `_topt_safe_leaves` never admits -- conservatively
+    risky, which blocks CSE for the WHOLE block, even though `a * b`'s
+    own two occurrences are themselves built only from safe leaves."""
+    x = a * b
+    y = a * b
+    return x + y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    mut a: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    mut b: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    mut i: int = 0
+    while i < 2:
+        mut j: int = 0
+        while j < 2:
+            a[i, j] = float(i * 2 + j) + 1.0
+            b[i, j] = float(i * 2 + j) + 5.0
+            j += 1
+        i += 1
+    orig: float = untyped_result(a, b).sum()
+    opt: float = untyped_result_opt(a, b).sum()
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_control_flow_declines_whole_task_exact
+"""gitea #204: a task whose top-level body contains ANY control-flow
+statement (`if`/`while`/`for`) ANYWHERE is left COMPLETELY UNTOUCHED by
+this macro (`_topt_body_is_straight_line`) -- not merely declined for
+the pair straddling it, the whole task. `control_flow`/
+`control_flow_opt` must agree bit-for-bit (trivially, since the opt
+sibling's body is byte-identical to the original -- the companion
+absolute pin confirms the kernel call still appears TWICE, i.e. no
+merge was attempted at all). Encoding (set on FAILURE): 2 = the two
+results disagree."""
+from tensoropt import *
+
+
+@tensor_opt
+task control_flow(a: Tensor[F32, [2, 2]], b: Tensor[F32, [2, 2]],
+                  c: bool) -> Tensor[F32, [2, 2]]:
+    """An `if` anywhere in the top-level body disables this macro for
+    the WHOLE task, even though the duplicate pair below is otherwise
+    exactly the shape `tensor_opt_cse_fires_exact` merges."""
+    x: Tensor[F32, [2, 2]] = a * b
+    y: Tensor[F32, [2, 2]] = a * b
+    if c:
+        pass
+    return x + y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    mut a: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    mut b: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    mut i: int = 0
+    while i < 2:
+        mut j: int = 0
+        while j < 2:
+            a[i, j] = float(i * 2 + j) + 1.0
+            b[i, j] = float(i * 2 + j) + 5.0
+            j += 1
+        i += 1
+    orig: float = control_flow(a, b, True).sum()
+    opt: float = control_flow_opt(a, b, True).sum()
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_hygienic_temp_name_exact
+"""gitea #204 review finding B7: a user local already named
+`topt_cse_1` must not be clobbered by this macro's own hoisted temp --
+the minted name must skip every name already taken anywhere in the
+task. `hygiene`/`hygiene_opt` must agree bit-for-bit (and the opt
+sibling's own emitted C, checked by the companion absolute pin, must
+keep the user's `topt_cse_1` AND mint a differently-named temp).
+Encoding (set on FAILURE): 2 = the two results disagree."""
+from tensoropt import *
+
+
+@tensor_opt
+task hygiene(a: Tensor[F32, [2, 2]], b: Tensor[F32, [2, 2]]) -> Tensor[F32, [2, 2]]:
+    """`topt_cse_1` is the CALLER's own name, deliberately colliding
+    with this macro's own minting scheme."""
+    topt_cse_1: float = 100.0
+    x: Tensor[F32, [2, 2]] = a * b
+    y: Tensor[F32, [2, 2]] = a * b
+    z: Tensor[F32, [2, 2]] = x + y
+    w: Tensor[F32, [2, 2]] = z + topt_cse_1
+    return w
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    mut a: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    mut b: Tensor[F32, [2, 2]] = Tensor[F32, [2, 2]]()
+    mut i: int = 0
+    while i < 2:
+        mut j: int = 0
+        while j < 2:
+            a[i, j] = float(i * 2 + j) + 1.0
+            b[i, j] = 1.0
+            j += 1
+        i += 1
+    orig: float = hygiene(a, b).sum()
+    opt: float = hygiene_opt(a, b).sum()
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_param_shadow_declines_whole_task_exact
+"""gitea #204 review finding D3 (latent silent break, post-ship
+hardening): `_topt_safe_leaves`'s "explicit annotation, never assigned,
+Let-bound once" test had no way to tell a `Let` that SHADOWS a
+parameter apart from an ordinary fresh local -- a read of the shadowed
+name BEFORE the Let (denoting the PARAMETER) and a read AFTER (denoting
+the NEW local) were both folded into ONE safe leaf, so `task f(a: int)
+-> int: x: int = a + 1; a: int = 10; y: int = a + 1; return x*100 + y`
+would merge `y` with `x` (202 instead of 211) -- masked TODAY only by
+the separate, pre-existing macro-system gap gitea #355 (a read before a
+shadowing Let is refused in a sibling: that exact probe does not
+compile at all right now). This case shadows the parameter with NO read
+before the Let instead, so it compiles today: `_topt_let_shadows_outer_
+name` now declines the WHOLE task UNCONDITIONALLY on the name collision
+alone, regardless of read order -- the macro cannot tell this safe sub-
+case apart from the unsafe one using only `td`'s own structure.
+`param_shadow`/`param_shadow_opt` must agree bit-for-bit (trivially,
+body-identical -- the companion absolute pin confirms `a + 1` still
+appears TWICE, unmerged). Encoding (set on FAILURE): 2 = the two
+results disagree."""
+from tensoropt import *
+
+
+@tensor_opt
+task param_shadow(a: int) -> int:
+    """`a` (the parameter) is shadowed by a same-named `Let` with no
+    read of `a` before it -- `p`/`q` both read the POST-shadow value,
+    so merging them would in fact be safe here, but the gate declines
+    unconditionally rather than try to prove that."""
+    a: int = 10
+    p: int = a + 1
+    q: int = a + 1
+    return p * 100 + q
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    orig: int = param_shadow(1)
+    opt: int = param_shadow_opt(1)
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_const_shadow_read_before_let_declines_whole_task_exact
+"""gitea #355 (docs/tensor-macro-design.md section 17.2/17.7):
+`_topt_read_before_let` is the GENERAL form of the shadowing hazard --
+ANY read of a name before a `Let` that shadows it, over parameters AND
+module-level `const`s alike -- and until #355's fix, NO compiling
+`@tensor_opt` program could ever reach its TRUE answer: a task-item
+macro's sibling failed to reify with `error: unbound name 'g'`
+whenever the body read a name before a same-named shadowing `Let`
+(macro_item_binder_is_outer_name, typecheck_macro.c, fixed this
+slice). This is the first end-to-end pin of the general case: `g` is a
+module-level `const`, read by `x` BEFORE the `Let` that shadows it, so
+`_topt_read_before_let` answers True and CSE declines the WHOLE task
+-- `g + a` must survive TWICE, unmerged, in the `_opt` sibling (the
+companion absolute pin)."""
+from tensoropt import *
+
+const g: int = 5
+
+
+@tensor_opt
+task const_shadow_read_before_let(a: int) -> int:
+    """Reads the module-level `g` before a `Let` of the same name
+    shadows it."""
+    x: int = g + a
+    g: int = 10
+    y: int = g + a
+    return x * 100 + y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    orig: int = const_shadow_read_before_let(1)
+    opt: int = const_shadow_read_before_let_opt(1)
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_self_init_shadow_declines_whole_task_exact
+"""gitea #355 continued: the SELF-INITIALIZER shape. `g: int = g + a`
+reads the OUTER `g` on its own right-hand side while binding the LOCAL
+`g` on its left -- `_topt_read_before_let`'s scan includes the Let's
+own initializer for exactly this reason (its own doc's `j <= i`
+example), so it answers True here too and CSE declines the whole task;
+`g + a` again survives TWICE, unmerged, in the `_opt` sibling."""
+from tensoropt import *
+
+const g: int = 5
+
+
+@tensor_opt
+task self_init_shadow(a: int) -> int:
+    """`g`'s own initializer reads the module-level `g` it shadows."""
+    g: int = g + a
+    y: int = g + a
+    return y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    orig: int = self_init_shadow(1)
+    opt: int = self_init_shadow_opt(1)
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_opaque_ternary_declines_whole_task_exact
+"""gitea #204 review finding D2: an `Opaque` expression (a ternary,
+here) buried inside an otherwise-admitted `Let`'s own bound expression
+used to be invisible to `_topt_body_is_straight_line`'s per-STATEMENT
+check, even though this module's header already promised "Opaque
+ANYWHERE" -- `_topt_stmt_has_opaque`/`_topt_expr_has_opaque` now walk
+every admitted statement's own expression tree, not merely its
+top-level kind, so a ternary anywhere disables the WHOLE task, same as
+an `if` STATEMENT already does (`tensor_opt_control_flow_declines_
+whole_task_exact`'s shape, but the ternary here sits INSIDE `q`'s own
+bound expression, not at the statement's own top level, which is
+exactly what the fix had to start catching). `opaque_ternary`/
+`opaque_ternary_opt` must agree bit-for-bit (trivially, body-identical
+-- the companion absolute pin confirms the otherwise-mergeable `a * b`
+pair still appears TWICE, i.e. no merge was attempted at all).
+Encoding (set on FAILURE): 2 = the two results disagree."""
+from tensoropt import *
+
+const opaque_ternary_const: int = 99
+
+@tensor_opt
+task opaque_ternary(a: int, b: int) -> int:
+    """The ternary in `q`'s own initializer reflects as `Opaque` --
+    `a * b`'s own duplicate pair below is otherwise exactly the shape
+    `tensor_opt_cse_fires_exact` merges."""
+    q: int = opaque_ternary_const if a > 0 else 0
+    x: int = a * b
+    y: int = a * b
+    return q + x + y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    orig: int = opaque_ternary(3, 4)
+    opt: int = opaque_ternary_opt(3, 4)
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_opaque_comprehension_declines_whole_task_exact
+"""gitea #204 review finding D2, the comprehension variant: a list
+comprehension also reflects as `Opaque` (it is not in the curated
+`ast.Expr` surface), so it disables the WHOLE task by the same rule as
+the ternary case above. `compr_case`/`compr_case_opt` must agree
+bit-for-bit (trivially, body-identical -- the companion absolute pin
+confirms the otherwise-mergeable `a * b` pair still appears TWICE).
+Encoding (set on FAILURE): 2 = the two results disagree."""
+from tensoropt import *
+
+
+@tensor_opt
+task compr_case(a: int, b: int) -> int:
+    """The comprehension binding `lst` reflects as `Opaque`."""
+    lst: List[int] = [i for i in range(3)]
+    x: int = a * b
+    y: int = a * b
+    return len(lst) + x + y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    orig: int = compr_case(3, 4)
+    opt: int = compr_case_opt(3, 4)
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_opaque_lambda_declines_whole_task_exact
+"""gitea #204 review finding D2, the lambda variant: a lambda
+expression also reflects as `Opaque`, so it disables the WHOLE task by
+the same rule as the ternary/comprehension cases above.
+`lambda_case`/`lambda_case_opt` must agree bit-for-bit (trivially,
+body-identical -- the companion absolute pin confirms the otherwise-
+mergeable `a * b` pair still appears TWICE). Encoding (set on
+FAILURE): 2 = the two results disagree."""
+from tensoropt import *
+
+
+@tensor_opt
+task lambda_case(a: int, b: int) -> int:
+    """The lambda binding `f` reflects as `Opaque`."""
+    f: (int) -> int = lambda v: v + 1
+    x: int = a * b
+    y: int = a * b
+    return f(0) + x + y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    orig: int = lambda_case(3, 4)
+    opt: int = lambda_case_opt(3, 4)
+    if orig != opt:
+        return 2
+    return 1
+
+# @case tensor_opt_opaque_in_assign_declines_whole_task_exact
+"""gitea #204 focused review N1: the `Opaque`-anywhere gate
+(`_topt_stmt_has_opaque`) must see an `Opaque` expression in an
+`Assign`'s VALUE, not only in a `Let` initializer. The ternary sits
+AFTER the otherwise-mergeable `a * b` pair, so a gate that missed this
+position would let the pair merge -- the companion absolute pin counts
+`(a * b)` twice in the `_opt` sibling. Encoding (set on FAILURE): 2 =
+the two results disagree."""
+from tensoropt import *
+
+@tensor_opt
+task opaque_assign(a: int, b: int) -> int:
+    """The ternary in the Assign value reflects as `Opaque`."""
+    mut q: int = 0
+    x: int = a * b
+    y: int = a * b
+    q = 5 if a > 0 else 0
+    return q + x + y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    orig: int = opaque_assign(3, 4)
+    opt: int = opaque_assign_opt(3, 4)
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_opaque_in_return_declines_whole_task_exact
+"""gitea #204 focused review N1: an `Opaque` expression in a `Return`
+disables the WHOLE task, the same as one in a `Let` initializer -- the
+ternary is in the final `return`, after the mergeable `a * b` pair.
+Encoding (set on FAILURE): 2 = the two results disagree."""
+from tensoropt import *
+
+@tensor_opt
+task opaque_return(a: int, b: int) -> int:
+    """The ternary in the return value reflects as `Opaque`."""
+    x: int = a * b
+    y: int = a * b
+    return x + y + (1 if a > 0 else 0)
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    orig: int = opaque_return(3, 4)
+    opt: int = opaque_return_opt(3, 4)
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case tensor_opt_opaque_in_exprstmt_declines_whole_task_exact
+"""gitea #204 focused review N1: an `Opaque` expression inside an
+`ExprStmt` (a call's argument, here) disables the WHOLE task -- the
+ternary is in a `print` after the mergeable `a * b` pair. Encoding (set
+on FAILURE): 2 = the two results disagree."""
+from tensoropt import *
+
+@tensor_opt
+task opaque_exprstmt(a: int, b: int) -> int:
+    """The ternary inside the print argument reflects as `Opaque`."""
+    x: int = a * b
+    y: int = a * b
+    print(1 if a > 0 else 0)
+    return x + y
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling."""
+    orig: int = opaque_exprstmt(3, 4)
+    opt: int = opaque_exprstmt_opt(3, 4)
+    if orig != opt:
+        return 2
+    return 1
+
+
+# @case native_bytes_literal_escapes
+"""m"""
+task main() -> int:
+    """gitea #356 S1: the b"…" literal lowers through the SAME binary-safe
+    paths as a str's (VM store_str_lit + MAKE_STRING, native velo_cgstr_lit
+    with 3-digit-octal emit_c_string), so every escape — \\n \\t \\r \\0 \\\\
+    \\" \\xHH in either case — decodes to the same byte on both backends and an
+    embedded NUL survives len(). Each equality is a 0/1 digit of the result."""
+    a: bytes = b"a\x00\xff"
+    q: bytes = b"q\"\\\n\t\r\0\x7f\x41\xFF"
+    e: bytes = b""
+    mut r: int = 0
+    r = r + len(a)
+    r = r + len(q) * 10
+    r = r + len(e) * 1000
+    r = r + int(a == b"a\x00\xff") * 10000
+    r = r + int(b"\x41" == b"A") * 100000
+    r = r + int(b"\xFF" == b"\xff") * 1000000
+    r = r + int(b"\0" == b"\x00") * 10000000
+    r = r + int(b"\n\t\r" == b"\x0a\x09\x0d") * 100000000
+    r = r + int(b"\"\\" == b"\x22\x5c") * 1000000000
+    r = r + int(b"a\x00" != b"a") * 10000000000
+    return r
+
+# @case native_bytes_ops
+"""m"""
+task mk() -> bytes:
+    """a task returning bytes (the rebinding of a str-shaped result)"""
+    return b"hi"
+
+task main() -> int:
+    """gitea #356 S1: len / + / == / != over bytes ride the str helpers
+    (CONCAT_STR / EQ_STR on the VM, velo_cgstr_concat / velo_cgstr_eq
+    natively) under the distinct static type; bytes + bytes -> bytes."""
+    a: bytes = b"ab"
+    e: bytes = b""
+    c: bytes = a + b"\x00" + e + mk()
+    mut r: int = 0
+    r = r + len(c)
+    r = r + int(c == b"ab\x00hi") * 10
+    r = r + int(c != a) * 100
+    r = r + int(a + e == a) * 1000
+    r = r + int(e + e == b"") * 10000
+    r = r + int(mk() == b"hi") * 100000
+    r = r + len(a + a + a) * 1000000
+    return r
+
+# @case native_bytes_print_repr
+"""m"""
+struct Holder:
+    b: bytes
+
+task ident[T](x: T) -> T:
+    """a generic binding T = bytes is an ordinary scalar binding"""
+    return x
+
+task main() -> int:
+    """gitea #356 S1 (DEC-B-4): print(b) and every NESTED render show the
+    re-parseable repr b"…" — printable ASCII verbatim, \\" and \\\\ escaped,
+    every other byte \\xHH — on both backends through the one bytesrepr.h
+    codec. Top level, inside a list, a tuple position, a struct field, a
+    generic result, and the print(…, file=f) sink (read back as a str)."""
+    a: bytes = b"a\x00\xff"
+    q: bytes = b"q\"\\\n\t\r\0\x7f\x41"
+    e: bytes = b""
+    print(a)
+    print(e)
+    print(q)
+    print([a, e, q])
+    t: Tuple[bytes, int] = (b"tu", 1)
+    print(t)
+    h: Holder = Holder(b"\x01field")
+    print(h.b)
+    print(ident(b"gen"))
+    match open("velo_bytes_print.tmp", "w"):
+        case IoError(bad, code):
+            print("open failed")
+            return 2
+        case f:
+            print(b"x\x00", file=f)
+            close(f)
+    match open("velo_bytes_print.tmp", "r"):
+        case IoError(bad2, code2):
+            print("open failed")
+            return 3
+        case g:
+            back: str = read(g)
+            print(back)
+            close(g)
+    return len(a) + len(q)
+
+# @case native_bytes_local_name
+"""m"""
+task main() -> int:
+    """gitea #356 S1 (DEC-B-14): `bytes` is reserved in TYPE positions only;
+    a LOCAL named `bytes` is a usable value on both backends (the call
+    `bytes(...)` resolves at the call site, after the shadow test)."""
+    a: bytes = b"xyz"
+    bytes: int = len(a)
+    mut r: int = bytes * 10
+    r = r + bytes
+    return r
+
+# @case native_bytes_errunion_dedup
+"""m"""
+error struct Oops:
+    text: str
+
+task fb(flag: bool) -> bytes ! Oops:
+    """a fallible bytes result"""
+    if flag:
+        fail Oops("no")
+    return b"ok\x00"
+
+task fs(flag: bool) -> str ! Oops:
+    """the str twin: the SAME errunion C typedef (ctype-keyed name)"""
+    if flag:
+        fail Oops("no")
+    return "ok"
+
+task main() -> int:
+    """gitea #356 S1, the design's flagged point verified by construction:
+    `bytes ! Oops` and `str ! Oops` in ONE program name one C union (the
+    per-program errunion registry dedups on the ctype-keyed C name, not the
+    velo type pointer) — this compiles and runs, where a double typedef
+    would not compile."""
+    mut r: int = 0
+    match fb(False):
+        case Oops(t):
+            print(t)
+        case bb:
+            print(bb)
+            r = r + len(bb)
+    match fb(True):
+        case Oops(t2):
+            print(t2)
+            r = r + 10
+        case bb2:
+            print(bb2)
+    match fs(False):
+        case Oops(t3):
+            print(t3)
+        case ss:
+            print(ss)
+            r = r + len(ss) * 100
+    return r
+
+# @case native_bytes_match_literal
+"""m"""
+task classify(b: bytes) -> int:
+    """a bytes literal pattern on a bytes subject is the typed str-pattern
+    path on both backends (EQ_STR / velo_cgstr_eq); DEC-B-13"""
+    match b:
+        case b"GET ":
+            return 1
+        case b"\x00\xff":
+            return 2
+        case _:
+            return 3
+
+task main() -> int:
+    """gitea #356 S1: match on bytes literals, incl. an embedded NUL"""
+    return classify(b"GET ") * 100 + classify(b"\x00\xff") * 10 + classify(b"x")
+
+# @case native_bytes_await_result
+"""m"""
+async task child(b: bytes) -> bytes:
+    """a bytes spawn argument (E1 SHARE) and a bytes result (E5 COPY)"""
+    return b + b"\x00y"
+
+task main() -> int:
+    """gitea #356 S1: a `-> bytes` child result awaited and select-captured.
+    PINS TWO VM ARMS the design's survey said were not needed (cow_value_kind
+    / result_borrows_pool, vm.c): without them the awaited bytes was never
+    re-minted into the awaiter's pool — the VM SIGSEGV'd on print, and the
+    select capture read a garbage length. Natively the crossing is the str
+    row by ctype (velo_cgstr_dup on E5/E6)."""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn child(b"x") inside d
+        v: bytes = await h
+        print(v)
+        r = len(v)
+        h2 = spawn child(b"ab") inside d
+        select:
+            case w = await h2:
+                print(w)
+                r = r + len(w) * 10
+    return r
+
+# @case native_bytes_index
+"""m"""
+task main() -> int:
+    """gitea #356 S2 (design §4.2): `b[i]` is the byte as an INT 0..255 —
+    unsigned, so \\xff reads 255 — with str's bounds rule (a negative index
+    counts from the end). VM: the INDEX arm keys on the opcode's static
+    kind before container_tag folds BYTES onto STRING; native:
+    velo_cgstr_byte (type_is_bytes reader 6). 97 0 255 255 97 / True True
+    / 55."""
+    b: bytes = b"a\x00\xff"
+    print(b[0], b[1], b[2], b[-1], b[-3])
+    x: int = b[2]
+    print(x == 255, b[0] == 97)
+    return b[2] + b[1] - 200
+
+# @case native_bytes_index_oob_faults
+"""m"""
+task main() -> int:
+    """gitea #356 S2: an out-of-range `b[i]` FAULTS on both backends with
+    str's `index out of range` (the VM's message; the latch natively) —
+    the harness's E marker, after the in-range print. -> E"""
+    b: bytes = b"ab"
+    print(b[1])
+    print(b[2])
+    return 0
+
+# @case native_bytes_index_empty_faults
+"""m"""
+task main() -> int:
+    """gitea #356 S2: `b""[-1]` FAULTS — a negative index on an empty bytes
+    stays out of range after the from-the-end adjustment. -> E"""
+    e: bytes = b""
+    print(e[-1])
+    return 0
+
+# @case native_bytes_slice
+"""m"""
+task main() -> int:
+    """gitea #356 S2 (design §4.3): slicing a bytes yields a fresh bytes
+    through str's SLICE/velo_cgstr_slice(_step) — Python clamping (past
+    the end, start > stop, both open), negative bounds, a step incl. a
+    negative one. Rendered as the repr so every byte is visible. 5."""
+    b: bytes = b"a\x00\xffbcd"
+    print(b[1:3])
+    print(b[:2], b[2:], b[:], b[-2:], b[1:100], b[100:200], b[3:1])
+    print(b[::2], b[::-1], b[1:5:2], b[5:0:-2])
+    s: bytes = b[0:2]
+    print(len(s), s == b"a\x00")
+    return len(b[1:100])
+
+# @case native_bytes_slice_zero_step_faults
+"""m"""
+task main() -> int:
+    """gitea #356 S2: a DYNAMIC zero step faults exactly as `s[::0]` does
+    (`slice step must not be zero`); a literal zero is a compile error. -> E"""
+    b: bytes = b"abc"
+    mut st: int = 1
+    st = st - 1
+    print(b[::st])
+    return 0
+
+# @case native_bytes_iter
+"""m"""
+task main() -> int:
+    """gitea #356 S2 (design §4.7): `for x in b` yields each byte as an INT
+    — the plain for (through \\x00 and \\xff), a list comprehension, a
+    filtered one, and the empty bytes. VM: FOR_ITER keys on the packed
+    static kind; native: binding_ctype gives the loop var CT_INT and the
+    bind is velo_cgstr_byte_at (type_is_bytes readers 2 and 3). The
+    byte total 0+97+255 = 352."""
+    b: bytes = b"\x00a\xff"
+    mut total: int = 0
+    for x in b:
+        total = total + x
+        print(x)
+    xs: List[int] = [y for y in b]
+    print(xs)
+    ys: List[int] = [y * 2 for y in b"\x01\x02" if y > 1]
+    print(ys)
+    mut n: int = 0
+    for q in b"":
+        n = n + 1
+    print(n)
+    return total
+
+# @case native_bytes_iter_coop_and_lazy
+"""m"""
+task gen(b: bytes) -> yields int:
+    """a lazy generator pulling each byte"""
+    for x in b:
+        print("p", x)
+        yield x * 2
+
+task main() -> int:
+    """gitea #356 S2: the two OTHER iteration emitters — a `coop for`
+    over a bare-name bytes (with and without a mid-body park), and a lazy
+    generator pulling each byte — bind the byte as an int too (type_is_bytes
+    readers 4 and 5). 352 + 3520 + 704 = 4576 -> 76."""
+    b: bytes = b"\x00a\xff"
+    mut n: int = 0
+    coop for x in b:
+        n += x
+        print(x)
+    coop for y in b:
+        time.sleep(1)
+        n += y * 10
+    for v in gen(b):
+        print("c", v)
+        n += v
+    return n % 100
+import time
+# @case native_bytes_in
+"""m"""
+task main() -> int:
+    """gitea #356 S2 (design §4.8, DEC-B-10): `int in b` is BYTE membership
+    (hit on 97/0/255, miss on 98, and an int outside 0..255 — 300, -1, 256
+    — is simply False, no fault; a bool is its 0/1), `bytes in b` is a
+    SUBSEQUENCE test (the empty bytes is always present, even in b""),
+    `not in` negates, and a bytes is found BY VALUE in a List[bytes]. VM:
+    OP_IN's arg flag (the container tag cannot tell bytes from str);
+    native: velo_cgstr_has_byte vs velo_cgstr_contains (type_is_bytes
+    reader 7)."""
+    b: bytes = b"a\x00\xff"
+    print(97 in b, 0 in b, 255 in b, 98 in b, 300 in b, -1 in b, 256 in b)
+    print(b"a" in b, b"\x00\xff" in b, b"" in b, b"x" in b, b"a\x00\xffz" in b)
+    print(97 not in b, b"q" not in b)
+    e: bytes = b""
+    print(0 in e, b"" in e, b"a" in e)
+    xs: List[bytes] = [b"x", b"a\x00"]
+    print(b"a\x00" in xs, b"a" in xs)
+    t: bool = True
+    print(1 in b"\x01", t in b"\x01", t in b"\x00")
+    return int(97 in b)
+
+# @case native_bytes_ordering
+"""m"""
+task main() -> int:
+    """gitea #356 S2 (design §4.6, DEC-B-11): `< <= > >=` on two bytes is
+    UNSIGNED byte-lexicographic through str's helper/opcodes — a shorter
+    prefix sorts first (b"ab" < b"abc"), an embedded NUL orders (b"a" <
+    b"a\\x00" < b"a\\x01"), and \\x7f < \\x80 (unsigned, where a signed
+    char compare would invert it)."""
+    print(b"Apple" < b"apple", b"ab" < b"abc", b"abc" < b"ab", b"a" < b"a\x00", b"a\x00" < b"a\x01")
+    print(b"\x7f" < b"\x80", b"\xff" > b"\x00", b"" < b"\x00", b"a" <= b"a", b"a" >= b"a", b"b" >= b"a")
+    print(b"a" > b"b", b"ab" <= b"aa", b"" >= b"")
+    return int(b"\x7f" < b"\x80")
+
+# @case native_bytes_hash
+"""m"""
+task main() -> int:
+    """gitea #356 S2 (design §4.10): hash(b) is FNV-1a over the bytes —
+    EQUAL to hash(s) of a str with the same bytes, incl. the empty one and
+    an embedded NUL — through the one velo_lang_hash_bytes both nat_hash
+    and velo_cghash_str call. The value itself is printed so the two
+    backends must agree on the number, not only on the equalities."""
+    print(hash(b"abc") == hash("abc"), hash(b"") == hash(""), hash(b"a\x00b") == hash(b"a\x00b"), hash(b"a") == hash(b"b"))
+    print(hash(b"abc"))
+    return int(hash(b"abc") == hash("abc"))
+
+# @case native_bytes_set_dict
+"""m"""
+task main() -> int:
+    """gitea #356 S2 (design §4.11): Set[bytes] dedups BY VALUE and
+    Dict[bytes, int] keys by value (literals, comprehensions, `in`, lookup,
+    iteration incl. `for k, v`), and BOTH render their members as the repr
+    `b"…"` — the native set/dict render arms now THREAD the recorded
+    element/key type to lower_render (type_is_bytes reader 1) instead of
+    NULL; MEASURED before that, parity reported DIVERGE here (native printed
+    plain quoted strs). VM: dict.c's key_is_string admits the kind. 11."""
+    s: Set[bytes] = {b"a", b"b\x00", b"a"}
+    print(len(s), b"a" in s, b"c" in s, b"b\x00" in s)
+    print(s)
+    s2: Set[bytes] = {x for x in [b"q", b"q", b"r"]}
+    print(len(s2), s2)
+    d: Dict[bytes, int] = {b"k": 1, b"\x00": 2}
+    print(d[b"k"], d[b"\x00"], b"k" in d, b"z" in d, len(d))
+    print(d)
+    d2: Dict[bytes, int] = {k: len(k) for k in [b"aa", b"b"]}
+    print(d2)
+    mut total: int = 0
+    for k in d:
+        total = total + d[k] + len(k)
+    for k2, v in d:
+        total = total + v
+    print(total)
+    for e in s:
+        total = total + len(e)
+    return total
+
+# @case native_bytes_containers
+"""m"""
+task main() -> int:
+    """gitea #356 S2: List[bytes] and Tuple[bytes, int] compare
+    structurally (value_eq_ok admits the kind; EQ_VALUE / codegen_eq by
+    ctype), render their members as `b"…"`, index to a bytes, and
+    Set[bytes] == Set[bytes]. 2."""
+    xs: List[bytes] = [b"a", b"\x00"]
+    ys: List[bytes] = [b"a", b"\x00"]
+    print(xs == ys, xs != ys, xs == [b"a"], [b"a", b"b"] == [b"a", b"c"])
+    t: Tuple[bytes, int] = (b"t\xff", 1)
+    print(t == (b"t\xff", 1), t == (b"t", 1))
+    print(xs, t)
+    print(xs[1], len(xs[0]), xs[0][0])
+    ss: Set[bytes] = {b"a"}
+    tt: Set[bytes] = {b"a"}
+    print(ss == tt)
+    return len(xs)
+
+# @case native_bytes_chan
+"""m"""
+async task producer(c: Chan[bytes]) -> int:
+    """send bytes"""
+    send(c, b"p\x00q")
+    send(c, b"")
+    send(c, b"\xff")
+    return 3
+
+task main() -> int:
+    """gitea #356 S2, crossing edge E7 (design §7): a Chan[bytes]
+    send/recv — the element is COPIED (byref_copy_kind(copy_str=true)
+    natively; the VM re-mints into the receiver's pool). The checker's
+    chan_elem_boundary_ok and chan.h's velo_lang_chan_elem_is_byref gained
+    the kind in ONE commit: without the latter the VM would put raw pointer
+    bits in the slot. An embedded NUL and the empty bytes cross. 313."""
+    c: Chan[bytes] = Chan()
+    mut total: int = 0
+    with Domain() as d:
+        h = spawn producer(c) inside d
+        first: bytes = recv(c)
+        print(first, len(first))
+        total = total + len(first)
+        mut k: int = 0
+        while k < 2:
+            m: bytes = recv(c)
+            print(m, m == b"", m[0:1])
+            total = total + len(m) * 10
+            k = k + 1
+        n: int = await h
+        total = total + n * 100
+    return total
+
+# @case native_bytes_sync_to_async
+"""m"""
+async task twice(b: bytes) -> bytes:
+    """an async callee taking and returning bytes"""
+    return b + b
+
+task helper(b: bytes) -> bytes:
+    """a sync task calling the async one: E2 arg + E4 result"""
+    r: bytes = twice(b)
+    return r + b"\x00"
+
+task main() -> int:
+    """gitea #356 S2, crossing edges E2 and E4 (design §7): a SYNC task
+    calls an ASYNC one with a bytes argument (SHARE, no proof owed —
+    immutable) and takes its bytes result (admitted, ARG_COPY_NONE); the
+    str cell for cell, by ctype. 5."""
+    v: bytes = helper(b"x\xff")
+    print(v)
+    return len(v)
+
+# @case native_bytes_block_contexts
+"""m"""
+error struct Oops:
+    text: str
+
+struct Holder:
+    b: bytes
+
+    def first(self) -> int:
+        """method body: index/iter/in/order/slice"""
+        mut t: int = self.b[0]
+        for x in self.b[1:]:
+            t = t + x
+        if 0 in self.b and self.b < b"\xff":
+            t = t + 1000
+        return t
+
+task maybe(flag: bool) -> bytes ! Oops:
+    """fallible"""
+    if flag:
+        fail Oops("no")
+    return b"ok\x01"
+
+task deferred(b: bytes) -> int:
+    """a defer body reading bytes"""
+    defer:
+        print(b[1:], 0 in b)
+    return b[-1] + len(b[::2])
+
+task main() -> int:
+    """gitea #356 S2, the CLAUDE.md block-context checklist for every new
+    operation: if/elif/else, while, for over range, a match arm on an
+    errunion, a defer body, a struct METHOD body, a Domain with a select
+    arm — index, slice, iteration, `in` and ordering inside each, on both
+    backends. (A parallel for is not lowered by either backend today, and
+    a bytes is not a sized parallel iterable — a checker error, pinned in
+    typecheck.) 1952 -> 52."""
+    b: bytes = b"a\x00\xff"
+    mut r: int = 0
+    if b[0] == 97:
+        r = r + 1
+    elif b[1] == 0:
+        r = r + 2
+    else:
+        r = r + 4
+    mut i: int = 0
+    while i < len(b):
+        r = r + b[i]
+        i = i + 1
+    for k in range(len(b)):
+        if b[k] in b:
+            r = r + 1
+    match maybe(False):
+        case Oops(t):
+            print(t)
+        case v:
+            for x in v:
+                r = r + x
+            r = r + len(v[1:])
+    r = r + deferred(b)
+    h: Holder = Holder(b"\x05\x00\x01")
+    r = r + h.first()
+    with Domain() as d:
+        hh = spawn maybe(False) inside d
+        select:
+            case w = await hh:
+                match w:
+                    case Oops(t2):
+                        print(t2)
+                    case ww:
+                        r = r + ww[0] + int(b"k" in ww)
+    print(r)
+    return r % 100
+
+# @case native_bytes_tuple_shape_dedup
+"""m"""
+error struct Bad:
+    text: str
+
+task fs(f: bool) -> Tuple[str, int] ! Bad:
+    """a str-tuple ok half"""
+    if f:
+        fail Bad("s")
+    return ("a", 1)
+
+task fb(f: bool) -> Tuple[bytes, int] ! Bad:
+    """a bytes-tuple ok half: the SAME errunion C name as fs's"""
+    if f:
+        fail Bad("b")
+    return (b"x\x00", 2)
+
+task main() -> int:
+    """gitea #356 S2 review Should-fix: `Tuple[str, int]` and `Tuple[bytes,
+    int]` in ONE program name ONE C shape (`velo_cgtup2_str_i64` — the
+    token table spells both `str`), but the per-shape tuple registry
+    deduped on velo_lang_type_eq, which tells the two apart, so the typedef
+    and its _eq/_copy/_list_eq helpers were emitted TWICE — `conflicting
+    types`, uncompilable C out of an --emit-c that exits 0. The errunion
+    registry's CT_TUPLE arm had the same hole one level up. Both now dedup
+    on the ctype-keyed C NAME. Safe because every per-shape helper is
+    byte-wise and tuple RENDERING is inline per recorded type — which this
+    output proves: the str tuple prints `"…"`, the bytes tuple `b"…"`, in
+    plain values, list elements, dict values and errunion ok halves. 13."""
+    t: Tuple[str, int] = ("s", 1)
+    u: Tuple[bytes, int] = (b"s\xff", 1)
+    print(t, u, t == ("s", 1), u == (b"s\xff", 1), u == (b"s", 1))
+    xs: List[Tuple[str, int]] = [("a", 1)]
+    ys: List[Tuple[bytes, int]] = [(b"a", 1)]
+    print(xs, ys, xs == [("a", 1)], ys == [(b"a", 1)], ys == [(b"b", 1)])
+    d: Dict[str, Tuple[str, int]] = {"k": ("v", 1)}
+    e: Dict[str, Tuple[bytes, int]] = {"k": (b"v", 1)}
+    print(d, e, d == {"k": ("v", 1)}, e == {"k": (b"v", 1)})
+    mut r: int = 0
+    match fs(False):
+        case Bad(m):
+            print(m)
+        case v:
+            print(v)
+            r = r + v[1]
+    match fb(False):
+        case Bad(m2):
+            print(m2)
+        case w:
+            print(w)
+            r = r + w[1] + w[0][1]
+    match fb(True):
+        case Bad(m3):
+            print(m3)
+            r = r + 10
+        case w2:
+            print(w2)
+    return r
+
+# @case native_tuple_shape_dedup_long_name
+"""m"""
+struct Saaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:
+    """s"""
+    x: int
+
+struct Sbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:
+    """s"""
+    x: int
+
+struct Scccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:
+    """s"""
+    x: int
+
+task main() -> int:
+    """Two velo shapes over one C name past every buffered cap: one typedef.
+    1 + 2 + 3 + 1 + 2 + 3 + 3 + 3 = 18."""
+    t: Tuple[Saaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, Sbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, Scccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc, str] = (Saaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa(1), Sbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb(2), Scccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc(3), "abc")
+    u: Tuple[Saaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, Sbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, Scccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc, bytes] = (Saaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa(1), Sbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb(2), Scccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc(3), b"xyz")
+    print(t[3], u[3])
+    return t[0].x + t[1].x + t[2].x + u[0].x + u[1].x + u[2].x + len(t[3]) + len(u[3])
+
+# @case native_bytes_ctor_list
+"""m"""
+task main() -> int:
+    """gitea #356 S3 (DEC-B-12): bytes(List[int]) copies the elements as
+    bytes — 0 and 255 included, an empty list is b"" — on both backends."""
+    mut r: int = 0
+    a: bytes = bytes([104, 105])
+    print(a)
+    if a == b"hi":
+        r = r + 1
+    edge: bytes = bytes([0, 255, 65])
+    print(edge)
+    if edge == b"\x00\xffA":
+        r = r + 10
+    r = r + edge[0] * 100 + edge[1] * 1000
+    empty: List[int] = []
+    e: bytes = bytes(empty)
+    if e == b"" and len(e) == 0:
+        r = r + 1000000
+    # the INLINE empty literal is its own shape (no element type to read)
+    if bytes([]) == b"" and len(bytes([])) == 0 and bytes([]).hex() == "":
+        r = r + 100000000
+    # a computed list: the run-time path, every element in range
+    mut xs: List[int] = []
+    mut i: int = 0
+    while i < 4:
+        xs.append(i * 85)
+        i = i + 1
+    c: bytes = bytes(xs)
+    print(c)
+    r = r + len(c) * 10000000
+    return r
+
+# @case native_bytes_ctor_list_oob_faults
+"""m"""
+task main() -> int:
+    """gitea #356 S3 (DEC-B-12): a RUN-TIME element outside 0..255 FAULTS
+    `bytes() needs byte values 0..255` (chr()'s posture) — the harness's E
+    marker on both backends; the literal twin is a checker error."""
+    mut xs: List[int] = [1, 2]
+    xs.append(256)
+    b: bytes = bytes(xs)
+    print(len(b))
+    return 0
+
+# @case native_bytes_ctor_list_neg_faults
+"""m"""
+task main() -> int:
+    """gitea #356 S3: the negative side of the same range check."""
+    mut xs: List[int] = [7]
+    xs.append(0 - 1)
+    b: bytes = bytes(xs)
+    print(len(b))
+    return 0
+
+# @case native_bytes_encode_decode
+"""m"""
+task main() -> int:
+    """gitea #356 S3 (DEC-B-5/6): s.encode() is the identity under the bytes
+    type (zero copy, never fails); b.decode() validates UTF-8. Round trips
+    through 2-, 3- and 4-byte sequences and an embedded NUL (chr(0) is the
+    one way a str literal gets one), and a LITERAL receiver's decode() is a
+    plain infallible str (literal decidability) on both backends."""
+    mut r: int = 0
+    s: str = "hé€😀" + chr(0) + "z"
+    e: bytes = s.encode()
+    print(e)
+    r = r + len(e)
+    if e == b"h\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\x00z":
+        r = r + 100
+    lit: str = b"h\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\x00z".decode()
+    print(len(lit), lit == s)
+    if lit == s:
+        r = r + 1000
+    match e.decode():
+        case ValueError(t, c):
+            print("err", t, c)
+        case back:
+            print(back == s)
+            if back == s and back.encode() == e:
+                r = r + 10000
+    empty: str = b"".decode()
+    if empty == "" and "".encode() == b"":
+        r = r + 100000
+    return r
+
+# @case native_bytes_decode_errors
+"""m"""
+task dec(b: bytes) -> str ! ValueError:
+    """a runtime receiver: `str ! ValueError`, propagated with `!`"""
+    s: str = b.decode()!
+    return s + "."
+
+task offset(b: bytes) -> int:
+    """the error's `code` is the byte offset of the first ill-formed
+    sequence; -1 if the bytes decoded (not expected here)"""
+    match dec(b):
+        case ValueError(t, c):
+            print(t, c)
+            return c
+        case s:
+            print(s)
+            return 0 - 1
+
+task main() -> int:
+    """gitea #356 S3 (DEC-B-6): decode failure at the right byte offset for
+    a lone continuation byte, a truncated sequence at the end, an overlong
+    encoding, an encoded surrogate and a code point above U+10FFFF — the
+    `!` propagation and a `match` on the error, both backends. The literal
+    receivers never decode at compile time because they reach decode()
+    through a parameter (a runtime receiver)."""
+    mut r: int = 0
+    r = r + offset(b"ab\x80")  # lone continuation at 2
+    r = r + offset(b"abc\xe2\x82") * 10  # truncated 3-byte at 3
+    r = r + offset(b"a\xc0\x80") * 100  # overlong NUL at 1
+    r = r + offset(b"\xed\xa0\x80") * 1000  # surrogate U+D800 at 0 -> 0
+    r = r + offset(b"xy\xf4\x90\x80\x80") * 10000  # > U+10FFFF at 2
+    r = r + offset(b"\xf0\x9f\x98\x80\xff") * 100000  # after a valid 4-byte, at 4
+    match dec(b"ok"):
+        case ValueError(t, c):
+            print("err", t, c)
+        case s:
+            print(s)
+            if s == "ok.":
+                r = r + 10000000
+    # a match directly on a runtime receiver's decode()
+    v: bytes = b"\xff" + b"x"
+    match v.decode():
+        case ValueError(t2, c2):
+            if t2 == "invalid UTF-8" and c2 == 0:
+                r = r + 100000000
+        case s2:
+            print(s2)
+    return r
+
+# @case native_bytes_hex
+"""m"""
+task main() -> int:
+    """gitea #356 S3 (DEC-B-8): b.hex() is two lowercase digits per byte,
+    "" for b"", \\x00 and \\xff included; a computed bytes too."""
+    mut r: int = 0
+    if b"".hex() == "":
+        r = r + 1
+    print(b"\x00\xff".hex())
+    if b"\x00\xff".hex() == "00ff":
+        r = r + 10
+    print(b"hi".hex())
+    if b"hi".hex() == "6869":
+        r = r + 100
+    c: bytes = bytes([1, 15, 16, 171])
+    h: str = c.hex()
+    print(h)
+    if h == "010f10ab":
+        r = r + 1000
+    r = r + len(h) * 10000
+    return r
+
+# @case native_bytes_ctor_array
+"""m"""
+task main() -> int:
+    """gitea #356 S3 (DEC-B-9): bytes(Array[U8]) is the exact twin of
+    str(Array[U8]) — a byte copy, an embedded NUL is data, a slice bounds the
+    copy, a strided view copies through its strides — and the round trip
+    bytes(a).decode() equals str(a). (An Array can never be EMPTY: a length
+    of 0 is refused at construction and an empty slice faults, so the
+    smallest array pinned here has one element.)"""
+    mut r: int = 0
+    mut a = Array[U8, 5]()
+    a[0] = 104  # h
+    a[1] = 105  # i
+    a[2] = 0  # an embedded NUL is DATA
+    a[3] = 195  # é as two bytes
+    a[4] = 169
+    whole: bytes = bytes(a)
+    print(whole)
+    if whole == b"hi\x00\xc3\xa9":
+        r = r + 1
+    part: bytes = bytes(a[0:2])
+    if part == b"hi":
+        r = r + 10
+    strided: bytes = bytes(a.slice[0, 5, 2]())
+    print(strided)
+    if strided == b"h\x00\xa9":
+        r = r + 100
+    match whole.decode():
+        case ValueError(t, c):
+            print("err", t, c)
+        case s:
+            if s == str(a) and len(s) == 5:
+                r = r + 1000
+    mut one = Array[U8, 1]()
+    one[0] = 255
+    if bytes(one) == b"\xff" and len(bytes(one)) == 1:
+        r = r + 10000
+    return r
+
+# @case native_bytes_sock_round_trip
+"""gitea #356 S4 (DEC-B-7): `sock_write_bytes`/`sock_read_bytes`, EVERY form,
+over a loopback pair carrying bytes a str-typed call would be wrong to
+interpret -- an embedded NUL and a \\xff. The client writes b"\\x00ab" through
+the TIMED write and b"c\\x00\\xff" through the plain one; the server
+accumulates EXACTLY 6 bytes through a `while` of timed reads sized to the
+remainder (a partial read is normal, so the loop IS the exact-length
+contract, as it is for `sock_read`), checks the NUL at [0] and the \\xff at
+[5] as INTS, then answers with those 6 bytes plus b"\\x00ok" through the
+plain write; the client reads that back through `match sock_read_bytes(c,
+64):` as a match SUBJECT (the hoisted form, gitea #243) until the peer
+closes. The printed reprs pin the bytes on both backends; 9 is the server's
+write count. Ephemeral port + `Chan[int]` ready signal
+(docs/loopback-tests.md)."""
+task server(ready: Chan[int]) -> int ! IoError:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -2
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            mut got: bytes = b""
+            while len(got) < 6:
+                r = sock_read_bytes(c, 6 - len(got), timeout=5000)
+                match r:
+                    case IoError(path, code):
+                        return -1
+                    case data:
+                        if data == b"":
+                            return -4
+                        got = got + data
+            print(got)
+            n = sock_write_bytes(c, got + b"\x00ok")
+            close(c)
+            close(l)
+            match n:
+                case IoError(path, code):
+                    return -5
+                case count:
+                    if got[0] == 0 and got[5] == 255 and len(got) == 6:
+                        return count
+                    return 0
+    return -3
+
+task client(ready: Chan[int]) -> int:
+    """d"""
+    rdy: int = recv(ready)
+    match connect("127.0.0.1", rdy):
+        case IoError(p, code):
+            return -1
+        case c:
+            w = sock_write_bytes(c, b"\x00ab", timeout=1000)
+            match w:
+                case IoError(path, code):
+                    return -2
+                case n1:
+                    pass
+            w2 = sock_write_bytes(c, b"c\x00\xff")
+            match w2:
+                case IoError(path, code):
+                    return -3
+                case n2:
+                    pass
+            mut got: bytes = b""
+            mut done: bool = False
+            while not done:
+                match sock_read_bytes(c, 64):
+                    case IoError(path, code):
+                        done = True
+                    case data:
+                        if data == b"":
+                            done = True
+                        else:
+                            got = got + data
+            print(got, len(got))
+            close(c)
+            return 0
+    return -9
+
+task main() -> int ! IoError:
+    """d"""
+    ready: Chan[int] = Chan()
+    mut s: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server(ready) inside d
+        spawn client(ready) inside d
+        s = (await sv) !
+    print(s)
+    return s
+
+# @case native_sock_read_bytes_timeout_fires_bounded
+"""gitea #356 S4: `sock_read_bytes(c, 16, timeout=200)` against a peer that
+sends NOTHING yields the SAME timeout value its str twin does -- `IoError(_,
+1504)`, VELO_ERROR_SOCKET_READ_TIMEOUT -- bounded exactly as
+`native_sock_read_timeout_fires_bounded` is: the LOWER bound by ORDER
+(`marker` sleeps 50ms, well inside the 200ms deadline, and a `select` races
+the two futures), the UPPER bound by the race settling, and an OUTER
+`Domain(3000ms)` net so a never-armed deadline is a fast, named fault rather
+than a hung ctest worker. 1."""
+task reader(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    match listen(port):
+        case IoError(p, code):
+            return -2
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            r = sock_read_bytes(c, 16, timeout=200)
+            match r:
+                case IoError(path, code):
+                    return code
+                case data:
+                    return -1
+    return -3
+
+task client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    time.sleep(1000ms)
+    close(c)
+    return 0
+
+task marker() -> int:
+    """d"""
+    time.sleep(50ms)
+    return 1
+
+task main() -> int ! IoError:
+    """d"""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut lower_ok: bool = False
+    mut got_code: int = 0
+    with Domain(3000ms) as guard:
+        rd = spawn reader(port, ready) inside guard
+        rdy: int = recv(ready)
+        _ = spawn client(rdy) inside guard
+        em = spawn marker() inside guard
+        select:
+            case v = await rd:
+                lower_ok = False
+                got_code = v !
+            case m = await em:
+                lower_ok = True
+                rv: int = (await rd) !
+                got_code = rv
+    if lower_ok and got_code == 1504:
+        return 1
+    return 0
+import time
+# @case native_sock_write_bytes_timeout_fires_bounded
+"""gitea #356 S4: a timed `sock_write_bytes` against a peer that never reads
+yields the SAME timeout value its str twin does -- `IoError(_, 1505)`,
+VELO_ERROR_SOCKET_WRITE_TIMEOUT -- bounded exactly as
+`native_sock_write_timeout_fires_bounded` is (marker race for the lower
+bound, outer `Domain(3000ms)` net). The payload is a BYTES value far over any
+loopback send buffer: b"x" doubled 23 times (8 MiB), bound to a local before
+the call as every real write does, and written until a write parks, at most
+8 times (a send buffer may take the first writes whole: Windows takes two
+into an empty one). 1."""
+task _big_bytes() -> bytes:
+    """d"""
+    mut chunk: bytes = b"x"
+    mut i: int = 0
+    while i < 23:
+        chunk = chunk + chunk
+        i += 1
+    return chunk
+
+task writer(port: int, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    match listen(port):
+        case IoError(p, code):
+            return -2
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            payload: bytes = _big_bytes()
+            mut writes: int = 0
+            while writes < 8:
+                n = sock_write_bytes(c, payload, timeout=200)
+                match n:
+                    case IoError(path, code):
+                        return code
+                    case count:
+                        writes += 1
+            return -1
+    return -3
+
+task client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    time.sleep(1000ms)
+    close(c)
+    return 0
+
+task marker() -> int:
+    """d"""
+    time.sleep(50ms)
+    return 1
+
+task main() -> int ! IoError:
+    """d"""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut lower_ok: bool = False
+    mut got_code: int = 0
+    with Domain(3000ms) as guard:
+        wr = spawn writer(port, ready) inside guard
+        rdy: int = recv(ready)
+        _ = spawn client(rdy) inside guard
+        em = spawn marker() inside guard
+        select:
+            case v = await wr:
+                lower_ok = False
+                got_code = v !
+            case m = await em:
+                lower_ok = True
+                rv: int = (await wr) !
+                got_code = rv
+    if lower_ok and got_code == 1505:
+        return 1
+    return 0
+import time
+# @case native_match_subject_sock_read_bytes_timeout
+"""gitea #356 S4: `match sock_read_bytes(c, 16, timeout=200):` as a match
+SUBJECT (gitea #243's hoisted form) reaches the timeout arm exactly as the
+`x = ...` binding does -- the bytes twin of
+`native_match_subject_sock_read_timeout`, the SAME hoist dispatch
+(node_is_sock_read_call at emit_goto_match_subject). 1."""
+task reader(port: int, ready: Chan[int]) -> str ! IoError:
+    """d"""
+    match listen(port):
+        case IoError(p, code):
+            return "listen failed"
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            match sock_read_bytes(c, 16, timeout=200):
+                case IoError(path, code):
+                    return "IoError"
+                case data:
+                    return data.hex()
+    return "unreachable"
+
+task client(port: int) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port)!
+    time.sleep(1000ms)
+    close(c)
+    return 0
+
+task main() -> int ! IoError:
+    """d"""
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: str = ""
+    with Domain(3000ms) as d:
+        rd = spawn reader(port, ready) inside d
+        rdy: int = recv(ready)
+        _ = spawn client(rdy) inside d
+        r = (await rd) !
+    if r == "IoError":
+        return 1
+    return 0
+import time
+# @case native_sock_write_bytes_data_evaluated_once
+"""gitea #356 S4 / #328: a timed `sock_write_bytes`'s DATA operand is
+evaluated from source EXACTLY ONCE across every partial-write re-entry --
+`_mk` appends to `counter` and returns an 8 MiB bytes (b"x" doubled 23
+times, far over any loopback send buffer, so the park re-enters MANY times
+even against a prompt reader), counted with an ABSOLUTE expectation
+(`assert_codegen_value`): the bytes twin of
+`native_sock_write_data_evaluated_once`. The twin shares the capture arm BY
+CONSTRUCTION (node_is_sock_write_call), and this pin is what keeps that
+true. 1."""
+task _mk(mut counter: List[int]) -> bytes:
+    """d"""
+    counter.append(1)
+    mut chunk: bytes = b"x"
+    mut i: int = 0
+    while i < 23:
+        chunk = chunk + chunk
+        i += 1
+    return chunk
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -2
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            mut counter: List[int] = []
+            n = sock_write_bytes(c, _mk(counter), timeout=5000)
+            close(c)
+            close(l)
+            match n:
+                case IoError(path, code):
+                    return -1
+                case count:
+                    if count > 0 and len(counter) == 1:
+                        return 1
+                    return 0
+    return -3
+
+task client(ready: Chan[int]) -> int ! IoError:
+    """d"""
+    rdy: int = recv(ready)
+    c: Socket = connect("127.0.0.1", rdy)!
+    mut done: bool = False
+    while not done:
+        r = sock_read_bytes(c, 65536, timeout=5000)
+        match r:
+            case IoError(p, code):
+                done = True
+            case data:
+                if data == b"":
+                    done = True
+    close(c)
+    return 0
+
+task main() -> int ! IoError:
+    """d"""
+    ready: Chan[int] = Chan()
+    mut s: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server(ready) inside d
+        _ = spawn client(ready) inside d
+        s = (await sv) !
+    return s
+
+# @case native_sock_read_bytes_operands_evaluated_once
+"""gitea #356 S4 / #328: a timed `sock_read_bytes`'s `sock`/`max` operands
+are evaluated from source EXACTLY ONCE -- the bytes twin of
+`native_sock_read_operands_evaluated_once`, proven the same way: an
+EFFECTFUL `max` (`_mk_max` appends to `counter`) counted ABSOLUTELY, with the
+client sleeping 300ms before it writes b"h\\x00" so the server's read is
+guaranteed at least one not-yet-readable re-entry before the data lands. A
+regression to re-lowering `max` from source would read `len(counter) == 2`
+here. 1."""
+task _mk_max(mut counter: List[int]) -> int:
+    """d"""
+    counter.append(1)
+    return 4096
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """d"""
+    match listen(0):
+        case IoError(p, code):
+            return -2
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            mut counter: List[int] = []
+            r = sock_read_bytes(c, _mk_max(counter), timeout=5000)
+            close(c)
+            close(l)
+            match r:
+                case IoError(path, code):
+                    return -1
+                case data:
+                    if data == b"h\x00" and len(counter) == 1:
+                        return 1
+                    return 0
+    return -3
+
+task client(ready: Chan[int]) -> int ! IoError:
+    """d"""
+    rdy: int = recv(ready)
+    c: Socket = connect("127.0.0.1", rdy)!
+    time.sleep(300ms)
+    _ = sock_write_bytes(c, b"h\x00")
+    close(c)
+    return 0
+
+task main() -> int ! IoError:
+    """d"""
+    ready: Chan[int] = Chan()
+    mut s: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server(ready) inside d
+        _ = spawn client(ready) inside d
+        s = (await sv) !
+    return s
+import time
+# @case native_bytes_sock_block_contexts
+"""gitea #356 S4: the socket twins inside every block context their str
+twins lower in -- a nested if/else inside a `for`, a `while` (the
+exact-length loop), a `with Domain()` body, and a struct METHOD body (an
+async method, gitea #46 -- in the CLIENT task, because a sync call to a
+parking method is admitted only in a task with no Domain of its own, the
+twins' own pre-existing fence, measured identical for `sock_read`), in the
+timed and the plain form. Every read result is consumed as INT indexes (the
+NUL and the \\xff the client sends) so a str-typed read could not even
+type-check here. 254321 (server) + 1 (client) = 254322."""
+struct Reader:
+    total: int
+
+    def read_one(self, c: Socket) -> int:
+        """method body: a timed read"""
+        r = sock_read_bytes(c, 1, timeout=5000)
+        match r:
+            case IoError(path, code):
+                return -1
+            case data:
+                if len(data) == 1:
+                    return data[0]
+                return -2
+        return -3
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """d"""
+    l: Socket = listen(0) !
+    send(ready, sock_port(l))
+    c: Socket = accept(l)!
+    mut r: int = 0
+    for k in range(2):
+        if k == 0:
+            a = sock_read_bytes(c, 1)
+            match a:
+                case IoError(path, code):
+                    return -5
+                case d0:
+                    r = r + d0[0]
+        else:
+            b = sock_read_bytes(c, 1, timeout=5000)
+            match b:
+                case IoError(path, code):
+                    return -6
+                case d1:
+                    r = r + d1[0] * 10
+    mut got: bytes = b""
+    while len(got) < 2:
+        w = sock_read_bytes(c, 2 - len(got))
+        match w:
+            case IoError(path, code):
+                return -7
+            case d2:
+                got = got + d2
+    r = r + got[0] * 100 + got[1] * 1000
+    with Domain() as d:
+        e = sock_read_bytes(c, 1, timeout=5000)
+        match e:
+            case IoError(path, code):
+                r = 0 - 800000
+            case d3:
+                r = r + d3[0] * 10000
+    n = sock_write_bytes(c, b"\x00\xff", timeout=5000)
+    match n:
+        case IoError(path, code):
+            return -9
+        case cnt:
+            r = r + cnt * 100000
+    close(c)
+    close(l)
+    return r
+
+task client(ready: Chan[int]) -> int:
+    """d"""
+    rdy: int = recv(ready)
+    match connect("127.0.0.1", rdy):
+        case IoError(p, code):
+            return -1
+        case c:
+            w = sock_write_bytes(c, b"\x01\x02\x03\x04\x05")
+            match w:
+                case IoError(path, code):
+                    return -2
+                case n1:
+                    pass
+            rd: Reader = Reader(0)
+            first: int = rd.read_one(c)
+            second: int = rd.read_one(c)
+            close(c)
+            if first == 0 and second == 255:
+                return 1
+            return 0
+    return -9
+
+task main() -> int:
+    """d"""
+    ready: Chan[int] = Chan()
+    mut s: int = 0
+    mut t: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server(ready) inside d
+        cl = spawn client(ready) inside d
+        sr = await sv
+        match sr:
+            case IoError(p, code):
+                s = 0 - code
+            case v:
+                s = v
+        t = await cl
+    print(s, t)
+    return s + t
+
+# @case tls_bytes_round_trip
+"""gitea #356 S4 (DEC-B-7): `read_tls_bytes`/`write_tls_bytes` over the
+parking TLS loopback fixture (`tls_parking_round_trip`'s shape). The client
+writes b"a\\x00\\xffb" through the TIMED write; the server accumulates EXACTLY
+4 bytes through `match read_tls_bytes(tc, 4 - len(got), timeout=5000):` as a
+match SUBJECT inside a `while` (the exact-length contract -- a partial read
+is normal), echoes them plus b"\\x00ok" through the plain write, and the
+client reads that back through the plain read and prints the NUL and the
+\\xff as INTS. 7 (the server's byte count) + 7 (the client's) = 14. Skips
+VISIBLY without a TLS backend or libffi, as every tls_* pin does."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls
+from tls import read_tls_bytes, write_tls_bytes, close_conn
+import time
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 1
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("server", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print("server", hm)
+        case ok:
+            pass
+    mut got: bytes = b""
+    while len(got) < 4:
+        match read_tls_bytes(tc, 4 - len(got), timeout=5000):
+            case TlsError(rm, rd):
+                print("server", rm)
+                got = b"\xff\xff\xff\xff"
+            case body:
+                got = got + body
+    print(got)
+    put = write_tls_bytes(tc, got + b"\x00ok")
+    mut n: int = 0
+    match put:
+        case TlsError(wm, wd):
+            print("server", wm)
+        case w:
+            n = w
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return n
+
+task client(port: int, ca: str, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    rdy: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        return 0 - 1
+    c: Socket = connect("127.0.0.1", rdy) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("client", m)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print("client", hm)
+        case ok:
+            pass
+    time.sleep(50ms)
+    payload: bytes = b"a\x00\xffb"
+    put = write_tls_bytes(tc, payload, timeout=5000)
+    match put:
+        case TlsError(wm, wd):
+            print("client", wm)
+        case w:
+            pass
+    got = read_tls_bytes(tc, 256)
+    mut n: int = 0
+    match got:
+        case TlsError(rm, rd):
+            print("client", rm)
+        case body:
+            print(body, body[1], body[2])
+            n = len(body)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return n
+
+task main() -> int:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    ready: Chan[int] = Chan()
+    mut total: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server(0, argv[0], argv[1], ready) inside d
+        cl = spawn client(0, argv[0], ready) inside d
+        a = await sv
+        b = await cl
+        match a:
+            case IoError(p, code):
+                total = 0 - 100
+            case x:
+                total = total + x
+        match b:
+            case IoError(p, code):
+                total = 0 - 200
+            case y:
+                total = total + y
+    print(total)
+    return total
+
+# @case tls_read_bytes_timeout_fires_bounded
+"""gitea #356 S4: a TIMED `read_tls_bytes` against a peer that handshakes and
+then sends NOTHING fires the SAME expected timeout half its str twin does --
+`TlsError` with `last_error_is_timeout()` true -- bounded exactly as
+`tls_read_timeout_fires_bounded` is (marker race for the lower bound, the
+outer `Domain(3000ms)` teeth net). 1."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls_bytes
+from tls import close_conn, last_error_is_timeout
+import time
+task reader(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 2
+    mut result: int = 0 - 7
+    match listen(port):
+        case IoError(p, code):
+            result = 0 - 3
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            sess = accept_tls(ctx, c)
+            mut tc: TlsConn = None
+            match sess:
+                case TlsError(m, d):
+                    pass
+                case t:
+                    tc = t
+            hs = handshake_tls(tc)
+            match hs:
+                case TlsError(hm, hd):
+                    pass
+                case established:
+                    pass
+            r = read_tls_bytes(tc, 16, timeout=200)
+            match r:
+                case TlsError(rm, rd):
+                    if last_error_is_timeout():
+                        result = 1
+                    else:
+                        result = 0 - 6
+                case data:
+                    result = 0 - 1
+            close_conn(tc)
+            close(c)
+            close(l)
+    close_context(ctx)
+    return result
+
+task client(port: int, ca: str) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port) !
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        close(c)
+        return 0
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    time.sleep(1000ms)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 1
+
+task marker() -> int:
+    """d"""
+    time.sleep(50ms)
+    return 1
+
+task main() -> int ! IoError:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut lower_ok: bool = False
+    mut got: int = 0
+    with Domain(3000ms) as guard:
+        rd = spawn reader(port, argv[0], argv[1], ready) inside guard
+        rdy: int = recv(ready)
+        _ = spawn client(rdy, argv[0]) inside guard
+        em = spawn marker() inside guard
+        select:
+            case v = await rd:
+                lower_ok = False
+                got = v !
+            case m = await em:
+                lower_ok = True
+                rv: int = (await rd) !
+                got = rv
+    if lower_ok and got == 1:
+        return 1
+    return 0
+
+# @case tls_write_bytes_timeout_fires_bounded
+"""gitea #356 S4: a TIMED `write_tls_bytes` of a 64 KiB BYTES value (b"x"
+doubled), repeated, at a peer that handshakes and then reads NOTHING fires the
+SAME expected timeout half its str twin does (`last_error_is_timeout()`),
+bounded exactly as `tls_write_timeout_fires_bounded` is. 1."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, write_tls_bytes
+from tls import close_conn, last_error_is_timeout
+import time
+task writer(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 2
+    mut result: int = 0 - 7
+    match listen(port):
+        case IoError(p, code):
+            result = 0 - 3
+        case l:
+            send(ready, sock_port(l))
+            c: Socket = accept(l)!
+            sess = accept_tls(ctx, c)
+            mut tc: TlsConn = None
+            match sess:
+                case TlsError(m, d):
+                    pass
+                case t:
+                    tc = t
+            hs = handshake_tls(tc)
+            match hs:
+                case TlsError(hm, hd):
+                    pass
+                case established:
+                    pass
+            mut data: bytes = b"x"
+            while len(data) < 65536:
+                data = data + data
+            # Partial writes are on (gitea #172): every call answers a SHORT
+            # count (one record). The same chunk is written until the timed
+            # call fails: the peer reads nothing, so once the kernel buffers
+            # are full (loopback absorbs several MiB, more with a larger
+            # tcp_wmem) the next call parks and the deadline ends the loop.
+            # `total` only bounds a run in which the buffers never fill.
+            total: int = 268435456
+            mut sent: int = 0
+            result = 0 - 1
+            while sent < total:
+                rest: bytes = data
+                put = write_tls_bytes(tc, rest, timeout=200)
+                match put:
+                    case TlsError(wm, wd):
+                        if last_error_is_timeout():
+                            result = 1
+                        else:
+                            result = 0 - 6
+                        sent = total
+                    case n:
+                        sent = sent + n
+                        if n <= 0:
+                            sent = total
+            close_conn(tc)
+            close(c)
+            close(l)
+    close_context(ctx)
+    return result
+
+task client(port: int, ca: str) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port) !
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        close(c)
+        return 0
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    # Never reads a single byte -- the point of this peer.
+    time.sleep(1000ms)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 1
+
+task marker() -> int:
+    """d"""
+    time.sleep(50ms)
+    return 1
+
+task main() -> int ! IoError:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut lower_ok: bool = False
+    mut got: int = 0
+    with Domain(3000ms) as guard:
+        wr = spawn writer(port, argv[0], argv[1], ready) inside guard
+        rdy: int = recv(ready)
+        _ = spawn client(rdy, argv[0]) inside guard
+        em = spawn marker() inside guard
+        select:
+            case v = await wr:
+                lower_ok = False
+                got = v !
+            case m = await em:
+                lower_ok = True
+                rv: int = (await wr) !
+                got = rv
+    if lower_ok and got == 1:
+        return 1
+    return 0
+
+# @case native_tls_read_bytes_operands_evaluated_once
+"""gitea #356 S4 / #342: `read_tls_bytes`'s session/max operands are
+evaluated from source EXACTLY ONCE -- the bytes twin of
+`native_tls_read_operands_evaluated_once`, proven the same way (effectful
+`_mk_conn`/`_mk_max`, each counted ABSOLUTELY) through a real WANT_READ
+re-entry (the client sleeps 300ms before writing b"h\\x00"). The twin is the
+SAME emitter by construction (one registry row, tls_park_kind_of), and this
+pin is what keeps that true. 1."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls
+from tls import read_tls_bytes, write_tls_bytes, close_conn
+import time
+task _mk_conn(mut counter: List[int], c: TlsConn) -> TlsConn:
+    """d"""
+    counter.append(1)
+    return c
+
+task _mk_max(mut counter: List[int]) -> int:
+    """d"""
+    counter.append(1)
+    return 256
+
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 2
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    mut conn_counter: List[int] = []
+    mut max_counter: List[int] = []
+    r = read_tls_bytes(_mk_conn(conn_counter, tc), _mk_max(max_counter))
+    mut result: int = 0
+    match r:
+        case TlsError(rm, rd):
+            result = 0 - 6
+        case data:
+            if (data == b"h\x00" and len(conn_counter) == 1 and
+                    len(max_counter) == 1):
+                result = 1
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return result
+
+task client(port: int, ca: str) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port) !
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        close(c)
+        return 0
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    time.sleep(300ms)
+    put = write_tls_bytes(tc, b"h\x00")
+    match put:
+        case TlsError(wm, wd):
+            pass
+        case n:
+            pass
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 0
+
+task main() -> int:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server(port, argv[0], argv[1], ready) inside d
+        rdy: int = recv(ready)
+        _ = spawn client(rdy, argv[0]) inside d
+        rs = await sv
+        match rs:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = v
+    return r
+
+# @case native_tls_write_bytes_operands_evaluated_once
+"""gitea #356 S4 / #342: `write_tls_bytes`'s session/data operands are
+evaluated from source EXACTLY ONCE per call -- the bytes twin of
+`native_tls_write_operands_evaluated_once`, forced through a real WANT_WRITE
+re-entry the same way (32 MiB of bytes at a client silent for 300ms before it
+drains through `read_tls_bytes`), the effectful `_mk_conn` counted
+ABSOLUTELY against a tally that must advance by exactly one per remainder-
+loop iteration. 1."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls
+from tls import read_tls_bytes, write_tls_bytes, close_conn
+import time
+task _mk_conn(mut counter: List[int], c: TlsConn) -> TlsConn:
+    """d"""
+    counter.append(1)
+    return c
+
+task server(port: int, cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """d"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        return 0 - 2
+    s: Socket = listen(port) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    mut data: bytes = b"\x00"
+    while len(data) < 33554432:
+        data = data + data
+    mut conn_counter: List[int] = []
+    mut sent: int = 0
+    mut go: bool = True
+    mut bad_count: bool = False
+    while go:
+        stop: int = sent + 65536
+        if stop > 33554432:
+            stop = 33554432
+        chunk: bytes = data[sent:stop]
+        before: int = len(conn_counter)
+        put = write_tls_bytes(_mk_conn(conn_counter, tc), chunk)
+        if len(conn_counter) != before + 1:
+            bad_count = True
+        match put:
+            case TlsError(wm, wd):
+                go = False
+            case n:
+                sent = sent + n
+                if sent >= 33554432:
+                    go = False
+    mut result: int = 0
+    if bad_count:
+        result = 0 - 6
+    if sent == 33554432 and not bad_count:
+        result = 1
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return result
+
+task client(port: int, ca: str) -> int ! IoError:
+    """d"""
+    c: Socket = connect("127.0.0.1", port) !
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        close(c)
+        return 0
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            pass
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            pass
+        case established:
+            pass
+    time.sleep(300ms)
+    mut received: int = 0
+    mut go: bool = True
+    while go:
+        got = read_tls_bytes(tc, 262144)
+        match got:
+            case TlsError(rm, rd):
+                go = False
+            case body:
+                if len(body) == 0:
+                    go = False
+                else:
+                    received = received + len(body)
+                    if received >= 33554432:
+                        go = False
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return 0
+
+task main() -> int:
+    """d"""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        return 0
+    if not available():
+        return 0
+    port = 0
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain(10000ms) as d:
+        sv = spawn server(port, argv[0], argv[1], ready) inside d
+        rdy: int = recv(ready)
+        _ = spawn client(rdy, argv[0]) inside d
+        rs = await sv
+        match rs:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = v
+    return r
+
+# @case faulted_result_tensor_sum
+"""m"""
+task f357_add(a: Tensor[F32], b: Tensor[F32]) -> Tensor[F32]:
+    """gitea #357: the shape fault is raised HERE, so the call returns its
+    fault-edge value into the caller's still-running statement."""
+    x: Tensor[F32] = a + b
+    return x
+
+task main() -> int:
+    """`.sum()` reads the faulted result before the statement's own latch
+    check ends the task — natively that value used to be a NULL."""
+    print(f357_add(Tensor[F32](2, 2), Tensor[F32](2, 3)).sum())
+    return 0
+
+# @case faulted_result_tensor_ops
+"""m"""
+task f357_mix(a: Tensor[F32], b: Tensor[F32]) -> Tensor[F32]:
+    """Faults on the dynamic shape disagreement."""
+    x: Tensor[F32] = a - b
+    return x
+
+task main() -> int:
+    """Every tensor kernel of the chain receives the faulted result (or
+    what the previous one made of it): unary, scalar and tensor binops,
+    matmul, the axis reduction and the mean."""
+    t = Tensor[F32](2, 2)
+    r = f357_mix(t, Tensor[F32](3, 2)).relu().exp() * 2.0 + t
+    print(r.matmul(t).sum(axis=0).mean())
+    return 0
+
+# @case faulted_result_tensor_index
+"""m"""
+task f357_mul(a: Tensor[F32], b: Tensor[F32]) -> Tensor[F32]:
+    """Faults on the dynamic shape disagreement."""
+    x: Tensor[F32] = a * b
+    return x
+
+task main() -> int:
+    """An element read, a row view and `len()` of the faulted result."""
+    t = Tensor[F32](2, 2)
+    u = Tensor[F32](2, 5)
+    print(f357_mul(t, u)[0, 0] + f357_mul(t, u)[0].sum() + len(f357_mul(t, u)))
+    return 0
+
+# @case faulted_result_array
+"""m"""
+task f357_arr(n: int) -> Array[F32]:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // n
+    return Array[F32](k)
+
+task main() -> int:
+    """An element read and `len()` of the faulted Array result."""
+    print(f357_arr(0)[0] + len(f357_arr(0)))
+    return 0
+
+# @case faulted_result_list
+"""m"""
+task f357_list(n: int) -> List[int]:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // n
+    return [k]
+
+task main() -> int:
+    """`len()`, an index and `in` over the faulted List result."""
+    print(len(f357_list(0)) + f357_list(0)[0])
+    print(1 in f357_list(0))
+    return 0
+
+# @case faulted_result_str
+"""m"""
+task f357_str(n: int) -> str:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // n
+    return str(k)
+
+task main() -> int:
+    """A method, a concatenation and `len()` of the faulted str result."""
+    print(len(f357_str(0).upper() + f357_str(0)))
+    return 0
+
+# @case faulted_result_dict
+"""m"""
+task f357_dict(n: int) -> Dict[str, int]:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // n
+    return {"a": k}
+
+task f357_idict(n: int) -> Dict[int, int]:
+    """The int-keyed twin."""
+    j: int = 10 // n
+    return {1: j}
+
+task main() -> int:
+    """A key read, `in` and `len()` of both dict representations."""
+    print(f357_dict(0)["a"] + f357_idict(0)[1] + len(f357_idict(0)))
+    print("a" in f357_dict(0))
+    return 0
+
+# @case faulted_result_set
+"""m"""
+task f357_set(n: int) -> Set[str]:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // n
+    return {str(k)}
+
+task main() -> int:
+    """`in` and `len()` of the faulted Set result."""
+    print("a" in f357_set(0))
+    return len(f357_set(0))
+
+# @case faulted_result_struct_fields
+"""m"""
+struct F357Box:
+    xs: List[int]
+    s: str
+    t: Tensor[F32]
+
+task f357_box(n: int) -> F357Box:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // n
+    return F357Box([k], "s", Tensor[F32](2, 2))
+
+task main() -> int:
+    """A None struct's field read hands back a FAULT struct — whose
+    CONTAINER fields (the empty singletons) the next helper of the
+    statement then reads."""
+    print(len(f357_box(0).xs) + len(f357_box(0).s) + f357_box(0).t.sum())
+    return 0
+
+# @case faulted_result_tuple
+"""m"""
+task f357_pair(n: int) -> Tuple[str, int]:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // n
+    return ("p", k)
+
+task main() -> int:
+    """A tuple's str position, read off the faulted by-value result."""
+    print(len(f357_pair(0)[0]))
+    return 0
+
+# @case faulted_result_chan_send_str
+"""m"""
+task f357_word(d: int) -> str:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // d
+    return str(k)
+
+task f357_produce(ch: Chan[str], d: int) -> None:
+    """The send's VALUE faults: nothing may reach the receiver."""
+    send(ch, f357_word(d))
+
+task f357_consume(ch: Chan[str]) -> int:
+    """Would print the fault-edge value had the send published it."""
+    s = recv(ch)
+    print(f"got [{s}] {len(s)}")
+    return len(s)
+
+task main() -> int:
+    """gitea #357: a send is a side effect another task observes, so a
+    faulted statement must not reach it."""
+    ch: Chan[str] = Chan(1)
+    mut r: int = 0
+    with Domain() as g:
+        c = spawn f357_consume(ch) inside g
+        spawn f357_produce(ch, 0) inside g
+        r = await c
+    print(r)
+    return r
+
+# @case faulted_result_chan_send_list
+"""m"""
+task f357_items(d: int) -> List[int]:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // d
+    return [k]
+
+task f357_produce(ch: Chan[List[int]], d: int) -> None:
+    """The by-reference send's VALUE faults."""
+    send(ch, f357_items(d))
+
+task f357_consume(ch: Chan[List[int]]) -> int:
+    """Would print the fault-edge list had the send published it."""
+    xs = recv(ch)
+    print(f"got {len(xs)}")
+    return len(xs)
+
+task main() -> int:
+    """The by-reference twin of faulted_result_chan_send_str."""
+    ch: Chan[List[int]] = Chan(1)
+    mut r: int = 0
+    with Domain() as g:
+        c = spawn f357_consume(ch) inside g
+        spawn f357_produce(ch, 0) inside g
+        r = await c
+    print(r)
+    return r
+
+# @case faulted_result_chan_send_int
+"""m"""
+task f357_produce(ch: Chan[int], d: int) -> None:
+    """The scalar send's VALUE faults."""
+    send(ch, 10 // d)
+
+task f357_consume(ch: Chan[int]) -> int:
+    """Would print the fault edge's zero had the send published it."""
+    v = recv(ch)
+    print(f"got {v}")
+    return v
+
+task main() -> int:
+    """The scalar twin of faulted_result_chan_send_str."""
+    ch: Chan[int] = Chan(1)
+    mut r: int = 0
+    with Domain() as g:
+        c = spawn f357_consume(ch) inside g
+        spawn f357_produce(ch, 0) inside g
+        r = await c
+    print(r)
+    return r
+
+# @case faulted_result_chan_target
+"""m"""
+task f357_pass(ch: Chan[int], d: int) -> Chan[int]:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // d
+    return ch
+
+task main() -> int:
+    """The send's CHANNEL is a faulted call result."""
+    ch: Chan[int] = Chan()
+    send(f357_pass(ch, 0), 9)
+    v: int = recv(ch)
+    print(v)
+    return v
+
+# @case faulted_result_protocol_method
+"""m"""
+protocol F357Lister:
+    def items(self) -> List[int]
+    def name(self) -> str
+
+struct F357LA:
+    n: int
+
+    def items(self) -> List[int]:
+        """items"""
+        return [self.n]
+
+    def name(self) -> str:
+        """name"""
+        return "la"
+
+struct F357LB:
+    s: str
+
+    def items(self) -> List[int]:
+        """items"""
+        return [len(self.s)]
+
+    def name(self) -> str:
+        """name"""
+        return self.s
+
+task f357_mk(d: int) -> F357Lister:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // d
+    return F357LA(k)
+
+task main() -> int:
+    """The protocol dispatch thunk's None-receiver arm answers the
+    container results the caller's statement then reads."""
+    print(len(f357_mk(0).items()) + len(f357_mk(0).name().upper()))
+    return 0
+
+# @case faulted_result_protocol_none
+"""m"""
+protocol F357P:
+    def name(self) -> str
+    def pair(self) -> Tuple[str, int]
+
+struct F357NA:
+    n: int
+
+    def name(self) -> str:
+        """name"""
+        return "a"
+
+    def pair(self) -> Tuple[str, int]:
+        """pair"""
+        return ("a", self.n)
+
+struct F357NB:
+    n: int
+
+    def name(self) -> str:
+        """name"""
+        return "b"
+
+    def pair(self) -> Tuple[str, int]:
+        """pair"""
+        return ("b", self.n)
+
+task main() -> int:
+    """A None widened into a protocol: no faulted call at all, the thunk's
+    own fault edge — a str and a tuple's str position."""
+    a: F357NA = None
+    x: F357P = a
+    print(len(x.name()) + len(x.pair()[0]))
+    return 0
+
+# @case faulted_result_none_local_fields
+"""m"""
+struct F357ZB:
+    xs: List[int]
+    s: str
+    d: Dict[str, int]
+
+task main() -> int:
+    """A None LOCAL's container fields, read in one statement: the
+    re-usable receiver's `?:` fallback, not velo_cgnullchk."""
+    b: F357ZB = None
+    print(len(b.xs) + len(b.s) + len(b.d))
+    return 0
+
+# @case faulted_result_generator
+"""m"""
+task f357_gen(d: int) -> yields int:
+    """Faults after its first yield."""
+    yield 1
+    k: int = 10 // d
+    yield k
+
+task main() -> int:
+    """An eagerly collected generator's own bail edge (velo__gen_ret)."""
+    print(len(f357_gen(0)))
+    return 0
+
+# @case faulted_result_chan_target_byref
+"""m"""
+task f357_pass(ch: Chan[str], d: int) -> Chan[str]:
+    """Faults on the division, then returns its fault-edge value."""
+    k: int = 10 // d
+    return ch
+
+task f357_side() -> str:
+    """Must not run: the VM never evaluates the value."""
+    print("side ran")
+    return "v"
+
+task main() -> int:
+    """A by-reference send whose CHANNEL is a faulted call result."""
+    ch: Chan[str] = Chan()
+    send(f357_pass(ch, 0), f357_side())
+    return 0
+
+# @case macro_355_echo_param_reassign_both_backends
+"""gitea #355: a zero-transform ECHO item macro (no CSE, no `@tensor_
+opt` logic at all) whose sibling reuses the original's params and body
+unchanged -- native-backend twin of tests/lang_cases/meta.velo's
+`macro_355_param_reassign_sibling_reifies`. Before the fix
+(typecheck_macro.c's item-macro hygiene-rename, `macro_item_binder_is_
+outer_name`), reassigning the parameter `a` by name broke sibling
+reification outright with `error: unbound name 'a'`."""
+from ast import *
+
+
+@macro
+task _echo355(td: TaskDecl) -> List[TaskDecl]:
+    """Echoes `td` into a `<name>_sib` sibling with every field
+    unchanged -- params, body, return type, all reused verbatim."""
+    sib: TaskDecl = TaskDecl(td.name + "_sib", td.params, td.has_ret,
+                             td.ret_type, td.body, td.doc)
+    return [sib]
+
+
+@_echo355
+task echo_param_reassign(a: int) -> int:
+    """Reassigns its own parameter by name."""
+    a = a + 1
+    return a
+
+
+task main() -> int:
+    """Entry: the sibling must reify and return the SAME value as the
+    original, on BOTH backends (the VM via assert_case_vm_int, native
+    via the compile-and-run harness this case's own registration
+    runs)."""
+    orig: int = echo_param_reassign(10)
+    sib: int = echo_param_reassign_sib(10)
+    if orig != sib:
+        return 2
+    return orig
+
+# @case macro_355_echo_ordinary_local_both_backends
+"""gitea #355 baseline: the ORDINARY `Let`-introduced local case that
+ALWAYS reified correctly (the issue report's own "NOT reproduced when
+..." case), kept as a same-shaped companion on BOTH backends so a
+future change to the hygiene-rename machinery is checked against the
+case that must keep working."""
+from ast import *
+
+
+@macro
+task _echo355(td: TaskDecl) -> List[TaskDecl]:
+    """Echoes `td` into a `<name>_sib` sibling with every field
+    unchanged -- params, body, return type, all reused verbatim."""
+    sib: TaskDecl = TaskDecl(td.name + "_sib", td.params, td.has_ret,
+                             td.ret_type, td.body, td.doc)
+    return [sib]
+
+
+@_echo355
+task echo_ordinary_local() -> int:
+    """A plain local, bound once and reassigned -- no parameter, no
+    outer name, nothing to shadow."""
+    x: int = 1
+    x = x + 1
+    return x
+
+
+task main() -> int:
+    """Entry: the sibling must reify and return the SAME value as the
+    original, on BOTH backends. A mismatch sentinel distinct from the
+    real answer (2): `orig` always computes 2 here, so reusing 2 as
+    the sentinel would mask a genuine disagreement."""
+    orig: int = echo_ordinary_local()
+    sib: int = echo_ordinary_local_sib()
+    if orig != sib:
+        return 999
+    return orig
+
+# @case tensor_opt_local_shadows_invisible_top_decl_exact
+"""gitea #355 review follow-up (Blocker): `macro_item_binder_is_outer_
+name`'s exemption must require VISIBILITY, not merely "some top-level
+declaration of this spelling exists anywhere in the merged program."
+`tensoropt` transitively imports `ast` (for `TaskDecl` et al.), which
+declares a PUBLIC task named `block_to_source` -- present in the merged
+program's `find_top_decl` results, but NOT visible from a module that
+only does `from tensoropt import *` (it never imported `ast` itself).
+An earlier cut of the fix exempted ANY `find_top_decl` match regardless
+of visibility, so this local's `Let` bound the name unrenamed; the
+free-reference check that runs right after then resolved the bare
+IDENT to `ast`'s `block_to_source` and reported "not visible from the
+decorated declaration's module" -- a real regression (this program
+compiled fine at 0f87405c, before gitea #355's own fix). Requiring
+visibility (the shipped fix) renames this ordinary local exactly as
+before, since nothing outside this clone can see it either way."""
+from tensoropt import *
+
+
+@tensor_opt
+task local_shadows_invisible_top_decl(a: int) -> int:
+    """`block_to_source` is a real top-level task (from `ast`, via
+    `tensoropt`'s own import), but not visible here -- an ordinary
+    local may still use that spelling."""
+    block_to_source: int = a + 1
+    return block_to_source
+
+
+task main() -> int:
+    """Entry: compare the decorated task against its `_opt` sibling. A
+    non-2 argument so a genuine mismatch (sentinel 2) can never be
+    confused with a coincidentally-matching real answer -- `a = 1`
+    would compute `block_to_source = 2` on BOTH sides, masking exactly
+    the disagreement this pin exists to catch."""
+    orig: int = local_shadows_invisible_top_decl(5)
+    opt: int = local_shadows_invisible_top_decl_opt(5)
+    if orig != opt:
+        return 2
+    return orig
+
+# @case macro_365_param_and_local_shadow_invisible_decls_both_backends
+"""gitea #365: the item-macro free-reference check (macro_check_free_refs_
+decl) must treat a PARAMETER as a local binding that shadows every
+top-level name, visible or not. `tensoropt` transitively imports `ast`,
+whose public tasks (`block_to_source`, `expr_to_source`, ...) are in the
+merged program but NOT visible from a module that only does `from
+tensoropt import *`. Before the fix a task PARAMETER (or lambda
+parameter) spelled like one of them made the sibling fail with "not
+visible from the decorated declaration's module". Swept shapes: a task
+parameter that is reassigned, a lambda parameter, a for-loop variable, a
+comprehension variable, a plain local, and a local in a nested block. The
+original and the `_opt` sibling must agree on BOTH backends (orig = 26)."""
+from tensoropt import *
+
+
+@tensor_opt
+task shadow_365(block_to_source: int) -> int:
+    """Every binder kind spelled like a declaration invisible here."""
+    block_to_source = block_to_source + 1
+    f: (int) -> int = lambda expr_to_source: expr_to_source * 2
+    total: int = f(block_to_source)
+    for stmt_to_source in [1, 2]:
+        total = total + stmt_to_source
+    ys: List[int] = [type_to_source + 1 for type_to_source in [1, 2]]
+    total = total + ys[0]
+    if total > 0:
+        params_to_source: int = 3
+        total = total + params_to_source
+    return total + block_to_source
+
+
+task main() -> int:
+    """Entry: 26 when the sibling reifies and agrees; 999 on a mismatch."""
+    orig: int = shadow_365(5)
+    opt: int = shadow_365_opt(5)
+    if orig != opt:
+        return 999
+    return orig
+
+# @case macro_438_lambda_param_shadows_renamed_local
+"""gitea #438: the item-macro hygiene renamer renamed a local's reads inside a
+LAMBDA whose own PARAMETER rebinds the same name, so the sibling's lambda read
+the OUTER (renamed) local: t1(3) = 16 but t1_opt(3) was 30, identically on both
+backends. The renamer now stops at a node whose own parameter binds the name.
+main = orig * 1000 + opt = 16016 (16030 before the fix)."""
+from tensoropt import *
+
+
+@tensor_opt
+task lam_shadow_438(a: int) -> int:
+    """The lambda's own `x` shadows the local `x`."""
+    x: int = 10
+    f: (int) -> int = lambda x: x * 2
+    return f(a) + x
+
+
+task main() -> int:
+    """Entry: 16016."""
+    return lam_shadow_438(3) * 1000 + lam_shadow_438_opt(3)
+
+# @case macro_438_lambda_free_local_still_renamed
+"""gitea #438 guard: a lambda whose parameter does NOT rebind the renamed local
+still reads that local through the rename (y * x with x = 10).
+main = orig * 1000 + opt = 40040."""
+from tensoropt import *
+
+
+@tensor_opt
+task lam_free_438(a: int) -> int:
+    """The lambda reads the enclosing local `x`."""
+    x: int = 10
+    f: (int) -> int = lambda y: y * x
+    return f(a) + x
+
+
+task main() -> int:
+    """Entry: 40040."""
+    return lam_free_438(3) * 1000 + lam_free_438_opt(3)
+
+# @case macro_438_comprehension_var_iterable_reads_outer
+"""gitea #438 guard: a comprehension variable spelled like a renamed local is
+renamed TOGETHER with it, and its ITERABLE (`range(x)`) is evaluated against the
+outer `x` (10), not the comprehension's own. The comprehension variable is
+scoped to the comprehension (gitea #626: `x` is still 10 after it), on both the
+original and the sibling. 6 + 10 + 10 = 26; main = orig * 1000 + opt = 26026."""
+from tensoropt import *
+
+
+@tensor_opt
+task comp_438(a: int) -> int:
+    """`[x * 2 for x in range(x)]` over a local `x`."""
+    x: int = 10
+    ys: List[int] = [x * 2 for x in range(x)]
+    return ys[a] + x + len(ys)
+
+
+task main() -> int:
+    """Entry: 26026."""
+    return comp_438(3) * 1000 + comp_438_opt(3)
+
+# @case macro_438_for_var_rebinds_local
+"""gitea #438 guard: a for-loop variable spelled like a renamed local is renamed
+with it, so after the loop the name holds the last iteration's value (2) on both
+the original and the sibling. total 3, x 2: 302; main = 302302."""
+from tensoropt import *
+
+
+@tensor_opt
+task for_438(a: int) -> int:
+    """`for x in range(a)` over a local `x`."""
+    x: int = 10
+    total: int = 0
+    for x in range(a):
+        total = total + x
+    return total * 100 + x
+
+
+task main() -> int:
+    """Entry: 302302."""
+    return for_438(3) * 1000 + for_438_opt(3)
+
+# @case macro_438_match_capture_rebinds_local
+"""gitea #438 guard: a match CAPTURE spelled like a renamed local is renamed with
+it (capture 4, r 12): 1204 on both; main = 1204 * 1000 + 1204 = 1205204."""
+from tensoropt import *
+
+
+@tensor_opt
+task match_438(a: int) -> int:
+    """`case x:` over a local `x`."""
+    x: int = 10
+    r: int = 0
+    match a + 1:
+        case x:
+            r = x * 3
+    return r * 100 + x
+
+
+task main() -> int:
+    """Entry: 1205204."""
+    return match_438(3) * 1000 + match_438_opt(3)
+
+# @case macro_438_select_case_rebinds_local
+"""gitea #438 guard: a select `case r = await …` capture spelled like a renamed
+local is renamed with it (r = 21 after the select): 2121 on both;
+main = 2121 * 10000 + 2121 = 21212121."""
+from tensoropt import *
+
+
+task child_438(n: int) -> int:
+    """Spawned."""
+    return n * 7
+
+
+@tensor_opt
+task select_438(a: int) -> int:
+    """`case r = await fut` over a local `r`."""
+    r: int = 10
+    out: int = 0
+    with Domain() as dd:
+        fut = spawn child_438(a) inside dd
+        select:
+            case r = await fut:
+                out = r
+    return out * 100 + r
+
+
+task main() -> int:
+    """Entry: 21212121."""
+    o: int = 0
+    p: int = 0
+    with Domain() as m:
+        f1 = spawn select_438(3) inside m
+        f2 = spawn select_438_opt(3) inside m
+        o = await f1
+        p = await f2
+    return o * 10000 + p
+
+# @case macro_438_domain_name_is_not_a_value_binder
+"""gitea #438 guard: a `with Domain() as d` name lives in its own namespace (an
+IDENT never reads it), so a local int `d` read INSIDE the block is still that
+local -- renamed there like everywhere else, while the Domain name and its
+`spawn … inside d` use are left alone. 21 + 10 + 10 = 41; main = 41041."""
+from tensoropt import *
+
+
+task child_438(n: int) -> int:
+    """Spawned."""
+    return n * 7
+
+
+@tensor_opt
+task domain_438(a: int) -> int:
+    """A Domain named like a local `d`."""
+    d: int = 10
+    v: int = 0
+    with Domain() as d:
+        fut = spawn child_438(a) inside d
+        v = await fut
+        v = v + d
+    return v + d
+
+
+task main() -> int:
+    """Entry: 41041."""
+    o: int = 0
+    p: int = 0
+    with Domain() as m:
+        f1 = spawn domain_438(3) inside m
+        f2 = spawn domain_438_opt(3) inside m
+        o = await f1
+        p = await f2
+    return o * 1000 + p
+
+# @case macro_438_template_lambda_param_shadows_template_local
+"""gitea #438, template tier: the S2 renamer stops at a template LAMBDA whose own
+parameter rebinds a renamed template local. f(1) = 2, t = 5: out = 7 (11
+before the fix, the lambda reading the outer `t`)."""
+
+
+@macro
+task lam_tmpl_438(a: int) -> int:
+    """Assigns into the caller's `a`."""
+    return @quote:
+        t: int = 5
+        f: (int) -> int = lambda t: t + 1
+        a = f(1) + t
+
+
+task main() -> int:
+    """Entry: 7."""
+    mut out: int = 0
+    @lam_tmpl_438(out)
+    return out
+
+# @case macro_438_template_lambda_param_spelled_like_macro_param
+"""gitea #438, template tier: a template lambda's parameter spelled like a MACRO
+parameter is the lambda's own, never a hole -- while an explicit `@splice(a)`
+inside it still names the macro's parameter. f(10) = 10 + q (5) = 15, plus the
+hole `a` (q): 20 (15 before the fix: the lambda body's bare `a` was filled
+with q too)."""
+
+
+@macro
+task lam_hole_438(a: int, out: int) -> int:
+    """`lambda a: a + @splice(a)` inside a macro whose parameter is `a`."""
+    return @quote:
+        f: (int) -> int = lambda a: a + @splice(a)
+        out = f(10) + a
+
+
+task main() -> int:
+    """Entry: 20."""
+    q: int = 5
+    mut r: int = 0
+    @lam_hole_438(q, r)
+    return r
+
+# @case macro_438_template_lambda_param_spelled_like_caller_local
+"""gitea #438, template tier: a template lambda's parameter spelled like a local
+at the CALL site is a local of the template, not a free reference -- the
+free-reference check carries the parameter scope chain (before the fix: refused
+with "shadowed by a local of the same name where it is called"). f(1) = 1 + 7:
+main = 8 + z (5) = 13."""
+
+
+@macro
+task lam_free_tmpl_438(a: int, out: int) -> int:
+    """`lambda z: z + a`."""
+    return @quote:
+        f: (int) -> int = lambda z: z + a
+        out = f(1)
+
+
+task main() -> int:
+    """Entry: 13."""
+    z: int = 5
+    z2: int = 7
+    mut r: int = 0
+    @lam_free_tmpl_438(z2, r)
+    return r + z
+
+# @case macro_438_template_for_var_rebinds_local
+"""gitea #438, template tier: a `@for f in @fields(P)` variable spelled like a
+renamed template local is renamed WITH it, so `@for` still substitutes the
+field names into its body ("a" + "b") and the local `f` keeps "zz". Inline
+this is len("ab") * 10 + len("zz") = 22; before the fix the META_FOR variable
+kept its spelling, `@for` stopped substituting, and the body read the local:
+42."""
+
+
+struct P438:
+    """Two fields."""
+    a: int
+    b: int
+
+
+@macro
+task for_tmpl_438(out: int) -> int:
+    """`@for f` over a template local `f`."""
+    return @quote:
+        f: str = "zz"
+        s: str = ""
+        @for f in @fields(P438):
+            s = s + f
+        out = len(s) * 10 + len(f)
+
+
+task main() -> int:
+    """Entry: 22."""
+    mut r: int = 0
+    @for_tmpl_438(r)
+    return r
+
+# @case emit_lib_emits_sum_exports
+"""gitea #350 S4, DEC-X-6: a SUM `type X = A | B` crosses BY VALUE as a tagged
+union of pointers to its variants' mirrors — `enum mathkit_X_tag { NONE = 0,
+A = 1, B = 2 }` + `struct mathkit_X { tag; union { ... } as; }` — the tag the
+variant's 1-based declaration order, translated by the generated converters
+to and from the unit's internal struct_index through a switch each way; a
+`List[X]` is an array of the by-value mirror; a sum FIELD is by value. The
+header-text test pins the tag enum, the union, the by-value signatures and the
+list mirror; the unit's text pins the two converters' tag translation (the
+variants are declared AFTER two unrelated structs, so Circle's struct_index
+is 2 and Rect's 3 while their tags are 1 and 2 — never equal), the NONE rule
+(obj is the test), the unknown-tag fault, the map threading and the
+variant-count _Static_assert. Behaviour is
+tests/integration/test_lang_emit_lib.c's (the astpass fixture)."""
+struct Unrelated:
+    n: int
+
+struct AlsoUnrelated:
+    m: int
+
+struct Circle:
+    r: int
+
+struct Rect:
+    w: int
+    h: int
+
+type Shape = Circle | Rect
+
+struct Drawing:
+    main: Shape
+    parts: List[Shape]
+
+@export
+task area(s: Shape) -> int:
+    """A sum in."""
+    match s:
+        case Circle(r):
+            return 3 * r * r
+        case Rect(w, h):
+            return w * h
+    return 0
+
+@export
+task grow(s: Shape) -> Shape:
+    """A sum in and out."""
+    return s
+
+@export
+task biggest(d: Drawing) -> Shape:
+    """A sum field and a List[sum] field in, a sum out."""
+    return d.main
+
+@export
+task doubled(ss: List[Shape]) -> List[Shape]:
+    """A List[sum] in and out."""
+    return ss
+
+# @case emit_lib_rejects_abi_prefix_equal_to_stem
+@abi[prefix="mathkit"]
+"""gitea #350 S4 (found live): `@abi[prefix=<stem>]` makes the internal
+`<stem>_<task>` and the exported `<stem>_<task>` wrapper one C name, and the
+internal `struct <stem>_<S>` the mirror's — "conflicting types" inside
+generated text. Refused by name, on the init/fini precedent."""
+
+@export
+task add(a: int, b: int) -> int:
+    """Add."""
+    return a + b
+
+# @case emit_lib_rejects_a_none_variant
+"""gitea #350 S4 (review finding): a sum variant spelled `NONE` would mint the
+tag constant `<stem>_<X>_NONE` twice — once as the None member, once as the
+variant's — so the emitter refuses it by name rather than letting the host's
+compile report a duplicate enumerator."""
+struct NONE:
+    n: int
+
+struct Rect:
+    w: int
+
+type Shape = NONE | Rect
+
+@export
+task area(s: Shape) -> int:
+    """A sum with a variant named NONE."""
+    return 0
+
+# @case emit_lib_rejects_a_sum_tag_mirror_collision
+"""gitea #350 S4 (review finding): a struct named `<X>_tag` beside a sum `X`
+spells the same C tag as the sum's derived tag enum (`<stem>_<X>_tag`) — the
+collision guard spells the derived name too, so this is a named refusal."""
+struct Shape_tag:
+    n: int
+
+struct Rect:
+    w: int
+
+type Shape = Rect | Shape_tag
+
+@export
+task area(s: Shape) -> int:
+    """A sum beside a struct named after its tag enum."""
+    return 0
+
+# @case emit_lib_rejects_a_shape_table_collision
+"""gitea #350 S5: the shape table of struct `Point` is the public object
+`<stem>_shape_Point`, in the same C namespace as the exports, so an `@export`
+task named `shape_Point` would redefine it — refused by name, like every
+other mirror-name collision, rather than left to the host's compile."""
+struct Point:
+    x: int
+
+@export
+task shape_Point(p: Point) -> int:
+    """An export spelled like Point's shape table."""
+    return p.x
+
+# @case emit_lib_rejects_a_sum_table_collision
+"""gitea #350 S5: the sum family's twin — `sum_Shape` beside the sum `Shape`
+would redefine `<stem>_sum_Shape`."""
+struct Circle:
+    r: int
+
+struct Rect:
+    w: int
+
+type Shape = Circle | Rect
+
+@export
+task sum_Shape(s: Shape) -> int:
+    """An export spelled like Shape's sum table."""
+    return 0
+
+# @case emit_lib_rejects_an_enum_member_task_collision
+"""gitea #1051 R1: enum `E`'s member `M` is the header constant `<stem>_E_M`,
+in the same C namespace as the export `<stem>_<task>`, so a task `E_M`
+redefines it. Refused by name."""
+enum E:
+    M
+    N
+
+@export
+task E_M() -> int:
+    """An export spelled like E.M's constant."""
+    return 1
+
+@export
+task use(e: E) -> int:
+    """Reaches E."""
+    return int(e)
+
+# @case emit_lib_rejects_an_enum_member_collision
+"""gitea #1051 R2: enum `E` member `M_N` and enum `E_M` member `N` both spell
+`<stem>_E_M_N`."""
+enum E:
+    M_N
+
+enum E_M:
+    N
+
+@export
+task use(a: E, b: E_M) -> int:
+    """Reaches both enums."""
+    return int(a) + int(b)
+
+# @case emit_lib_rejects_a_sum_tag_task_collision
+"""gitea #1051 R3: sum `Shape`'s variant `Circle` is the tag constant
+`<stem>_Shape_Circle`, which an export `Shape_Circle` redefines."""
+struct Circle:
+    r: int
+
+struct Rect:
+    w: int
+
+type Shape = Circle | Rect
+
+@export
+task Shape_Circle() -> int:
+    """An export spelled like a tag constant."""
+    return 1
+
+@export
+task area(s: Shape) -> int:
+    """Reaches Shape."""
+    return 0
+
+# @case emit_lib_rejects_a_sum_none_task_collision
+"""gitea #1051 R4: every sum has the tag constant `<stem>_<X>_NONE`, which an
+export `Shape_NONE` redefines."""
+struct Circle:
+    r: int
+
+struct Rect:
+    w: int
+
+type Shape = Circle | Rect
+
+@export
+task Shape_NONE() -> int:
+    """An export spelled like the None tag."""
+    return 1
+
+@export
+task area(s: Shape) -> int:
+    """Reaches Shape."""
+    return 0
+
+# @case emit_lib_rejects_a_sum_tag_collision
+"""gitea #1051 R5: sum `X` variant `A_B` and sum `X_A` variant `B` both spell
+the tag constant `<stem>_X_A_B`."""
+struct A_B:
+    x: int
+
+struct B:
+    y: int
+
+struct C:
+    z: int
+
+type X = A_B | C
+
+type X_A = B | C
+
+@export
+task use(v: X, w: X_A) -> int:
+    """Reaches both sums."""
+    return 0
+
+# @case emit_lib_rejects_a_sum_tag_enum_member_collision
+"""gitea #1051 R6: sum `X` variant `A_B` and enum `X_A` member `B` both spell
+`<stem>_X_A_B`."""
+struct A_B:
+    x: int
+
+struct C:
+    y: int
+
+type X = A_B | C
+
+enum X_A:
+    B
+
+@export
+task use(v: X, e: X_A) -> int:
+    """Reaches the sum and the enum."""
+    return int(e)
+
+# @case emit_lib_rejects_an_enum_member_shape_table_collision
+"""gitea #1051 R7: enum `shape` member `Point` is the constant
+`<stem>_shape_Point`, which is also struct `Point`'s shape table."""
+struct Point:
+    x: int
+
+enum shape:
+    Point
+
+@export
+task use(p: Point, e: shape) -> int:
+    """Reaches the struct and the enum."""
+    return p.x + int(e)
+
+# @case emit_lib_rejects_a_name_holding_the_run
+"""gitea #1051: enum `__I_` with member `_in_str` would spell the header
+constant `<stem>___I___in_str`, the unit's private str in-copy: a public name
+that holds the reserved run is refused. The enum's own mirror name
+`<stem>___I_` already holds the run, so that is what the refusal names."""
+enum __I_:
+    _in_str
+    Z
+
+struct P:
+    name: str
+    e: __I_
+
+@export
+task use(p: P) -> int:
+    """Reaches P and the enum."""
+    return len(p.name)
+
+# @case emit_lib_rejects_a_member_joining_the_run
+"""gitea #1051: enum `Colour_` and member `_Bright_red` hold no run alone, but
+the header constant `<stem>_Colour___Bright_red` does, where they meet."""
+enum Colour_:
+    _Bright_red
+
+@export
+task use(c: Colour_) -> int:
+    """Reaches the enum."""
+    return int(c)
+
+# @case emit_lib_rejects_a_long_collision_without_the_c_name
+"""gitea #1051: a collision whose full message would not fit the diagnostic
+drops the C name and keeps the advice."""
+struct AStructNameOfEight:
+    x: int
+
+enum shape:
+    AStructNameOfEight
+
+@export
+task use(p: AStructNameOfEight, e: shape) -> int:
+    """Reaches both."""
+    return p.x + int(e)
+
+# @case emit_lib_rejects_an_export_holding_the_run
+"""gitea #1051: an export named `__Cl_RED` would put `mathkit___Cl_RED`, a name
+holding the reserved run, in the header: refused like every other public name
+that holds it, so the header never shows a joint."""
+@export
+task __Cl_RED() -> int:
+    """A double-underscore export."""
+    return 1
+
+# @case emit_lib_rejects_an_imported_shape_table_collision
+"""gitea #1051: an imported struct's shape table `<stem>_shape_ast_Ident`
+beside enum `shape`'s member `ast_Ident`. The refusal names the imported
+declaration with its module and is positioned at the main module's enum (line
+7 of this case), never at a line of the imported file."""
+from ast import Ident
+
+enum shape:
+    ast_Ident
+
+@export
+task use(i: Ident, e: shape) -> int:
+    """Reaches both."""
+    return len(i.name) + int(e)
+
+
+# @case native_parse_embedded_nul
+"""m"""
+task ival(s: str) -> int:
+    """int(s), -1 on a ValueError"""
+    match int(s):
+        case ValueError(t, c):
+            return -1
+        case n:
+            return n
+
+task fval(s: str) -> int:
+    """float(s) scaled to int, -1 on a ValueError"""
+    match float(s):
+        case ValueError(t, c):
+            return -1
+        case f:
+            return int(f * 10.0)
+
+task main() -> int:
+    """gitea #536: int(s)/float(s) see every byte of a length-delimited str,
+    so an embedded NUL (middle or end) is a ValueError on both backends, not
+    a parse that stops at the NUL. A clean parse still works."""
+    mut r: int = 0
+    mid: str = "1" + chr(0) + "junk"
+    tail: str = "1" + chr(0)
+    fmid: str = "1.5" + chr(0) + "x"
+    ftail: str = "1.5" + chr(0)
+    if ival(mid) == -1:
+        r = r + 1
+    if ival(tail) == -1:
+        r = r + 10
+    if fval(fmid) == -1:
+        r = r + 100
+    if fval(ftail) == -1:
+        r = r + 1000
+    if ival("12") == 12 and fval("1.5") == 15:
+        r = r + 10000
+    return r
+
+
+# @case macro_458_parallel_for_result_survives_item_macro
+"""gitea #458: the curated `ast` has no field for a `parallel for` result
+binding, so `res: Array[I64] = parallel for ...` reflects as Opaque -- and the
+Opaque clone dropped the loop's `is_parallel` / `result_name` / `result_type`
+(and a `label`), reifying a plain loop that left `res` unbound ("unbound name
+'res'"). The clone now carries them. `pf` and `pf_opt` (the sibling the macro
+builds from the reified body) must both run: (2 + 4) = 6 each, and a labeled
+multi-target loop (also Opaque) keeps its `as outer` label for its `break`
+(10 each).
+6 + 600 + 10 * 10000 + 10 * 1000000 = 10100606."""
+from tensoropt import *
+
+
+@tensor_opt
+task pf(a: int) -> int:
+    """Indexes a parallel for's result after the macro round trip."""
+    res: Array[I64] = parallel for i in range(a):
+        i * 2
+    return res[1] + res[2]
+
+
+@tensor_opt
+task lab(a: int) -> int:
+    """A labeled multi-target loop keeps its label through the macro."""
+    mut n: int = 0
+    for x, y in [(1, 2), (3, 4), (5, 6)] as outer:
+        n = n + x + y
+        if n > a:
+            break outer
+    return n
+
+
+task main() -> int:
+    """Entry."""
+    mut a: int = 0
+    mut b: int = 0
+    with Domain() as d:
+        h = spawn pf(4) inside d
+        a = await h
+        g = spawn pf_opt(4) inside d
+        b = await g
+    return a + b * 100 + lab_opt(5) * 10000 + lab(5) * 1000000

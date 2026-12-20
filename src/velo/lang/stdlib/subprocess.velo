@@ -1,0 +1,427 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `subprocess` standard-library module: run external commands.
+#
+# A velo process is threaded and may be large, so it never forks to start a
+# command. velo/launcher.h describes the launcher that does; a run that binds
+# this module gets one before its schedulers start, and a program that does not
+# bind it starts nothing.
+#
+# Everything that waits here is an ordinary Socket park: a stream is a pipe (a
+# socket on Windows) wrapped by the `subprocess_socket` builtin, and the exit
+# status is one line on a reply socket. No scheduler blocks and nothing polls.
+"""subprocess: run external commands; capture their streams and exit status.
+
+@author Velo"""
+
+# Builtin-registry `@native` rows over velo/subprocess.h: the VM calls each
+# row's C function directly and the emitted C calls the same one, so the module
+# runs on the VM without libffi.
+@native[module="subprocess", name="new"]
+task _new() -> int
+
+@native[module="subprocess", name="arg"]
+task _arg(id: int, arg: str) -> int
+
+@native[module="subprocess", name="cwd"]
+task _cwd(id: int, cwd: str) -> int
+
+@native[module="subprocess", name="setenv"]
+task _setenv(id: int, name: str, value: str) -> int
+
+@native[module="subprocess", name="unsetenv"]
+task _unsetenv(id: int, name: str) -> int
+
+@native[module="subprocess", name="clear_env"]
+task _clear_env(id: int) -> int
+
+@native[module="subprocess", name="start"]
+task _start(id: int, capture: int) -> int
+
+@native[module="subprocess", name="code"]
+task _code(err: int) -> int
+
+@native[module="subprocess", name="free"]
+task _free(id: int) -> None
+
+# velo/launcher.h's slots and reply encoding.
+const _slot_stdin: int = 0
+const _slot_stdout: int = 1
+const _slot_stderr: int = 2
+const _slot_reply: int = 3
+const _capture_all: int = 7
+const _spawn_error: int = 4294967296
+# `_status_line`'s answer when the launcher left no line.
+const _lost: int = 8589934592
+# velo_error_code_t: VELO_ERROR_SUBPROCESS_LOST, then errno EINVAL.
+const _code_lost: int = 1902
+# VELO_ERROR_SOCKET_WRITE: the reader of a stream closed it.
+const _code_reader_gone: int = 1503
+# VELO_ERROR_SOCKET_READ_TIMEOUT: a timed read of the reply ran out.
+const _code_read_timeout: int = 1504
+const _einval: int = 22
+const _enomem: int = 12
+const _read_chunk: int = 65536
+# Milliseconds. The timed form is the one that parks on a full pipe; a command
+# that holds its stdin open a day without reading has outlived any use of `run`.
+const _feed_limit: int = 86400000
+# VELO_ERROR_FILE_TOO_LARGE: a capture past `max_output`.
+const _code_too_large: int = 1413
+
+# `run`'s cap on each captured stream, in bytes; past it the stream is closed
+# (the command sees a broken pipe) and `run` fails with IoError 1413 once the
+# command has ended (DEC-DOS-11, docs/dos-census.md row F4).
+const default_max_output_bytes: int = 67108864
+
+struct Exited:
+    """The command ended on its own with exit `code`. On Windows a console
+    program ended by Ctrl-C is 130 (128 + SIGINT), and any other code, an
+    NTSTATUS after a crash included, is the code itself."""
+    code: int
+
+struct Signaled:
+    """A signal ended the command (POSIX): `signal` is its number."""
+    signal: int
+
+struct TimedOut:
+    """`run_timeout` ran out first: the command was stopped as a dropped
+    Process is (SIGTERM, then SIGKILL after a grace period; its job ended on
+    Windows), and its end was awaited."""
+
+# How a command ended: `Exited(code)`, `Signaled(signal)` or `TimedOut()`.
+type Exit = Exited | Signaled | TimedOut
+
+struct Completed:
+    """What a finished command left: how it ended and everything it wrote."""
+    status: Exit
+    stdout: str
+    stderr: str
+
+task ok(c: Completed) -> bool:
+    """True when the command exited with code 0."""
+    match c.status:
+        case Exited(code):
+            return code == 0
+        case Signaled(signal):
+            return False
+        case TimedOut():
+            return False
+    return False
+
+struct _Reply:
+    """The launcher's raw reply, and whether the run's time ran out first."""
+    value: int
+    stopped: bool
+
+struct _Served:
+    """What `_serve` collected: the launcher's reply and both captures."""
+    reply: _Reply
+    stdout: str
+    stderr: str
+
+struct _Capture:
+    """What a stream held, and the code of the read failure that ended it
+    early, or 0 at its EOF."""
+    text: str
+    failure: int
+
+struct Process:
+    """A running command. The Process owns it: closing `_reply`, which the
+    owning task's end does, stops the command (SIGTERM, then SIGKILL after a
+    grace period; TerminateProcess on Windows). `stdin` is a non-blocking pipe:
+    a write that may fill it needs `sock_write`'s `timeout=`, which parks."""
+    stdin: Socket
+    stdout: Socket
+    stderr: Socket
+    _reply: Socket
+    _name: str
+
+struct _Options:
+    """Where a command starts and with what environment: run, call and start
+    take these as keywords."""
+    cwd: str
+    env: Dict[str, str]
+    clear_env: bool
+    unset_env: List[str]
+
+task _configure(id: int, o: _Options) -> int ! IoError:
+    """Gives spawn `id` the options' directory and environment changes. The
+    result is 0; a failure frees the id. A missing or non-directory `cwd` fails
+    with its file error (1403, 1406) here, before anything starts."""
+    if len(o.cwd) > 0:
+        if "\x00" in o.cwd:
+            _free(id)
+            fail IoError(o.cwd, 1403)
+        at: int = _cwd(id, o.cwd)
+        if at != 0:
+            _free(id)
+            fail IoError(o.cwd, at)
+    if o.clear_env:
+        _clear_env(id)
+    for u in o.unset_env:
+        if "\x00" in u:
+            _free(id)
+            fail IoError(u, _code(_einval))
+        rc: int = _unsetenv(id, u)
+        if rc != 0:
+            _free(id)
+            fail IoError(u, _code(rc))
+    for k in o.env.keys():
+        v: str = o.env[k]
+        if "\x00" in k or "\x00" in v:
+            _free(id)
+            fail IoError(k, _code(_einval))
+        rc2: int = _setenv(id, k, v)
+        if rc2 != 0:
+            _free(id)
+            fail IoError(k, _code(rc2))
+    return 0
+
+task _open(args: List[str], capture: int, o: _Options) -> int ! IoError:
+    """Starts the command; the result is a spawn id to take sockets from."""
+    if len(args) == 0:
+        fail IoError("subprocess", _code(_einval))
+    id: int = _new()
+    if id < 0:
+        fail IoError(args[0], _code(_enomem))
+    for a in args:
+        if "\x00" in a:
+            _free(id)
+            fail IoError(args[0], _code(_einval))
+        rc: int = _arg(id, a)
+        if rc != 0:
+            _free(id)
+            fail IoError(args[0], _code(rc))
+    _configure(id, o) !
+    started: int = _start(id, capture)
+    if started != 0:
+        _free(id)
+        fail IoError(args[0], _code(started))
+    return id
+
+task _read_reply(reply: Socket, limit: int) -> str ! IoError:
+    """One read of the reply, bounded by `limit` milliseconds unless 0."""
+    if limit > 0:
+        return sock_read(reply, 32, timeout=limit) !
+    return sock_read(reply, 32) !
+
+task _status_line(reply: Socket, limit: int) -> _Reply:
+    """Waits for the launcher's one line and closes the socket. A failed read
+    leaves no line, not part of one. With a `limit` (milliseconds; 0 is none)
+    that runs out before the line starts, the command is stopped by a shutdown
+    of the reply's write side, and its line is still awaited."""
+    mut line: str = ""
+    mut more: bool = True
+    mut stopped: bool = False
+    mut wait_for: int = limit
+    while more:
+        match _read_reply(reply, wait_for):
+            case IoError(path, code):
+                # A shutdown that fails ends the wait: the close below is a
+                # stop too, and the run reports its line lost.
+                timed: bool = code == _code_read_timeout and not stopped
+                if timed and sock_shutdown_write(reply) == 0:
+                    stopped = True
+                    wait_for = 0
+                else:
+                    line = ""
+                    more = False
+            case chunk:
+                wait_for = 0
+                more = len(chunk) > 0
+                line = line + chunk
+    close(reply)
+    if len(line) == 0:
+        return _Reply(_lost, stopped)
+    match int(line.strip()):
+        case ValueError(text, code):
+            return _Reply(_lost, stopped)
+        case value:
+            return _Reply(value, stopped)
+    return _Reply(_lost, stopped)
+
+task _decode(reply: _Reply, name: str) -> Exit ! IoError:
+    """A reply as a status, or the failure it reports. The launcher writes a
+    signal's death as the negative signal number."""
+    if reply.value == _lost:
+        fail IoError(name, _code_lost)
+    if reply.value >= _spawn_error:
+        fail IoError(name, _code(reply.value - _spawn_error))
+    if reply.stopped:
+        return TimedOut()
+    if reply.value < 0:
+        return Signaled(-reply.value)
+    return Exited(reply.value)
+
+task _limit_of(run_timeout: int | None, call: str) -> int:
+    """`run_timeout` as `_status_line`'s limit (0: none, for None). A 0 or a
+    negative one faults: a 0 would stop every command at once."""
+    match run_timeout:
+        case None:
+            return 0
+        case ms:
+            if ms <= 0:
+                fault("subprocess." + call + "(): run_timeout must be positive or None")
+            return ms
+
+task start(args: List[str], cwd: str = "", env: Dict[str, str] = {},
+           clear_env: bool = False, unset_env: List[str] = []) -> Process ! IoError:
+    """Starts `args[0]`, found on PATH, with the rest as its arguments, and all
+    three streams as Sockets on the returned Process. A program that does not
+    exist is reported by `wait`, not here.
+
+    The command starts in `cwd`, resolved against the current session's
+    working directory (os.chdir), or in that directory itself when `cwd` is
+    "". A missing `cwd` fails here, with 1403 (1406 for a file). Its
+    environment is this process's, less the names in `unset_env`, plus `env`;
+    `clear_env=True` starts it from empty instead. A program name holding a
+    separator (`./tool`) resolves against `cwd` on every platform; a bare
+    name is searched on PATH (on POSIX the child's PATH when `env` gives
+    one)."""
+    id: int = _open(args, _capture_all,
+                    _Options(cwd, env, clear_env, unset_env)) !
+    errdefer:
+        _free(id)
+    i: Socket = subprocess_socket(id, _slot_stdin) !
+    o: Socket = subprocess_socket(id, _slot_stdout) !
+    e: Socket = subprocess_socket(id, _slot_stderr) !
+    r: Socket = subprocess_socket(id, _slot_reply) !
+    _free(id)
+    return Process(i, o, e, r, args[0])
+
+task wait(p: Process) -> Exit ! IoError:
+    """Parks until the command ends; how it ended, `Exited(code)` or
+    `Signaled(signal)` (never `TimedOut()`: a started Process has no time
+    limit). It consumes the Process's reply: wait once."""
+    reply: _Reply = _status_line(p._reply, 0)
+    return _decode(reply, p._name) !
+
+task terminate(p: Process) -> None:
+    """Stops the command: SIGTERM, then SIGKILL after a grace period
+    (TerminateProcess on Windows), as the Process's end does; nothing for a
+    command that has ended. `wait` still answers how it ended. Call it
+    before `wait`, which consumes the Process's reply (a terminate after it
+    is a fault)."""
+    _ = sock_shutdown_write(p._reply)
+
+@positive[run_timeout]
+task call(args: List[str], cwd: str = "", env: Dict[str, str] = {},
+          clear_env: bool = False, unset_env: List[str] = [],
+          run_timeout: int | None = None) -> Exit ! IoError:
+    """Runs a command on this process's own streams and parks until it ends;
+    how it ended, as `wait` gives it. `cwd`, `env`, `clear_env` and
+    `unset_env` are as for `start`. A `run_timeout` (milliseconds, or None,
+    the default, for none; 0 or a negative one faults) that runs out stops
+    the command and answers `TimedOut()` once it has ended."""
+    limit: int = _limit_of(run_timeout, "call")
+    id: int = _open(args, 0, _Options(cwd, env, clear_env, unset_env)) !
+    mut held: int = id
+    errdefer:
+        _free(held)
+    r: Socket = subprocess_socket(id, _slot_reply) !
+    _free(id)
+    held = -1  # The id may be another task's from here on.
+    reply: _Reply = _status_line(r, limit)
+    return _decode(reply, args[0]) !
+
+task _feed(s: Socket, input: str) -> int:
+    """Writes `input` and closes the stream, which is the command's EOF. The
+    result is 0 or the failure's code. A command that stops reading early is
+    not a failure of the run."""
+    mut failure: int = 0
+    if len(input) > 0:
+        result = sock_write(s, input, timeout=_feed_limit)
+        match result:
+            case IoError(path, code):
+                if code != _code_reader_gone:
+                    failure = code
+            case written:
+                failure = 0
+    close(s)
+    return failure
+
+task _drain(s: Socket, cap: int) -> _Capture:
+    """Everything a stream holds, to its EOF or its first failure; past `cap`
+    bytes (0: none) it stops with 1413, and its close is the command's
+    broken pipe."""
+    mut chunks: List[str] = []
+    mut failure: int = 0
+    mut more: bool = True
+    mut total: int = 0
+    while more:
+        match sock_read(s, _read_chunk):
+            case IoError(path, code):
+                failure = code
+                more = False
+            case chunk:
+                more = len(chunk) > 0
+                total += len(chunk)
+                if cap > 0 and total > cap:
+                    failure = _code_too_large
+                    more = False
+                    chunks.clear()  # The run fails: nothing to join.
+                else:
+                    chunks.append(chunk)
+    close(s)
+    return _Capture("".join(chunks), failure)
+
+task _serve(id: int, name: str, input: str, limit: int,
+          cap: int) -> _Served ! IoError:
+    """Serves the three streams at once, so that a command filling one pipe
+    cannot deadlock against a caller writing or reading another, and stops the
+    command when `limit` (milliseconds; 0 is none) runs out first. Frees `id`
+    before anything parks: a cancelled run leaves no table entry, and its
+    Sockets stop the command. A stream that fails is closed, which a writing
+    command sees, and reported once the command has ended: a capture that lost
+    bytes is never a result."""
+    mut held: int = id
+    errdefer:
+        _free(held)
+    i: Socket = subprocess_socket(id, _slot_stdin) !
+    o: Socket = subprocess_socket(id, _slot_stdout) !
+    e: Socket = subprocess_socket(id, _slot_stderr) !
+    r: Socket = subprocess_socket(id, _slot_reply) !
+    _free(id)
+    held = -1  # The id may be another task's from here on.
+    mut text: _Capture = _Capture("", 0)
+    mut errors: _Capture = _Capture("", 0)
+    mut fed: int = 0
+    mut reply: _Reply = _Reply(0, False)
+    with Domain() as d:
+        feeder = spawn _feed(i, input) inside d
+        reader = spawn _drain(o, cap) inside d
+        collector = spawn _drain(e, cap) inside d
+        waiter = spawn _status_line(r, limit) inside d
+        text = await reader
+        errors = await collector
+        fed = await feeder
+        reply = await waiter
+    for failure in [text.failure, errors.failure, fed]:
+        if failure != 0:
+            fail IoError(name, failure)
+    return _Served(reply, text.text, errors.text)
+
+@positive[run_timeout]
+task run(args: List[str], input: str = "", cwd: str = "",
+         env: Dict[str, str] = {}, clear_env: bool = False,
+         unset_env: List[str] = [], run_timeout: int | None = None,
+         max_output: int = default_max_output_bytes) -> Completed ! IoError:
+    """Runs a command to its end, with `input` on its stdin, and captures what
+    it writes. `cwd`, `env`, `clear_env` and `unset_env` are as for `start`.
+    A `run_timeout` (milliseconds, or None, the default, for none; 0 or a
+    negative one faults) that runs out stops the command; once it has ended,
+    the status is `TimedOut()` and the captures hold what it wrote until
+    then. `max_output` caps EACH captured stream in bytes (64 MiB by
+    default, 0 for none, a negative one faults): past it that stream is
+    closed, which the command sees as a broken pipe, and once the command has
+    ended `run` fails with IoError 1413 (`fs.ErrorKind.TOO_LARGE`); a command
+    that keeps running after the close holds `run` until it ends or
+    `run_timeout` runs out."""
+    limit: int = _limit_of(run_timeout, "run")
+    if max_output < 0:
+        fault("subprocess.run(): max_output must be >= 0")
+    id: int = _open(args, _capture_all,
+                    _Options(cwd, env, clear_env, unset_env)) !
+    done: _Served = _serve(id, args[0], input, limit, max_output) !
+    status: Exit = _decode(done.reply, args[0]) !
+    return Completed(status, done.stdout, done.stderr)

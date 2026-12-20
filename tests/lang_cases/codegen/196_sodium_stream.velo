@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; a case name is unique across it).
+# Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_sodium.c. This file: the `sodium` module's
+# secretstream (docs/sodium-design.md section 5.9, slice S8): round trips,
+# a stream PyNaCl made, truncation, reordering and tampering refused, the
+# moved-state fault, and the misuse that faults or does not compile.
+
+# @case sodium_stream
+"""m"""
+import sodium
+
+
+task why(r: bytes ! sodium.CryptoError) -> str:
+    """A pulled chunk, or its error."""
+    match r:
+        case sodium.CryptoError(m, c):
+            return f"err {c}: {m}"
+        case b:
+            return f"ok {b.hex()}"
+
+
+task done(r: None ! sodium.CryptoError) -> str:
+    """finish()'s answer."""
+    match r:
+        case sodium.CryptoError(m, c):
+            return f"err {c}: {m}"
+        case _:
+            return "finished"
+
+
+task unhex(s: str) -> bytes:
+    """The bytes a lowercase hex string spells."""
+    digits = "0123456789abcdef"
+    mut out: List[int] = []
+    for i in range(0, len(s), 2):
+        out.append(digits.find(s[i]) * 16 + digits.find(s[i + 1]))
+    return bytes(out)
+
+
+task seq(n: int) -> bytes:
+    """The bytes 0, 1, ..., n - 1."""
+    mut xs: List[int] = []
+    for i in range(n):
+        xs.append(i)
+    return bytes(xs)
+
+
+task main() -> None ! sodium.CryptoError:
+    """Round trips, PyNaCl's stream, and every refusal."""
+    key = sodium.SecretKey.generate()
+    mut enc = sodium.encryptor(key)
+    h = enc.header()
+    c1 = enc.push(b"first")
+    c2 = enc.push(b"", ad=b"meta")
+    c3 = enc.push(b"second", rekey=True)
+    c4 = enc.push(b"last", final=True)
+    print(len(h), len(c1), len(c2), len(c3), len(c4), enc)
+    mut dec = sodium.decryptor(key, h)!
+    print(done(dec.finish()), dec)
+    print(why(dec.pull(c1)))
+    print(why(dec.pull(c2)))
+    print(why(dec.pull(c2, ad=b"meta")))
+    print(why(dec.pull(c4)))
+    print(why(dec.pull(c3)))
+    print(why(dec.pull(c4)))
+    print(done(dec.finish()))
+    print(why(dec.pull(c1)))
+    # Truncated: the final chunk never arrives.
+    mut cut = sodium.decryptor(key, h)!
+    print(why(cut.pull(c1)), done(cut.finish()))
+    # Tampered, short, wrong key, wrong header.
+    mut t = sodium.decryptor(key, h)!
+    flipped = c1[0:5] + bytes([(c1[5] + 1) % 256]) + c1[6:len(c1)]
+    print(why(t.pull(flipped)))
+    print(why(t.pull(c1[0:16])))
+    print(why(t.pull(c1)))
+    other = sodium.SecretKey.generate()
+    mut w = sodium.decryptor(other, h)!
+    print(why(w.pull(c1)))
+    match sodium.decryptor(key, h[0:23]):
+        case sodium.CryptoError(m, c):
+            print(f"err {c}: {m}")
+        case _:
+            print("opened a short header")
+    # Two streams under one key differ, and one's chunks do not open the
+    # other's.
+    mut enc2 = sodium.encryptor(key)
+    d1 = enc2.push(b"first")
+    print(enc2.header() != h, d1 != c1)
+    mut x = sodium.decryptor(key, h)!
+    print(why(x.pull(d1)))
+    # A stream PyNaCl 1.5.0 pushed under the key 00..1f: "chunk one", an
+    # empty REKEY chunk with ad b"ad2", "the end" FINAL.
+    pk = sodium.SecretKey.from_bytes(seq(32))!
+    mut p = sodium.decryptor(pk, unhex("003c0adce0e2c7f19e0711b464c79f38761b283879dff288"))!
+    print(why(p.pull(unhex("5c419acf2425282640ae6f75e06c6c3ede0d87dc9f41b6e74ea7"))))
+    print(why(p.pull(unhex("7127a971ad81559a6f9a829e23bd6dde40"), ad=b"ad2")))
+    print(why(p.pull(unhex("6dced777fe70fc423f982c3c67dc0ef65e075114d8e9b08e"))))
+    print(done(p.finish()))
+
+# @case sodium_stream_push_after_final_faults
+"""m"""
+import sodium
+
+
+task main() -> None:
+    """A push after the final chunk FAULTS."""
+    mut enc = sodium.encryptor(sodium.SecretKey.generate())
+    _ = enc.push(b"end", final=True)
+    print("before")
+    print(len(enc.push(b"more")))
+
+# @case sodium_stream_moved_faults
+"""m"""
+import sodium
+
+
+task main() -> None:
+    """A deep copy of a stream takes it over: the original's push FAULTS."""
+    mut enc = sodium.encryptor(sodium.SecretKey.generate())
+    _ = enc.push(b"one")
+    mut twin = enc.deepcopy()
+    _ = twin.push(b"two")
+    print("before")
+    print(len(enc.push(b"three")))
+
+# @case sodium_stream_stale_copy_faults
+"""m"""
+import sodium
+
+
+task child(k: sodium.SecretKey) -> sodium.Encryptor:
+    """Returns a twin of a stream it has pushed on."""
+    mut enc = sodium.encryptor(k)
+    mut twin = enc.deepcopy()
+    _ = twin.push(b"A")
+    return twin
+
+
+task main() -> None:
+    """A second copy of a handed-on stream is a dead one: its push FAULTS
+    (never a second encryption under the same nonces)."""
+    k = sodium.SecretKey.generate()
+    with Domain() as d:
+        h = spawn child(k) inside d
+        t: sodium.Encryptor = await h
+        mut c1 = t.deepcopy()
+        mut c2 = t.deepcopy()
+        _ = c1.push(b"B")
+        print("before")
+        print(len(c2.push(b"B")))
+
+# @case sodium_stream_handed_on
+"""m"""
+import sodium
+import time
+
+
+task made_in_child(k: sodium.SecretKey) -> sodium.Encryptor:
+    """A stream made in a spawned task."""
+    mut e = sodium.encryptor(k)
+    _ = e.push(b"child")
+    return e
+
+
+task made_parking() -> sodium.Encryptor:
+    """A stream made in a task that parks."""
+    mut e = sodium.encryptor(sodium.SecretKey.generate())
+    time.sleep(0)
+    _ = e.push(b"warm")
+    return e
+
+
+task use(mut e: sodium.Encryptor) -> int:
+    """Pushes in a spawned task."""
+    return len(e.push(b"from a child"))
+
+
+task main() -> None:
+    """A stream handed on whole (a spawn's result, a parking callee's
+    result, a spawn argument) goes on where it lands."""
+    k = sodium.SecretKey.generate()
+    with Domain() as d:
+        h = spawn made_in_child(k) inside d
+        mut e: sodium.Encryptor = await h
+        print(len(e.push(b"two")))
+    mut p = made_parking()
+    print(len(p.push(b"abc")))
+    mut g = sodium.encryptor(k)
+    with Domain() as d:
+        u = spawn use(g) inside d
+        n: int = await u
+        print(n)
+
+# @case sodium_stream_decryptor_wiped_key_faults
+"""m"""
+import sodium
+
+
+task main() -> None:
+    """A decryptor of a wiped key FAULTS."""
+    mut k = sodium.SecretKey.generate()
+    h = sodium.encryptor(k).header()
+    k.wipe()
+    print("before")
+    match sodium.decryptor(k, h):
+        case sodium.CryptoError(msg, code):
+            print(msg)
+        case dec:
+            print(dec)
+
+# @case sodium_stream_wiped_key_faults
+"""m"""
+import sodium
+
+
+task main() -> None:
+    """An encryptor of a wiped key FAULTS."""
+    mut k = sodium.SecretKey.generate()
+    k.wipe()
+    print("before")
+    print(sodium.encryptor(k))
+
+# @case sodium_stream_copy_refused
+"""A stream is not copied."""
+import sodium
+
+task main() -> int:
+    """Refused by the checker: Encryptor is @nocopy."""
+    enc = sodium.encryptor(sodium.SecretKey.generate())
+    c = enc.copy()
+    print(c)
+    return 0
+
+# @case sodium_stream_field_refused
+"""A stream's state stays in the module."""
+import sodium
+
+task main() -> int:
+    """Refused by the checker: _st is private."""
+    enc = sodium.encryptor(sodium.SecretKey.generate())
+    print(len(enc._st))
+    return 0
+# @case sodium_stream_channel_moves
+"""m"""
+import sodium
+
+
+task main() -> None:
+    """A stream sent on a channel goes on at the receiver; the sender's own
+    value is dead: its push FAULTS."""
+    mut enc = sodium.encryptor(sodium.SecretKey.generate())
+    ch: Chan[sodium.Encryptor] = Chan()
+    send(ch, enc)
+    mut got: sodium.Encryptor = recv(ch)
+    print(len(got.push(b"there")))
+    print("before")
+    print(len(enc.push(b"here")))
+
+# @case sodium_stream_pfor_moves
+"""m"""
+import sodium
+
+
+task main() -> None:
+    """A `parallel for` body that only reads a stream's header still copies
+    the stream into its tasks: the parent's value is dead after it."""
+    mut enc = sodium.encryptor(sodium.SecretKey.generate())
+    sizes: Array[I64] = parallel for i in range(2):
+        len(enc.header())
+    print(sizes[0] + sizes[1])
+    print("before")
+    print(len(enc.push(b"after")))
+

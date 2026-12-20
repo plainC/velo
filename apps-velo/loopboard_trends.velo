@@ -1,0 +1,350 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_trends: the board's `/trends` page, how long the loop's runs
+# take over time (gitea #1686). A module of apps-velo/loopboard.velo, not a
+# program.
+#
+# THE RUNS come from files the board already reads, kept in its database as
+# it reads them (loopboard.velo):
+#   ladder runs   ladder-stats.tsv's `rung:` rows, one run per rung:format
+#                 of a commit, tier, context and host: from the first rung's
+#                 start to the last rung's end (`ladder_run`)
+#   landings      landq's tickets as the scan reads them: the queue wait
+#                 and the ladder and push, `wait_s` + `land_s` (`landing_run`;
+#                 landq archives a ticket after 14 days, the board keeps it)
+#   nightlies     each platform's whole run, start to end, from its kept
+#                 reports (tools/nightly_reports.sh's start=, end=, secs=);
+#                 the Linux and Mac nightly LADDERS are ladder runs of the
+#                 nightly context too (the Mac's rows merged with its host),
+#                 which reach back before the store.
+# Each series is drawn per UTC day over `trend_days`: the median and the
+# 90th percentile of that day's runs, a day with none a gap. The weekly
+# view compares the last 7 days with the 7 before per series, and lists the
+# checks whose mean time grew most between them (the `ladder_day`
+# aggregate of the lane context). The front page shows the lane and landing
+# ladders' mean and median over the last 6 h and day (`ladder_avg_section`).
+"""loopboard_trends: run-time series per day and the weekly comparison."""
+
+import chart
+import html
+import math
+from datetime import fromtimestamp
+from loopboard_box import age_text
+from loopboard_lanes import table_of
+
+# Days a series chart spans, today included.
+const trend_days: int = 30
+# A check needs this many runs in each week to be compared.
+const growth_min_runs: int = 3
+# The checks the weekly view lists, at most.
+const growth_shown: int = 10
+
+
+struct Run:
+    """One run of a series: when it started (epoch seconds) and how long
+    it took, in seconds."""
+    series: str
+    start_s: int
+    secs: float
+
+
+struct Week:
+    """One series over the last 7 days and the 7 before: runs and median
+    seconds (NaN for none)."""
+    series: str
+    this_n: int
+    this_med: float
+    last_n: int
+    last_med: float
+
+
+struct CheckWeek:
+    """One check's runs and seconds in each of the two weeks."""
+    name: str
+    this_runs: int
+    this_secs: float
+    last_runs: int
+    last_secs: float
+
+
+struct Series:
+    """A series as the page names it, and what is missing about it ("" for
+    nothing)."""
+    name: str
+    note: str
+
+
+const lane_series: str = "lane ladder (full tier)"
+const landing_ladder_series: str = "landing ladder (land tier)"
+const landing_series: str = "landing: queue wait + ladder + push"
+const linux_ladder_series: str = "nightly ladder: Linux"
+const mac_ladder_series: str = "nightly ladder: macOS"
+
+
+task nightly_series(platform: str) -> str:
+    """The series of `platform`'s whole nightly runs (`linux`, `mac` or
+    `win`), from their kept reports."""
+    if platform == "linux":
+        return "nightly: Linux"
+    if platform == "mac":
+        return "nightly: macOS"
+    return "nightly: Windows"
+
+
+task nightly_counts(kind: str, rc: str) -> bool:
+    """Whether a kept nightly of run kind `kind` and exit status `rc` is a
+    run its series counts: a real one that ran its tests (0 green, 1 red);
+    a dry run, a box never idle, unreachable or unbuilt is none."""
+    return kind == "real" and (rc == "0" or rc == "1")
+
+
+task ladder_series(context: str, tier: str, host: str) -> str:
+    """The series a ladder run of `context`, `tier` and `host` ("" for
+    this box) belongs to, "" for none (a hand run, a lane's fast or landing
+    tier)."""
+    if context == "lane" and tier == "full" and host == "":
+        return lane_series
+    if context == "landing" and tier == "land" and host == "":
+        return landing_ladder_series
+    if context == "nightly" and host == "":
+        return linux_ladder_series
+    if context == "nightly" and host == "mac":
+        return mac_ladder_series
+    return ""
+
+
+task trend_series() -> List[Series]:
+    """The page's series in order, each with what the board cannot see of
+    it."""
+    store: str = "From the run's kept reports (start=, end=, secs=; tools/nightly_reports.sh): no history before the store."
+    return [
+        Series(lane_series, "Only the board's own box's lane ladders: the Mac's and the Windows box's lane ladders write no stats here (no collector)."),
+        Series(landing_ladder_series, "The landing ladders of the land tier on the board's own box; another tier's are left out, so a change in the mix is no drift."),
+        Series(landing_series, "A landed ticket's queue wait plus its batch's ladder and push (landq's wait_s and land_s), kept from the scan."),
+        Series(nightly_series("linux"), store),
+        Series(nightly_series("mac"), store),
+        Series(nightly_series("win"), store),
+        Series(linux_ladder_series, "The Linux nightly's ladder alone (its rung rows), with the history the store lacks."),
+        Series(mac_ladder_series, "The Mac's own ladder rows, merged here by the Linux nightly once per real run, with the history the store lacks."),
+    ]
+
+
+task quantile(xs: List[float], q: float) -> float:
+    """The `q` quantile (0 to 1) of `xs` by nearest rank, NaN for none."""
+    if len(xs) == 0:
+        return math.nan
+    s: List[float] = sorted(xs)
+    k: int = math.ceil(q * float(len(s)))
+    return s[min(len(s) - 1, max(0, k - 1))]
+
+
+task day_of(at: int) -> int:
+    """The UTC day number of the epoch second `at`."""
+    return at // 86400
+
+
+task day_labels(now: int, days: int) -> List[str]:
+    """`MM-DD` of each of the last `days` UTC days, oldest first, every
+    seventh one named (the rest "")."""
+    mut out: List[str] = []
+    today: int = day_of(now)
+    for i in range(days):
+        d: int = today - (days - 1 - i)
+        if (days - 1 - i) % 7 == 0:
+            out.append(fromtimestamp(d * 86400).isoformat()[5:10])
+        else:
+            out.append("")
+    return out
+
+
+task daily(runs: List[Run], series: str, now: int, days: int, q: float) -> List[float]:
+    """Per UTC day of the last `days` (oldest first) the `q` quantile of
+    `series`' runs started that day; NaN for a day with none."""
+    today: int = day_of(now)
+    mut per: List[List[float]] = []
+    for i in range(days):
+        per.append([])
+    for r in runs:
+        back: int = today - day_of(r.start_s)
+        if r.series == series and r.start_s <= now and back >= 0 and back < days:
+            per[days - 1 - back].append(r.secs)
+    mut out: List[float] = []
+    for xs in per:
+        out.append(quantile(xs, q))
+    return out
+
+
+task week_of(runs: List[Run], series: str, now: int) -> Week:
+    """`series` over the last 7 days and the 7 before."""
+    mut this: List[float] = []
+    mut last: List[float] = []
+    for r in runs:
+        if r.series == series and r.start_s <= now:
+            age: int = now - r.start_s
+            if age < 7 * 86400:
+                this.append(r.secs)
+            elif age < 14 * 86400:
+                last.append(r.secs)
+    return Week(series, len(this), quantile(this, 0.5), len(last), quantile(last, 0.5))
+
+
+task mean_of(runs: int, secs: float) -> float:
+    """`secs` over `runs`, NaN for none."""
+    return secs / float(runs) if runs > 0 else math.nan
+
+
+task grown(checks: List[CheckWeek]) -> List[CheckWeek]:
+    """The checks with `growth_min_runs` in both weeks whose mean grew,
+    most seconds gained first, at most `growth_shown`."""
+    mut keyed: List[CheckWeek] = []
+    for c in checks:
+        if c.this_runs >= growth_min_runs and c.last_runs >= growth_min_runs and mean_of(c.this_runs, c.this_secs) > mean_of(c.last_runs, c.last_secs):
+            keyed.append(c)
+    mut taken: List[bool] = [False for c in keyed]
+    mut out: List[CheckWeek] = []
+    while len(out) < growth_shown and len(out) < len(keyed):
+        mut best: int = -1
+        for i in range(len(keyed)):
+            if not taken[i] and (best < 0 or gain(keyed[i]) > gain(keyed[best])):
+                best = i
+        taken[best] = True
+        out.append(keyed[best])
+    return out
+
+
+task gain(c: CheckWeek) -> float:
+    """How many seconds a check's mean gained over the week."""
+    return mean_of(c.this_runs, c.this_secs) - mean_of(c.last_runs, c.last_secs)
+
+
+task secs_text(s: float) -> str:
+    """Seconds as the page shows them, "-" for NaN."""
+    if s != s:
+        return "-"
+    if s < 120.0:
+        return f"{s:.1f} s"
+    return age_text(int(s))
+
+
+task change_text(now_v: float, then_v: float) -> str:
+    """The change from `then_v` to `now_v` in percent, "-" when either is
+    missing or `then_v` is 0."""
+    if now_v != now_v or then_v != then_v or then_v <= 0.0:
+        return "-"
+    pct: float = (now_v - then_v) * 100.0 / then_v
+    return ("+" if pct >= 0.0 else "") + f"{pct:.0f}%"
+
+
+task minutes(xs: List[float]) -> List[float]:
+    """Seconds as minutes, NaN kept."""
+    mut out: List[float] = []
+    for x in xs:
+        out.append(x / 60.0)
+    return out
+
+
+task series_chart(runs: List[Run], series: str, now: int) -> str:
+    """`series` per day over `trend_days`: the median and the 90th
+    percentile, in minutes."""
+    mut c = chart.line(day_labels(now, trend_days), title=series, y_label="minutes", width=560, height=220, markers=True)
+    c.add("median", minutes(daily(runs, series, now, trend_days, 0.5))).add("p90", minutes(daily(runs, series, now, trend_days, 0.9)))
+    return chart.render(c)
+
+
+task week_table(runs: List[Run], series: List[Series], now: int) -> html.Element:
+    """Per series: the last 7 days against the 7 before."""
+    mut body = html.tbody()
+    for s in series:
+        w: Week = week_of(runs, s.name, now)
+        mut tr = html.tr()
+        tr.add(html.td().text(s.name))
+        tr.add(html.td().text(f"{w.this_n}"))
+        tr.add(html.td().text(secs_text(w.this_med)))
+        tr.add(html.td().text(f"{w.last_n}"))
+        tr.add(html.td().text(secs_text(w.last_med)))
+        mut ch = html.td().text(change_text(w.this_med, w.last_med))
+        if w.this_med == w.this_med and w.last_med == w.last_med and w.last_med > 0.0 and w.this_med > w.last_med * 1.2:
+            ch.cls("lv-warn")
+        tr.add(ch)
+        body.add(tr)
+    return table_of(["series", "runs, last 7 × 24 h", "median", "runs, the 7 × 24 h before", "median", "change"], body)
+
+
+task window_secs(runs: List[Run], series: str, now: int, span: int) -> List[float]:
+    """The wall times of `series` runs that started in the last `span`
+    seconds."""
+    mut out: List[float] = []
+    for r in runs:
+        if r.series == series and r.start_s <= now and now - r.start_s < span:
+            out.append(r.secs)
+    return out
+
+
+task mean_secs(xs: List[float]) -> float:
+    """The mean of `xs`, NaN for none."""
+    mut total: float = 0.0
+    for x in xs:
+        total += x
+    return mean_of(len(xs), total)
+
+
+task ladder_avg_table(runs: List[Run], now: int) -> html.Element:
+    """Per ladder series and window (the last 6 h, the last day): the runs
+    started in it, their mean and median wall time, one run's wall time
+    being its first rung's start to its last rung's end."""
+    mut body = html.tbody()
+    for name in [lane_series, landing_ladder_series]:
+        for w in [6, 24]:
+            xs: List[float] = window_secs(runs, name, now, w * 3600)
+            mut tr = html.tr()
+            tr.add(html.td().text(name))
+            tr.add(html.td().text(f"last {w} h"))
+            tr.add(html.td().text(f"{len(xs)}"))
+            tr.add(html.td().text(secs_text(mean_secs(xs))))
+            tr.add(html.td().text(secs_text(quantile(xs, 0.5))))
+            body.add(tr)
+    return table_of(["ladder", "window", "runs", "mean", "median"], body)
+
+
+task growth_table(checks: List[CheckWeek]) -> html.Element:
+    """The checks whose mean time grew most over the week."""
+    mut body = html.tbody()
+    for c in grown(checks):
+        mut tr = html.tr()
+        tr.add(html.td().add(html.code().text(c.name)))
+        tr.add(html.td().text(secs_text(mean_of(c.last_runs, c.last_secs))))
+        tr.add(html.td().text(secs_text(mean_of(c.this_runs, c.this_secs))))
+        tr.add(html.td().text("+" + secs_text(gain(c))))
+        tr.add(html.td().text(change_text(mean_of(c.this_runs, c.this_secs), mean_of(c.last_runs, c.last_secs))))
+        tr.add(html.td().text(f"{c.last_runs} / {c.this_runs}"))
+        body.add(tr)
+    return table_of(["check", "mean, the 7 UTC days before", "mean, today and 6 UTC days before", "gained", "change", "runs"], body)
+
+
+task trends_section(runs: List[Run], series: List[Series], checks: List[CheckWeek], now: int) -> html.Element:
+    """The page's content: the weekly view first (what to look at), then a
+    chart per series."""
+    mut sec = html.section().id("trends")
+    sec.add(html.h1().text("Run times"))
+    sec.add(html.h2().text("This week against the last"))
+    sec.add(week_table(runs, series, now))
+    sec.add(html.h3().text("Checks whose time grew most (lane ladders)"))
+    if len(grown(checks)) == 0:
+        sec.add(html.p().cls("rec").text(f"no check with {growth_min_runs} runs in each week grew"))
+    else:
+        sec.add(growth_table(checks))
+    sec.add(html.h2().text(f"Per day, the last {trend_days} days"))
+    for s in series:
+        sec.add(html.div().cls("chart").add(html.raw(series_chart(runs, s.name, now))))
+        if s.note != "":
+            sec.add(html.p().cls("rec").text(s.note))
+    return sec
+
+
+task ladder_avg_section(runs: List[Run], now: int) -> html.Element:
+    """The front page's ladder wall times: `ladder_avg_table` under its
+    heading."""
+    mut sec = html.section().id("ladder-avg")
+    sec.add(html.h2().text("Ladder wall time"))
+    sec.add(ladder_avg_table(runs, now))
+    return sec

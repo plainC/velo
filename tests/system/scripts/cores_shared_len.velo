@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# --cores N (gitea #1175): LEN READS ONE SNAPSHOT, across cores. A shared Set
+# and a shared Dict hold 256 base keys no child touches. Four adders insert
+# fresh keys, four removers take away each key of their adder they find and
+# read len() right after, and four readers read len() all along:
+#   single  one key per commit (`s.add(k)`, `d[k] = r`; `s.remove(k)`,
+#           `del d[k]`);
+#   batch   16 keys per commit (`s |= b`, `s -= b`).
+# Every snapshot holds the base keys, and every batch commit moves the count
+# by 16, so a len() under 256, or a batch-phase len() off 256 plus a multiple
+# of 16, is a len() from no snapshot. A count kept beside the root and
+# adjusted after each publish could read 255 (a removal's decrement landing
+# before the insert's increment). The bad reads are 0; main removes what the
+# removers missed, so every count ends at 256, which a count the writers did
+# not rebase onto each other's commits would miss. The tsan_cores rung runs
+# this at 8 cores, VM and native.
+"""len() of shared collections under concurrent writers."""
+
+task key_of(p: int, r: int) -> int:
+    """Adder p's key of round r."""
+    return 1000000 + p * 100000 + r
+
+task adder(s: shared Set[int], d: shared Dict[int, int], p: int,
+           rounds: int) -> int:
+    """Inserts one fresh key per round into both, one commit each."""
+    for r in range(rounds):
+        k = key_of(p, r)
+        s.add(k)
+        d[k] = r
+    return 0
+
+task remover(s: shared Set[int], d: shared Dict[int, int], p: int,
+             rounds: int, tally: shared Dict[int, int]) -> int:
+    """Removes each key of adder p it finds, then reads len()."""
+    mut bad = 0
+    for sweep in range(2):
+        for r in range(rounds):
+            k = key_of(p, r)
+            if k in s:
+                s.remove(k)
+                if len(s) < 256:
+                    bad += 1
+            if k in d:
+                del d[k]
+                if len(d) < 256:
+                    bad += 1
+    tally[0] += bad
+    return bad
+
+task reader(s: shared Set[int], d: shared Dict[int, int], rounds: int,
+            tally: shared Dict[int, int]) -> int:
+    """Reads both lengths, rounds times."""
+    mut bad = 0
+    for r in range(rounds * 4):
+        if len(s) < 256 or len(d) < 256:
+            bad += 1
+    tally[0] += bad
+    return bad
+
+task batch_of(p: int, r: int) -> Set[int]:
+    """Adder p's 16-key batch of round r."""
+    return {2000000 + p * 100000 + r * 16 + j for j in range(16)}
+
+task batch_adder(s: shared Set[int], p: int, rounds: int) -> int:
+    """Inserts one fresh 16-key batch per round, one commit each."""
+    for r in range(rounds):
+        s |= batch_of(p, r)
+    return 0
+
+task batch_ok(n: int) -> bool:
+    """A batch-phase length: the base keys plus whole batches."""
+    return n >= 256 and (n - 256) % 16 == 0
+
+task batch_remover(s: shared Set[int], p: int, rounds: int,
+                   tally: shared Dict[int, int]) -> int:
+    """Removes each batch of adder p it finds, then reads len()."""
+    mut bad = 0
+    for sweep in range(2):
+        for r in range(rounds):
+            if (2000000 + p * 100000 + r * 16) in s:
+                s -= batch_of(p, r)
+                if not batch_ok(len(s)):
+                    bad += 1
+    tally[0] += bad
+    return bad
+
+task batch_reader(s: shared Set[int], rounds: int,
+                  tally: shared Dict[int, int]) -> int:
+    """Reads the length, rounds times."""
+    mut bad = 0
+    for r in range(rounds * 4):
+        if not batch_ok(len(s)):
+            bad += 1
+    tally[0] += bad
+    return bad
+
+task main() -> None:
+    """Prints the bad reads and the final lengths."""
+    tally: shared Dict[int, int] = {}
+    tally[0] = 0
+    s: shared Set[int] = {}
+    d: shared Dict[int, int] = {}
+    for k in range(256):
+        s.add(k)
+        d[k] = k
+    rounds = 1000
+    with Domain() as g:
+        for p in range(4):
+            spawn adder(s, d, p, rounds) inside g
+            spawn remover(s, d, p, rounds, tally) inside g
+            spawn reader(s, d, rounds, tally) inside g
+    for p in range(4):
+        for r in range(rounds):
+            k = key_of(p, r)
+            if k in s:
+                s.remove(k)
+            if k in d:
+                del d[k]
+    with Domain() as g2:
+        for p in range(4):
+            spawn batch_adder(s, p, rounds) inside g2
+            spawn batch_remover(s, p, rounds, tally) inside g2
+            spawn batch_reader(s, rounds, tally) inside g2
+    for p in range(4):
+        for r in range(rounds):
+            s -= batch_of(p, r)
+    print(tally[0], len(s), len(d))

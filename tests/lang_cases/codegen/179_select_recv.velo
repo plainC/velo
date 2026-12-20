@@ -1,0 +1,326 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_periodic.c. This file: a `select` arm that
+# receives from a channel, `case v = recv(ch):` (gitea #24, PT-S6,
+# docs/periodic-tasks-design.md section 3.1).
+
+# @case select_recv_kinds
+"""a recv arm binds each element kind a channel carries"""
+
+
+struct Point:
+    """a point"""
+    x: int
+    y: int
+
+
+struct Circle:
+    """a circle"""
+    r: int
+
+
+struct Square:
+    """a square"""
+    side: int
+
+
+type Shape = Circle | Square
+
+
+task main() -> int:
+    """d"""
+    a: Chan[int] = Chan(2)
+    send(a, 7)
+    select:
+        case vi = recv(a):
+            print("int", vi)
+    fl: Chan[float] = Chan(2)
+    send(fl, 2.5)
+    select:
+        case vf = recv(fl):
+            print("float", vf)
+    b: Chan[bool] = Chan(2)
+    send(b, True)
+    select:
+        case vb = recv(b):
+            print("bool", vb)
+    s: Chan[str] = Chan(2)
+    send(s, "hi")
+    select:
+        case vs = recv(s):
+            print("str", vs, len(vs))
+    p: Chan[Point] = Chan(2)
+    send(p, Point(1, 2))
+    select:
+        case vp = recv(p):
+            print("point", vp.x, vp.y)
+    t: Chan[Tuple[int, str]] = Chan(2)
+    send(t, (3, "x"))
+    select:
+        case vt = recv(t):
+            print("tuple", vt[0], vt[1])
+    o: Chan[int | None] = Chan(2)
+    send(o, None)
+    send(o, 4)
+    for i in range(2):
+        select:
+            case vo = recv(o):
+                match vo:
+                    case None:
+                        print("none")
+                    case n:
+                        print("some", n)
+    sh: Chan[Shape] = Chan(2)
+    send(sh, Circle(3))
+    send(sh, Square(4))
+    for i in range(2):
+        select:
+            case vsh = recv(sh):
+                match vsh:
+                    case Circle(r):
+                        print("circle", r)
+                    case Square(side):
+                        print("square", side)
+    xs: Chan[List[int]] = Chan(2)
+    send(xs, [1, 2, 3])
+    select:
+        case vl = recv(xs):
+            print("list", len(vl), vl[2])
+    return 0
+
+# @case select_recv_contexts
+"""a recv arm in every block context: if/elif/else, a while, a for, a
+struct method, a match arm, another select's arm, a Domain body, a child task
+with no Domain, a `with` file block"""
+import fs
+
+
+struct Inbox:
+    """a channel in a struct"""
+    ch: Chan[int]
+
+    def take(self) -> int:
+        """a recv arm in a method body"""
+        c = self.ch
+        select:
+            case v = recv(c):
+                return v
+            timeout 0:
+                print("method timeout")
+        return -1
+
+
+task drain_one(src: Chan[int]) -> int:
+    """a recv-only select in a child, outside any Domain"""
+    select:
+        case v = recv(src):
+            return v + 1
+    return 0
+
+
+task write_lines(src: Chan[str]) -> int ! IoError:
+    """a recv arm in a `with` file block"""
+    mut n = 0
+    with open("velo_select_recv_ctx.tmp", "w") ! as fh:
+        select:
+            case s = recv(src):
+                write(fh, s)
+                n += 1
+    fs.remove_file("velo_select_recv_ctx.tmp")!
+    return n
+
+
+task main() -> int:
+    """d"""
+    c: Chan[int] = Chan(8)
+    for k in range(3):
+        send(c, k)
+        if k == 0:
+            select:
+                case v = recv(c):
+                    print("if", v)
+        elif k == 1:
+            select:
+                case v = recv(c):
+                    print("elif", v)
+        else:
+            select:
+                case v = recv(c):
+                    print("else", v)
+    mut w = 0
+    while w < 2:
+        send(c, w * 10)
+        select:
+            case v = recv(c):
+                print("while", v)
+        w += 1
+    ib = Inbox(c)
+    send(c, 42)
+    print("method", ib.take())
+    print("method empty", ib.take())
+    match w:
+        case 2:
+            send(c, 5)
+            select:
+                case v = recv(c):
+                    print("match arm", v)
+        case _:
+            print("no arm")
+    send(c, 1)
+    select:
+        case v = recv(c):
+            send(c, v + 1)
+            select:
+                case u = recv(c):
+                    print("nested", v, u)
+    with Domain() as d:
+        cc: Chan[int] = Chan(2)
+        h = spawn drain_one(cc) inside d
+        send(cc, 9)
+        print("child", await h)
+        send(c, 3)
+        select:
+            case v = recv(c):
+                print("domain", v)
+    s: Chan[str] = Chan(2)
+    send(s, "line\n")
+    match write_lines(s):
+        case IoError(code, m):
+            print("io error")
+        case n:
+            print("wrote", n)
+    return 0
+
+# @case select_recv_waits
+"""a recv arm that parks: a child's loop fed through a one-slot channel, a
+recv arm beside a future arm, an empty channel left by a timed wait or by
+`timeout 0`, and a stream of strings, each adopted from its sender"""
+
+
+task feeder(out: Chan[int], n: int) -> int:
+    """sends 0..n-1"""
+    for i in range(n):
+        send(out, i)
+    return n
+
+
+task collect(src: Chan[int], n: int) -> int:
+    """sums n values through a recv-only select"""
+    mut total = 0
+    for i in range(n):
+        select:
+            case v = recv(src):
+                total += v
+    return total
+
+
+task echo(inp: Chan[int], out: Chan[int]) -> int:
+    """doubles one value, then waits for an acknowledgement"""
+    v = recv(inp)
+    send(out, v * 2)
+    ack = recv(inp)
+    return v + ack
+
+
+task strs(out: Chan[str], n: int) -> int:
+    """sends n strings"""
+    for i in range(n):
+        send(out, f"s{i}")
+    return n
+
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        c: Chan[int] = Chan(1)
+        h = spawn collect(c, 5) inside d
+        f = spawn feeder(c, 5) inside d
+        print("sum", await h, await f)
+    with Domain() as d2:
+        inp: Chan[int] = Chan(2)
+        out: Chan[int] = Chan(2)
+        e = spawn echo(inp, out) inside d2
+        send(inp, 21)
+        mut got = 0
+        while got < 2:
+            select:
+                case x = recv(out):
+                    print("chan", x)
+                    send(inp, 1)
+                    got += 1
+                case r = await e:
+                    print("future", r)
+                    got += 1
+    empty: Chan[int] = Chan(1)
+    select:
+        case v = recv(empty):
+            print("never", v)
+        timeout 5ms:
+            print("timed out")
+    select:
+        case v = recv(empty):
+            print("never", v)
+        timeout 0:
+            print("polled")
+    with Domain() as d3:
+        sc: Chan[str] = Chan(2)
+        g = spawn strs(sc, 50) inside d3
+        mut n = 0
+        mut total = 0
+        while n < 50:
+            select:
+                case s = recv(sc):
+                    total += len(s)
+                    n += 1
+        print("strs", n, total, await g)
+    return 0
+
+# @case select_recv_drains_then_faults
+"""a closed channel's values are still taken; once it is drained the arm
+faults as recv does"""
+
+
+task main() -> int:
+    """d"""
+    c: Chan[int] = Chan(4)
+    send(c, 1)
+    send(c, 2)
+    close(c)
+    mut n = 0
+    while n < 2:
+        select:
+            case v = recv(c):
+                print("drained", v)
+                n += 1
+    select:
+        case v = recv(c):
+            print("never", v)
+        timeout 0:
+            print("never polled")
+    return 0
+
+# @case select_recv_close_wakes
+"""a close by another task wakes a select parked on the channel, which then
+faults"""
+
+
+task closer(c: Chan[int]) -> int:
+    """closes the channel"""
+    close(c)
+    return 0
+
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        c: Chan[int] = Chan(1)
+        k = spawn closer(c) inside d
+        print("waiting")
+        select:
+            case v = recv(c):
+                print("never", v)
+    return 0

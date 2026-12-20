@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# --cores N discrimination line for the HTTPS server (gitea #460,
+# DEC-460-1 (b)): the TLS connection handlers are PLACED. Every other task
+# here stays on main's core -- the server loop owns the moved TlsContext
+# (`arg-extern-handle` pins its spawn) and main is the only client -- so at
+# `--cores 2` core 1 runs task slices ONLY if `_handle_conn_tls`, which
+# borrows the loop's context, was placed there. A neutered admission keeps
+# the output line green on one core; the harness's per-core slice count is
+# what catches it (`cores_https_placed_2`, `cores_native_https_placed_2`).
+#
+#   placed ok 24 bad 0     24 sequential HTTPS GETs, every body a checksum
+#
+# Arguments: the PEM certificate and key (tests/fixtures/tls/localhost.*).
+"""HTTPS handlers on another core: the discrimination program."""
+
+from sys import args
+from http import Request, Response, response, serve_ready_tls
+from httpclient import get, ClientError
+from tls import TlsContext, server_context
+
+task lcg(seed: int, steps: int) -> int:
+    """The checksum both sides compute."""
+    mut a: int = seed + 11
+    mut k: int = 0
+    while k < steps:
+        a = (a * 1103515245 + 12345) % 2147483647
+        k += 1
+    return a
+
+
+struct CheckHandler:
+    """`/k/<unary n>` answers the checksum of n."""
+    def handle(self, req: Request) -> Response:
+        """Route by path length."""
+        n: int = len(req.path) - 3
+        return response(200, str(lcg(n, 20000)))
+
+
+task main() -> int:
+    """Serve, GET sequentially from main, stop."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        print("usage: cores_https_placed.velo <cert.pem> <key.pem>")
+        return 2
+    ctx: TlsContext = server_context(argv[0], argv[1])
+    if ctx == None:
+        print("no TLS context")
+        return 3
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut ok: int = 0
+    mut bad: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready_tls(0, ctx, CheckHandler(), ready, 0, 3000, 10000, stop, 500) inside d
+        port: int = recv(ready)
+        base: str = "https://localhost:" + str(port)
+        mut path: str = "/k/"
+        mut k: int = 1
+        while k <= 24:
+            path = path + "a"
+            match get(base + path, 10000, argv[0]):
+                case ClientError(msg, code):
+                    bad += 1
+                case r:
+                    if r.status == 200 and r.body == str(lcg(k, 20000)):
+                        ok += 1
+                    else:
+                        bad += 1
+            k += 1
+        send(stop, 1)
+        rs = await srv
+    print("placed ok " + str(ok) + " bad " + str(bad))
+    return 0

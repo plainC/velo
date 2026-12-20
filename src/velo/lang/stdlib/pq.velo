@@ -1,0 +1,537 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `pq` standard-library module: PostgreSQL's libpq, bound through @extern.
+#
+# A BINDING, not an implementation, on the sqlite3 module's pattern: libpq is
+# an OPTIONAL SYSTEM library, so `lib="pq"` is an ALIAS (libpq.so.5 on a Linux
+# runtime box, libpq.so where the -dev package is, .dylib on macOS, libpq.dll
+# on Windows) — and the alias name is also the linker flag the C backend's
+# `velo --link-libs` prints (-lpq). velo never links libpq itself: the VM
+# dlopens it on first call; the emitted C calls the symbols directly. NOTE
+# the header is NOT on the default include path (Debian puts it under
+# /usr/include/postgresql): `velo --include-flags prog.velo` prints the
+# -isystem this box needs, beside --link-libs' -lpq — sqlite3.h needs no such flag,
+# the one place the "same pattern" differs.
+#
+# The API is connect / exec / read-result — libpq's synchronous surface —
+# plus the async pair send_query / get_result (PQ-ASYNC, below).
+# What is deliberately NOT here, and why:
+#   - (RESOLVED by T-CAP b) PQexecParams: paramValues crosses as a
+#     List[str] — the array boundary type. Bound below as exec_params;
+#     every parameter arrives TEXT-format (as do results).
+#   - (RESOLVED by T-CAP a) PQescapeLiteral/PQescapeIdentifier return
+#     TRANSFER-FULL memory: bound below with free="PQfreemem", the
+#     free-after-copy axis — the wrapper copies, then the declared
+#     releaser runs. GI's owned strings ride the same axis.
+#   - (RESOLVED by PQ-ASYNC) The async surface (PQsendQuery/PQgetResult):
+#     bound below as send_query/get_result. The SEND is a plain binding
+#     (it only queues bytes); PQgetResult is THE blocking hot call — it
+#     waits on the socket until the server answers — so `_get_result`
+#     carries runtime="complex" and is the FIRST such binding in an
+#     IMPORTED stdlib module. That is the load-bearing part: the loader
+#     merges a module's DECLARATIONS, not the module, so the meta kwarg
+#     has to survive that merge for an importer's call to dispatch at
+#     all; tests/system/scripts/pq_async_fail.velo is the fixture that
+#     proves it does — the PROOF being the no-tier row, since a merge
+#     that dropped the kwarg would run the call inline and print the
+#     same lines. FULLY NATIVE since the handle widening
+#     (CPLX-CALLEE-HANDLES) plus the container-position widening
+#     (CPLX-LOOP-ROOT): a root-position call AND the drain loop lower,
+#     and the fixture runs through the parity tooling — see
+#     get_result's docstring for the two shapes still declined.
+#
+# The result codes are velo enums mirroring libpq-fe.h's C enums — a C enum
+# value has no SYMBOL for @extern to bind (the M_PI situation), so they are
+# PINNED against the real header by _Static_asserts in
+# tests/unit/test_pq_codes.c: a drifted value fails the build rather than
+# misreading a status at run time.
+"""PostgreSQL: connect, exec, read results — plus the async pair
+send_query / get_result.
+
+Every SYNCHRONOUS call here (`connect`, `exec`, `exec_params`) is an
+ORDINARY BLOCKING C call over the NETWORK — worse than sqlite3's disk:
+`connect` performs a TCP handshake and `exec` a full network round trip,
+stalling the whole scheduler thread until the server answers, and the
+cooperative watchdog will log slice overruns. For anything beyond a quick
+local query, use the async surface this module now ships: `send_query`
+dispatches without waiting, and `get_result` — bound with
+`runtime="complex"` — runs the blocking wait on a dedicated extern
+scheduler while your task parks. Boot the tier with
+`--extern-schedulers N` (the sqlite3 module still documents the
+declare-your-own opt-in for ITS hot call, `_step`; here the binding is
+already written).
+
+@author Velo"""
+
+# --- status enums ------------------------------------------------------------
+# ENUMS, not ALL_CAPS consts (naming.md R4); values mirror libpq-fe.h's
+# ConnStatusType / ExecStatusType heads, pinned by test_pq_codes.c.
+
+enum ConnStatus:
+    """The connection states this module reports.
+
+    libpq defines more (they describe a NONBLOCKING connect in progress);
+    a synchronous PQconnectdbParams lands on OK or BAD."""
+    OK = 0
+    BAD = 1
+
+enum ExecStatus:
+    """A result's status, as reported by `result_status`.
+
+    TUPLES_OK means rows are ready (even zero of them); COMMAND_OK is a
+    rowless command's success (DDL, INSERT without RETURNING). The
+    SINGLE_TUPLE is one row of a result read in single-row mode
+    (`set_single_row_mode`). The mirror skips COPY_BOTH and stops
+    before the pipeline members, surfaces this module does not bind:
+    an unlisted code still arrives intact as its integer through
+    `result_status`."""
+    EMPTY_QUERY = 0
+    COMMAND_OK = 1
+    TUPLES_OK = 2
+    COPY_OUT = 3
+    COPY_IN = 4
+    BAD_RESPONSE = 5
+    NONFATAL_ERROR = 6
+    FATAL_ERROR = 7
+    SINGLE_TUPLE = 9
+
+# --- the opaque C types ------------------------------------------------------
+
+# An opaque handle to a libpq connection (C's `PGconn *`). velo never
+# dereferences it; connect()/finish() are the only way to mint or release
+# one.
+@extern[header="<libpq-fe.h>", name="PGconn *"]
+struct Conn
+
+# An opaque handle to a query result (C's `PGresult *`), returned by
+# exec()/exec_params()/get_result() and consumed by clear() and the
+# ntuples()/nfields()/get_value() accessors.
+@extern[header="<libpq-fe.h>", name="PGresult *"]
+struct Result
+
+# --- the bindings ------------------------------------------------------------
+
+# NULL-terminated keyword and value arrays (both backends end a List[str]
+# with NULL); expand_dbname=1 reads a conninfo or URI given as `dbname`, and
+# the entries after it override what it sets.
+@extern[header="<libpq-fe.h>", name="PQconnectdbParams", lib="pq"]
+task _connectdb_params(keywords: List[str], values: List[str],
+                       expand_dbname: i32) -> Conn
+
+@extern[header="<libpq-fe.h>", name="PQstatus", lib="pq"]
+task _status(conn: Conn) -> i32
+
+@extern[header="<libpq-fe.h>", name="PQerrorMessage", lib="pq"]
+task _error_message(conn: Conn) -> str
+
+@extern[header="<libpq-fe.h>", name="PQfinish", lib="pq"]
+task _finish(conn: Conn) -> None
+
+@extern[header="<libpq-fe.h>", name="PQexec", lib="pq"]
+task _exec(conn: Conn, command: str) -> Result
+
+@extern[header="<libpq-fe.h>", name="PQresultStatus", lib="pq"]
+task _result_status(res: Result) -> i32
+
+@extern[header="<libpq-fe.h>", name="PQresultErrorMessage", lib="pq"]
+task _result_error_message(res: Result) -> str
+
+@extern[header="<libpq-fe.h>", name="PQclear", lib="pq"]
+task _clear(res: Result) -> None
+
+@extern[header="<libpq-fe.h>", name="PQntuples", lib="pq"]
+task _ntuples(res: Result) -> i32
+
+@extern[header="<libpq-fe.h>", name="PQnfields", lib="pq"]
+task _nfields(res: Result) -> i32
+
+@extern[header="<libpq-fe.h>", name="PQfname", lib="pq"]
+task _fname(res: Result, col: i32) -> str
+
+@extern[header="<libpq-fe.h>", name="PQgetvalue", lib="pq"]
+task _getvalue(res: Result, row: i32, col: i32) -> str
+
+@extern[header="<libpq-fe.h>", name="PQgetisnull", lib="pq"]
+task _getisnull(res: Result, row: i32, col: i32) -> i32
+
+@extern[header="<libpq-fe.h>", name="PQcmdTuples", lib="pq"]
+task _cmd_tuples(res: Result) -> str
+
+# TRANSFER-FULL returns (T-CAP a): PQescapeLiteral/Identifier malloc
+# their result and the caller owns it — free="PQfreemem" names the
+# releaser, and both wrappers (VM unmarshal, native extwrap) call it
+# right after their copy. Without the axis these leaked per call.
+# PQexecParams' full C shape has per-param type/format arrays — passing
+# NULL types (server infers) and 0s (text format) covers the velo
+# surface; TWO handle structs cover the three NULL-able array positions
+# (paramLengths and paramFormats are both `const int *`), riding the
+# None-handle idiom (the Tail precedent).
+# A None-only handle standing in for PQexecParams' `const Oid *paramTypes`
+# array (C's `const unsigned int *`) — velo always passes None (the server
+# infers the types), so the handle exists to satisfy the C signature and is
+# never populated.
+@extern[header="<libpq-fe.h>", name="const unsigned int *"]
+struct OidArray
+
+# A None-only handle standing in for PQexecParams' `const int *`
+# paramLengths/paramFormats arrays, on the same None-handle idiom as
+# OidArray above (velo always passes text format and lets the server infer
+# lengths).
+@extern[header="<libpq-fe.h>", name="const int *"]
+struct IntArray
+
+@extern[header="<libpq-fe.h>", name="PQexecParams", lib="pq"]
+task _exec_params(conn: Conn, command: str, n_params: i32,
+                  param_types: OidArray, param_values: List[str],
+                  param_lengths: IntArray, param_formats: IntArray,
+                  result_format: i32) -> Result
+
+@extern[header="<libpq-fe.h>", name="PQescapeLiteral", lib="pq",
+        free="PQfreemem"]
+task _escape_literal(conn: Conn, s: str, n: u64) -> str
+
+@extern[header="<libpq-fe.h>", name="PQescapeIdentifier", lib="pq",
+        free="PQfreemem"]
+task _escape_identifier(conn: Conn, s: str, n: u64) -> str
+
+# The ASYNC pair. PQsendQuery is PLAIN: it formats the command and
+# queues the bytes, returning at once — nothing to park on. PQgetResult
+# is the blocking half (it waits on the socket until a result arrives),
+# so it is the one that gets runtime="complex": the call runs on a
+# dedicated extern scheduler and the calling velo task parks on the
+# job's future, leaving this thread's other tasks running. A complex
+# call needs the tier booted (`--extern-schedulers N`, or
+# VELO_EXTERN_SCHEDULERS in a native binary).
+@extern[header="<libpq-fe.h>", name="PQsendQuery", lib="pq"]
+task _send_query(conn: Conn, command: str) -> i32
+
+@extern[header="<libpq-fe.h>", name="PQsetSingleRowMode", lib="pq"]
+task _set_single_row_mode(conn: Conn) -> i32
+
+@extern[header="<libpq-fe.h>", name="PQgetResult", lib="pq",
+        runtime="complex"]
+task _get_result(conn: Conn) -> Result
+
+# --- the velo-facing surface -------------------------------------------------
+
+task _names_key(conninfo: str, key: str) -> bool:
+    """Whether `conninfo` sets `key`: in a URI as a `?key=` or `&key=` query
+    parameter, in a keyword string as `key` at the start or after a blank,
+    then optional blanks and `=`."""
+    uri: bool = (conninfo.startswith("postgresql://")
+                 or conninfo.startswith("postgres://"))
+    if uri:
+        return (conninfo.find("?" + key + "=") >= 0
+                or conninfo.find("&" + key + "=") >= 0)
+    mut at: int = conninfo.find(key)
+    while at >= 0:
+        mut j: int = at + len(key)
+        while j < len(conninfo) and (conninfo[j:j + 1] == " "
+                                     or conninfo[j:j + 1] == "\t"):
+            j += 1
+        mut before: str = " "
+        if at > 0:
+            before = conninfo[at - 1:at]
+        if ((before == " " or before == "\t" or before == "\n"
+                or before == "\r")
+                and conninfo[j:j + 1] == "="):
+            return True
+        nxt: int = conninfo[at + 1:].find(key)
+        if nxt < 0:
+            return False
+        at = at + 1 + nxt
+    return False
+
+
+# libpq's own limit for both settings: an int.
+const _PQ_INT_MAX: int = 2147483647
+
+
+struct _ConnParams:
+    """`PQconnectdbParams`' parallel keyword and value arrays."""
+    keys: List[str]
+    vals: List[str]
+
+
+task _bounds(name: str, conninfo: str, connect_timeout: int | None,
+             statement_timeout: int | None) -> _ConnParams:
+    """The keywords and values `_connectdb_params` takes: `conninfo` as an
+    expanded `dbname` first, then `connect_timeout` (ms, sent as whole
+    seconds, rounded up, at least 2) and `options=-c statement_timeout=N`,
+    which override it. Faults on a bound that is not positive and on a
+    conninfo that sets the keyword a bound would replace."""
+    mut keys: List[str] = ["dbname"]
+    mut vals: List[str] = [conninfo]
+    if connect_timeout is not None:
+        if connect_timeout <= 0:
+            fault("pq." + name
+                  + "(): connect_timeout must be positive or None")
+        if _names_key(conninfo, "connect_timeout"):
+            fault("pq." + name + "(): conninfo names connect_timeout; "
+                  + "pass connect_timeout= (or None) instead")
+        mut secs: int = connect_timeout // 1000
+        if connect_timeout % 1000 != 0:
+            secs += 1
+        keys.append("connect_timeout")
+        vals.append(str(min(max(secs, 2), _PQ_INT_MAX)))
+    if statement_timeout is not None:
+        if statement_timeout <= 0:
+            fault("pq." + name
+                  + "(): statement_timeout must be positive or None")
+        if _names_key(conninfo, "options"):
+            fault("pq." + name + "(): conninfo names options; "
+                  + "statement_timeout= cannot be added to them")
+        keys.append("options")
+        vals.append("-c statement_timeout="
+                    + str(min(statement_timeout, _PQ_INT_MAX)))
+    return _ConnParams(keys, vals)
+
+
+task _connect_bounded(name: str, conninfo: str, connect_timeout: int | None,
+                      statement_timeout: int | None) -> Conn:
+    """`PQconnectdbParams` with `conninfo` expanded and the bounds after it,
+    so no spelling of `conninfo` can absorb them."""
+    kv: _ConnParams = _bounds(name, conninfo, connect_timeout,
+                              statement_timeout)
+    return _connectdb_params(kv.keys, kv.vals, 1)
+
+
+@positive[connect_timeout, statement_timeout]
+task connect(conninfo: str, connect_timeout: int | None = 30000,
+             statement_timeout: int | None = None) -> Conn:
+    """Open a connection. Returns a null handle on failure.
+
+    `conninfo` is libpq's keyword string: "host=... port=... dbname=...
+    user=..." (or a postgresql:// URI). `connect_timeout` (ms, 30 s by
+    default, None for none) bounds the connect: libpq counts whole seconds,
+    so it is rounded up to at least 2 s, and applies it per host and per
+    address, so a multi-host or dual-stack name can wait a multiple of it.
+    It replaces `PGCONNECT_TIMEOUT`; a conninfo naming `connect_timeout`
+    itself faults unless this is None. `statement_timeout` (ms, None for
+    the server's setting) is sent as `options=-c statement_timeout=N`: the
+    server cancels a longer statement. It replaces `PGOPTIONS` and a
+    service file's `options`; a conninfo naming `options` then faults. A
+    bound of 0 or less faults. There is no result cap: libpq buffers a
+    whole result in memory, so a query from untrusted input bounds its
+    rows itself (`LIMIT`).
+
+    The failure path FINISHES the handle before returning None, and that
+    is the contract, not tidiness: PQconnectdbParams returns a non-null
+    PGconn even when the
+    connection failed (only OOM yields NULL), and its docs require
+    PQfinish on it regardless — dropping it leaks the whole
+    connection object. The cost, exactly as sqlite3.connect records:
+    a failed connect carries no message here, because errmsg needs the
+    handle this just freed. Use `connect_raw` when you need the
+    reason (the `_`-prefixed bindings are module-PRIVATE — probed, an
+    importer cannot reach them)."""
+    conn: Conn = _connect_bounded("connect", conninfo, connect_timeout,
+                                  statement_timeout)
+    if conn == None:
+        return None
+    if int(_status(conn)) != int(ConnStatus.OK):
+        _finish(conn)
+        return None
+    return conn
+
+@positive[connect_timeout, statement_timeout]
+task connect_raw(conninfo: str, connect_timeout: int | None = 30000,
+                 statement_timeout: int | None = None) -> Conn:
+    """Open a connection WITHOUT the failure cleanup: the handle comes
+    back whatever happened (None only on OOM), so the caller can read
+    `status`/`errmsg` off a failed one — libpq's own contract supports
+    that — and MUST `finish` it either way. `connect` is this plus the
+    check-and-finish, with the same two bounds; use this one when the
+    failure reason matters."""
+    return _connect_bounded("connect_raw", conninfo, connect_timeout,
+                            statement_timeout)
+
+task status(conn: Conn) -> int:
+    """The connection's state — compare against `int(ConnStatus...)`."""
+    return int(_status(conn))
+
+task finish(conn: Conn) -> None:
+    """Close a connection and free everything it owns.
+
+    Unlike sqlite3.close there is no refusal path: PQfinish always
+    frees. Any Result handles you have not cleared stay yours —
+    clear them regardless."""
+    _finish(conn)
+
+task errmsg(conn: Conn) -> str:
+    """The most recent error text for this connection."""
+    return _error_message(conn)
+
+task exec(conn: Conn, sql: str) -> Result:
+    """Run one command (or a semicolon script) synchronously.
+
+    Returns a null handle only on catastrophic failure (out of memory,
+    a connection lost mid-send) — a SQL ERROR still returns a Result
+    whose `result_status` is FATAL_ERROR and whose `result_errmsg`
+    names it, so check the status, not just for None. Unlike
+    sqlite3.execute this DOES run multi-statement scripts (libpq
+    itself does); the returned Result describes the LAST statement.
+
+    Every Result must be `clear`ed — including error results."""
+    return _exec(conn, sql)
+
+task result_status(res: Result) -> int:
+    """The result's status — compare against `int(ExecStatus...)`.
+
+    Raw int so an unlisted libpq code arrives intact, the sqlite3.step
+    convention."""
+    return int(_result_status(res))
+
+task result_errmsg(res: Result) -> str:
+    """The error text attached to this result ("" when it succeeded)."""
+    return _result_error_message(res)
+
+task clear(res: Result) -> None:
+    """Free a Result. Required for EVERY result, error results included."""
+    _clear(res)
+
+task ntuples(res: Result) -> int:
+    """How many rows this result carries."""
+    return int(_ntuples(res))
+
+task nfields(res: Result) -> int:
+    """How many columns this result carries."""
+    return int(_nfields(res))
+
+task fname(res: Result, col: int) -> str:
+    """Column `col`'s name (0-based).
+
+    An out-of-range `col` reads as "" (libpq notes it on stderr only)
+    — bounds-check against `nfields`."""
+    return _fname(res, col)
+
+task get_value(res: Result, row: int, col: int) -> str:
+    """The value at (`row`, `col`), 0-based, as TEXT.
+
+    libpq's synchronous results are text-format: every value arrives
+    as its string rendering — parse with int()/float() as needed. A
+    SQL NULL reads as the EMPTY STRING, indistinguishable by value —
+    ask `is_null` to tell them apart (the sqlite3.column_text
+    convention). An out-of-range index ALSO reads as "" (libpq notes
+    the range error on stderr only) — bounds-check against
+    `ntuples`/`nfields`."""
+    return _getvalue(res, row, col)
+
+task is_null(res: Result, row: int, col: int) -> bool:
+    """Whether the value at (`row`, `col`) is SQL NULL.
+
+    An OUT-OF-RANGE index also reads True (and libpq notes the range
+    error only on ITS OWN stderr, out of the program's reach) —
+    bounds-check against `ntuples`/`nfields`."""
+    return int(_getisnull(res, row, col)) != 0
+
+task exec_params(conn: Conn, sql: str, params: List[str]) -> Result:
+    """Run one PARAMETERIZED command: `$1`, `$2`, ... bind to `params`
+    (text format, server-inferred types — the shape that makes SQL
+    injection a non-event without hand-escaping). Same Result contract
+    as exec: None only on catastrophic failure, a SQL error arrives as
+    a Result whose status names it, every Result must be cleared.
+
+    Unlike exec this runs exactly ONE statement (libpq's own
+    PQexecParams rule). One LIMIT worth knowing: every parameter binds
+    as a NON-NULL text value — libpq spells a SQL NULL parameter as a
+    NULL array element, which the List[str] boundary cannot carry yet,
+    so `$1 IS NULL` is not reachable through this API."""
+    return _exec_params(conn, sql, len(params), None, params, None,
+                        None, 0)
+
+task escape_literal(conn: Conn, s: str) -> str:
+    """`s` as a safely-quoted SQL LITERAL ('...', quotes included) — the
+    connection's encoding decides what needs escaping (measured: it
+    works even on a CONNECTION_BAD handle, with the handle's default
+    encoding). Returns "" on failure — an encoding error, or a None
+    Conn; libpq returns NULL then, and NULL reads as "" at this
+    boundary like every str. The interim answer to parameterized
+    queries until the array boundary type lands (see the header)."""
+    return _escape_literal(conn, s, len(s))
+
+task escape_identifier(conn: Conn, s: str) -> str:
+    """`s` as a safely-quoted SQL IDENTIFIER ("...", quotes included).
+
+    Same contract as escape_literal, for table/column names."""
+    return _escape_identifier(conn, s, len(s))
+
+task cmd_tuples(res: Result) -> str:
+    """Rows affected by the command — or, for a SELECT, rows RETRIEVED —
+    as libpq reports it: a DIGIT STRING ("3"), or "" for commands that
+    touch no rows (DDL). String because that is the C API's own shape
+    (PQcmdTuples returns char*)."""
+    return _cmd_tuples(res)
+
+task send_query(conn: Conn, sql: str) -> bool:
+    """Dispatch one command (or a semicolon script) ASYNCHRONOUSLY.
+
+    Returns True when the command was dispatched (libpq's 1) and False
+    when it was not (libpq's 0) — read `errmsg` for the reason. The
+    send only QUEUES the bytes, so this is a quick call and an ordinary
+    binding; nothing has been executed yet when it returns.
+
+    Pair it with `get_result`: after a True, results are collected one
+    at a time until a None handle ends the series. Do not mix a
+    dispatched command with `exec` on the same connection before the
+    series is drained."""
+    return int(_send_query(conn, sql)) != 0
+
+task set_single_row_mode(conn: Conn) -> bool:
+    """Read the dispatched command's rows ONE PER RESULT, so a caller can
+    stop at N rows instead of holding a whole huge result.
+
+    Call it right after a True `send_query` and before the first
+    `get_result`; libpq answers False (read `errmsg`) when no command
+    is in flight or a result was already read. Each row then arrives
+    as its own Result whose `result_status` is `ExecStatus.SINGLE_TUPLE`
+    (one row: `ntuples` is 1), and the series ends with a TUPLES_OK
+    Result of ZERO rows, then the None handle. A command that returns
+    no rows, or fails, gives its ordinary Result. The drain contract of
+    `get_result` still holds: to stop early, `finish` the connection
+    (or `clear` and keep draining); at most one row is held as a Result."""
+    return int(_set_single_row_mode(conn)) != 0
+
+task get_result(conn: Conn) -> Result:
+    """Collect the next result of a dispatched command — ONE AT A TIME.
+
+    THE DRAIN CONTRACT IS LIBPQ'S OWN, and it is the caller's: keep
+    calling this until it returns a None handle, and `clear` every
+    non-None Result it hands back. Stopping early leaves the connection
+    mid-series (the next command sees a busy connection); dropping a
+    Result leaks it. A semicolon script therefore yields one Result per
+    statement, then the None that terminates the series.
+
+    This is the BLOCKING call — it waits on the socket until the server
+    answers — so it is bound with `runtime="complex"`: it runs on a
+    dedicated extern scheduler and this task PARKS on the result rather
+    than stalling the scheduler thread. That means it needs the tier
+    booted: run with `--extern-schedulers N` (a native binary reads
+    VELO_EXTERN_SCHEDULERS instead), the same opt-in the module
+    docstring documents. Without it the call fails rather than
+    blocking.
+
+    NATIVE, drain loop included (measured, not assumed). The handle
+    crossing landed first (CPLX-CALLEE-HANDLES: an @extern handle is a
+    raw C-owned pointer passed as-is on both backends, so it is exempt
+    from the mutable-by-ref fence), and the POSITION followed
+    (CPLX-LOOP-ROOT): `res = pq.get_result(conn)` lowers as a
+    LET/plain-ASSIGN root at a task's top level, in a Domain body, and
+    inside a `while`/`for`/`if`/`match`/coop body — which covers the
+    drain contract above, and the whole of
+    tests/system/scripts/pq_async_fail.velo runs through the parity
+    tooling (rt_cases). Still declined: the call in a nested
+    EXPRESSION position (`n + get_result(c)` — an async callee has no
+    plain symbol to call mid-expression) and a `return` inside the
+    drain loop's body (the resumable-loop rule). `send_query` is a
+    plain binding and lowers everywhere."""
+    # BOUND, then returned — not `return _get_result(conn)`. A complex
+    # call lowers natively only as a binding (`v = call(...)`) or a bare
+    # `-> None` statement; in a return position the C gate declines the
+    # whole program (measured: `decline: get_result: a runtime="complex"
+    # '@extern' call lowers only as a binding ...`, codegen_gate.c:1374).
+    # This shape is now the one that DOES lower, not merely the one that
+    # will: a root-position caller of get_result emits, compiles and
+    # agrees with the VM.
+    res: Result = _get_result(conn)
+    return res

@@ -1,0 +1,750 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The debug REPL, written in velo (D2 slices 1-3, docs/debugger-repl.md §7).
+#
+# A LINE HANDLER, NOT A LOOP, and that is a census finding rather than a style
+# choice. A velo command runs to completion on the calling thread with no engine
+# under it (velo_task_drive), and the emitter refuses an asynchronous `main`
+# outright — so a velo REPL cannot own a prompt, cannot park on stdin, and
+# cannot hold a loop. The C driver (src/velo/apps/debug_repl.c) reads one line
+# from the debug controller's poll hook and hands it here as `args`; everything
+# a user types is one invocation of `main`.
+#
+# WHICH MEANS THIS MODULE REMEMBERS NOTHING BETWEEN LINES. A `dbg` invocation is
+# a FRESH TASK, so any REPL state lives in the C session and is read back
+# through a `debug` row: `repl_continue()` is what says "leave the prompt" —
+# and so does an accepted `repl_step_*()`, a step being a resume with a landing
+# condition — while `repl_quit()` says "end the session". There is no velo
+# global that could hold either.
+#
+# WHY THE VERBS LIVE HERE AND NOT IN C. The driver knows how to read a line and
+# how to notice a stop; it knows nothing about `break` or `locals`. Putting the
+# verb table in C would fork the surface the moment S6 adds the shell arm, whose
+# whole argument is that the velo source is unchanged and only the DRIVER
+# differs. The one thing the driver does type for you is `where` at a new stop,
+# which is what a debugger prints when it stops and is exactly what a user would
+# have typed next.
+#
+# SPELLINGS ARE gdb's (DEC-D2-VERBS (a)): `break` `continue` `step` `next`
+# `finish` `where` `backtrace` `frame` `locals` `print` `inspect` `quit` `help`,
+# with the short aliases `b` `c` `s` `n` `fin` `bt` `f` `p` `i` `q`. R3 lets a
+# borrowed name keep its borrowed spelling and a debugger is the strongest case
+# in the language for that rule. Note the
+# `debug` module's rows are spelled
+# `break_set` / `break_clear_all` and never a bare `break`: `break` and
+# `continue` are live velo KEYWORDS.
+#
+# FRAME NUMBERING IS NOT gdb's, and that is deliberate. Frame 0 is the ENTRY
+# BODY and `stop_nframes() - 1` is the frame the task stopped in — the order
+# velo/lang/vmdebug.h fixed in D0 and that `locals 0` has meant since slice 1.
+# Renaming them for `bt` alone would give one debugger two numberings, so `bt`
+# prints in that order instead (most recent call LAST, a Python traceback's
+# order) and marks the selected frame with `*`.
+#
+# Run it:        velo --debug prog.velo
+# Regenerate:    velo --emit-module modules/dbg/dbg.velo > modules/dbg/dbg.gen.c
+
+"""The debug REPL: one typed line, dispatched against a stopped VM task.
+
+@author Velo"""
+
+from debug import attached, break_set, break_count
+from debug import stopped, stop_task_id, stop_line, stop_col, stop_nframes
+from debug import stop_reason, stop_path_len, stop_path_byte, unpausable_hits
+from debug import StopReason
+from debug import frame_locals, local_defined, local_kind, ValueKind
+from debug import local_int, local_float, local_bool
+from debug import local_name_len, local_name_byte
+from debug import local_str_len, local_str_byte, local_str_cap
+from debug import frame_name, frame_path, frame_line, frame_col
+from debug import set_frame, frame
+from debug import array_request, array_count, array_nan_count
+from debug import array_min, array_max, array_mean
+from debug import array_ndim, array_dim, array_dtype
+from debug import repl_continue, repl_quit
+from debug import repl_step_into, repl_step_over, repl_step_out
+from debug import tasks_request, tasks_truncated, tasks_capacity
+from debug import tasks_id, tasks_state, TaskState
+from debug import debuggee_scheduler, targets_set, targets_default
+from debug import targets_count, targets_id, targets_has
+
+# --- byte assembly -----------------------------------------------------------
+#
+# A slot's NAME and a string VALUE arrive a byte at a time, which is exact and
+# identical on both backends: `chr(b)` is the BYTE pair of `ord`, building a
+# one-byte string from 0..255 with no UTF-8 re-encoding in the way. That is not
+# a workaround any more — a `@native` row CAN return a `str` since slice 3 (the
+# emitter hands a str-returning row's C function the arena, so it mints instead
+# of aliasing, and `frame_name`/`frame_path` above are ordinary `str` rows) —
+# but a string LOCAL is capped for display and reported with its TRUE length,
+# which only a `*_len` / `*_byte` pair can express.
+#
+# `stop_path()` below is neither: it COULD be a `str` row now and is kept a byte
+# pair because the rows it reads are pinned in two suites and converting them
+# would be churn with no observable change. Named, not hidden.
+
+task hex_digit(n: int) -> str:
+    """The lowercase hex digit for `n` (0..15)."""
+    if n < 10:
+        return chr(48 + n)
+    return chr(87 + n)
+
+task esc_byte(b: int) -> str:
+    """One byte as a debugger shows it: printable ASCII verbatim, everything
+    else escaped.
+
+    ESCAPING RATHER THAN DECODING is the right answer twice over. A local
+    holding a newline or a control byte must not break the display, which is
+    what gdb's own rendering does; and a `str` is UTF-8 BYTES in this language,
+    so re-encoding a byte >= 0x80 as a code point would print mojibake for the
+    one case where the exact bytes are what a debugger is for."""
+    if b == 34:
+        return "\\\""
+    if b == 92:
+        return "\\\\"
+    if b == 10:
+        return "\\n"
+    if b == 13:
+        return "\\r"
+    if b == 9:
+        return "\\t"
+    if b >= 32 and b < 127:
+        return chr(b)
+    return "\\x" + hex_digit(b // 16) + hex_digit(b % 16)
+
+task parse_index(s: str) -> int:
+    """`s` as a non-negative decimal, or -1 if it is not one.
+
+    HAND-ROLLED rather than `int(s)`, which is fallible (`int ! ValueError`):
+    a `dbg` line's argument is user input, and the honest answer to "that is not
+    a number" is a usage line, not a task fault — a module command latches a
+    fault and still returns SUCCESS, so a faulting parse would print a truncated
+    reply and no diagnostic at all."""
+    if len(s) == 0:
+        return -1
+    v: int = 0
+    i: int = 0
+    while i < len(s):
+        d: int = ord(s[i:i + 1]) - 48
+        if d < 0 or d > 9:
+            return -1
+        v = v * 10 + d
+        i = i + 1
+    return v
+
+task local_name(fr: int, index: int) -> str:
+    """Slot `index`'s source name, or "" for a compiler temporary.
+
+    `fr`, NOT `frame` — the slice-3 `debug.frame()` row is imported above under
+    that name, and a parameter shadowing it is a shape the CHECKER accepts and
+    the native GATE then declines (measured: `local_name@127: this statement
+    does not lower natively`). Every helper in this file that takes a frame
+    number spells it `fr` for that reason."""
+    n: int = local_name_len(fr, index)
+    s: str = ""
+    i: int = 0
+    while i < n:
+        s = s + chr(local_name_byte(fr, index, i))
+        i = i + 1
+    return s
+
+task stop_path() -> str:
+    """The stopped module's path, or "" — which is also what the FILE BEING
+    COMPILED reports, i.e. every stop of a single-file program."""
+    n: int = stop_path_len()
+    s: str = ""
+    i: int = 0
+    while i < n:
+        s = s + chr(stop_path_byte(i))
+        i = i + 1
+    return s
+
+# --- rendering one local -----------------------------------------------------
+
+task local_str_text(fr: int, index: int) -> str:
+    """Slot `index`'s string value, quoted and escaped, with a byte count when
+    it is longer than the accessor will read."""
+    full: int = local_str_len(fr, index)
+    cap: int = local_str_cap()
+    n: int = full
+    if n > cap:
+        n = cap
+    s: str = "\""
+    i: int = 0
+    while i < n:
+        s = s + esc_byte(local_str_byte(fr, index, i))
+        i = i + 1
+    s = s + "\""
+    if full > n:
+        s = s + " ... (" + str(full) + " bytes)"
+    return s
+
+task local_text(fr: int, index: int) -> str:
+    """Slot `index` as one line of value text.
+
+    Only the five kinds the value accessors can actually READ render a value;
+    everything compound renders as `<kind N>`. That is DEC-D0-VALUE (b) taken
+    literally — a list, dict, struct or Array local reports its kind and no
+    contents, because no accessor hands back a pointer into the paused task's
+    pools."""
+    if not local_defined(fr, index):
+        return "<unset>"
+    k: ValueKind = local_kind(fr, index)
+    match k:
+        case ValueKind.NONE:
+            return "None"
+        case ValueKind.INT:
+            return str(local_int(fr, index))
+        case ValueKind.FLOAT:
+            return str(local_float(fr, index))
+        case ValueKind.BOOL:
+            if local_bool(fr, index):
+                return "True"
+            return "False"
+        case ValueKind.STR:
+            return local_str_text(fr, index)
+        case _:
+            return "<kind " + str(int(k)) + ">"
+
+task show_local(fr: int, index: int) -> int:
+    """Print one slot as `  <name> = <value>`; a compiler temporary (a `match`
+    subject, a comprehension collector) has no name and prints as its slot
+    number, which is how a reader tells the two apart."""
+    name: str = local_name(fr, index)
+    if len(name) == 0:
+        name = "<slot " + str(index) + ">"
+    print("  " + name + " = " + local_text(fr, index))
+    return 0
+
+# --- positions and frames ----------------------------------------------------
+
+task position_text(path: str, line: int, col: int) -> str:
+    """`<path>:<line>:<col>`, or `line <line>:<col>` when there is no path.
+
+    ONE RENDERER for the stop event and for a backtrace row, so the two cannot
+    print the same place two ways. An empty path is what the FILE BEING
+    COMPILED reports — every position of a single-file program — and is not an
+    error, which is why it falls back to the line rather than to a message."""
+    if len(path) == 0:
+        return "line " + str(line) + ":" + str(col)
+    return path + ":" + str(line) + ":" + str(col)
+
+task frame_row(n: int) -> str:
+    """One backtrace row: `#<n> <name> at <position>`, with `*` marking the
+    SELECTED frame — the one `locals` and `print` read by default.
+
+    The mark is what makes an unfamiliar numbering readable: frame 0 is the
+    entry body here, not the innermost, so the eye needs telling which end the
+    program is actually at."""
+    mark: str = "  "
+    if n == frame():
+        mark = "* "
+    name: str = frame_name(n)
+    if len(name) == 0:
+        # No name in the program's function table — a chunk running with no
+        # program behind it. Unreachable from `velo --debug`, and answered
+        # rather than assumed away, because every other row here is total.
+        name = "<unnamed>"
+    return (mark + "#" + str(n) + " " + name + " at "
+            + position_text(frame_path(n), frame_line(n), frame_col(n)))
+
+# --- the verbs ---------------------------------------------------------------
+
+task do_break(rest: str) -> int:
+    """`break <line>` / `break <path>:<line>` — set a breakpoint on the armed
+    program, reporting where it actually landed (a breakpoint MOVES to the next
+    statement at or after the line asked for)."""
+    if len(rest) == 0:
+        print("break: usage: break <line> | <path>:<line>")
+        return 0
+    rc: int = break_set(rest)
+    if rc > 0:
+        print("breakpoint at line " + str(rc) + " (" + str(break_count())
+              + " set)")
+        return 0
+    if rc == -1:
+        print("break: no code at or after that line")
+        return 0
+    if rc == -2:
+        print("break: that line is in a body that cannot stop (a generator or"
+              + " a dunder)")
+        return 0
+    if rc == -3:
+        print("break: too many breakpoints")
+        return 0
+    if rc == -4:
+        print("break: a breakpoint is already set there")
+        return 0
+    if rc == -5:
+        print("break: no debug session")
+        return 0
+    print("break: usage: break <line> | <path>:<line>")
+    return 0
+
+task do_where() -> int:
+    """`where` — the position the stopped task is at, and the unpausable tally
+    when there is one (the only thing that tells "your breakpoint was reached
+    somewhere nothing can stop" from "your line never ran")."""
+    if not stopped():
+        print("where: not stopped")
+        return 0
+    reason: str = "breakpoint"
+    if stop_reason() == StopReason.STEP:
+        reason = "step"
+    print("stopped: task " + str(stop_task_id()) + " at "
+          + position_text(stop_path(), stop_line(), stop_col()) + ", " + reason
+          + ", " + str(stop_nframes()) + " frame(s)")
+    misses: int = unpausable_hits()
+    if misses > 0:
+        print("note: " + str(misses)
+              + " breakpoint hit(s) landed where nothing could stop")
+    return 0
+
+task do_bt() -> int:
+    """`bt` — the whole call stack, OUTERMOST FIRST.
+
+    THE ORDER FOLLOWS THE NUMBERING, which is this debugger's one convention
+    and is not gdb's: frame 0 is the entry body (velo/lang/vmdebug.h fixed that
+    in D0, and `locals 0` has meant it since slice 1), so printing innermost
+    first would count DOWN. Most recent call last is a Python traceback's
+    order, and `frame_row` marks the selected frame so the interesting end is
+    still obvious."""
+    if not stopped():
+        print("bt: not stopped")
+        return 0
+    i: int = 0
+    while i < stop_nframes():
+        print(frame_row(i))
+        i = i + 1
+    return 0
+
+task do_frame(rest: str) -> int:
+    """`frame [n]` — select frame `n`, or report the selected one.
+
+    SELECTING IS THE POINT, which is gdb's `frame` and is why the pair behind it
+    lives in the C session: a `dbg` invocation is a fresh task per line and can
+    remember nothing, so `locals` and `print` read the selection back through a
+    row. Every resume clears it — a new stop selects the innermost frame."""
+    if not stopped():
+        print("frame: not stopped")
+        return 0
+    if len(rest) > 0:
+        if not set_frame(parse_index(rest)):
+            print("frame: no frame '" + rest + "'")
+            return 0
+    print(frame_row(frame()))
+    return 0
+
+task do_locals(rest: str) -> int:
+    """`locals [frame]` — every slot of a frame, temporaries included.
+
+    FRAME INDEXING IS 0-BASED FROM THE ENTRY BODY, and the default is whatever
+    `frame <n>` last selected — the INNERMOST frame until something does, which
+    is what a user means by "locals". An explicit index does NOT select: it
+    answers about one frame and leaves the selection where it was, exactly as
+    gdb's `info locals <n>` does."""
+    if not stopped():
+        print("locals: not stopped")
+        return 0
+    sel: int = frame()
+    if len(rest) > 0:
+        sel = parse_index(rest)
+    if sel < 0 or sel >= stop_nframes():
+        print("locals: no frame '" + rest + "'")
+        return 0
+    n: int = frame_locals(sel)
+    print("frame " + str(sel) + " of " + str(stop_nframes()) + ", "
+          + str(n) + " slot(s)")
+    i: int = 0
+    while i < n:
+        show_local(sel, i)
+        i = i + 1
+    return 0
+
+task do_print(rest: str) -> int:
+    """`print <name>` — one local of the SELECTED frame, by name.
+
+    A SLOT LOOKUP, NOT AN EVALUATOR. D0 excludes expression evaluation at a
+    stop, so this scans the frame's slot table for a source name that matches
+    and says so when none does — naming the frame it looked in, which is the
+    whole point of `frame <n>` having moved it."""
+    if not stopped():
+        print("print: not stopped")
+        return 0
+    if len(rest) == 0:
+        print("print: usage: print <name>")
+        return 0
+    sel: int = frame()
+    n: int = frame_locals(sel)
+    i: int = 0
+    while i < n:
+        if local_name(sel, i) == rest:
+            show_local(sel, i)
+            return 0
+        i = i + 1
+    print("print: no local named '" + rest + "' in frame " + str(sel))
+    return 0
+
+# --- tensor statistics (D2 slice 4) ------------------------------------------
+
+task shape_text() -> str:
+    """The latched array's shape as `[d0, d1, ...]`.
+
+    THE SHAPE IS THE OBJECT'S, read back from the walk rather than from the
+    slot's annotation, so a VIEW reports its own extents and a dynamic
+    `Array[F32]` — whose static type carries no extent at all — still reports
+    the length it actually has. There is no symbolic extent to render either
+    way: monomorphization erases every dimension variable before a backend
+    runs, so a live array's shape is always concrete."""
+    s: str = "["
+    i: int = 0
+    while i < array_ndim():
+        if i > 0:
+            s = s + ", "
+        s = s + str(array_dim(i))
+        i = i + 1
+    return s + "]"
+
+task show_array(fr: int, index: int, name: str) -> int:
+    """Print one Array/Tensor local as a header line and DEC-D2-STATS (a)'s
+    five columns.
+
+    THE REFUSALS ARE THE C CORE'S, by number, for the reason `local_text`
+    declines to name the value enum: telling "not an Array" from "not bound
+    yet" here would mean forking `VELO_LANG_ARRAY`'s tag into this file as a
+    magic constant. `array_request()` classifies where the numbers live and this
+    renders what it says."""
+    rc: int = array_request(fr, index)
+    if rc == 3:
+        print("inspect: '" + name + "' is not bound yet")
+        return 0
+    if rc == 4:
+        print("inspect: '" + name + "' is not an Array or Tensor")
+        return 0
+    if rc != 0:
+        # 1 (nothing stopped) and 2 (no such slot) are both unreachable from
+        # `do_inspect`, which found the slot at a stop a moment earlier. Named
+        # rather than assumed away, because every other renderer here is total.
+        print("inspect: '" + name + "' cannot be read")
+        return 0
+    print(name + ": " + array_dtype() + " " + shape_text())
+    print("  count " + str(array_count())
+          + "   min " + str(array_min())
+          + "   max " + str(array_max())
+          + "   mean " + str(array_mean())
+          + "   nan " + str(array_nan_count()))
+    return 0
+
+task do_inspect(rest: str) -> int:
+    """`inspect <name>` — the statistics of an Array/Tensor local of the
+    SELECTED frame.
+
+    THE SAME LOOKUP `print` MAKES, deliberately: a slot scan by source name in
+    the frame `frame <n>` selected, not an evaluator. Two verbs that resolved a
+    name two ways would be a debugger whose `print x` and `inspect x` could
+    disagree about which `x` they meant."""
+    if not stopped():
+        print("inspect: not stopped")
+        return 0
+    if len(rest) == 0:
+        print("inspect: usage: inspect <name>")
+        return 0
+    sel: int = frame()
+    n: int = frame_locals(sel)
+    i: int = 0
+    while i < n:
+        if local_name(sel, i) == rest:
+            return show_array(sel, i, rest)
+        i = i + 1
+    print("inspect: no local named '" + rest + "' in frame " + str(sel))
+    return 0
+
+# --- the debuggee picker (D2 slice 5) ----------------------------------------
+
+task pad_left(s: str, width: int) -> str:
+    """Pad `s` with leading spaces to `width`, as printf's `%<width>s` does.
+
+    PRIVATE TO THIS MODULE, and so is `pad_right` below, which is the same answer
+    `modules/ps/ps.velo` reached for the same reason: velo has no formatted-
+    width printing and a module cannot import another module's helpers. Two
+    copies of a four-line pad is the cost of that, and it is a smaller one than
+    a shared utility module that only two commands would ever import."""
+    out: str = s
+    while len(out) < width:
+        out = " " + out
+    return out
+
+task pad_right(s: str, width: int) -> str:
+    """Pad `s` with trailing spaces to `width`. Never TRUNCATES — a value wider
+    than its field grows the field, exactly as printf does."""
+    out: str = s
+    while len(out) < width:
+        out = out + " "
+    return out
+
+task state_word(state: TaskState) -> str:
+    """A `debug.tasks_state` value as the word for where the task is parked.
+
+    `ps` renders the same enum as Linux's one-letter process states; the two
+    are deliberately different renderings rather than a drift. `ps` is a
+    column in a table wide enough to be read at a glance; a debugger has a whole
+    line and its user is asking WHY a task is not running, which "S" does not
+    answer and "mailbox" does.
+
+    Only `ready` and `future` are exercised: covering the others wants a
+    debuggee that parks a task on a channel, an fd or a sleep while another one
+    is stopped, and a sleeping fixture puts wall time between typed lines, which
+    is precisely what makes a `tasks` listing non-deterministic."""
+    words: List[str] = ["ready", "mailbox", "io", "future", "timer"]
+    return words[int(state)]
+
+task task_note(tid: int) -> str:
+    """What is worth saying about task `tid` beside its state: whether it is the
+    one stopped right now, and whether a breakpoint would stop it at all.
+
+    `targets_has` IS THE SESSION'S OWN PREDICATE, not a scan of `targets_id`:
+    the empty set means "the entry task", and re-deriving that here would be a
+    second copy of the filter the VM's break arm consults."""
+    note: str = ""
+    if stopped() and stop_task_id() == tid:
+        note = "stopped"
+    if targets_has(tid):
+        if len(note) > 0:
+            note = note + ", "
+        note = note + "target"
+    return note
+
+task do_tasks() -> int:
+    """`tasks` — the debuggee engine's live tasks, and which of them can stop.
+
+    THE ENUMERATION IS D0 SLICE 1's CURSOR, unchanged: one `tasks_request` for
+    the debuggee's scheduler, then its columns. The one thing the cursor cannot
+    supply is WHICH scheduler — `num_schedulers()` reports what a shell
+    dispatcher installed and is 0 here — so `debuggee_scheduler()` names it.
+
+    THE RUNNING TASK IS NOT IN THE ANSWER, and that is a property of the report
+    rather than of this verb: a scheduler walks its ready bands and its four
+    park lists, and the task currently on the stack is in none of them. At a
+    stop that task is the debug CONTROLLER, which is exactly the row a user has
+    no use for; the stopped task is parked on the debugger's future and IS
+    listed."""
+    sid: int = debuggee_scheduler()
+    if sid < 0:
+        # The pre-run prompt: `arm` runs before any scheduler exists, so there
+        # is no cluster to enumerate yet. Not an error — it is the honest
+        # answer, and `continue` is what makes it a different one.
+        print("tasks: the program has not started")
+        return 0
+    rows: int = tasks_request(sid)
+    if rows < 0:
+        print("tasks: no answer from scheduler " + str(sid))
+        return 0
+    print("scheduler " + str(sid) + ", " + str(rows) + " task(s)")
+    print("  TID " + pad_right("STATE", 7) + " NOTE")
+    i: int = 0
+    while i < rows:
+        tid: int = tasks_id(i)
+        word: str = state_word(tasks_state(i))
+        note: str = task_note(tid)
+        # NO TRAILING SPACES on a row with no note — the state field is padded
+        # only when something follows it, so a byte-exact pin has nothing
+        # invisible in it.
+        if len(note) == 0:
+            print(pad_left(str(tid), 5) + " " + word)
+        else:
+            print(pad_left(str(tid), 5) + " " + pad_right(word, 7) + " " + note)
+        i = i + 1
+    more: int = tasks_truncated()
+    if more > 0:
+        print("... and " + str(more) + " more (report capacity "
+              + str(tasks_capacity()) + ")")
+    return 0
+
+task target_text() -> str:
+    """The stop-target set as one line, INCLUDING what an empty set means."""
+    n: int = targets_count()
+    if n == 0:
+        return "the entry task (default)"
+    s: str = ""
+    i: int = 0
+    while i < n:
+        if i > 0:
+            s = s + ", "
+        s = s + "task " + str(targets_id(i))
+        i = i + 1
+    return s
+
+task do_target(rest: str) -> int:
+    """`target [<id> | default]` — pick which task a breakpoint stops.
+
+    THE HONEST FIX §7 S1 DEVIATION 12 NAMED. A breakpoint only a SPAWNED task
+    reaches used to be silent: the default target is the entry task alone, the
+    filter drops the hit without counting it (that tally answers a different
+    question), and nothing said why. It still drops it — the surface a user
+    needs is not a wider counter but a way to ACT, which is this verb plus
+    `tasks` to learn the id from.
+
+    ONE ID, replacing whatever was set, because a v1 session stops ONE task: a
+    second target reaching a breakpoint while one is stopped runs straight
+    through. `default` restores the entry task alone; a bare `target` reports."""
+    if len(rest) == 0:
+        print("stop targets: " + target_text())
+        return 0
+    if rest == "default":
+        if targets_default() == 1:
+            print("target: no debug session")
+            return 0
+        print("stop targets: " + target_text())
+        return 0
+    want: int = parse_index(rest)
+    if want < 0:
+        print("target: usage: target <id> | target default")
+        return 0
+    rc: int = targets_set(want)
+    if rc == 1:
+        print("target: no debug session")
+        return 0
+    if rc == 2:
+        # Out of range, which is the ONLY thing a target id is checked for: a
+        # LIVENESS check would refuse an id `tasks` printed one line earlier
+        # (the engine keeps running while the prompt is up) and would refuse
+        # every id at the pre-run prompt, which is where a child's target has
+        # to be set. `tasks` is what shows whether a target is running.
+        print("target: " + str(want) + " is not a task id")
+        return 0
+    print("stop targets: " + target_text())
+    return 0
+
+task do_step(verb: str, rc: int) -> int:
+    """Report what a step verb did (D2 slice 2).
+
+    SILENT ON SUCCESS, which is deliberate and is `continue`'s own rule: what
+    follows on the terminal is either the driver's `where` at the new stop or
+    the program's own output, and a debugger that also said "stepping" would
+    put a line between the command and its answer at every step.
+
+    The three refusals are the step core's own (velo/lang/debuglang.h): nothing
+    is stopped — which is what a user meets at the PRE-RUN prompt, where a step
+    has nowhere to start from — no session, or the step sites could not be
+    armed."""
+    if rc == 0:
+        return 0
+    if rc == 1:
+        print(verb + ": not stopped")
+        return 0
+    if rc == 2:
+        print(verb + ": no debug session")
+        return 0
+    print(verb + ": could not arm the step sites (out of memory)")
+    return 0
+
+task do_quit() -> int:
+    """`quit` — kill the debuggee, then let the driver detach.
+
+    DEC-D2-ABANDON-POLICY (c), with (a) as the fallback. Abandoning a STOPPED
+    task the program spawned is a heap use-after-free in the core and the ruling
+    that would fix it (DEC-D0-ABANDON) is not this epic's to make, so that one
+    shape is refused with a way out rather than answered."""
+    rc: int = repl_quit()
+    if rc == 1:
+        print("quit: refused — the stopped task is one the program spawned,"
+              + " and abandoning it is a known-unsafe path in the debugger"
+              + " core. Use 'continue' and quit once it has finished.")
+        return 0
+    if rc == 2:
+        print("quit: no debug session")
+        return 0
+    return 0
+
+task do_help() -> int:
+    """`help` — the verb table, including what `quit` will not do."""
+    print("break <line> | <path>:<line>   set a breakpoint            (b)")
+    print("continue                       let the program run on      (c)")
+    print("step                           one statement, into calls   (s)")
+    print("next                           one statement, over calls   (n)")
+    print("finish                         run to the caller         (fin)")
+    print("where                          where the program stopped")
+    print("backtrace                      the call stack             (bt)")
+    print("frame [n]                      select a frame, or show it  (f)")
+    print("locals [frame]                 a frame's local slots")
+    print("print <name>                   one local of the frame      (p)")
+    print("inspect <name>                 an Array's statistics       (i)")
+    print("tasks                          the debuggee's live tasks")
+    print("target [<id> | default]        which task a breakpoint stops")
+    print("quit                           kill the program and detach (q)")
+    print("help                           this list")
+    print("note: a breakpoint stops only a TARGET task, which is the entry"
+          + " task until 'target <id>' says otherwise.")
+    print("note: quit refuses while a task the PROGRAM spawned is stopped —"
+          + " abandoning one is unsafe in the debugger core today.")
+    return 0
+
+task main(args: str) -> int:
+    """Dispatch one typed line. A blank line is a no-op, which is what pressing
+    enter at a prompt should be."""
+    line: str = args.strip()
+    if len(line) == 0:
+        return 0
+    if not attached():
+        print("dbg: no debug session (run `velo --debug <prog.velo>`)")
+        return 0
+    verb: str = line
+    rest: str = ""
+    # The verb ends at the first BLANK, tab included — gdb accepts `break<TAB>7`
+    # and a space-only split dispatched it as an unknown command.
+    cut: int = 0
+    while cut < len(line) and line[cut:cut + 1] != " " and line[cut:cut + 1] != "\t":
+        cut = cut + 1
+    if cut < len(line):
+        verb = line[0:cut]
+        rest = line[cut:len(line)].strip()
+    if verb == "break" or verb == "b":
+        return do_break(rest)
+    if verb == "continue" or verb == "c":
+        # The one verb with no output of its own: what follows on the terminal
+        # is the program's own, which is the point of continuing.
+        repl_continue()
+        return 0
+    # The three step verbs, in gdb's spellings (DEC-D2-VERBS (a)): `step` goes
+    # into a call, `next` runs one through, `finish` runs to the caller. Each is
+    # a resume with a landing condition, so like `continue` each leaves the
+    # prompt — and, like `continue`, prints nothing when it is accepted.
+    if verb == "step" or verb == "s":
+        return do_step("step", repl_step_into())
+    if verb == "next" or verb == "n":
+        return do_step("next", repl_step_over())
+    if verb == "finish" or verb == "fin":
+        return do_step("finish", repl_step_out())
+    if verb == "where":
+        return do_where()
+    # The frame verbs (D2 slice 3). `bt` is gdb's own abbreviation and `f` its
+    # `frame`, which is why slice 2's `finish` took `fin` rather than `f`.
+    if verb == "backtrace" or verb == "bt":
+        return do_bt()
+    if verb == "frame" or verb == "f":
+        return do_frame(rest)
+    if verb == "locals":
+        return do_locals(rest)
+    if verb == "print" or verb == "p":
+        return do_print(rest)
+    # `inspect` (D2 slice 4). `i` is the alias DEC-D2-VERBS (a) names, and it
+    # is gdb's `info` — which this REPL does not have. A later `info` would
+    # therefore have to take a different abbreviation, or this one would have
+    # to give `i` up; the ruling picked the alias, so the collision is recorded
+    # rather than pre-empted.
+    if verb == "inspect" or verb == "i":
+        return do_inspect(rest)
+    # The debuggee picker (D2 slice 5). NEITHER TAKES AN ALIAS: DEC-D2-VERBS
+    # (a) names the set `b c s n fin bt p i q` and `t` would be ambiguous
+    # between these two, which is exactly the collision the ruling's own note
+    # about `i` and gdb's `info` asks to be recorded rather than guessed at.
+    if verb == "tasks":
+        return do_tasks()
+    if verb == "target":
+        return do_target(rest)
+    if verb == "quit" or verb == "q":
+        return do_quit()
+    if verb == "help":
+        return do_help()
+    print(verb + ": unknown command (try 'help')")
+    return 0

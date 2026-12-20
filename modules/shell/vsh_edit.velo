@@ -1,0 +1,396 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The shell's line editor (gitea #337): a line read at a terminal, key by key,
+# through the `term` and `tui` modules. `vsh.velo` imports it and is its only
+# user; its generated C is part of vsh.gen.c.
+#
+# The line is a `tui.Input`, which does the editing; this file adds what a
+# prompt needs around it: the history (shell_history.c holds it), a search of
+# it, and drawing the line in place after the prompt, on as many rows as it
+# takes, with cursor moves relative to where the cursor is. Keys arrive on one
+# channel: `term.events` reading one line, and a watcher that turns a Ctrl-C
+# the session's taker caught (Windows' console event, a `kill -INT`) into the
+# Ctrl-C key. Raw mode is on only while a line is read, so a line's programs
+# get the terminal as it was. docs/shell.md, *Line editing*.
+"""The velo shell's line editor: editing keys, history and its search."""
+
+import term
+import tui
+import time
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_take_interrupt"]
+task _interrupted() -> bool
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_give_line"]
+task _give_line(text: str, state: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_history_open"]
+task _history_open() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_history_add"]
+task _history_add(line: str) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_history_count"]
+task _history_count() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_history_get"]
+task _history_get(i: int) -> str
+
+
+# What `read_line` gives back: a line, the end of input, or no editor here
+# (no terminal to read, or another reader of it), when the caller reads as it
+# would without one.
+const EDIT_LINE: int = 0
+const EDIT_EOF: int = 1
+const EDIT_NONE: int = 2
+# A Ctrl-C ended the read (`read_line`'s `drop_on_ctrl_c`); the shell's
+# reader then says the line was refused.
+const EDIT_DROPPED: int = 3
+# velo_apps_shell_give_line's state for a line refused.
+const _READ_REFUSED: int = 2
+
+# How often the watcher looks for a Ctrl-C the taker caught.
+const _WATCH_MS: int = 50
+# How long after a prompt a Ctrl-C the taker caught is still the last line's.
+const _STALE_MS: int = 200
+# A row's width when the terminal reports none: no row ever wraps.
+const _UNWRAPPED: int = 1000000
+
+
+struct Line:
+    """The line being edited and where it is drawn. `cells` is the prompt's
+    width; `at` the cursor's offset in cells from the prompt's start, as the
+    terminal has it; `cols` the terminal's width. `pos` is the history entry
+    shown, the count of entries for the line being typed, whose text `typed`
+    keeps while an entry is shown. `query` is a search's text, and `found`
+    the entry it matched, -1 for none; `searching` says a search is on.
+    `out` gathers what a key draws, written once the key is taken."""
+    edit: tui.Input
+    cells: int
+    at: int
+    cols: int
+    pos: int
+    typed: str
+    searching: bool
+    query: str
+    found: int
+    out: str
+
+
+task _move(dr: int, dc: int) -> str:
+    """The escapes that move the cursor `dr` rows and `dc` columns."""
+    mut s: str = ""
+    if dr < 0:
+        s = s + f"\x1b[{-dr}A"
+    elif dr > 0:
+        s = s + f"\x1b[{dr}B"
+    if dc < 0:
+        s = s + f"\x1b[{-dc}D"
+    elif dc > 0:
+        s = s + f"\x1b[{dc}C"
+    return s
+
+
+task _width(cols: int) -> int:
+    """A row's cells: the terminal's width, or no wrapping when it has none."""
+    if cols > 0:
+        return cols
+    return _UNWRAPPED
+
+
+task _goto(cols: int, from_at: int, to_at: int) -> str:
+    """The escapes from cell offset `from_at` to `to_at` on rows `cols`
+    wide, both counted from the prompt's start."""
+    w: int = _width(cols)
+    return _move(to_at // w - from_at // w, to_at % w - from_at % w)
+
+
+task _shown(ln: Line) -> str:
+    """What follows the prompt: the line, or the search and its match."""
+    if not ln.searching:
+        return ln.edit.text
+    mut match_text: str = ""
+    if ln.found >= 0:
+        match_text = _history_get(ln.found)
+    return f"(reverse-i-search)`{ln.query}': {match_text}"
+
+
+task _cursor_cells(ln: Line) -> int:
+    """The cursor's offset in cells after the prompt."""
+    if ln.searching:
+        return tui.text_width(_shown(ln))
+    return tui.text_width(ln.edit.text[0:min(ln.edit.cursor, len(ln.edit.text))])
+
+
+task _draw(mut ln: Line) -> None:
+    """Draws the line again from the prompt's end and puts the cursor back:
+    every row it took is erased first, so a shorter line leaves nothing."""
+    text: str = _shown(ln)
+    mut out: str = _goto(ln.cols, ln.at, ln.cells) + text
+    end: int = ln.cells + tui.text_width(text)
+    # At a row's last column the cursor waits to wrap: put it on the next row
+    # now, where the offset says it is.
+    if end % _width(ln.cols) == 0:
+        out = out + "\r\n"
+    want: int = ln.cells + _cursor_cells(ln)
+    out = out + "\x1b[J" + _goto(ln.cols, end, want)
+    ln.out = ln.out + out
+    ln.at = want
+
+
+task _append(mut ln: Line, s: str) -> None:
+    """`s` typed at the line's end: written as it is, no redraw."""
+    ln.edit.insert(s)
+    end: int = ln.cells + tui.text_width(ln.edit.text)
+    mut out: str = s
+    if end % _width(ln.cols) == 0:
+        out = out + "\r\n"
+    ln.out = ln.out + out
+    ln.at = end
+
+
+task _finish(mut ln: Line, newline: bool) -> None:
+    """Moves to the line's end, and with `newline` past its last row, for
+    what runs next."""
+    end: int = ln.cells + tui.text_width(_shown(ln))
+    ln.out = ln.out + _goto(ln.cols, ln.at, end) + ("\r\n" if newline else "")
+    ln.at = end
+
+
+task _edit_key(mut ln: Line, k: term.Key, limit: int) -> None:
+    """A key the line's `tui.Input` edits with. Typing at the end writes the
+    character alone; any other change draws the line again. A line that would
+    reach `limit` bytes takes no more."""
+    text: str = ln.edit.text
+    at: int = ln.edit.cursor
+    if not ln.edit.handle(k):
+        return
+    if len(ln.edit.text) >= limit:
+        ln.edit = tui.input(text)
+        ln.edit.cursor = at
+        return
+    n: int = len(text)
+    if at >= n and len(ln.edit.text) > n and ln.edit.cursor == len(ln.edit.text) and ln.edit.text[0:n] == text:
+        added: str = ln.edit.text[n:len(ln.edit.text)]
+        ln.edit = tui.input(text)
+        _append(ln, added)
+    elif ln.edit.text != text or ln.edit.cursor != at:
+        _draw(ln)
+
+
+task _search_from(ln: Line, before: int) -> int:
+    """The newest history entry under `before` holding the query; -1."""
+    mut i: int = before - 1
+    while i >= 0:
+        if ln.query in _history_get(i):
+            return i
+        i = i - 1
+    return -1
+
+
+task _show_entry(mut ln: Line, pos: int) -> None:
+    """Shows history entry `pos`, or the typed line at the count."""
+    if ln.pos == _history_count():
+        ln.typed = ln.edit.text
+    ln.pos = pos
+    mut text: str = ln.typed
+    if pos < _history_count():
+        text = _history_get(pos)
+    ln.edit = tui.input(text)
+    _draw(ln)
+
+
+task _leave_search(mut ln: Line) -> None:
+    """Ends a search, its match becoming the line to edit."""
+    if ln.found >= 0:
+        ln.edit = tui.input(_history_get(ln.found))
+    ln.searching = False
+    _draw(ln)
+
+
+task _search_key(mut ln: Line, k: term.Key) -> bool:
+    """A key during a search; False when it ends the search and is then the
+    line's own key."""
+    ctrl: bool = (k.mods & term.KeyModifier.CTRL) != term.KeyModifier.NONE
+    match k.code:
+        case term.Char('r') if ctrl:
+            start: int = ln.found if ln.found >= 0 else _history_count()
+            again: int = _search_from(ln, start)
+            if again >= 0:
+                ln.found = again
+            _draw(ln)
+            return True
+        case term.Char('g') if ctrl:
+            ln.found = -1
+            ln.searching = False
+            _draw(ln)
+            return True
+        case term.Special(term.SpecialKey.BACKSPACE) | term.Char('\x7f'):
+            if len(ln.query) > 0:
+                ln.query = ln.query[0:len(ln.query) - 1]
+                ln.found = _search_from(ln, _history_count())
+            _draw(ln)
+            return True
+        case term.Char(c) if int(c) >= 32 and not ctrl:
+            mut q: tui.Input = tui.input(ln.query)
+            if q.handle(k):
+                ln.query = q.text
+                ln.found = _search_from(ln, _history_count())
+            _draw(ln)
+            return True
+        case _:
+            pass
+    _leave_search(ln)
+    return False
+
+
+task _watch(ch: Chan[term.Event]) -> None:
+    """Sends the Ctrl-C key for each Ctrl-C the session's taker caught, until
+    its Domain is cancelled. The taker's thread can take the last line's
+    Ctrl-C (which a program of it was also sent) a little after that line
+    ended: one taken in the first `_STALE_MS` is dropped."""
+    time.sleep(_STALE_MS)
+    stale: bool = _interrupted()
+    while True:
+        time.sleep(_WATCH_MS)
+        if _interrupted():
+            send(ch, term.Key(term.Char('c'), term.KeyModifier.CTRL))
+
+
+task open_history() -> None:
+    """Reads the history file back, once per session."""
+    n: int = _history_open()
+
+
+task remember(line: str) -> None:
+    """Keeps `line` in the history: not an empty line, one starting with a
+    blank, or a repeat of the last."""
+    kept: int = _history_add(line)
+
+
+task _start(cells: int, cols: int) -> Line:
+    """An empty line after a prompt `cells` wide."""
+    return Line(tui.input(""), cells, cells, cols, _history_count(), "",
+                False, "", -1, "")
+
+
+task _wait_closed(ch: Chan[term.Event]) -> None:
+    """Takes events until the reader's `Closed`: after it the next reader of
+    the terminal may start."""
+    mut waiting: bool = True
+    while waiting:
+        ev: term.Event = recv(ch)
+        match ev:
+            case term.Closed(reason):
+                waiting = False
+            case _:
+                pass
+
+
+task _read_keys(ch: Chan[term.Event], prompt: str, cells: int, limit: int,
+                drop_on_ctrl_c: bool) -> int:
+    """The line's keys from `ch` until Enter or the end; the line goes to the
+    shell's reader (`_give_line`). Returns an `EDIT_` constant."""
+    mut ln: Line = _start(cells, term.size().cols)
+    mut state: int = -1
+    mut keyed: bool = False
+    while state < 0:
+        ev: term.Event = recv(ch)
+        match ev:
+            case term.Closed(reason):
+                # The reader ended: no terminal to read, or its end.
+                if keyed or reason != term.CloseReason.NO_TERMINAL:
+                    _finish(ln, False)
+                    state = EDIT_EOF
+                else:
+                    state = EDIT_NONE
+            case term.Resize(cols, rows):
+                ln.cols = cols
+            case term.Key(code, mods):
+                keyed = True
+                k: term.Key = term.Key(code, mods)
+                ctrl: bool = (mods & term.KeyModifier.CTRL) != term.KeyModifier.NONE
+                taken: bool = False
+                if ln.searching:
+                    taken = _search_key(ln, k)
+                if not taken:
+                    match code:
+                        case term.Special(term.SpecialKey.ENTER):
+                            _finish(ln, True)
+                            _give_line(ln.edit.text, EDIT_LINE)
+                            state = EDIT_LINE
+                        case term.Char('c') if ctrl and drop_on_ctrl_c:
+                            _finish(ln, False)
+                            ln.out = ln.out + "^C\r\n"
+                            term.stop_events()
+                            state = EDIT_DROPPED
+                        case term.Char('c') if ctrl:
+                            # Drops the line and prompts again, the session
+                            # going on.
+                            _finish(ln, False)
+                            pending: str = ln.out + "^C\r\n" + prompt
+                            ln = _start(cells, ln.cols)
+                            ln.out = pending
+                        case term.Char('d') if ctrl and len(ln.edit.text) == 0:
+                            _finish(ln, False)
+                            term.stop_events()
+                            state = EDIT_EOF
+                        case term.Char('l') if ctrl:
+                            ln.out = "\x1b[H\x1b[2J" + prompt
+                            ln.at = cells
+                            _draw(ln)
+                        case term.Char('r') if ctrl:
+                            ln.searching = True
+                            ln.query = ""
+                            ln.found = -1
+                            _draw(ln)
+                        case term.Special(term.SpecialKey.UP):
+                            if ln.pos > 0:
+                                _show_entry(ln, ln.pos - 1)
+                        case term.Char('p') if ctrl:
+                            if ln.pos > 0:
+                                _show_entry(ln, ln.pos - 1)
+                        case term.Special(term.SpecialKey.DOWN):
+                            if ln.pos < _history_count():
+                                _show_entry(ln, ln.pos + 1)
+                        case term.Char('n') if ctrl:
+                            if ln.pos < _history_count():
+                                _show_entry(ln, ln.pos + 1)
+                        case _:
+                            _edit_key(ln, k, limit)
+            case _:
+                pass
+        if len(ln.out) > 0:
+            term.put(ln.out)
+            ln.out = ""
+    if state == EDIT_EOF:
+        _give_line("", EDIT_EOF)
+    elif state == EDIT_DROPPED:
+        _give_line("", _READ_REFUSED)
+    if state != EDIT_NONE:
+        _wait_closed(ch)
+    return state
+
+
+task read_line(prompt: str, cells: int, limit: int,
+              drop_on_ctrl_c: bool = False) -> int:
+    """Reads one line at the terminal, after `prompt` (already drawn, `cells`
+    wide), at most `limit - 1` bytes: an `EDIT_` constant, the line handed to
+    the shell's reader. A Ctrl-C drops the line and prompts again, or with
+    `drop_on_ctrl_c` ends the read (`EDIT_DROPPED`). Raw mode is on while it
+    reads and off after."""
+    if not term.enter(term.Mode.RAW):
+        return EDIT_NONE
+    defer:
+        term.leave(term.Mode.RAW)
+    # A Ctrl-C the last line's program also sent this process was that
+    # line's, not this one's.
+    stale: bool = _interrupted()
+    ch: Chan[term.Event] = Chan()
+    mut state: int = EDIT_NONE
+    with Domain() as d:
+        spawn term.events(ch, True) inside d
+        spawn _watch(ch) inside d
+        state = _read_keys(ch, prompt, cells, limit, drop_on_ctrl_c)
+        d.cancel()
+    return state

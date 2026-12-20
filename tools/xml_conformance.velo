@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+"""xml_conformance: the W3C XML Conformance Test Suite through `xml.parse`.
+
+    velo tools/xml_conformance.velo <xmlconf-dir>
+
+Run by tools/xml_conformance.sh, which fetches the suite (xmlts20130923)
+and compares what this prints with tools/xml_conformance.tsv
+(docs/xml-design.md, section 7, X5). Reads the catalogs of James Clark's
+xmltest (valid/sa and not-wf/sa), Sun's and IBM's not-wf cases and the
+Edinburgh Namespaces 1.0 tests with `xml.parse` itself, parses every case
+and prints one TAB-separated row per case:
+
+    id  type  verdict  reason  target
+
+`type` is the catalog's (valid, invalid, not-wf, error), or `canonical`
+for a case's OUTPUT document (id `<case>.out`). `verdict` is ACCEPT,
+REFUSE or REFUSED-BY-POLICY; `reason` names the policy (dtd-subset,
+entity, encoding, version) or is `-`. `target` judges the case against
+X5's target: `ok`, `miss` (a not-wf case accepted, or a well-formed case
+refused for a reason no policy names), or `-` where the target does not
+apply (see `_case`) and for a policy refusal of a well-formed case."""
+import fs
+import sys
+import xml
+
+
+task _policy(msg: str, text: str) -> str:
+    """The policy a refusal message names, or "" for an ordinary
+    well-formedness refusal. An undeclared entity is policy only when
+    the document has a doctype: its declaration may sit in the DTD the
+    parser never reads."""
+    if msg == "a DTD internal subset is not processed":
+        return "dtd-subset"
+    if msg.startswith("UTF-16 is not supported"):
+        return "encoding"
+    if msg.startswith("encoding '") and msg.endswith("is not supported (UTF-8 only)"):
+        return "encoding"
+    if msg.startswith("XML version '"):
+        return "version"
+    if msg.startswith("undeclared entity") and text.find("<!DOCTYPE") >= 0:
+        return "entity"
+    return ""
+
+
+task _target(kind: str, verdict: str, applies: bool, may_accept: bool) -> str:
+    """X5's judgement of one case: every not-wf case refused (unless
+    `may_accept`), every well-formed case accepted unless a policy refused
+    it."""
+    if not applies or kind == "error":
+        return "-"
+    if kind == "not-wf":
+        if verdict != "ACCEPT":
+            return "ok"
+        if may_accept:
+            return "-"
+        return "miss"
+    if verdict == "ACCEPT":
+        return "ok"
+    if verdict == "REFUSE":
+        return "miss"
+    return "-"
+
+
+task _attr(e: xml.Element, name: str) -> str:
+    """Attribute `name` of a catalog TEST, or ""."""
+    match e.attribute(name):
+        case None:
+            return ""
+        case v:
+            return v
+    return ""
+
+
+task _row(id: str, kind: str, path: str, applies: bool, may_accept: bool) -> int:
+    """Parse the document at `path` and print its row; 1 when the file
+    could not be read, else 0."""
+    mut text: str = ""
+    match fs.read_file(path):
+        case IoError(p, code):
+            print(f"{id}\t{kind}\tUNREADABLE\t{code}\t-")
+            return 1
+        case t:
+            text = t
+    mut verdict: str = "ACCEPT"
+    mut reason: str = "-"
+    match xml.parse(text):
+        case xml.XmlError(m, pos, line, col):
+            why: str = _policy(m, text)
+            if why == "":
+                verdict = "REFUSE"
+            else:
+                verdict = "REFUSED-BY-POLICY"
+                reason = why
+        case _:
+            pass
+    print(f"{id}\t{kind}\t{verdict}\t{reason}\t{_target(kind, verdict, applies, may_accept)}")
+    return 0
+
+
+task _case(e: xml.Element, base: str, prefix: str) -> int:
+    """One TEST's row, and a `canonical` row for its OUTPUT document (the
+    case's Second Canonical Form, a standalone document every parser must
+    accept); the count of files that could not be read."""
+    uri: str = _attr(e, "URI")
+    if prefix != "" and not uri.startswith(prefix):
+        return 0
+    id: str = _attr(e, "ID")
+    kind: str = _attr(e, "TYPE")
+    edition: str = _attr(e, "EDITION")
+    entities: str = _attr(e, "ENTITIES")
+    # Not judged: a case not-wf only before the fifth edition, and one
+    # written for a parser without namespaces or for another XML version.
+    # A not-wf case whose error may sit in an external entity may be
+    # accepted by a parser that reads none (testcases.dtd).
+    applies: bool = _attr(e, "NAMESPACE") != "no" and _attr(e, "VERSION") == ""
+    edition_ok: bool = edition == "" or edition.find("5") >= 0
+    may_accept: bool = entities != "" and entities != "none"
+    mut bad: int = _row(id, kind, base + "/" + uri, applies and edition_ok, may_accept)
+    out: str = _attr(e, "OUTPUT")
+    if out != "":
+        bad += _row(id + ".out", "canonical", base + "/" + out, applies, False)
+    return bad
+
+
+task _walk(e: xml.Element, base: str, prefix: str) -> int:
+    """Every TEST below a TESTCASES element, nested groups included, in
+    catalog order; the count of unreadable case files."""
+    mut bad: int = 0
+    for c in e.elements():
+        if c.name == "TEST":
+            bad += _case(c, base, prefix)
+        elif c.name == "TESTCASES":
+            bad += _walk(c, base, prefix)
+    return bad
+
+
+task _catalog(root: str, dir: str, file: str, prefix: str) -> int:
+    """One catalog: `file` in `dir` under the suite root, its cases'
+    URIs relative to `dir`, only those under `prefix` when it is not "";
+    the count of problems (an unreadable catalog counts as one)."""
+    base: str = root + "/" + dir
+    mut text: str = ""
+    match fs.read_file(base + "/" + file):
+        case IoError(p, code):
+            print(f"# catalog {dir}/{file}: unreadable ({code})")
+            return 1
+        case t:
+            text = t
+    # A catalog may be a fragment (several TEST roots, made for inclusion
+    # as an entity): parse it inside one wrapper element.
+    if text.startswith("<?xml"):
+        text = text[text.find("?>") + 2:]
+    match xml.parse("<CATALOG>" + text + "</CATALOG>"):
+        case xml.XmlError(m, pos, line, col):
+            print(f"# catalog {dir}/{file}: {line}:{col} {m}")
+            return 1
+        case top:
+            return _walk(top, base, prefix)
+    return 0
+
+
+task main() -> int:
+    """Print the census rows; 1 if a catalog or case could not be read."""
+    argv: List[str] = sys.args()
+    if len(argv) != 1:
+        print("usage: velo tools/xml_conformance.velo <xmlconf-dir>")
+        return 2
+    root: str = argv[0]
+    mut bad: int = 0
+    bad += _catalog(root, "xmltest", "xmltest.xml", "valid/sa/")
+    bad += _catalog(root, "xmltest", "xmltest.xml", "not-wf/sa/")
+    bad += _catalog(root, "sun", "sun-not-wf.xml", "")
+    bad += _catalog(root, "ibm", "ibm_oasis_not-wf.xml", "")
+    bad += _catalog(root, "eduni/namespaces/1.0", "rmt-ns10.xml", "")
+    if bad > 0:
+        return 1
+    return 0

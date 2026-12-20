@@ -1,0 +1,388 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `datasets` standard-library module: read a delimited corpus, tokenize
+# it, and turn it into tensors (gitea #122, text-classifier epic #109 slice
+# C14; see docs/classifier-app-design.md's G12 for the gap).
+#
+# Ordinary velo over `str`, `List`, `Dict` and `Tensor` -- nothing here is
+# `@extern` or `@native`, the same dogfood posture `json`/`http`/`model`
+# take. The module loads DATA; it ships NONE (see examples/data/README.md
+# for the vendored sample and the licence it travels under -- DEC-CLS-3).
+#
+# THIS IS THE DREAM LISTING (docs/classifier-app-design.md section 1.1),
+# COMPILING WITH THREE NAMED DELTAS -- every gap the design round predicted
+# for this slice (G12) turned out to be exactly this small once C1/C2/C6
+# (region-crossing, dynamic-rank tensors, run-time row views) had already
+# landed for C1/C2/C6:
+#
+#   D-DS1 (the dream's own inline "# D1: IoError -> DataError" comment) --
+#     `with open(path) ! as f:` inside a task declared `-> Table !
+#     DataError` does not type-check: postfix `!` WIDENS the enclosing
+#     error set (docs/lang/README.md's fallible section), so `IoError`
+#     must be a named SIBLING of `DataError` in the return type, exactly
+#     `model.velo`'s own D-M5. `read_delimited` here is
+#     `-> Table ! DataError | IoError`, not the dream's narrower
+#     `-> Table ! DataError`.
+#
+#   D-DS2 (the dream's own inline "# D2: char-class methods" comment) --
+#     `c.is_alnum()` is not a real method (probed directly: `str has no
+#     method 'is_alnum'`). The real classification methods are
+#     `c.isalnum()`/`isdigit()`/`isalpha()`/`isspace()` (README's "Chars"
+#     section), and they are defined on `str` too -- sharing one
+#     implementation with `char` -- which is what a single BYTE from
+#     `for c in text.lower()` needs (`for c in s` iterates bytes, not
+#     decoded code points; README's byte/codepoint two-level rule).
+#     `tokenize` below spells the real name, `isalnum()`.
+#
+#   D-DS3 (the dream's own inline "# D5: runtime row views" comment) --
+#     `dst.row(di).assign(src.row(si))` does not exist yet
+#     (docs/classifier-app-design.md's G9 residue: the subscript covers
+#     the READ half of a run-time row view, an assigning copy does not
+#     exist as a method or a kernel). `copy_row` below writes the copy as
+#     an explicit per-column loop over two ordinary rank-2 subscripts
+#     instead (`dst[di, j] = src[si, j]`) -- the exact fallback G9's own
+#     writeup names.
+#
+# D-DS4 (not a delta from the dream, since the dream never omits an
+# import -- a genuine LANGUAGE/COMPILER GAP, FIXED since: gitea #151) was
+# found while writing this slice's own tests, filed rather than worked
+# around silently: a program that imports from `datasets` but does not
+# ALSO import a struct used only in ANOTHER task's error union somewhere
+# else in this module (e.g. importing `tokenize` alone, never
+# `read_delimited`/`train_test_split`) failed at check time on `DataError`
+# with `sum variant 'DataError' is not a declared struct` -- even though
+# the calling program never reached either fallible task. Probed directly
+# against the already-shipped `model` module too: `from model import
+# Classifier` with no `ModelError` import failed identically calling
+# nothing but the struct constructor. The mechanism (typecheck.c's
+# errunion_sum_decl): a fallible signature's `A | B` error union desugars
+# to a SYNTHESIZED sum whose own `mod_id` was inherited from the
+# annotation node it was minted from -- never re-stamped by the loader's
+# merge, unlike a struct's fields or a hand-written sum's own variants --
+# so it fell back to module 0 (main) and a later re-check validated the
+# sum's variants against main's import scope instead of the DECLARING
+# module's. Fixed at the root (the sum now carries the resolving module's
+# id); no workaround import is needed any more, and none remains below.
+#
+# D-DS5 (a REVIEW finding, not a dream delta -- `model.velo`'s own review
+# fix, mirrored here rather than shared, since `_strip_cr` is module-private
+# there and naming.md #27 makes a leading-`_` name unimportable): `lines(f)`
+# does NOT strip a trailing `\r`, so a CRLF-saved TSV would otherwise leave
+# `"\r"` on the LAST field of every row -- harmless for `tokenize` (which
+# treats it as one more non-alphanumeric byte to split on) but wrong for
+# `read_delimited`/`Table`/`column()`, a GENERAL reader whose caller may
+# compare a field against a literal string. `_strip_cr` below is
+# `model.velo`'s own helper, byte-for-byte, applied to every line
+# `read_delimited` reads; `.vtm` and `.tsv` are unrelated formats so sharing
+# a PUBLIC helper across the two modules was not worth a new export just for
+# one four-line function.
+#
+# D-DS6 (a REVIEW finding): the ragged-row check now fires whether or not
+# `has_header` is set -- WITHOUT a header, the first data row's field count
+# becomes the baseline instead of a declared header's, so a corpus with no
+# header still gets the same protection (previously a headerless corpus's
+# ragged row silently produced extra fields, which is fine for a texts
+# column intentionally left ungrabbed but wrong once field count itself is
+# load-bearing). `Table.columns` is unaffected -- it is still empty exactly
+# when `has_header` is false, per the dream's own contract; the baseline
+# field count is tracked separately and never surfaces to a caller.
+#
+# Every other line of the dream listing -- the dynamically-shaped
+# `Tensor[F32](len(texts), self.dim())` construction (gitea #112), `x[i, j]`
+# read-modify-write, `len(x[0])` reading a row's width through a run-time
+# row view (gitea #119), `Dict[str, int]` build/`in`/iteration (insertion
+# order, README's Dicts section), `sorted()` (the `sort` stdlib module),
+# and `Random`/`seeded()` (the `random` stdlib module, SplitMix64, replaying
+# identically on both backends) -- compiles and runs completely unchanged.
+"""datasets: read a delimited corpus, tokenize it, and turn it into tensors.
+
+@author Velo"""
+
+from sort import sorted
+from random import seeded, Random
+
+
+error struct DataError:
+    """A corpus that could not be read or made sense of. `line` is the
+    1-based source line, or 0 when the fault is not positional."""
+    msg: str
+    line: int
+
+
+struct Table:
+    """A delimited file, read whole: the header's column names (empty when
+    the file had no header) and every data row, split and unmodified."""
+    columns: List[str]
+    rows: List[List[str]]
+
+
+task _strip_cr(s: str) -> str:
+    """Strip one trailing `\r`, if present -- `model.velo`'s own helper of
+    the same name and body, mirrored here (D-DS5) rather than shared
+    (`_strip_cr` is module-private there; naming.md #27 makes a leading-`_`
+    name unimportable). Applied to every line `read_delimited` reads, so a
+    CRLF-saved `.tsv`/`.csv` loads identically to an LF one."""
+    if s.endswith("\r"):
+        return s[0:len(s) - 1]
+    return s
+
+
+task read_delimited(path: str, sep: str,
+                    has_header: bool) -> Table ! DataError | IoError:
+    """Read `path`, splitting each line on `sep`. Line endings are LF; CRLF
+    is TOLERATED on read (D-DS5 -- a trailing `\r` is stripped from every
+    line before it is split, so a Windows-saved file loads identically to
+    a Unix one). A row whose field count disagrees is a `DataError` naming
+    the line -- a silent ragged table is the bug this check exists to
+    prevent, and it fires whether or not `has_header` is set: WITH a
+    header, every data row is checked against the header's own field
+    count; WITHOUT one (D-DS6), the FIRST data row sets the baseline
+    instead, so a headerless corpus gets the same protection. There is NO
+    quoting: `sep` inside a field (even one that looks quoted) still
+    splits the line, so a row whose text happens to contain `sep` always
+    trips this check -- the dream's own grammar, generalized to the
+    no-header case."""
+    mut cols: List[str] = []
+    mut rows: List[List[str]] = []
+    mut n: int = 0
+    mut ncols: int = 0
+    with open(path) ! as f:                          # D-DS1
+        for raw_line in lines(f):
+            n = n + 1
+            line: str = _strip_cr(raw_line)           # D-DS5
+            if line == "":
+                continue
+            fields: List[str] = line.split(sep)
+            if n == 1 and has_header:
+                cols = fields
+                ncols = len(fields)
+                continue
+            if ncols == 0:                            # D-DS6: first data row
+                ncols = len(fields)                    # sets the baseline
+            elif len(fields) != ncols:
+                fail DataError("row has the wrong field count", n)
+            rows.append(fields)
+    return Table(cols, rows)
+
+
+task column(t: Table, i: int) -> List[str]:
+    """Column `i` of every row, in order."""
+    mut out: List[str] = []
+    for r in t.rows:
+        out.append(r[i])
+    return out
+
+
+# --- tokenizing and vectorizing -------------------------------------------
+
+task tokenize(text: str) -> List[str]:
+    """Lowercase, then split on every run of non-alphanumeric bytes. The
+    tokenizer a bag of words wants: `"WIN CASH now!"` is
+    `["win", "cash", "now"]`. `isalnum()` is ASCII-only (README's byte/
+    codepoint two-level rule), so a non-ASCII UTF-8 character splits
+    BYTE-WISE at its own encoding, not at the codepoint boundary:
+    `"cafe rocks"` with an accented e (two UTF-8 bytes) is
+    `["caf", "rocks"]` -- both continuation bytes of the accented character
+    answer `isalnum() == False` and are dropped like any other
+    non-alphanumeric run, same as the space that follows them."""
+    mut out: List[str] = []
+    mut cur: str = ""
+    for c in text.lower():
+        if c.isalnum():                              # D-DS2
+            cur = cur + c
+        elif cur != "":
+            out.append(cur)
+            cur = ""
+    if cur != "":
+        out.append(cur)
+    return out
+
+
+struct Vocab:
+    """A fitted bag-of-words vocabulary: a word's index is its column in
+    every feature row this vocabulary produces. `terms` is index order, so
+    a model saved beside it stays readable."""
+    index: Dict[str, int]
+    terms: List[str]
+
+    def dim(self) -> int:
+        """The feature width -- one column per term."""
+        return len(self.terms)
+
+    def transform(self, texts: List[str]) -> Tensor[F32]:
+        """Every text as one row of term counts: a `[len(texts), dim()]`
+        tensor. A term outside the vocabulary is dropped, not an error."""
+        mut x = Tensor[F32](len(texts), self.dim())
+        mut i: int = 0
+        for t in texts:
+            for w in tokenize(t):
+                if w in self.index:
+                    j: int = self.index[w]
+                    x[i, j] = x[i, j] + 1.0
+            i = i + 1
+        return x
+
+
+task fit_vocab(texts: List[str], min_count: int) -> Vocab:
+    """Build a vocabulary from `texts`, keeping every term seen at least
+    `min_count` times. The kept terms are SORTED, so the same corpus always
+    yields the same column order on either backend -- a model file is
+    meaningless otherwise."""
+    mut counts: Dict[str, int] = {}
+    for t in texts:
+        for w in tokenize(t):
+            if w in counts:
+                counts[w] = counts[w] + 1
+            else:
+                counts[w] = 1
+    mut kept: List[str] = []
+    for w in counts:
+        if counts[w] >= min_count:
+            kept.append(w)
+    terms: List[str] = sorted(kept)
+    mut index: Dict[str, int] = {}
+    mut j: int = 0
+    for w in terms:
+        index[w] = j
+        j = j + 1
+    return Vocab(index, terms)
+
+
+task vocab_from_terms(terms: List[str]) -> Vocab:
+    """Build a `Vocab` directly from an ORDERED term list, indexing each
+    term by its position in `terms` (gitea #179, naming.md R48). Unlike
+    `fit_vocab`, this does no counting or sorting of its own -- `terms` is
+    trusted as given, index order and all -- which is exactly what
+    `model.load` needs to rebuild the fitted vocabulary from a `.vtm`
+    file's own term lines: the file's line order already IS the column
+    order `fit_vocab`'s own sort produced when the model was trained, so
+    re-deriving it a second way would only risk disagreeing with the
+    first. A DUPLICATE term keeps its LAST position in `index` (an earlier
+    occurrence's column is then unreachable) while `dim()` still counts
+    every entry -- identical on both backends, and never produced by
+    `fit_vocab` itself, whose terms are dict keys."""
+    mut index: Dict[str, int] = {}
+    mut j: int = 0
+    for w in terms:
+        index[w] = j
+        j = j + 1
+    return Vocab(index, terms)
+
+
+# --- labels ----------------------------------------------------------------
+
+struct Label:
+    """One row's label: its `code` and the original text `name`."""
+    code: int
+    name: str
+
+
+struct Labels:
+    """An encoded label column: one Label per row it came from, in row
+    order."""
+    labels: List[Label]
+
+    def code_of(self, name: str) -> int ! DataError:
+        """The code of label `name`; fails DataError when no row has it."""
+        for label in self.labels:
+            if label.name == name:
+                return label.code
+        fail DataError(f"no label named {name}", 0)
+
+    def classes(self) -> List[Label]:
+        """The distinct labels, one each, in code (first-seen) order."""
+        mut seen: Set[str] = set()
+        mut out: List[Label] = []
+        for label in self.labels:
+            if label.name not in seen:
+                seen.add(label.name)
+                out.append(label)
+        return out
+
+
+task encode_labels(raw: List[str]) -> Labels:
+    """Map each distinct label to a code, in FIRST-SEEN order."""
+    mut index: Dict[str, int] = {}
+    mut labels: List[Label] = []
+    for s in raw:
+        if s not in index:
+            index[s] = len(index)
+        labels.append(Label(index[s], s))
+    return Labels(labels)
+
+
+task label_column(labels: List[Label], positive: int) -> Tensor[F32]:
+    """A `[len(labels), 1]` target tensor: 1.0 where the code is `positive`,
+    else 0.0 -- the shape a binary loss wants."""
+    mut y = Tensor[F32](len(labels), 1)
+    mut i: int = 0
+    for label in labels:
+        if label.code == positive:
+            y[i, 0] = 1.0
+        i = i + 1
+    return y
+
+
+# --- splitting -------------------------------------------------------------
+
+struct Split:
+    """A train/test partition of one feature matrix and its targets."""
+    x_train: Tensor[F32]
+    y_train: Tensor[F32]
+    x_test: Tensor[F32]
+    y_test: Tensor[F32]
+
+
+task train_test_split(x: Tensor[F32], y: Tensor[F32],
+                      test_frac: float, seed: int) -> Split ! DataError:
+    """Shuffle the rows with a SEEDED generator and cut them at
+    `test_frac`. Same seed, same split, on either backend -- which is what
+    lets an accuracy pin be an exact number rather than a tolerance
+    (DEC-CLS-6)."""
+    n: int = len(x)                                  # len is axis 0
+    if len(y) != n:
+        fail DataError("x and y disagree on the row count", 0)
+    n_test: int = int(float(n) * test_frac)
+    if n_test < 1 or n_test >= n:
+        fail DataError("test_frac leaves one side empty", 0)
+    mut order: List[int] = []
+    mut i: int = 0
+    while i < n:
+        order.append(i)
+        i = i + 1
+    mut rng: Random = seeded(seed)
+    mut k: int = n - 1
+    while k > 0:                                     # Fisher-Yates
+        j: int = rng.randint(0, k)
+        tmp: int = order[k]
+        order[k] = order[j]
+        order[j] = tmp
+        k = k - 1
+    d: int = len(x[0])                                # a row view's length
+    mut xtr = Tensor[F32](n - n_test, d)
+    mut ytr = Tensor[F32](n - n_test, 1)
+    mut xte = Tensor[F32](n_test, d)
+    mut yte = Tensor[F32](n_test, 1)
+    mut r: int = 0
+    while r < n:
+        src: int = order[r]
+        if r < n_test:
+            copy_row(xte, r, x, src)
+            yte[r, 0] = y[src, 0]
+        else:
+            copy_row(xtr, r - n_test, x, src)
+            ytr[r - n_test, 0] = y[src, 0]
+        r = r + 1
+    return Split(xtr, ytr, xte, yte)
+
+
+task copy_row(mut dst: Tensor[F32], di: int,
+              src: Tensor[F32], si: int):
+    """Copy one row: `dst[di, :] = src[si, :]`, written as an explicit
+    per-column loop over two ordinary rank-2 subscripts (D-DS3 -- there is
+    no `.row(i)`/`.assign(...)` pair to call instead)."""
+    d: int = len(dst[0])
+    mut j: int = 0
+    while j < d:
+        dst[di, j] = src[si, j]
+        j = j + 1

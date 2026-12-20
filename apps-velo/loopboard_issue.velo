@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_issue: the loop board's copies of the issues in work (gitea
+# #1350). A module of apps-velo/loopboard.velo, not a program: no `task main`
+# here.
+#
+# The board holds NO gitea credential. The orchestrator, which does, fetches
+# an issue and posts its text (`board.sh issue-sync N`, which tools/board.sh
+# also runs when a slice goes active and at each landing): `POST /issue/<n>`
+# replaces that issue's copy (title, state, body, the last `keep_comments`
+# comments) in one transaction. Any reader then has it at `/issue/<n>` (a
+# page) and `/issue/<n>.json`, with the DECs filed against the issue and
+# their rulings beside it, so a lane reads its issue without a gitea token
+# and the user sees what a lane was told. `GET /issues` and `/issues.json`
+# list the copies, the latest refreshed first.
+#
+# Text is stored and shown as sent, escaped by the page; the caller refuses a
+# write, and a read, whose text holds a token (loopboard.velo's
+# `holds_token`). A body is cut to `body_cap` characters, a comment to
+# `comment_cap`, so a copy stays bounded.
+"""loopboard_issue: copies of gitea issues on the loop board."""
+
+import html
+import json
+import sqlite3
+from http import Response, response_html, response_json
+from loopboard_lanes import issue_link, table_of
+from loopboard_page import is_digits, page, page_links, time_el
+from loopboard_store import Writer, answer, more_rows, refusal, rows, run
+from loopboard_store import to_int, writer_for
+
+
+# The longest body, comment, title, author and stamp kept (characters), and
+# how many comments.
+const body_cap: int = 60000
+const comment_cap: int = 8000
+const title_cap: int = 500
+const author_cap: int = 200
+const stamp_cap: int = 40
+const keep_comments: int = 20
+
+
+@derive[json]
+struct IssueComment:
+    """One comment of an issue as the orchestrator read it from gitea."""
+    author: str
+    created_at: str
+    body: str
+
+
+@derive[json]
+struct IssueRuling:
+    """A DEC filed against the issue: `ruling` "" while it is open."""
+    id: str
+    question: str
+    ruling: str
+    ruled_at: str
+
+
+@derive[json]
+struct IssueIn:
+    """The body of `POST /issue/<n>`: the issue as gitea has it, `state`
+    open or closed, the comments oldest first."""
+    title: str
+    state: str
+    body: str
+    comments: List[IssueComment]
+
+
+@derive[json]
+struct IssueCopy:
+    """`GET /issue/<n>.json`: the copy, when it was taken and by whom, its
+    comments (oldest first) and the DECs about the issue."""
+    issue: int
+    title: str
+    state: str
+    body: str
+    fetched_at: str
+    fetched_by: str
+    comments: List[IssueComment]
+    rulings: List[IssueRuling]
+
+
+@derive[json]
+struct IssueRef:
+    """One row of `GET /issues.json`."""
+    issue: int
+    title: str
+    state: str
+    fetched_at: str
+
+
+@derive[json]
+struct IssueRefs:
+    """`GET /issues.json`: `page` of the copies, the latest refreshed first
+    (`more`: an older page exists)."""
+    items: List[IssueRef]
+    page: int
+    more: bool
+
+
+# --- storage ------------------------------------------------------------------
+
+task create_issue_schema(db: sqlite3.Db) -> bool:
+    """The copy and comment tables, made when missing."""
+    ok1: bool = run(db, "CREATE TABLE IF NOT EXISTS issue_copy(issue INTEGER PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('open', 'closed')), body TEXT NOT NULL, fetched_at TEXT NOT NULL, fetched_by TEXT NOT NULL)", [])
+    ok2: bool = run(db, "CREATE TABLE IF NOT EXISTS issue_comment(issue INTEGER NOT NULL, pos INTEGER NOT NULL, author TEXT NOT NULL, created_at TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (issue, pos))", [])
+    return ok1 and ok2
+
+
+task cut(s: str, cap: int) -> str:
+    """`s` cut to `cap` characters, marked when it was."""
+    if len(s) <= cap:
+        return s
+    return s[0:cap] + "\n[cut by the board]"
+
+
+task store_copy(db: sqlite3.Db, n: int, c: IssueIn, by: str, at: str) -> bool:
+    """Replaces issue `n`'s copy and comments, all or nothing: the last
+    `keep_comments` comments, text cut to its caps."""
+    mut ok: bool = run(db, "BEGIN IMMEDIATE", [])
+    ok = ok and run(db, "INSERT INTO issue_copy(issue, title, state, body, fetched_at, fetched_by) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(issue) DO UPDATE SET title = excluded.title, state = excluded.state, body = excluded.body, fetched_at = excluded.fetched_at, fetched_by = excluded.fetched_by", [str(n), cut(c.title, title_cap), c.state, cut(c.body, body_cap), at, by])
+    ok = ok and run(db, "DELETE FROM issue_comment WHERE issue = ?", [str(n)])
+    first: int = max(0, len(c.comments) - keep_comments)
+    for k in range(first, len(c.comments)):
+        m: IssueComment = c.comments[k]
+        ok = ok and run(db, "INSERT INTO issue_comment(issue, pos, author, created_at, body) VALUES (?, ?, ?, ?, ?)", [str(n), str(k - first), cut(m.author, author_cap), cut(m.created_at, stamp_cap), cut(m.body, comment_cap)])
+    if not ok or not run(db, "COMMIT", []):
+        run(db, "ROLLBACK", [])
+        return False
+    return True
+
+
+task decoded_text(body: str) -> str:
+    """The decoded fields of a `POST /issue/<n>` body, as plain text, "" when
+    it does not decode: a JSON escape (`\\u0074`) hides a token from the raw
+    body but not from this."""
+    match json.decode[IssueIn](body):
+        case json.JsonError(m, p):
+            return ""
+        case json.JsonPathError(m2, p2):
+            return ""
+        case c:
+            return json.encode(c)
+
+
+task find_copy(db: sqlite3.Db, n: int) -> List[IssueCopy]:
+    """Issue `n`'s copy with its comments and DECs, as a list of zero or
+    one."""
+    mut out: List[IssueCopy] = []
+    found: List[List[str]] = rows(db, "SELECT title, state, body, fetched_at, fetched_by FROM issue_copy WHERE issue = ?", [str(n)])
+    if len(found) == 0:
+        return out
+    mut comments: List[IssueComment] = []
+    for r in rows(db, "SELECT author, created_at, body FROM issue_comment WHERE issue = ? ORDER BY pos", [str(n)]):
+        comments.append(IssueComment(r[0], r[1], r[2]))
+    mut rulings: List[IssueRuling] = []
+    for r in rows(db, "SELECT id, question, ruling, ruled_at FROM dec WHERE issue = ? ORDER BY created_at, id", [str(n)]):
+        rulings.append(IssueRuling(r[0], r[1], r[2], r[3]))
+    f: List[str] = found[0]
+    out.append(IssueCopy(n, f[0], f[1], f[2], f[3], f[4], comments, rulings))
+    return out
+
+
+task copy_refs(db: sqlite3.Db, limit: int, offset: int) -> List[IssueRef]:
+    """`limit` copies from row `offset`, the latest refreshed first."""
+    mut out: List[IssueRef] = []
+    for r in rows(db, "SELECT issue, title, state, fetched_at FROM issue_copy ORDER BY fetched_at DESC, issue DESC LIMIT ? OFFSET ?", [str(limit), str(offset)]):
+        out.append(IssueRef(to_int(r[0]), r[1], r[2], r[3]))
+    return out
+
+
+# --- pages --------------------------------------------------------------------
+
+task copy_page(c: IssueCopy, gitea: str, who: str) -> str:
+    """`GET /issue/<n>`: the copy as an escaped page."""
+    mut body = html.section()
+    body.add(html.h1().add(issue_link(gitea, c.issue)).add(html.text(" " + c.title)))
+    body.add(html.p().cls("rec").text(f"{c.state}; copied ").add(time_el(c.fetched_at)).add(html.text(f" by {c.fetched_by}; the board's copy, gitea has the issue")))
+    body.add(html.pre().text(c.body))
+    body.add(html.h2().text("DECs"))
+    if len(c.rulings) == 0:
+        body.add(html.p().cls("rec").text("none filed against this issue"))
+    mut tb = html.tbody()
+    for g in c.rulings:
+        mut tr = html.tr()
+        tr.add(html.td().text(g.id))
+        tr.add(html.td().text(g.question))
+        tr.add(html.td().text(g.ruling if g.ruling != "" else "open"))
+        tr.add(html.td().add(time_el(g.ruled_at) if g.ruling != "" else html.span()))
+        tb.add(tr)
+    if len(c.rulings) > 0:
+        body.add(table_of(["DEC", "question", "ruling", "ruled"], tb))
+    body.add(html.h2().text(f"Comments ({len(c.comments)}, the latest {keep_comments} at most)"))
+    for m in c.comments:
+        body.add(html.p().cls("rec").text(m.author + " ").add(time_el(m.created_at)))
+        body.add(html.pre().text(m.body))
+    return page(f"Issue {c.issue}", body, who)
+
+
+task refs_page(refs: List[IssueRef], pg: int, more: bool, gitea: str, who: str) -> str:
+    """`GET /issues`: the copies, paged like a history."""
+    mut body = html.section()
+    body.add(html.h1().text("Issue copies"))
+    mut tb = html.tbody()
+    for r in refs:
+        mut tr = html.tr()
+        tr.add(html.td().add(html.a().attr("href", f"/issue/{r.issue}").text(f"#{r.issue}")))
+        tr.add(html.td().text(r.title))
+        tr.add(html.td().text(r.state))
+        tr.add(html.td().add(time_el(r.fetched_at)))
+        tb.add(tr)
+    body.add(table_of(["issue", "title", "state", "copied"], tb))
+    body.add(page_links("/issues", "copies", pg, len(refs), more))
+    return page("Issue copies", body, who)
+
+
+# --- routes -------------------------------------------------------------------
+
+task issue_number(route: str, prefix: str, suffix: str) -> int:
+    """The issue number in `route` between `prefix` and `suffix`: 1 to
+    999999999, else 0."""
+    if not route.startswith(prefix) or not route.endswith(suffix):
+        return 0
+    mid: str = route[len(prefix):len(route) - len(suffix)]
+    if not is_digits(mid) or len(mid) > 9:
+        return 0
+    return to_int(mid)
+
+
+task is_issue_route(method: str, route: str) -> bool:
+    """Whether `issue_route` answers `method route`."""
+    if method == "GET":
+        if route in ["/issues", "/issues.json"]:
+            return True
+        return route.startswith("/issue/")
+    return method == "POST" and route.startswith("/issue/")
+
+
+task post_copy(db: sqlite3.Db, token: str, n: int, body: str, at: str) -> Response:
+    """`POST /issue/<n>`: an orchestrator replaces the copy of issue `n`."""
+    w: Writer = writer_for(db, token)
+    if w.role != "orchestrator":
+        return refusal(w, token)
+    if n <= 0:
+        return answer(400, "an issue number is 1 to 999999999")
+    match json.decode[IssueIn](body):
+        case json.JsonError(m, p):
+            return answer(400, f"not JSON: {m}")
+        case json.JsonPathError(m2, p2):
+            return answer(400, m2)
+        case c:
+            if c.title.strip() == "":
+                return answer(400, "a title is required")
+            if c.state not in ["open", "closed"]:
+                return answer(400, "a state is open or closed")
+            if not store_copy(db, n, c, w.id, at):
+                return answer(400, "the copy was not stored")
+            return answer(200, f"issue {n} copied with {min(len(c.comments), keep_comments)} comments")
+
+
+task issue_route(db: sqlite3.Db, method: str, route: str, pg: int, lim: int, token: str, body: str, at: str, gitea: str, who: str) -> Response:
+    """Answers a route `is_issue_route` names; a write is made at time `at`
+    and `pg`, `lim` page a listing. An unknown copy, or a number the route
+    does not take, is a 404 (a page and a JSON read alike)."""
+    if method == "GET" and route == "/issues":
+        return response_html(200, refs_page(copy_refs(db, lim, (pg - 1) * lim), pg, more_rows(db, "issue_copy", "1 = 1", pg, lim), gitea, who))
+    if method == "GET" and route == "/issues.json":
+        return response_json(200, json.encode(IssueRefs(copy_refs(db, lim, (pg - 1) * lim), pg, more_rows(db, "issue_copy", "1 = 1", pg, lim))))
+    if method == "POST":
+        return post_copy(db, token, issue_number(route, "/issue/", ""), body, at)
+    as_json: bool = route.endswith(".json")
+    n: int = issue_number(route, "/issue/", ".json" if as_json else "")
+    found: List[IssueCopy] = find_copy(db, n) if n > 0 else []
+    if len(found) == 0:
+        return answer(404, "no copy of that issue")
+    if as_json:
+        return response_json(200, json.encode(found[0]))
+    return response_html(200, copy_page(found[0], gitea, who))

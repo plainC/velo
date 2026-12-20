@@ -1,0 +1,653 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+#
+# velolang.org's private access statistics, read from the site's access logs.
+#
+#   sitestats [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--out FILE]
+#             [--host NAME] LOG...
+#
+# LOG        an access log `site --access-log` wrote: plain, or a logrotate
+#            rotation (access.log.1, access.log.2.gz ...; a name ending in
+#            .gz is read through gzip). Order does not matter.
+# --from/--to  count only the days in this range (UTC, both ends included)
+# --out      also write the report as one self-contained HTML page (inline
+#            style, no script, nothing fetched)
+# --host     the site's own name (default velolang.org): a referrer on it
+#            or a subdomain is internal navigation, not a source
+#
+# It prints a short summary to stdout. The report is for the site's owner
+# only: it is never served. It shows requests and visitors per day, the top
+# pages and 404s, where visitors came from, and bots against humans with
+# response sizes and times. A visitor is an ESTIMATE: the log holds only the
+# client's /24 (IPv4) or /48 (IPv6) network, so it counts the networks
+# browsers came from. A line that is not the site's format is counted as
+# unparsed and skipped. No network access.
+"""sitestats: velolang.org's access statistics from its access logs."""
+
+import fs
+import gzip
+import html
+import sys
+import zlib
+from argparse import ArgError, format_help, opt_str, parse, parser
+
+
+# How many rows a ranked table shows.
+const top_n: int = 20
+# Agent classes, in report order. A browser is a human; every other class is
+# a bot.
+const class_names: List[str] = ["browser", "crawler", "scanner", "monitor", "health", "other"]
+# Source groups, in report order: where a browser's request was referred from.
+const source_names: List[str] = ["YouTube", "Hacker News", "GitHub", "search", "other"]
+
+
+struct Entry:
+    """One access-log line: the client network ("-" for none), the day
+    (YYYY-MM-DD, UTC), the request, the status, the body bytes, the referrer
+    and agent as logged (escaped; "-" for none) and the request time in
+    milliseconds."""
+    net: str
+    day: str
+    method: str
+    path: str
+    status: int
+    size: int
+    referer: str
+    agent: str
+    ms: int
+
+
+struct Count:
+    """A key and its count, a row of a ranked table."""
+    key: str
+    n: int
+
+
+struct Stats:
+    """Everything counted over the lines in the date range. `day_nets` holds
+    "<day>\t<net>" for each network a browser came from on that day."""
+    lines: int
+    unparsed: int
+    outside: int
+    days: Dict[str, int]
+    day_humans: Dict[str, int]
+    day_nets: Set[str]
+    nets: Set[str]
+    pages: Dict[str, int]
+    missing: Dict[str, int]
+    missing_humans: Dict[str, int]
+    classes: Dict[str, int]
+    sources: Dict[str, int]
+    source_hosts: Dict[str, int]
+    direct: int
+    human_ms: List[int]
+    bot_ms: List[int]
+    human_bytes: List[int]
+    bot_bytes: List[int]
+
+    def add(mut self, e: Entry, host: str) -> None:
+        """Count `e`."""
+        klass: str = agent_class(e.net, e.agent)
+        human: bool = klass == "browser"
+        self.days[e.day] = self.days.get(e.day, 0) + 1
+        self.classes[klass] = self.classes.get(klass, 0) + 1
+        path: str = without_query(e.path)
+        if e.status == 404:
+            self.missing[path] = self.missing.get(path, 0) + 1
+            if human:
+                self.missing_humans[path] = self.missing_humans.get(path, 0) + 1
+        if not human:
+            self.bot_ms.append(e.ms)
+            self.bot_bytes.append(e.size)
+            return
+        self.day_humans[e.day] = self.day_humans.get(e.day, 0) + 1
+        if e.net != "-":
+            self.day_nets.add(e.day + "\t" + e.net)
+            self.nets.add(e.net)
+        self.human_ms.append(e.ms)
+        self.human_bytes.append(e.size)
+        if (e.status == 200 or e.status == 304) and is_page(path):
+            self.pages[path] = self.pages.get(path, 0) + 1
+        ref: str = referer_host(e.referer)
+        if ref == "":
+            self.direct += 1
+        elif not on_host(ref, host):
+            group: str = source_group(ref)
+            self.sources[group] = self.sources.get(group, 0) + 1
+            self.source_hosts[ref] = self.source_hosts.get(ref, 0) + 1
+
+
+task new_stats() -> Stats:
+    """Nothing counted yet."""
+    return Stats(0, 0, 0, {}, {}, set(), set(), {}, {}, {}, {}, {}, {}, 0,
+                 [], [], [], [])
+
+
+task month_number(m: str) -> int:
+    """The month 1..12 of a CLF month abbreviation, 0 for none."""
+    names: List[str] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in range(12):
+        if names[i] == m:
+            return i + 1
+    return 0
+
+
+task digits(s: str) -> bool:
+    """Is `s` one or more ASCII digits?"""
+    if s == "":
+        return False
+    for c in s:
+        if c < "0" or c > "9":
+            return False
+    return True
+
+
+task number(s: str) -> int:
+    """`s` as an int (the caller checked `digits`)."""
+    match int(s):
+        case ValueError(m, c):
+            return 0
+        case n:
+            return n
+
+
+task clf_day(stamp: str) -> str:
+    """The YYYY-MM-DD of a CLF time `DD/Mon/YYYY:HH:MM:SS +0000`, or "" when
+    it is not one."""
+    if len(stamp) != 26 or stamp[2] != "/" or stamp[6] != "/" or stamp[11] != ":":
+        return ""
+    m: int = month_number(stamp[3:6])
+    if m == 0 or not digits(stamp[0:2]) or not digits(stamp[7:11]):
+        return ""
+    return stamp[7:11] + "-" + ("0" if m < 10 else "") + str(m) + "-" + stamp[0:2]
+
+
+task seconds_ms(s: str) -> int:
+    """A request time `S.mmm` in milliseconds, -1 when it is not one."""
+    dot: int = s.find(".")
+    if dot < 0 or not digits(s[0:dot]) or len(s) != dot + 4 or not digits(s[dot + 1:]):
+        return -1
+    return number(s[0:dot]) * 1000 + number(s[dot + 1:])
+
+
+task parse_line(line: str) -> Entry | None:
+    """`line` (its newline optional) as an Entry, None when it is not the
+    site's format. No raw `"` occurs inside a field (the logger escapes it),
+    so a line splits into exactly seven parts at its quotes. A request line
+    the logger cut at its cap (no method, path and version) is refused."""
+    text: str = line[0:len(line) - 1] if line.endswith("\n") else line
+    parts: List[str] = text.split("\"")
+    if len(parts) != 7 or parts[4] != " ":
+        return None
+    head: str = parts[0]
+    sp: int = head.find(" - - [")
+    if sp <= 0 or not head.endswith("] "):
+        return None
+    day: str = clf_day(head[sp + 6:len(head) - 2])
+    request: List[str] = parts[1].split(" ")
+    mid: List[str] = parts[2].strip().split(" ")
+    ms: int = seconds_ms(parts[6].strip())
+    if day == "" or len(request) != 3 or len(mid) != 2 or ms < 0:
+        return None
+    if not digits(mid[0]) or not digits(mid[1]):
+        return None
+    return Entry(head[0:sp], day, request[0], request[1], number(mid[0]),
+                 number(mid[1]), parts[3], parts[5], ms)
+
+
+task without_query(path: str) -> str:
+    """`path` without its `?query`."""
+    q: int = path.find("?")
+    return path if q < 0 else path[0:q]
+
+
+task is_page(path: str) -> bool:
+    """Is `path` a page rather than an asset: a directory, an .html file, or
+    a last segment with no extension?"""
+    last: str = path[path.rfind("/") + 1:]
+    return last == "" or last.endswith(".html") or last.find(".") < 0
+
+
+task has_any(s: str, words: List[str]) -> bool:
+    """Does `s` contain one of `words`?"""
+    for w in words:
+        if s.find(w) >= 0:
+            return True
+    return False
+
+
+task agent_class(net: str, agent: str) -> str:
+    """The class of a request by its client and user agent: "health" for the
+    box's own checks (127.0.0.0), then by the agent "monitor", "crawler",
+    "scanner" (scanners, scripts and HTTP libraries), "browser", and "other"
+    for a missing or unrecognised agent. osint-scanner is a monitor by the
+    owner's ruling: it polls the site, it does not probe it."""
+    if net == "127.0.0.0":
+        return "health"
+    a: str = agent.lower()
+    if has_any(a, ["uptime", "monitor", "pingdom", "statuscake", "osint-scanner", "healthcheck"]):
+        return "monitor"
+    if has_any(a, ["bot", "crawl", "spider", "slurp", "facebookexternalhit",
+                   "embedly", "preview", "fetcher", "archiver", "headless"]):
+        return "crawler"
+    if has_any(a, ["scan", "zgrab", "masscan", "nmap", "censys", "nuclei",
+                   "sqlmap", "nikto", "curl", "wget", "python", "go-http-client",
+                   "libwww", "java/", "okhttp", "axios", "node-fetch", "httpx",
+                   "aiohttp", "fuzz"]):
+        return "scanner"
+    if a.startswith("mozilla/") or a.startswith("opera/"):
+        return "browser"
+    return "other"
+
+
+task referer_host(ref: str) -> str:
+    """The lowercased host of a referrer URL without `www.` / `m.`, "" for
+    none or one that is not `scheme://host...`."""
+    s: int = ref.find("://")
+    if ref == "-" or s <= 0:
+        return ""
+    mut host: str = ref[s + 3:]
+    for stop in ["/", "?", "#", ":"]:
+        i: int = host.find(stop)
+        if i >= 0:
+            host = host[0:i]
+    host = host.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    elif host.startswith("m."):
+        host = host[2:]
+    return host
+
+
+task on_host(h: str, host: str) -> bool:
+    """Is `h` the site `host` or a subdomain of it?"""
+    return h == host or h.endswith("." + host)
+
+
+task source_group(h: str) -> str:
+    """The source group of a referrer host."""
+    if on_host(h, "youtube.com") or h == "youtu.be":
+        return "YouTube"
+    if h == "news.ycombinator.com" or h == "hn.algolia.com":
+        return "Hacker News"
+    if on_host(h, "github.com") or h.endswith(".github.io"):
+        return "GitHub"
+    if h.startswith("google.") or h.find(".google.") >= 0 or h.startswith("yandex.") or has_any(h, ["bing.com", "duckduckgo.com", "search.yahoo.com", "ecosia.org", "kagi.com", "baidu.com", "search.brave.com", "startpage.com", "qwant.com"]):
+        return "search"
+    return "other"
+
+
+task take(mut st: Stats, line: str, lo: str, hi: str, host: str) -> None:
+    """Count one log line when it parses and its day is in [`lo`, `hi`]
+    ("" for an open end)."""
+    st.lines += 1
+    match parse_line(line):
+        case None:
+            st.unparsed += 1
+        case e:
+            if (lo != "" and e.day < lo) or (hi != "" and e.day > hi):
+                st.outside += 1
+            else:
+                st.add(e, host)
+
+
+task read_plain(mut st: Stats, f: File, lo: str, hi: str, host: str) -> None:
+    """Count every line of the plain log `f`."""
+    while True:
+        line: str = readline(f)
+        if line == "":
+            return
+        take(st, line, lo, hi, host)
+
+
+task read_gzip(mut st: Stats, f: File, lo: str, hi: str, host: str) -> None ! zlib.ZlibError | IoError:
+    """Count every line of the gzip log `f`."""
+    mut r: gzip.GzipReader = gzip.file_reader(f)
+    while True:
+        line: str = r.readline() !
+        if line == "":
+            return
+        take(st, line, lo, hi, host)
+
+
+task read_log(mut st: Stats, path: str, lo: str, hi: str, host: str) -> bool:
+    """Count the log at `path`; False, said on stderr, when it cannot be
+    read."""
+    match open(path):
+        case IoError(p, c):
+            print(f"sitestats: {path}: cannot open ({c})", file=stderr())
+            return False
+        case f:
+            mut ok: bool = True
+            if path.endswith(".gz"):
+                match read_gzip(st, f, lo, hi, host):
+                    case zlib.ZlibError(m, zc, at):
+                        print(f"sitestats: {path}: {m}", file=stderr())
+                        ok = False
+                    case IoError(p, c):
+                        print(f"sitestats: {path}: read failed ({c})", file=stderr())
+                        ok = False
+                    case _:
+                        pass
+            else:
+                read_plain(st, f, lo, hi, host)
+            close(f)
+            return ok
+    return False
+
+
+task ranked(counts: Dict[str, int], limit: int) -> List[Count]:
+    """The `limit` largest counts, largest first, ties by key."""
+    mut keyed: List[str] = []
+    for k in counts:
+        keyed.append(f"{999999999999 - counts[k]:012}\t{k}")
+    keyed.sort()
+    mut out: List[Count] = []
+    for s in keyed:
+        if len(out) == limit:
+            break
+        k: str = s[s.find("\t") + 1:]
+        out.append(Count(k, counts[k]))
+    return out
+
+
+task percentile(xs: List[int], p: int) -> int:
+    """The nearest-rank `p`th percentile of `xs`, 0 for none."""
+    if len(xs) == 0:
+        return 0
+    s: List[int] = sorted(xs)
+    i: int = (p * len(s) + 99) // 100 - 1
+    return s[max(0, min(i, len(s) - 1))]
+
+
+task day_visitors(st: Stats) -> Dict[str, int]:
+    """Each day's browser networks counted."""
+    mut out: Dict[str, int] = {}
+    for k in st.day_nets:
+        d: str = k[0:k.find("\t")]
+        out[d] = out.get(d, 0) + 1
+    return out
+
+
+task sorted_days(st: Stats) -> List[str]:
+    """The days with a counted request, oldest first."""
+    mut ds: List[str] = []
+    for d in st.days:
+        ds.append(d)
+    ds.sort()
+    return ds
+
+
+task total(counts: Dict[str, int]) -> int:
+    """The sum of `counts`."""
+    mut n: int = 0
+    for k in counts:
+        n += counts[k]
+    return n
+
+
+task period(st: Stats, lo: str, hi: str) -> str:
+    """The range the report covers: the option's ends, else the first and
+    last day seen."""
+    ds: List[str] = sorted_days(st)
+    first: str = lo if lo != "" else (ds[0] if len(ds) > 0 else "-")
+    last: str = hi if hi != "" else (ds[len(ds) - 1] if len(ds) > 0 else "-")
+    return f"{first} .. {last}"
+
+
+task joined(rows: List[Count]) -> str:
+    """`rows` as `key n, key n`, "none" when empty."""
+    if len(rows) == 0:
+        return "none"
+    mut parts: List[str] = []
+    for c in rows:
+        parts.append(f"{c.key} {c.n}")
+    return ", ".join(parts)
+
+
+task in_order(counts: Dict[str, int], names: List[str]) -> List[Count]:
+    """`names`' counts in that order, zeros left out."""
+    mut out: List[Count] = []
+    for n in names:
+        if counts.get(n, 0) > 0:
+            out.append(Count(n, counts[n]))
+    return out
+
+
+task summary(st: Stats, lo: str, hi: str, files: int) -> str:
+    """The short text summary, a line per category."""
+    requests: int = total(st.days)
+    humans: int = st.classes.get("browser", 0)
+    bots: List[Count] = in_order(st.classes, class_names[1:])
+    logs: str = "log" if files == 1 else "logs"
+    mut out: str = f"sitestats: {period(st, lo, hi)}: {files} {logs}, {st.lines} lines ({st.unparsed} unparsed, {st.outside} outside the range)\n"
+    out += f"requests: {requests} (humans {humans}, bots {requests - humans}: {joined(bots)})\n"
+    out += f"visitors (estimate: browser /24 or /48 networks): {len(st.nets)}\n"
+    out += f"top pages: {joined(ranked(st.pages, 5))}\n"
+    out += f"404s: {total(st.missing)} (humans {total(st.missing_humans)}); top: {joined(ranked(st.missing, 5))}\n"
+    out += f"sources: {joined(in_order(st.sources, source_names))}; direct {st.direct}\n"
+    out += f"time ms p50/p99: humans {percentile(st.human_ms, 50)}/{percentile(st.human_ms, 99)}, bots {percentile(st.bot_ms, 50)}/{percentile(st.bot_ms, 99)}\n"
+    out += f"bytes p50/p99: humans {percentile(st.human_bytes, 50)}/{percentile(st.human_bytes, 99)}, bots {percentile(st.bot_bytes, 50)}/{percentile(st.bot_bytes, 99)}\n"
+    return out
+
+
+# The report's look: one inline style, light and dark.
+const page_style: str = (
+    "body{font:15px/1.4 system-ui,sans-serif;max-width:60em;margin:2em auto;padding:0 1em;color:#222;background:#fff}"
+    + "h1{font-size:1.5em}h2{font-size:1.15em;margin-top:2em}"
+    + "table{border-collapse:collapse;width:100%}"
+    + "th,td{text-align:left;padding:.2em .6em;border-bottom:1px solid #ddd}"
+    + "td.n{text-align:right;font-variant-numeric:tabular-nums}"
+    + "td.bar{width:40%}"
+    + "td.bar span{display:block;height:.8em;background:#4a7fd0}"
+    + ".note{color:#666}"
+    + "@media(prefers-color-scheme:dark){body{color:#ddd;background:#181818}"
+    + "th,td{border-color:#333}.note{color:#999}}")
+
+
+task cell(s: str) -> html.Element:
+    """A text cell."""
+    return html.td().text(s)
+
+
+task num(n: int) -> html.Element:
+    """A number cell."""
+    return html.td().cls("n").text(str(n))
+
+
+task bar(n: int, most: int) -> html.Element:
+    """A cell whose bar is `n` against `most`, in whole percent."""
+    pct: int = 0 if most <= 0 else n * 100 // most
+    return html.td().cls("bar").add(html.span().attr("title", str(n)).raw_attr("style", f"width:{pct}%"))
+
+
+task head_row(names: List[str]) -> html.Element:
+    """A header row."""
+    mut r: html.Element = html.tr()
+    for n in names:
+        r.add(html.th().text(n))
+    return r
+
+
+task count_table(title: str, rows: List[Count]) -> html.Element:
+    """A two-column table of ranked counts with bars."""
+    mut t: html.Element = html.table()
+    t.add(head_row([title, "requests", ""]))
+    most: int = rows[0].n if len(rows) > 0 else 0
+    for c in rows:
+        mut r: html.Element = html.tr()
+        r.add(cell(c.key))
+        r.add(num(c.n))
+        r.add(bar(c.n, most))
+        t.add(r)
+    return t
+
+
+task days_section(st: Stats) -> html.Element:
+    """Requests and visitors per day."""
+    mut sec: html.Element = html.section()
+    sec.add(html.h2().text("Requests and visitors per day"))
+    sec.add(html.p().cls("note").text("A visitor is an estimate: the number of /24 (IPv4) or /48 (IPv6) networks browsers came from that day."))
+    vis: Dict[str, int] = day_visitors(st)
+    mut most: int = 0
+    for d in st.days:
+        most = max(most, st.days[d])
+    mut t: html.Element = html.table()
+    t.add(head_row(["day", "requests", "humans", "visitors (est.)", ""]))
+    for d in sorted_days(st):
+        mut r: html.Element = html.tr()
+        r.add(cell(d))
+        r.add(num(st.days[d]))
+        r.add(num(st.day_humans.get(d, 0)))
+        r.add(num(vis.get(d, 0)))
+        r.add(bar(st.days[d], most))
+        t.add(r)
+    sec.add(t)
+    return sec
+
+
+task pages_section(st: Stats) -> html.Element:
+    """The top pages and 404s."""
+    mut sec: html.Element = html.section()
+    sec.add(html.h2().text("Top pages"))
+    sec.add(html.p().cls("note").text("Pages browsers fetched (200 or 304), the query left out."))
+    sec.add(count_table("page", ranked(st.pages, top_n)))
+    sec.add(html.h2().text("404s"))
+    sec.add(html.p().cls("note").text(f"{total(st.missing)} in all, {total(st.missing_humans)} from browsers (a broken link, most likely)."))
+    mut t: html.Element = html.table()
+    t.add(head_row(["path", "requests", "browsers"]))
+    for c in ranked(st.missing, top_n):
+        mut r: html.Element = html.tr()
+        r.add(cell(c.key))
+        r.add(num(c.n))
+        r.add(num(st.missing_humans.get(c.key, 0)))
+        t.add(r)
+    sec.add(t)
+    return sec
+
+
+task sources_section(st: Stats) -> html.Element:
+    """Where browsers came from."""
+    mut sec: html.Element = html.section()
+    sec.add(html.h2().text("Sources"))
+    sec.add(html.p().cls("note").text(f"Browser requests referred from another site, by group; {st.direct} came with no referrer, and links within the site are left out."))
+    sec.add(count_table("group", in_order(st.sources, source_names)))
+    sec.add(html.h3().text("Referring hosts"))
+    sec.add(count_table("host", ranked(st.source_hosts, top_n)))
+    return sec
+
+
+task agents_section(st: Stats) -> html.Element:
+    """Bots against humans, and response sizes and times."""
+    mut sec: html.Element = html.section()
+    sec.add(html.h2().text("Bots and humans"))
+    sec.add(html.p().cls("note").text("By user agent: a browser is a human; health is the box's own checks from 127.0.0.0; scanners include scripts and HTTP libraries."))
+    sec.add(count_table("class", in_order(st.classes, class_names)))
+    sec.add(html.h3().text("Response sizes and times"))
+    mut t: html.Element = html.table()
+    t.add(head_row(["", "requests", "bytes p50", "bytes p99", "ms p50", "ms p99"]))
+    for who in ["humans", "bots"]:
+        ms: List[int] = st.human_ms if who == "humans" else st.bot_ms
+        b: List[int] = st.human_bytes if who == "humans" else st.bot_bytes
+        mut r: html.Element = html.tr()
+        r.add(cell(who))
+        r.add(num(len(ms)))
+        r.add(num(percentile(b, 50)))
+        r.add(num(percentile(b, 99)))
+        r.add(num(percentile(ms, 50)))
+        r.add(num(percentile(ms, 99)))
+        t.add(r)
+    sec.add(t)
+    return sec
+
+
+task report(st: Stats, lo: str, hi: str, files: int, host: str) -> str:
+    """The whole HTML page for the site `host`."""
+    title: str = f"{host} access statistics, {period(st, lo, hi)}"
+    mut h: html.Element = html.head()
+    h.add(html.meta().attr("charset", "utf-8"))
+    h.add(html.meta().attr("name", "viewport").attr("content", "width=device-width, initial-scale=1"))
+    h.add(html.title().text(title))
+    h.add(html.style().text(page_style))
+    mut b: html.Element = html.body()
+    b.add(html.h1().text(title))
+    b.add(html.pre().text(summary(st, lo, hi, files)))
+    b.add(days_section(st))
+    b.add(pages_section(st))
+    b.add(sources_section(st))
+    b.add(agents_section(st))
+    mut page: html.Element = html.html().attr("lang", "en")
+    page.add(h)
+    page.add(b)
+    return "<!DOCTYPE html>" + html.render(page)
+
+
+task is_date(s: str) -> bool:
+    """Is `s` a YYYY-MM-DD with a month 01-12 and a day 01-31 ("" passes:
+    no bound)?"""
+    if s == "":
+        return True
+    if len(s) != 10 or s[4] != "-" or s[7] != "-" or not digits(s[0:4]) or not digits(s[5:7]) or not digits(s[8:10]):
+        return False
+    m: int = number(s[5:7])
+    d: int = number(s[8:10])
+    return m >= 1 and m <= 12 and d >= 1 and d <= 31
+
+
+task write_report(path: str, text: str) -> bool:
+    """Write the report to `path` and leave it readable by its owner only
+    (a file that was there keeps its permission through the write, so it is
+    set after); False, said on stderr, when it cannot."""
+    match fs.write_file(path, text, perm=0o600):
+        case IoError(p, c):
+            print(f"sitestats: {path}: cannot write ({c})", file=stderr())
+            return False
+        case _:
+            pass
+    match fs.chmod(path, 0o600):
+        case IoError(p, c):
+            print(f"sitestats: {path}: cannot make it private ({c})", file=stderr())
+            return False
+        case _:
+            return True
+    return False
+
+
+task main() -> int:
+    """Read the logs named on the command line, print the summary and, with
+    --out, write the report."""
+    p = parser("sitestats", "a site's access statistics from its access logs",
+               [opt_str("from", "", "first day counted, YYYY-MM-DD"),
+                opt_str("to", "", "last day counted, YYYY-MM-DD"),
+                opt_str("out", "", "write the HTML report to this file"),
+                opt_str("host", "velolang.org", "the site's own host name")])
+    match parse(p, sys.args()):
+        case ArgError(m):
+            print(f"sitestats: {m}", file=stderr())
+            print(format_help(p), file=stderr())
+            return 2
+        case a:
+            if a.has_help():
+                print(format_help(p))
+                return 0
+            return run(a.get_str("from"), a.get_str("to"), a.get_str("out"),
+                       a.get_str("host").lower(), a.rest(), format_help(p))
+    return 2
+
+
+task run(lo: str, hi: str, out: str, host: str, logs: List[str], usage: str) -> int:
+    """`main` once the options parsed: 2 for a bad range or no logs, 1 when a
+    log or the report failed, else 0."""
+    if len(logs) == 0 or not is_date(lo) or not is_date(hi) or (lo != "" and hi != "" and lo > hi):
+        print(usage, file=stderr())
+        return 2
+    mut st: Stats = new_stats()
+    mut rc: int = 0
+    for path in logs:
+        if not read_log(st, path, lo, hi, host):
+            rc = 1
+    print(summary(st, lo, hi, len(logs)), end="")
+    if out != "" and not write_report(out, report(st, lo, hi, len(logs), host)):
+        rc = 1
+    return rc

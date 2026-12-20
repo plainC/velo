@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `periodic` module under virtual time (`velo --test --both`, ctest
+# periodic_tests): fixed rate and fixed delay, COLLAPSE and CATCH_UP, the
+# missed counts, and the first tick at once; and datetime's `wait_until`
+# and a daily job on `next_daily` (PT-S4); `periodic.ticker` over `Every`,
+# `Daily` and a finite schedule of the test's own (PT-S5).
+"""Tests of the `periodic` stdlib module under virtual time."""
+
+import datetime
+from datetime import monotonic_ns
+import periodic
+from periodic import Missed, Every, Daily, Clock
+import time
+
+
+struct Twice:
+    """A finite monotonic schedule: two instants 1 s apart from `start`."""
+    start: int
+
+    def next_after(self, t: int, zone: datetime.Zone) -> int | None:
+        """The next of the two instants after `t`, or None."""
+        if t >= self.start + 2000000:
+            return None
+        if t < self.start:
+            return self.start + 1000000
+        return t + 1000000
+
+    def clock(self) -> Clock:
+        """MONOTONIC."""
+        return Clock.MONOTONIC
+
+
+task now_ms(t0: int) -> int:
+    """Milliseconds since `t0` (monotonic nanoseconds)."""
+    return (monotonic_ns() - t0) // 1000000
+
+
+@test
+task first_tick_at_once_then_fixed_rate() -> None:
+    """Ticks fire at 0, 100, 200, 300 ms although each body takes 30 ms:
+    the targets are absolute, so the body's time does not drift them."""
+    t0 = monotonic_ns()
+    mut at: List[int] = []
+    for t in periodic.every(100ms):
+        at.append(now_ms(t0))
+        assert t.missed == 0, t.missed
+        if t.n == 3:
+            break
+        time.sleep(30ms)
+    assert at == [0, 100, 200, 300], at
+
+
+@test
+task due_is_the_target() -> None:
+    """`due` is start + n * period, in microseconds."""
+    mut first = 0
+    for t in periodic.every(40ms):
+        if t.n == 0:
+            first = t.due
+        assert t.due == first + t.n * 40000, t.due
+        if t.n == 2:
+            break
+
+
+@test
+task collapse_counts_the_missed() -> None:
+    """A 250 ms body under a 100 ms rate: the tick after it fires at 300 ms
+    as target 3 with 1 missed (target 2 collapsed into it)."""
+    t0 = monotonic_ns()
+    mut seen: List[str] = []
+    for t in periodic.every(100ms):
+        seen.append(f"{t.n}:{t.missed}@{now_ms(t0)}")
+        if t.n >= 3:
+            break
+        if t.n == 0:
+            time.sleep(250ms)
+    assert seen == ["0:0@0", "2:1@250", "3:0@300"], seen
+
+
+@test
+task collapse_due_follows_the_jump() -> None:
+    """After a collapse `due` is re-derived: start + n * period still."""
+    mut first = 0
+    for t in periodic.every(100ms):
+        if t.n == 0:
+            first = t.due
+            time.sleep(250ms)
+        assert t.due == first + t.n * 100000, t.due
+        if t.n >= 3:
+            break
+
+
+@test
+task catch_up_fires_each_target() -> None:
+    """The same late body under CATCH_UP fires targets 1 and 2 back to back
+    at 250 ms, then target 3 at 300 ms."""
+    t0 = monotonic_ns()
+    mut seen: List[str] = []
+    for t in periodic.every(100ms, missed=Missed.CATCH_UP):
+        seen.append(f"{t.n}:{t.missed}@{now_ms(t0)}")
+        if t.n >= 3:
+            break
+        if t.n == 0:
+            time.sleep(250ms)
+    assert seen == ["0:0@0", "1:0@250", "2:0@250", "3:0@300"], seen
+
+
+@test
+task fixed_delay_waits_after_the_body() -> None:
+    """rate=False: each tick is a period after the body returned."""
+    t0 = monotonic_ns()
+    mut at: List[int] = []
+    for t in periodic.every(100ms, rate=False):
+        at.append(now_ms(t0))
+        if t.n == 2:
+            break
+        time.sleep(30ms)
+    assert at == [0, 130, 260], at
+
+
+task neighbour(log: Chan[str]) -> int:
+    """Wakes with the late ticker and takes small steps, yielding between."""
+    time.sleep(250ms)
+    for i in range(4):
+        send(log, f"b{i}")
+        time.sleep(0)
+    return 0
+
+
+@test
+task a_late_tick_yields() -> None:
+    """Catch-up ticks fire back to back, yet each yields once first: a
+    neighbour that is ready runs between ticks 1 and 2."""
+    log: Chan[str] = Chan(64)
+    with Domain() as d:
+        h = spawn neighbour(log) inside d
+        for t in periodic.every(100ms, missed=Missed.CATCH_UP):
+            send(log, f"t{t.n}")
+            if t.n == 0:
+                time.sleep(250ms)
+            if t.n == 2:
+                break
+        z = await h
+    mut order: List[str] = []
+    while len(order) < 7:
+        order.append(recv(log))
+    i1 = order.index("t1")
+    i2 = order.index("t2")
+    assert i2 > i1 + 1, order
+
+
+@test[deadline=None]
+task a_long_period_sleeps_in_pieces() -> None:
+    """A period past time.sleep's 2^32-1 ms bound still ticks on time."""
+    t0 = monotonic_ns()
+    for t in periodic.every(5000000000):
+        if t.n == 1:
+            assert (monotonic_ns() - t0) // 1000000 == 5000000000, t.due
+            break
+
+
+@test[deadline=300s]
+task wait_until_reaches_the_instant() -> None:
+    """wait_until parks until the wall clock reads an instant 150 s on (its
+    one-minute re-read cap is not observable here); a past instant returns
+    at once."""
+    t0 = datetime.now().timestamp_us()
+    datetime.wait_until(t0 + 150000000)
+    waited = datetime.now().timestamp_us() - t0
+    assert waited >= 150000000 and waited < 150001000, waited
+    t1 = datetime.now().timestamp_us()
+    datetime.wait_until(t1 - 5000000)
+    assert datetime.now().timestamp_us() - t1 < 1000, "waited for the past"
+
+
+@test[deadline=None]
+task daily_ticks_by_next_daily() -> None:
+    """A daily job written on next_daily and wait_until: two days of 16:15
+    in a fixed +01:00 zone come 24 h apart."""
+    z = datetime.Fixed(60)
+    mut at = datetime.now().timestamp_us()
+    mut seen: List[int] = []
+    for k in range(2):
+        at = datetime.next_daily(at, 16, 15, z)
+        datetime.wait_until(at)
+        seen.append(at)
+    assert seen[1] - seen[0] == 86400000000, seen
+    assert (seen[0] // 1000000 + 3600) % 86400 == 16 * 3600 + 15 * 60, seen
+
+
+@test[deadline=None]
+task ticker_over_every() -> None:
+    """ticker(Every(5s)): the first tick one period on, then at the rate."""
+    t0 = monotonic_ns() // 1000
+    mut ns: List[int] = []
+    for t in periodic.ticker(Every(5s)):
+        ns.append(t.n)
+        if t.n == 2:
+            assert t.due - t0 == 15000000, t.due - t0
+            break
+    assert ns == [0, 1, 2], ns
+
+
+@test[deadline=None]
+task ticker_ends_with_its_schedule() -> None:
+    """A schedule's None ends the loop, and only then its `else` runs."""
+    t0 = monotonic_ns() // 1000
+    mut seen = 0
+    mut ended = False
+    for t in periodic.ticker(Twice(t0)):
+        seen += 1
+    else:
+        ended = True
+    assert seen == 2 and ended, seen
+
+
+@test[deadline=None]
+task ticker_over_daily() -> None:
+    """ticker(Daily(16, 15), zone=+01:00): ticks 24 h apart on the wall clock."""
+    mut prev = 0
+    for t in periodic.ticker(Daily(16, 15), zone=datetime.Fixed(60)):
+        assert (t.due // 1000000 + 3600) % 86400 == 16 * 3600 + 15 * 60, t.due
+        if t.n == 1:
+            assert t.due - prev == 86400000000, t.due - prev
+            break
+        prev = t.due
+
+
+@test[deadline=None]
+task ticker_collapses_a_late_body() -> None:
+    """A 3.5 s body under ticker(Every(1s)) collapses two instants."""
+    for t in periodic.ticker(Every(1s)):
+        if t.n == 0:
+            time.sleep(3500ms)
+        else:
+            assert t.n == 3 and t.missed == 2, t
+            break
+
+
+@test[deadline=None]
+task ticker_delay_counts_from_the_body() -> None:
+    """ticker(Every(1s), rate=False): after a 3.5 s body the next tick is
+    1 s after the body returned, with nothing missed."""
+    mut back = 0
+    for t in periodic.ticker(Every(1s), rate=False):
+        if t.n == 0:
+            time.sleep(3500ms)
+            back = monotonic_ns() // 1000
+        else:
+            assert t.due - back == 1000000 and t.missed == 0, t
+            break

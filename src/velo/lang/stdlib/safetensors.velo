@@ -1,0 +1,499 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `safetensors` standard-library module: load and save the safetensors
+# weight format (the format Hugging Face and PyTorch exchange models in).
+# docs/safetensors-design.md is the design note: the format, the validation
+# rules, why the name -> tensor map is a sum of flat tensor kinds, and what
+# each tensor costs to load.
+"""safetensors: load and save tensors in the safetensors file format.
+
+A file is an 8-byte little-endian header length, a JSON header naming each
+tensor's dtype, shape and byte span, then the raw little-endian data. `load`
+validates the whole header before it allocates anything, then reads each
+tensor straight into its Array; `save` writes a file the Python
+`safetensors` library reads back identically. F32, F16, BF16, F64 and I64
+tensors are supported; any other dtype is refused.
+
+@author Velo"""
+
+import fs
+import json
+
+# The largest header `load` accepts, in bytes: the bound the reference
+# reader sets, so a corrupt length cannot make `load` allocate gigabytes.
+const max_header_bytes: int = 100000000
+
+
+error struct SafetensorsError:
+    """A file that is not a valid safetensors file, or a tensor that is not
+    what a caller asked for. `msg` says what is wrong; `pos` is the byte
+    offset in the file where it was found (8, the header's start, for a
+    fault inside the JSON header that has no finer position; -1 when the
+    error is not about a file position)."""
+    msg: str
+    pos: int
+
+
+struct FlatF32:
+    """An F32 tensor: its elements in row-major order and its shape (an
+    empty shape is a scalar, one element)."""
+    data: Array[F32]
+    shape: List[int]
+
+
+struct FlatF16:
+    """An F16 tensor: its elements in row-major order and its shape."""
+    data: Array[F16]
+    shape: List[int]
+
+
+struct FlatBF16:
+    """A BF16 tensor: its elements in row-major order and its shape."""
+    data: Array[BF16]
+    shape: List[int]
+
+
+struct FlatF64:
+    """An F64 tensor: its elements in row-major order and its shape."""
+    data: Array[F64]
+    shape: List[int]
+
+
+struct FlatI64:
+    """An I64 tensor: its elements in row-major order and its shape."""
+    data: Array[I64]
+    shape: List[int]
+
+
+# One tensor of a file, whatever its dtype: the dtype is the variant, the
+# rank is the run-time length of `shape` (docs/safetensors-design.md).
+type FlatTensor = FlatF32 | FlatF16 | FlatBF16 | FlatF64 | FlatI64
+
+
+struct Safetensors:
+    """The contents of a safetensors file: its tensors by name, and the
+    free-form string metadata of its `__metadata__` entry."""
+    tensors: Dict[str, FlatTensor]
+    metadata: Dict[str, str]
+
+    def matrix(self, name: str) -> Tensor[F32] ! SafetensorsError:
+        """The rank-2 F32 tensor `name`, as a `Tensor[F32]`. A COPY of the
+        stored data: a Tensor's rank is static and the file's is not."""
+        if name not in self.tensors:
+            fail SafetensorsError(f"no tensor named {name}", -1)
+        match self.tensors[name]:
+            case FlatF32(data, shape):
+                if len(shape) != 2:
+                    fail SafetensorsError(f"{name}: rank {len(shape)}, a matrix needs 2", -1)
+                if shape[0] < 0 or shape[1] < 0 or shape[0] * shape[1] != len(data):
+                    fail SafetensorsError(f"{name}: shape {shape} does not hold its {len(data)} elements", -1)
+                cols: int = shape[1]
+                mut t = Tensor[F32](shape[0], cols)
+                for r in range(shape[0]):
+                    for c in range(cols):
+                        t[r, c] = data[r * cols + c]
+                return t
+            case v:
+                fail SafetensorsError(f"{name} is {_dtype_of(v)}, not F32", -1)
+
+    def vector(self, name: str) -> Array[F32] ! SafetensorsError:
+        """The rank-1 F32 tensor `name`'s elements: the stored Array itself,
+        shared with the map, not a copy."""
+        if name not in self.tensors:
+            fail SafetensorsError(f"no tensor named {name}", -1)
+        match self.tensors[name]:
+            case FlatF32(data, shape):
+                if len(shape) != 1:
+                    fail SafetensorsError(f"{name}: rank {len(shape)}, a vector needs 1", -1)
+                if shape[0] != len(data):
+                    fail SafetensorsError(f"{name}: shape {shape} does not hold its {len(data)} elements", -1)
+                return data
+            case v:
+                fail SafetensorsError(f"{name} is {_dtype_of(v)}, not F32", -1)
+
+
+# One validated header entry: where its bytes are and what they hold.
+struct _Span:
+    """A tensor's header entry, checked: dtype, shape, element count and
+    its byte span [lo, hi) in the data section."""
+    name: str
+    dtype: str
+    shape: List[int]
+    count: int
+    lo: int
+    hi: int
+
+
+task _dtype_of(t: FlatTensor) -> str:
+    """The safetensors dtype name of `t`'s variant."""
+    match t:
+        case FlatF32(data, shape):
+            return "F32"
+        case FlatF16(data, shape):
+            return "F16"
+        case FlatBF16(data, shape):
+            return "BF16"
+        case FlatF64(data, shape):
+            return "F64"
+        case FlatI64(data, shape):
+            return "I64"
+    return "I64"
+
+
+task _dtype_size(dtype: str) -> int:
+    """Bytes per element of a supported dtype; 0 for any other."""
+    if dtype == "F32":
+        return 4
+    if dtype == "F16" or dtype == "BF16":
+        return 2
+    if dtype == "F64" or dtype == "I64":
+        return 8
+    return 0
+
+
+task _strict_int(v: json.Json, what: str) -> int ! SafetensorsError:
+    """`v` as a non-negative integer: a JSON number of digits only (no
+    sign, fraction or exponent) and at most 18 of them, so it never
+    wraps."""
+    match v:
+        case json.JNum(text):
+            if len(text) == 0 or len(text) > 18:
+                fail SafetensorsError(f"{what}: {text} is not a non-negative integer", 8)
+            mut n: int = 0
+            for ch in text:
+                if not ch.isdigit():
+                    fail SafetensorsError(f"{what}: {text} is not a non-negative integer", 8)
+                n = n * 10 + (ord(ch) - 48)
+            return n
+        case _:
+            fail SafetensorsError(f"{what} is not a number", 8)
+
+
+task _int_list(v: json.Json, what: str) -> List[int] ! SafetensorsError:
+    """`v` as a JSON array of non-negative integers."""
+    mut out: List[int] = []
+    match v:
+        case json.JArr(items):
+            for i in range(len(items)):
+                out.append(_strict_int(items[i], f"{what}[{i}]") !)
+            return out
+        case _:
+            fail SafetensorsError(f"{what} is not an array", 8)
+
+
+task _key_bit(key: str) -> int:
+    """The bit a tensor entry's known key sets in `_span_of`; 0 for any
+    other key."""
+    if key == "dtype":
+        return 1
+    if key == "shape":
+        return 2
+    if key == "data_offsets":
+        return 4
+    return 0
+
+
+task _span_of(name: str, v: json.Json, data_len: int) -> _Span ! SafetensorsError:
+    """Check one tensor entry against the format and the data section's
+    length: the three keys (any other is ignored, as the reference reader
+    ignores it), a supported dtype, non-negative extents (0 makes an empty
+    tensor), offsets inside the data, and a byte length equal to shape x
+    dtype size."""
+    mut entries: List[json.JEntry] = []
+    match v:
+        case json.JObj(es):
+            entries = es
+        case _:
+            fail SafetensorsError(f"{name}: entry is not a JSON object", 8)
+    mut dtype: str = ""
+    mut shape: List[int] = []
+    mut offs: List[int] = []
+    mut have: int = 0
+    for e in entries:
+        bit: int = _key_bit(e.key)
+        if bit != 0 and (have & bit) != 0:
+            fail SafetensorsError(f"{name}: duplicate key {e.key}", 8)
+        have = have | bit
+        if e.key == "dtype":
+            match e.value:
+                case json.JStr(s):
+                    dtype = s
+                case _:
+                    fail SafetensorsError(f"{name}: dtype is not a string", 8)
+        elif e.key == "shape":
+            shape = _int_list(e.value, f"{name}: shape") !
+        elif e.key == "data_offsets":
+            offs = _int_list(e.value, f"{name}: data_offsets") !
+    if have != 7:
+        fail SafetensorsError(f"{name}: entry needs dtype, shape and data_offsets", 8)
+    size: int = _dtype_size(dtype)
+    if size == 0:
+        fail SafetensorsError(f"{name}: dtype {dtype} is not supported (F32, F16, BF16, F64, I64)", 8)
+    if len(offs) != 2:
+        fail SafetensorsError(f"{name}: data_offsets needs 2 entries, has {len(offs)}", 8)
+    lo: int = offs[0]
+    hi: int = offs[1]
+    if hi < lo:
+        fail SafetensorsError(f"{name}: data_offsets [{lo}, {hi}] end before they start", 8)
+    if hi > data_len:
+        fail SafetensorsError(f"{name}: data ends at byte {hi} of a {data_len}-byte data section (a truncated file?)", 8)
+    mut count: int = 1
+    if 0 in shape:
+        count = 0
+    for d in shape:
+        if count > 0 and (d > data_len or count > data_len // d):
+            fail SafetensorsError(f"{name}: shape {shape} holds more elements than the data section", 8)
+        count = count * d
+    if count * size != hi - lo:
+        fail SafetensorsError(f"{name}: shape {shape} of {dtype} is {count * size} bytes, data_offsets span {hi - lo}", 8)
+    return _Span(name, dtype, shape, count, lo, hi)
+
+
+task _metadata_of(v: json.Json, mut meta: Dict[str, str]) -> None ! SafetensorsError:
+    """Store the `__metadata__` entry, an object whose values are strings,
+    into `meta`."""
+    match v:
+        case json.JObj(es):
+            for e in es:
+                if e.key in meta:
+                    fail SafetensorsError(f"__metadata__: duplicate key {e.key}", 8)
+                match e.value:
+                    case json.JStr(s):
+                        meta[e.key] = s
+                    case _:
+                        fail SafetensorsError(f"__metadata__: {e.key} is not a string", 8)
+        case _:
+            fail SafetensorsError("__metadata__ is not a JSON object", 8)
+
+
+task _header(text: str, base: int, data_len: int, mut meta: Dict[str, str]) -> List[_Span] ! SafetensorsError:
+    """Every tensor entry of the header `text`, checked one by one and then
+    together: unique names, and spans that tile the data section exactly
+    (no overlap, no gap, nothing left over). `base` is the data section's
+    file offset. Fills `meta` from `__metadata__`."""
+    mut entries: List[json.JEntry] = []
+    match json.parse(text):
+        case json.JsonError(msg, at):
+            fail SafetensorsError(f"header is not JSON: {msg}", 8 + at)
+        case json.JObj(es):
+            entries = es
+        case _:
+            fail SafetensorsError("header is not a JSON object", 8)
+    mut seen: Set[str] = set()
+    mut spans: List[_Span] = []
+    for e in entries:
+        if e.key in seen:
+            fail SafetensorsError(f"duplicate entry {e.key}", 8)
+        seen.add(e.key)
+        if e.key == "__metadata__":
+            _metadata_of(e.value, meta) !
+        else:
+            spans.append(_span_of(e.key, e.value, data_len) !)
+    mut order: List[Tuple[int, int]] = []
+    for i in range(len(spans)):
+        order.append((spans[i].lo, i))
+    mut pos: int = 0
+    mut prev: str = ""
+    for o in sorted(order):
+        s = spans[o[1]]
+        if s.lo < pos:
+            fail SafetensorsError(f"{s.name} overlaps {prev}", base + s.lo)
+        if s.lo > pos:
+            fail SafetensorsError(f"bytes {pos}..{s.lo} of the data section are in no tensor", base + pos)
+        pos = s.hi
+        prev = s.name
+    if pos != data_len:
+        fail SafetensorsError(f"the last {data_len - pos} bytes of the data section are in no tensor", base + pos)
+    return spans
+
+
+task _check_depth(raw: Array[U8]) -> None ! SafetensorsError:
+    """Refuse a header that nests `{`/`[` deeper than 3, before it reaches
+    the JSON parser (which recurses per level). A valid header nests 3 deep
+    at most: the root, an entry, its shape."""
+    mut depth: int = 0
+    mut in_str: bool = False
+    mut i: int = 0
+    n: int = len(raw)
+    while i < n:
+        c: int = raw[i]
+        if in_str:
+            if c == 92:
+                i = i + 1
+            elif c == 34:
+                in_str = False
+        elif c == 34:
+            in_str = True
+        elif c == 123 or c == 91:
+            depth = depth + 1
+            if depth > 3:
+                fail SafetensorsError("header nests deeper than 3", 8 + i)
+        elif c == 125 or c == 93:
+            depth = depth - 1
+        i = i + 1
+
+
+task _check_read(got: int, s: _Span, base: int) -> None ! SafetensorsError:
+    """A tensor read must fill its whole span (a file shrunk under us)."""
+    if got != s.hi - s.lo:
+        fail SafetensorsError(f"{s.name}: file ends inside its data", base + s.lo + got)
+
+
+task load(path: str) -> Safetensors ! SafetensorsError | IoError:
+    """Load and validate every tensor of the safetensors file `path`. The
+    whole header is checked before any tensor is allocated; each tensor is
+    then read straight into its Array, with no bytes value in between."""
+    size: int = (fs.stat(path) !).size
+    if size < 8:
+        fail SafetensorsError(f"file is {size} bytes, shorter than its 8-byte header length", 0)
+    with open(path) ! as f:
+        mut word = Array[I64](1)
+        fs.read_into(f, 0, word) !
+        n: int = word[0]
+        if n < 2 or n > max_header_bytes or n > size - 8:
+            fail SafetensorsError(f"header length {n} out of range for a {size}-byte file", 0)
+        mut raw = Array[U8](n)
+        if fs.read_into(f, 8, raw) ! != n:
+            fail SafetensorsError("file ends inside its header", 8)
+        if raw[0] != 123:
+            fail SafetensorsError("header does not start with '{'", 8)
+        _check_depth(raw) !
+        mut text: str = ""
+        match raw.to_le_bytes().decode():
+            case ValueError(why, at):
+                fail SafetensorsError(f"header is not UTF-8: {why}", 8 + at)
+            case s:
+                text = s
+        base: int = 8 + n
+        mut out = Safetensors({}, {})
+        mut spans = _header(text, base, size - base, out.metadata) !
+        for s in spans:
+            at: int = base + s.lo
+            if s.dtype == "F32":
+                mut a = Array[F32](s.count)
+                _check_read(fs.read_into(f, at, a) !, s, base) !
+                out.tensors[s.name] = FlatF32(a, s.shape)
+            elif s.dtype == "F16":
+                mut a = Array[F16](s.count)
+                _check_read(fs.read_into(f, at, a) !, s, base) !
+                out.tensors[s.name] = FlatF16(a, s.shape)
+            elif s.dtype == "BF16":
+                mut a = Array[BF16](s.count)
+                _check_read(fs.read_into(f, at, a) !, s, base) !
+                out.tensors[s.name] = FlatBF16(a, s.shape)
+            elif s.dtype == "F64":
+                mut a = Array[F64](s.count)
+                _check_read(fs.read_into(f, at, a) !, s, base) !
+                out.tensors[s.name] = FlatF64(a, s.shape)
+            else:
+                mut a = Array[I64](s.count)
+                _check_read(fs.read_into(f, at, a) !, s, base) !
+                out.tensors[s.name] = FlatI64(a, s.shape)
+        return out
+
+
+task _shape_and_count(t: FlatTensor) -> Tuple[List[int], int]:
+    """`t`'s shape and element count."""
+    match t:
+        case FlatF32(data, shape):
+            return (shape, len(data))
+        case FlatF16(data, shape):
+            return (shape, len(data))
+        case FlatBF16(data, shape):
+            return (shape, len(data))
+        case FlatF64(data, shape):
+            return (shape, len(data))
+        case FlatI64(data, shape):
+            return (shape, len(data))
+    return ([], 0)
+
+
+task _le_bytes(t: FlatTensor) -> bytes:
+    """`t`'s elements as little-endian bytes."""
+    match t:
+        case FlatF32(data, shape):
+            return data.to_le_bytes()
+        case FlatF16(data, shape):
+            return data.to_le_bytes()
+        case FlatBF16(data, shape):
+            return data.to_le_bytes()
+        case FlatF64(data, shape):
+            return data.to_le_bytes()
+        case FlatI64(data, shape):
+            return data.to_le_bytes()
+    return b""
+
+
+task _writer_rank(dtype: str) -> int:
+    """Where the reference writer places a dtype: the larger rank first,
+    which puts larger elements first, so every tensor's data starts aligned
+    to its element size."""
+    if dtype == "I64":
+        return 5
+    if dtype == "F64":
+        return 4
+    if dtype == "F32":
+        return 3
+    if dtype == "BF16":
+        return 2
+    return 1
+
+
+task _ints(xs: List[int]) -> json.Json:
+    """A JSON array of integers."""
+    mut items: List[json.Json] = []
+    for x in xs:
+        items.append(json.JNum(str(x)))
+    return json.JArr(items)
+
+
+task save(path: str, st: Safetensors) -> None ! SafetensorsError | IoError:
+    """Write `st` to `path` as a safetensors file, byte for byte what the
+    reference writer (the Python `safetensors` library) writes for the same
+    tensors and metadata: the tensors largest element first (I64, F64, F32,
+    BF16, F16), then by name, the metadata keys sorted (an empty
+    `__metadata__` is left out), and the header padded with spaces to a
+    multiple of 8 bytes. A failed write is the IoError."""
+    mut keyed: List[Tuple[int, str]] = []
+    for name in st.tensors.keys():
+        if name == "__metadata__":
+            fail SafetensorsError("a tensor cannot be named __metadata__", -1)
+        t = st.tensors[name]
+        sc = _shape_and_count(t)
+        mut count: int = 1
+        for d in sc[0]:
+            if d < 0:
+                fail SafetensorsError(f"{name}: extent {d} in shape {sc[0]}", -1)
+            count = count * d
+        if count != sc[1]:
+            fail SafetensorsError(f"{name}: shape {sc[0]} holds {count} elements, its data {sc[1]}", -1)
+        keyed.append((0 - _writer_rank(_dtype_of(t)), name))
+    names: List[str] = [k[1] for k in sorted(keyed)]
+    mut entries: List[json.JEntry] = []
+    if len(st.metadata) > 0:
+        mut ms: List[json.JEntry] = []
+        for k in sorted(st.metadata.keys()):
+            ms.append(json.JEntry(k, json.JStr(st.metadata[k])))
+        entries.append(json.JEntry("__metadata__", json.JObj(ms)))
+    mut at: int = 0
+    for name in names:
+        t = st.tensors[name]
+        sc = _shape_and_count(t)
+        nbytes: int = sc[1] * _dtype_size(_dtype_of(t))
+        mut info: List[json.JEntry] = []
+        info.append(json.JEntry("dtype", json.JStr(_dtype_of(t))))
+        info.append(json.JEntry("shape", _ints(sc[0])))
+        info.append(json.JEntry("data_offsets", _ints([at, at + nbytes])))
+        entries.append(json.JEntry(name, json.JObj(info)))
+        at = at + nbytes
+    mut text: str = json.serialize(json.JObj(entries))
+    while len(text) % 8 != 0:
+        text = text + " "
+    mut word = Array[I64](1)
+    word[0] = len(text)
+    with open(path, "w") ! as f:
+        write(f, word.to_le_bytes())
+        write(f, text)
+        for name in names:
+            write(f, _le_bytes(st.tensors[name]))
+        fs.close_checked(f) !

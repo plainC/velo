@@ -1,0 +1,274 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Transaction blocks against their controls (gitea #68 S3,
+# docs/shared-collections-design.md §9's S3 row). One program, the contender
+# and shape named by the arguments:
+#   txn    W tasks running `with d.transaction():` blocks on one shared Dict
+#   owner  W tasks asking an owner task that holds a Dict[int, int], one
+#          request round trip per block (the owner runs the whole block)
+#   batch  the same owner, B blocks per request (a List[int] each way)
+# Shapes:
+#   hot   every block reads 8 of 16 hot keys and increments the other 8
+#         (the spikes' hot-key 8r8w); txn, owner and batch
+#   fair  one task's blocks read 64 keys and write one, among W-1 tasks
+#         running one-read-one-write blocks on those keys (64r1w among
+#         1r1w: the commit gate's fairness); txn only
+#   long  the same with one task's blocks reading 10^4 times (§4.5's long
+#         body); txn only
+# Arguments: contender shape w blocks batch: blocks per task (the wide or
+# long task runs blocks // 16 + 1 of its own), B for batch. Every block loop is a
+# `coop for`, so a task yields between blocks. A run whose final counters
+# do not add up exits 1. bench/shared_coll/run.sh runs it on the VM and
+# natively; README.md there lists the TXN row.
+"""Transaction blocks against an owner-task Dict."""
+
+import sys
+from datetime import monotonic_ns
+from bench_common import arg_int, arg_str
+
+
+task hot_block(d: shared Dict[int, int], s: int) -> int:
+    """Block s: reads the 8 keys of one parity, increments the other 8."""
+    with d.transaction():
+        mut acc = 0
+        for j in range(8):
+            acc += d[(s + 2 * j) % 16]
+        for j in range(8):
+            d[(s + 2 * j + 1) % 16] += 1
+    return acc
+
+
+task hot_dict(mut d: Dict[int, int], s: int) -> int:
+    """hot_block on the owner's Dict."""
+    mut acc = 0
+    for j in range(8):
+        acc += d[(s + 2 * j) % 16]
+    for j in range(8):
+        k = (s + 2 * j + 1) % 16
+        d[k] = d[k] + 1
+    return acc
+
+
+task hot_client(d: shared Dict[int, int], i: int, blocks: int) -> int:
+    """blocks hot blocks."""
+    mut acc = 0
+    coop for c in range(blocks):
+        acc += hot_block(d, i * 7 + c)
+    return acc
+
+
+task owner(inbox: Chan[int, int]) -> int:
+    """Holds the Dict and runs one hot block per request; -1 answers the
+    sum of the counters and stops it."""
+    mut d: Dict[int, int] = {}
+    for k in range(16):
+        d[k] = 0
+    mut run: bool = True
+    while run:
+        s: int = recv(inbox)
+        if s < 0:
+            mut t = 0
+            for k in range(16):
+                t += d[k]
+            run = False
+            reply(inbox, t)
+        else:
+            reply(inbox, hot_dict(d, s))
+    return 0
+
+
+task owner_client(inbox: Chan[int, int], i: int, blocks: int) -> int:
+    """hot_client, each block one request."""
+    mut acc = 0
+    coop for c in range(blocks):
+        acc += ask(inbox, i * 7 + c)
+    return acc
+
+
+task batch_owner(inbox: Chan[List[int], List[int]]) -> int:
+    """owner, a request carrying B block seeds; an empty request answers the
+    counters' sum and stops it."""
+    mut d: Dict[int, int] = {}
+    for k in range(16):
+        d[k] = 0
+    mut run: bool = True
+    while run:
+        seeds: List[int] = recv(inbox)
+        mut rep: List[int] = []
+        if len(seeds) == 0:
+            mut t = 0
+            for k in range(16):
+                t += d[k]
+            rep.append(t)
+            run = False
+        else:
+            for s in seeds:
+                rep.append(hot_dict(d, s))
+        reply(inbox, rep)
+    return 0
+
+
+task batch_client(inbox: Chan[List[int], List[int]], i: int, blocks: int,
+                  bsz: int) -> int:
+    """hot_client, bsz blocks per request."""
+    mut acc = 0
+    mut c = 0
+    while c < blocks:
+        mut seeds: List[int] = []
+        while len(seeds) < bsz and c < blocks:
+            seeds.append(i * 7 + c)
+            c += 1
+        rep: List[int] = ask(inbox, seeds)
+        for v in rep:
+            acc += v
+    return acc
+
+
+task narrow_client(d: shared Dict[int, int], i: int, blocks: int) -> int:
+    """blocks one-read-one-write blocks over keys 0..63."""
+    coop for c in range(blocks):
+        k = (i * 13 + c) % 64
+        with d.transaction():
+            d[k] = d[k] + 1
+    return 0
+
+
+task wide_client(d: shared Dict[int, int], reads: int, blocks: int,
+                 out: Chan[int]) -> int:
+    """blocks blocks of `reads` reads over keys 0..63, each incrementing key
+    64; sends its own wall time."""
+    t0: int = monotonic_ns()
+    coop for c in range(blocks):
+        with d.transaction():
+            mut s = 0
+            for r in range(reads):
+                s += d[r % 64]
+            d[64] = d[64] + 1
+            d[65] = s
+    send(out, monotonic_ns() - t0)
+    return 0
+
+
+task row(contender: str, shape: str, w: int, blocks: int, ns: int,
+         slow_blocks: int, slow_ns: int) -> int:
+    """The TXN row: blocks over the phase's wall time, and the wide or long
+    task's own blocks and wall time (0 for hot)."""
+    mut kb: int = 0
+    if ns > 0:
+        kb = (blocks * 1000000) // ns
+    print("TXN", "contender=" + contender, "shape=" + shape, "w=" + str(w),
+          "blocks=" + str(blocks), "ns=" + str(ns), "kblocks=" + str(kb),
+          "slow_blocks=" + str(slow_blocks), "slow_ns=" + str(slow_ns))
+    return kb
+
+
+task run_hot_txn(w: int, blocks: int) -> int:
+    """txn on the hot shape; 0 when the counters add up."""
+    d: shared Dict[int, int] = {}
+    for k in range(16):
+        d[k] = 0
+    t0: int = monotonic_ns()
+    with Domain() as g:
+        for i in range(w):
+            spawn hot_client(d, i, blocks) inside g
+    t1: int = monotonic_ns()
+    row("txn", "hot", w, w * blocks, t1 - t0, 0, 0)
+    mut t = 0
+    for k in range(16):
+        t += d[k]
+    if t != w * blocks * 8:
+        return 1
+    return 0
+
+
+task run_hot_owner(w: int, blocks: int) -> int:
+    """owner on the hot shape."""
+    mut t = 0
+    mut ns = 0
+    with Domain() as g:
+        inbox: Chan[int, int] = Chan()
+        spawn owner(inbox) inside g
+        t0: int = monotonic_ns()
+        with Domain() as c:
+            for i in range(w):
+                spawn owner_client(inbox, i, blocks) inside c
+        ns = monotonic_ns() - t0
+        t = ask(inbox, -1)
+    row("owner", "hot", w, w * blocks, ns, 0, 0)
+    if t != w * blocks * 8:
+        return 1
+    return 0
+
+
+task run_hot_batch(w: int, blocks: int, bsz: int) -> int:
+    """batch on the hot shape."""
+    mut t = 0
+    mut ns = 0
+    with Domain() as g:
+        inbox: Chan[List[int], List[int]] = Chan()
+        spawn batch_owner(inbox) inside g
+        t0: int = monotonic_ns()
+        with Domain() as c:
+            for i in range(w):
+                spawn batch_client(inbox, i, blocks, bsz) inside c
+        ns = monotonic_ns() - t0
+        rep: List[int] = ask(inbox, [])
+        t = rep[0]
+    row("batch", "hot", w, w * blocks, ns, 0, 0)
+    if t != w * blocks * 8:
+        return 1
+    return 0
+
+
+task run_slow(shape: str, w: int, blocks: int) -> int:
+    """fair or long: one wide task among w - 1 narrow ones."""
+    d: shared Dict[int, int] = {}
+    for k in range(66):
+        d[k] = 0
+    mut reads = 64
+    if shape == "long":
+        reads = 10000
+    slow: int = blocks // 16 + 1
+    mut slow_ns = 0
+    t0: int = monotonic_ns()
+    with Domain() as g:
+        out: Chan[int] = Chan()
+        spawn wide_client(d, reads, slow, out) inside g
+        for i in range(w - 1):
+            spawn narrow_client(d, i, blocks) inside g
+        slow_ns = recv(out)
+    t1: int = monotonic_ns()
+    row("txn", shape, w, (w - 1) * blocks + slow, t1 - t0, slow, slow_ns)
+    mut t = 0
+    for k in range(64):
+        t += d[k]
+    if t != (w - 1) * blocks or d[64] != slow:
+        return 1
+    return 0
+
+
+task main() -> int:
+    """Runs the contender and shape the arguments name; prints its row."""
+    a: List[str] = sys.args()
+    contender: str = arg_str(a, 0, "txn")
+    shape: str = arg_str(a, 1, "hot")
+    w: int = arg_int(a, 2, 2)
+    blocks: int = arg_int(a, 3, 1000)
+    bsz: int = arg_int(a, 4, 64)
+    if w < 1 or blocks < 1 or bsz < 1 or (shape != "hot" and w < 2):
+        print("usage: bench_txn.velo contender shape w blocks batch")
+        return 2
+    mut rc: int = 2
+    if shape == "hot" and contender == "txn":
+        rc = run_hot_txn(w, blocks)
+    elif shape == "hot" and contender == "owner":
+        rc = run_hot_owner(w, blocks)
+    elif shape == "hot" and contender == "batch":
+        rc = run_hot_batch(w, blocks, bsz)
+    elif (shape == "fair" or shape == "long") and contender == "txn":
+        rc = run_slow(shape, w, blocks)
+    else:
+        print("bench_txn: unknown contender / shape", contender, shape)
+    if rc == 1:
+        print("bench_txn: the counters do not add up")
+    return rc

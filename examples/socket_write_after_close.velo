@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: 0BSD
+# SIGPIPE on the ordinary script-execution path (gitea #127 review
+# Should-fix 1). A write to a socket whose peer has already closed can raise
+# SIGPIPE, and SIGPIPE's default disposition kills the whole process outright
+# -- so instead of `sock_write` returning its documented `! IoError` value,
+# `velo` itself dies mid-program, printing nothing. `main.c` ignored SIGPIPE
+# only on the `--shell` path (`velo_shell_serve`); an ordinary script run
+# (this file, via `velo examples/socket_write_after_close.velo`) took the
+# default disposition and had no protection at all.
+#
+# THREE writes, not one or two, because a single closed-peer write does not
+# reliably reach SIGPIPE on Linux: the server closes its end WITHOUT reading
+# anything, so the connection is reset (RST), not gracefully closed. The
+# FIRST write after that still succeeds locally (buffered before the RST is
+# noticed); the SECOND surfaces the RST as ECONNRESET (an ordinary IoError,
+# no signal); only the THIRD write, on a socket the kernel already knows is
+# broken, raises SIGPIPE. Measured with strace (gitea #127 review): write 1
+# returns 33, write 2 returns -1 ECONNRESET, write 3 returns -1 EPIPE -- and
+# without the fix, EPIPE's signal kills the process there, exit 141, no
+# output at all.
+#
+# Run it:  velo examples/socket_write_after_close.velo   ->  prints 1
+"""A write to a socket whose peer already closed must come back as an
+IoError VALUE, never kill the process outright via SIGPIPE."""
+import time
+
+task server(ready: Chan[int]) -> int ! IoError:
+    """Accept one client and close immediately, without reading -- the
+    peer sees an RST, not a graceful FIN."""
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    close(c)
+    close(s)
+    return 1
+
+task client(ready: Chan[int]) -> int ! IoError:
+    """Write three times with delays between them, so the RST has time to
+    arrive before each subsequent write (see the file header). Waits on
+    `ready` rather than guessing a `sleep` duration for the connect itself
+    -- see tcp_echo.velo's client for why."""
+    port: int = recv(ready)
+    c: Socket = connect("127.0.0.1", port) !
+    w1 = sock_write(c, "msg-one-enough-bytes-to-notice-xx")
+    time.sleep(100ms)
+    w2 = sock_write(c, "msg-two-should-be-econnreset-here")
+    time.sleep(50ms)
+    w3 = sock_write(c, "msg-three-should-trip-sigpipe-now")
+    mut got_error: bool = False
+    match w3:
+        case IoError(path, code):
+            got_error = True
+        case n:
+            got_error = False
+    close(c)
+    if got_error:
+        return 1
+    return 0
+
+task main() -> int:
+    """1 if the third write came back as an IoError value (SIGPIPE
+    correctly ignored); 0 if it wrongly succeeded. A process SIGPIPE
+    death prints nothing and exits 141, which is what this pins against."""
+    ready: Chan[int] = Chan()
+    mut ok: bool = False
+    with Domain() as d:
+        srv = spawn server(ready) inside d
+        cli = spawn client(ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(path, code):
+                ok = False
+            case v:
+                ok = v == 1
+        rs = await srv
+    if ok:
+        return 1
+    return 0

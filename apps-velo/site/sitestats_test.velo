@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# sitestats_test: the tests of apps-velo/site/sitestats.velo.
+# `velo --test --both apps-velo/site/sitestats.velo` runs them (ctest case
+# sitestats_tests). The fixture log is tests/fixtures/sitestats/access.log
+# ($SITESTATS_FIXTURES, else that path under the current directory), a line
+# or more of each category; summary.txt there is its golden summary. The
+# rotations are made from it under fs.temp_dir().
+"""sitestats_test: the summary of the fixture log, rotations, the range,
+the parser's refusals, the classes and groups, the report's escaping and
+privacy, and the options' checks."""
+
+import fs
+import gzip
+import path
+import sys
+from sitestats import Stats, Entry, new_stats, read_log, summary, report
+from sitestats import parse_line, agent_class, source_group, referer_host
+from sitestats import is_date, run, write_report
+
+
+task fixtures() -> str:
+    """The fixture directory."""
+    mut d: str = sys.getenv("SITESTATS_FIXTURES")
+    if d == "":
+        d = "tests/fixtures/sitestats"
+    return d
+
+
+task slurp(p: str) -> str:
+    """The file `p`, or a failed test."""
+    match fs.read_file(p):
+        case IoError(e, c):
+            assert False, e
+            return ""
+        case s:
+            return s
+    return ""
+
+
+task counted(paths: List[str], lo: str, hi: str) -> Stats:
+    """The logs `paths` counted over [`lo`, `hi`]; each must read."""
+    mut st: Stats = new_stats()
+    for p in paths:
+        assert read_log(st, p, lo, hi, "velolang.org"), p
+    return st
+
+
+task scratch() -> str:
+    """A fresh temporary directory, or a failed test."""
+    match fs.make_temp_dir("sitestats-test"):
+        case IoError(p, c):
+            assert False, p
+            return ""
+        case d:
+            return d
+    return ""
+
+
+task done(d: str) -> None:
+    """Remove `d`."""
+    match fs.remove_tree(d):
+        case IoError(p, c):
+            assert False, p
+        case _:
+            pass
+
+
+task write_gz(path: str, text: str) -> None:
+    """`text` gzipped into the new file `path`, or a failed test."""
+    match open(path, "w"):
+        case IoError(p, c):
+            assert False, p
+        case f:
+            mut g: gzip.GzipWriter = gzip.writer(f)
+            match g.write(text):
+                case IoError(p, c):
+                    assert False, p
+                case _:
+                    pass
+            match g.close():
+                case IoError(p, c):
+                    assert False, p
+                case _:
+                    pass
+            close(f)
+
+
+@test
+task the_fixture_log_gives_the_golden_summary() -> None:
+    """Every category of the fixture counted as summary.txt says: days,
+    classes, visitors, pages, 404s, sources, percentiles, the unparsed
+    line."""
+    log: str = fixtures() + "/access.log"
+    got: str = summary(counted([log], "", ""), "", "", 1)
+    assert got == slurp(fixtures() + "/summary.txt"), got
+
+
+@test
+task a_gzip_rotation_reads_as_its_plain_log() -> None:
+    """access.log.2.gz counts as the same lines plain do, and plain plus
+    rotation counts every line twice."""
+    log: str = fixtures() + "/access.log"
+    d: str = scratch()
+    gz: str = d + "/access.log.2.gz"
+    write_gz(gz, slurp(log))
+    assert summary(counted([gz], "", ""), "", "", 1) == slurp(fixtures() + "/summary.txt")
+    both: Stats = counted([log, gz], "", "")
+    assert both.lines == 52 and both.unparsed == 2
+    assert both.days["2026-12-02"] == 28 and len(both.nets) == 3
+    done(d)
+
+
+@test
+task a_log_that_cannot_be_read_says_so() -> None:
+    """A missing file and a .gz that is not gzip answer False."""
+    d: str = scratch()
+    mut st: Stats = new_stats()
+    assert not read_log(st, d + "/missing.log", "", "", "velolang.org")
+    match fs.write_file(d + "/bad.log.3.gz", "not gzip at all\n"):
+        case IoError(p, c):
+            assert False, p
+        case _:
+            pass
+    assert not read_log(st, d + "/bad.log.3.gz", "", "", "velolang.org")
+    done(d)
+
+
+@test
+task the_range_keeps_only_its_days() -> None:
+    """--from/--to 2026-12-03 counts that day's lines alone and the period
+    reads the range."""
+    st: Stats = counted([fixtures() + "/access.log"], "2026-12-03", "2026-12-03")
+    assert len(st.days) == 1 and st.days["2026-12-03"] == 10
+    assert st.outside == 15 and st.unparsed == 1
+    first: str = summary(st, "2026-12-03", "2026-12-03", 1).split("\n")[0]
+    assert first == "sitestats: 2026-12-03 .. 2026-12-03: 1 log, 26 lines (1 unparsed, 15 outside the range)", first
+
+
+@test
+task a_line_splits_into_its_fields() -> None:
+    """A whole line, with escapes in the request, parses field by field."""
+    match parse_line("192.0.2.0 - - [02/Dec/2026:13:00:02 +0000] \"GET /a\\x22b?q=1 HTTP/1.1\" 404 120 \"-\" \"curl/8\" 1.250\n"):
+        case None:
+            assert False, "no entry"
+        case e:
+            assert e.net == "192.0.2.0" and e.day == "2026-12-02"
+            assert e.method == "GET" and e.path == "/a\\x22b?q=1"
+            assert e.status == 404 and e.size == 120 and e.ms == 1250
+            assert e.referer == "-" and e.agent == "curl/8"
+
+
+@test
+task a_line_not_in_the_format_is_refused() -> None:
+    """Each malformed shape parses to None."""
+    good: str = "192.0.2.0 - - [02/Dec/2026:13:00:02 +0000] \"GET / HTTP/1.1\" 200 5 \"-\" \"x\" 0.001"
+    assert parse_line(good) is not None
+    bad: List[str] = [
+        "",
+        "garbage",
+        good.replace("Dec", "Dez"),
+        good.replace("[02/", "[2/"),
+        good.replace(" 0.001", " 0.01"),
+        good.replace(" 0.001", " -"),
+        good.replace(" 200 5 ", " 200 "),
+        good.replace(" 200 5 ", " ok 5 "),
+        good.replace("GET / HTTP/1.1", "GET /"),
+        good.replace(" - - [", " ["),
+        good.replace("GET / HTTP/1.1", "GET /" + "a" * 40 + "..."),
+        good + " \"extra\"",
+    ]
+    for b in bad:
+        assert parse_line(b) is None, b
+
+
+@test
+task agents_fall_into_their_classes() -> None:
+    """The box's checks, monitors before crawlers (UptimeRobot), crawlers,
+    scanners and scripts, browsers, and the rest."""
+    assert agent_class("127.0.0.0", "Mozilla/5.0 Firefox") == "health"
+    assert agent_class("192.0.2.0", "Mozilla/5.0 (compatible; UptimeRobot/2.0)") == "monitor"
+    assert agent_class("192.0.2.0", "osint-scanner/1.0") == "monitor"
+    assert agent_class("192.0.2.0", "Mozilla/5.0 (compatible; Googlebot/2.1)") == "crawler"
+    assert agent_class("192.0.2.0", "Mozilla/5.0 zgrab/0.x") == "scanner"
+    assert agent_class("192.0.2.0", "python-requests/2.31") == "scanner"
+    assert agent_class("192.0.2.0", "curl/8.5.0") == "scanner"
+    assert agent_class("192.0.2.0", "Mozilla/5.0 (X11; Linux) Firefox/133.0") == "browser"
+    assert agent_class("192.0.2.0", "-") == "other"
+    assert agent_class("192.0.2.0", "Ruby") == "other"
+
+
+@test
+task referrers_group_by_host() -> None:
+    """The host is cut out of the URL, `www.`/`m.` dropped, and grouped."""
+    assert referer_host("https://www.YouTube.com/watch?v=1") == "youtube.com"
+    assert referer_host("https://m.youtube.com:443/x") == "youtube.com"
+    assert referer_host("-") == "" and referer_host("android-app://x") == "x"
+    assert referer_host("not a url") == ""
+    assert source_group("youtube.com") == "YouTube" and source_group("youtu.be") == "YouTube"
+    assert source_group("news.ycombinator.com") == "Hacker News"
+    assert source_group("github.com") == "GitHub" and source_group("plainc.github.io") == "GitHub"
+    assert source_group("google.fi") == "search" and source_group("duckduckgo.com") == "search"
+    assert source_group("lobste.rs") == "other"
+
+
+@test
+task the_report_escapes_what_a_client_wrote() -> None:
+    """A path with markup in it is text in the report, never markup, and
+    the page is one self-contained document."""
+    mut st: Stats = new_stats()
+    d: str = scratch()
+    log: str = d + "/access.log"
+    line: str = "192.0.2.0 - - [02/Dec/2026:08:00:01 +0000] \"GET /<script>alert(1)</script> HTTP/1.1\" 404 9 \"https://evil.example/<b>\" \"Mozilla/5.0 Firefox\" 0.001\n"
+    match fs.write_file(log, line):
+        case IoError(p, c):
+            assert False, p
+        case _:
+            pass
+    assert read_log(st, log, "", "", "velolang.org")
+    page: str = report(st, "", "", 1, "velolang.org")
+    assert page.startswith("<!DOCTYPE html><html lang=\"en\">")
+    assert page.find("<script") < 0 and page.find("<b>") < 0
+    assert page.find("/&lt;script&gt;alert(1)&lt;/script&gt;") > 0
+    assert page.find("evil.example") > 0
+    assert page.find("src=") < 0 and page.find("href=") < 0
+    for h in ["Requests and visitors per day", "Top pages", "404s", "Sources", "Bots and humans", "Response sizes and times"]:
+        assert page.find(h) > 0, h
+    done(d)
+
+
+@test
+task the_report_file_is_private_even_when_it_was_there() -> None:
+    """A report written over a 0o644 file leaves it 0o600 (POSIX: Windows
+    keeps only the owner-write bit)."""
+    d: str = scratch()
+    out: str = d + "/report.html"
+    match fs.write_file(out, "old\n", perm=0o644):
+        case IoError(p, c):
+            assert False, p
+        case _:
+            pass
+    assert write_report(out, "<!DOCTYPE html>")
+    assert slurp(out) == "<!DOCTYPE html>"
+    if not path.is_windows():
+        match fs.stat(out):
+            case IoError(p, c):
+                assert False, p
+            case st:
+                assert st.perm == 0o600, oct(st.perm)
+    done(d)
+
+
+@test
+task the_options_are_checked() -> None:
+    """A day that is no date, a range that ends before it starts or no log is
+    a usage error (2); a log that cannot be read is 1; dates take months
+    01-12 and days 01-31."""
+    log: str = fixtures() + "/access.log"
+    assert is_date("") and is_date("2026-12-31") and is_date("2026-01-01")
+    assert not is_date("2026-13-01") and not is_date("2026-00-10")
+    assert not is_date("2026-12-32") and not is_date("2026-12-00")
+    assert not is_date("2026-1-01") and not is_date("26-12-01x")
+    assert run("2026-12-04", "2026-12-02", "", "velolang.org", [log], "usage") == 2
+    assert run("2026-13-45", "", "", "velolang.org", [log], "usage") == 2
+    assert run("", "", "", "velolang.org", [], "usage") == 2
+    d: str = scratch()
+    assert run("", "", "", "velolang.org", [d + "/none.log"], "usage") == 1
+    assert run("2026-12-02", "2026-12-02", "", "velolang.org", [log], "usage") == 0
+    done(d)

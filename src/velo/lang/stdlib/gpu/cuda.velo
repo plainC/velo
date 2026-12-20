@@ -1,0 +1,482 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `cuda` standard-library module: NVIDIA GPUs through the CUDA DRIVER API
+# and NVRTC, bound through @extern (gitea #426; docs/cuda-design.md).
+#
+# This is a BINDING, the `sqlite3` model: libcuda (which ships with the
+# driver) and libnvrtc (the CUDA toolkit's run-time compiler) are OPTIONAL
+# system libraries reached through the `lib="cuda"` / `lib="nvrtc"` aliases.
+# velo never links either -- the VM dlopens them on first call, the C backend
+# emits direct calls and `velo --link-libs` prints the flags (including the
+# toolkit's library directory, which is off the default link path).
+#
+# A kernel is CUDA C SOURCE held in the velo program, compiled at run time by
+# NVRTC to a cubin for the device's real architecture (DEC-CUDA-2): there is
+# no nvcc in velo's build. The one thing @extern cannot express --
+# cuLaunchKernel's `void **kernelParams` -- is built by a small C helper in
+# velo's own runtime (velo/cuda_args.h, DEC-CUDA-1), which also reads back the
+# C strings the driver hands out through an out pointer (DEC-CUDA-5).
+#
+# Every value here crosses as what it is in C: a CUdeviceptr is a u64 (a velo
+# int), CUcontext / CUmodule / CUfunction / nvrtcProgram are opaque handles,
+# a host buffer is an `Array[F32]` passed BY ADDRESS (DEC-CUDA-4). The CUresult
+# numbers mirror cuda.h; tests/unit/test_cuda_codes.c pins them against the
+# real header wherever the toolkit is installed.
+"""cuda: run CUDA C kernels on an NVIDIA GPU, explicitly.
+
+The LOW-LEVEL, explicit binding (driver API + NVRTC): it adds no language
+surface and no device-tagged Tensor, and nothing moves to the GPU implicitly --
+only these calls run there. Whether tensor GPU support (gitea #209 delegated
+kernels, tensor-design T6 device tags) builds on this module or on a delegated
+library is an open question for a later design round, not decided here.
+
+Call `is_available()` first: on a box with no NVIDIA driver, no GPU, or no CUDA
+toolkit (and under wine / MSVC builds without one) it answers False, and a
+program should skip -- `examples/cuda_hello.velo` exits 77. Every fallible
+call reports a `CudaError` carrying the CUDA or NVRTC message.
+
+A kernel is compiled to MACHINE CODE (a cubin) for the device's real
+architecture `sm_XY`, never to PTX, so the driver loads it without a JIT. That
+is what lets a CUDA toolkit NEWER than the driver work (within one CUDA major
+version: toolkit 13.5 with a 13.3 driver), where PTX from the newer toolkit
+would be refused (`CUDA_ERROR_UNSUPPORTED_PTX_VERSION`). The toolkit must know
+the GPU: a device newer than the toolkit's NVRTC fails `compile` with
+NVRTC_ERROR_INVALID_OPTION; install a toolkit that supports it.
+
+Device memory is NOT covered by any velo memory bound: free what you allocate
+(`free_buffer`, `unload`, `close_device`), on the error paths too -- `defer`
+does it.
+
+A `Device` belongs to the TASK that opened it: `open_device` makes its context
+current on that task's scheduler thread, and every other call here runs
+against the thread's current context. Under `--cores N` a different task may
+run on a different thread, where `alloc` / `launch` / the releases would fail
+(`CUDA_ERROR_INVALID_CONTEXT`) -- and the releases report nothing -- so keep a
+device and everything made on it inside one task.
+
+Every call is an ordinary BLOCKING C call, as `sqlite3`'s are: a launch is
+asynchronous on the GPU, but `download` waits for it, on the calling
+scheduler's thread.
+
+@author Velo"""
+
+import sys
+
+enum CudaSource:
+    """Which library's numbering a CudaError's `code` is in."""
+    # The CUDA driver: a CUresult.
+    DRIVER
+    # The runtime compiler: an nvrtcResult.
+    NVRTC
+
+error struct CudaError:
+    """A CUDA driver or NVRTC failure. `code` is the CUresult or nvrtcResult
+    number (0 never appears), `source` says which; `message` is the library's
+    own text, and for a kernel that does not compile it carries NVRTC's
+    compile log. velo's own argument checks report DRIVER with
+    CUDA_ERROR_INVALID_VALUE (1) or CUDA_ERROR_OUT_OF_MEMORY (2) and a
+    message of their own."""
+    code: int
+    source: CudaSource
+    message: str
+
+# --- the opaque C types -----------------------------------------------------
+
+# A CUDA context (C's `CUcontext`): here always a device's PRIMARY context.
+@extern[header="<cuda.h>", name="CUcontext"]
+struct Context
+
+# A loaded module of compiled PTX (C's `CUmodule`); `unload` releases it.
+@extern[header="<cuda.h>", name="CUmodule"]
+struct Module
+
+# A kernel inside a loaded module (C's `CUfunction`); owned by its module.
+@extern[header="<cuda.h>", name="CUfunction"]
+struct Function
+
+# A CUDA stream (C's `CUstream`): always None here, the default stream.
+@extern[header="<cuda.h>", name="CUstream"]
+struct Stream
+
+# An NVRTC compilation (C's `nvrtcProgram`); destroyed by `compile` itself.
+@extern[header="<nvrtc.h>", name="nvrtcProgram"]
+struct Program
+
+# nvrtcCreateProgram's header lists: always NULL here (no #include headers).
+@extern[header="<nvrtc.h>", name="const char * const *"]
+struct Names
+
+# The helper's argument block, its `void **` view, and one cell's address.
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_t *"]
+struct ArgBlock
+
+# The block's `void **` view: cuLaunchKernel's kernelParams (None for extra).
+@extern[header="velo/cuda_args.h", name="void **"]
+struct Params
+
+# One cell's ADDRESS, handed to a C function that writes through it.
+@extern[header="velo/cuda_args.h", name="void *"]
+struct Cell
+
+# --- the helper (velo's own runtime, no lib=) --------------------------------
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_create"]
+task _args_create(count: int) -> ArgBlock
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_destroy"]
+task _args_destroy(a: ArgBlock) -> None
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_set_u64"]
+task _args_set_u64(a: ArgBlock, i: int, v: u64) -> bool
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_set_i32"]
+task _args_set_i32(a: ArgBlock, i: int, v: i32) -> bool
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_set_f32"]
+task _args_set_f32(a: ArgBlock, i: int, v: f32) -> bool
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_params"]
+task _args_params(a: ArgBlock) -> Params
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_cell"]
+task _args_cell(a: ArgBlock, i: int) -> Cell
+
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_cstr"]
+task _args_cstr(a: ArgBlock, i: int) -> str
+
+# A cell holding a handle velo already has (nvrtcDestroyProgram takes the
+# program's ADDRESS): the pointer setter stores the handle in a cell.
+@extern[header="velo/cuda_args.h", name="velo_cuda_args_set_ptr"]
+task _args_set_program(a: ArgBlock, i: int, p: Program) -> bool
+
+# --- the driver API ----------------------------------------------------------
+# `name=` spells the REAL symbol: cuda.h #defines cuMemAlloc -> cuMemAlloc_v2
+# and friends, and a macro has no symbol for the VM's dlsym.
+
+@extern[header="<cuda.h>", name="cuInit", lib="cuda"]
+task _init(flags: u32) -> i32
+
+@extern[header="<cuda.h>", name="cuDeviceGetCount", lib="cuda"]
+task _device_get_count(n: Out[i32]) -> i32
+
+@extern[header="<cuda.h>", name="cuDeviceGet", lib="cuda"]
+task _device_get(dev: Out[i32], ordinal: i32) -> i32
+
+@extern[header="<cuda.h>", name="cuDeviceGetAttribute", lib="cuda"]
+task _device_get_attribute(v: Out[i32], attrib: i32, dev: i32) -> i32
+
+@extern[header="<cuda.h>", name="cuDeviceGetName", lib="cuda"]
+task _device_get_name(name: Array[U8], len: i32, dev: i32) -> i32
+
+@extern[header="<cuda.h>", name="cuDevicePrimaryCtxRetain", lib="cuda"]
+task _primary_ctx_retain(ctx: Out[Context], dev: i32) -> i32
+
+@extern[header="<cuda.h>", name="cuDevicePrimaryCtxRelease_v2", lib="cuda"]
+task _primary_ctx_release(dev: i32) -> i32
+
+@extern[header="<cuda.h>", name="cuCtxSetCurrent", lib="cuda"]
+task _ctx_set_current(ctx: Context) -> i32
+
+@extern[header="<cuda.h>", name="cuModuleLoadData", lib="cuda"]
+task _module_load_data(m: Out[Module], image: Array[U8]) -> i32
+
+@extern[header="<cuda.h>", name="cuModuleGetFunction", lib="cuda"]
+task _module_get_function(f: Out[Function], m: Module, name: str) -> i32
+
+@extern[header="<cuda.h>", name="cuModuleUnload", lib="cuda"]
+task _module_unload(m: Module) -> i32
+
+@extern[header="<cuda.h>", name="cuMemAlloc_v2", lib="cuda"]
+task _mem_alloc(p: Out[u64], bytes: u64) -> i32
+
+@extern[header="<cuda.h>", name="cuMemFree_v2", lib="cuda"]
+task _mem_free(p: u64) -> i32
+
+@extern[header="<cuda.h>", name="cuMemcpyHtoD_v2", lib="cuda"]
+task _memcpy_htod(dst: u64, src: Array[F32], bytes: u64) -> i32
+
+@extern[header="<cuda.h>", name="cuMemcpyDtoH_v2", lib="cuda"]
+task _memcpy_dtoh(dst: Array[F32], src: u64, bytes: u64) -> i32
+
+@extern[header="<cuda.h>", name="cuLaunchKernel", lib="cuda"]
+task _launch_kernel(f: Function, gx: u32, gy: u32, gz: u32, bx: u32, by: u32,
+                    bz: u32, shared: u32, stream: Stream, params: Params,
+                    extra: Params) -> i32
+
+@extern[header="<cuda.h>", name="cuGetErrorString", lib="cuda"]
+task _get_error_string(rc: i32, out: Cell) -> i32
+
+# --- NVRTC -------------------------------------------------------------------
+
+@extern[header="<nvrtc.h>", name="nvrtcCreateProgram", lib="nvrtc"]
+task _nvrtc_create(p: Out[Program], src: str, name: str, nheaders: i32,
+                   headers: Names, include_names: Names) -> i32
+
+@extern[header="<nvrtc.h>", name="nvrtcCompileProgram", lib="nvrtc"]
+task _nvrtc_compile(p: Program, nopts: i32, opts: List[str]) -> i32
+
+@extern[header="<nvrtc.h>", name="nvrtcGetProgramLogSize", lib="nvrtc"]
+task _nvrtc_log_size(p: Program, n: Out[u64]) -> i32
+
+@extern[header="<nvrtc.h>", name="nvrtcGetProgramLog", lib="nvrtc"]
+task _nvrtc_log(p: Program, log: Array[U8]) -> i32
+
+@extern[header="<nvrtc.h>", name="nvrtcGetCUBINSize", lib="nvrtc"]
+task _nvrtc_cubin_size(p: Program, n: Out[u64]) -> i32
+
+@extern[header="<nvrtc.h>", name="nvrtcGetCUBIN", lib="nvrtc"]
+task _nvrtc_cubin(p: Program, cubin: Array[U8]) -> i32
+
+@extern[header="<nvrtc.h>", name="nvrtcDestroyProgram", lib="nvrtc"]
+task _nvrtc_destroy(cell: Cell) -> i32
+
+@extern[header="<nvrtc.h>", name="nvrtcGetErrorString", lib="nvrtc"]
+task _nvrtc_error_string(rc: i32) -> str
+
+# --- the velo-facing surface -------------------------------------------------
+
+# cuda.h's CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / _MINOR (enum values,
+# no symbol to bind; pinned by tests/unit/test_cuda_codes.c).
+const _attr_cc_major: int = 75
+const _attr_cc_minor: int = 76
+
+# `Device.arch`'s spelling; `compile` swaps it for the real architecture's.
+const _virtual_arch_prefix: str = "compute_"
+
+struct Device:
+    """An open GPU: its ordinal and the PRIMARY context, current on the
+    calling thread. `arch` is the device's compute capability as a virtual
+    architecture, `compute_XY`; `compile` builds machine code (SASS) for the
+    matching real architecture `sm_XY`. `name` is the driver's device name."""
+    ordinal: int
+    ctx: Context
+    arch: str
+    name: str
+
+struct Kernel:
+    """A compiled kernel: the loaded module and the function in it."""
+    module: Module
+    function: Function
+
+struct Buffer:
+    """A device allocation of `count` float32 elements at `ptr`."""
+    ptr: int
+    count: int
+
+struct Args:
+    """A kernel's arguments, in order: `buffer(b)` (a device pointer),
+    `i32(v)` (a C `int`), `f32(v)` (a C `float`)."""
+    kinds: List[int]
+    ints: List[int]
+    floats: List[float]
+
+    def buffer(mut self, b: Buffer) -> None:
+        """Append a device pointer argument."""
+        self.kinds.append(0)
+        self.ints.append(b.ptr)
+        self.floats.append(0.0)
+
+    def i32(mut self, v: int) -> None:
+        """Append a C `int` argument."""
+        self.kinds.append(1)
+        self.ints.append(v)
+        self.floats.append(0.0)
+
+    def f32(mut self, v: float) -> None:
+        """Append a C `float` argument."""
+        self.kinds.append(2)
+        self.ints.append(0)
+        self.floats.append(v)
+
+task args() -> Args:
+    """An empty argument list for `launch`."""
+    return Args([], [], [])
+
+task _cu_error(rc: int, what: str) -> CudaError:
+    """The CudaError for driver result `rc`, with the driver's message."""
+    cell: ArgBlock = _args_create(1)
+    mut text: str = ""
+    if cell != None:
+        _get_error_string(rc, _args_cell(cell, 0))
+        text = _args_cstr(cell, 0)
+        _args_destroy(cell)
+    if text == "":
+        text = f"CUresult {rc}"
+    return CudaError(rc, CudaSource.DRIVER, f"{what}: {text}")
+
+task is_available() -> bool:
+    """True when this process can run a kernel: libcuda and libnvrtc open,
+    the driver initialises, and it sees at least one GPU. False on a box with
+    no driver or no GPU, without a CUDA toolkit, or under wine."""
+    import_ok: bool = sys.has_library("cuda") and sys.has_library("nvrtc")
+    if not import_ok:
+        return False
+    if int(_init(0)) != 0:
+        return False
+    rc, n = _device_get_count()
+    return int(rc) == 0 and n > 0
+
+task open_device(ordinal: int) -> Device ! CudaError:
+    """Initialise the driver and make GPU `ordinal`'s primary context current.
+
+    Release it with `close_device` (the primary context is reference-counted
+    by the driver; this takes one reference)."""
+    r0 = int(_init(0))
+    if r0 != 0:
+        fail _cu_error(r0, "cuInit")
+    r1, dev = _device_get(ordinal)
+    if int(r1) != 0:
+        fail _cu_error(int(r1), "cuDeviceGet")
+    r2, major = _device_get_attribute(_attr_cc_major, dev)
+    if int(r2) != 0:
+        fail _cu_error(int(r2), "cuDeviceGetAttribute")
+    r3, minor = _device_get_attribute(_attr_cc_minor, dev)
+    if int(r3) != 0:
+        fail _cu_error(int(r3), "cuDeviceGetAttribute")
+    mut nb = Array[U8](128)
+    r4 = int(_device_get_name(nb, 128, dev))
+    if r4 != 0:
+        fail _cu_error(r4, "cuDeviceGetName")
+    mut nlen: int = 0
+    while nlen < 128 and nb[nlen] != 0:
+        nlen += 1
+    r5, ctx = _primary_ctx_retain(dev)
+    if int(r5) != 0:
+        fail _cu_error(int(r5), "cuDevicePrimaryCtxRetain")
+    r6 = int(_ctx_set_current(ctx))
+    if r6 != 0:
+        _primary_ctx_release(dev)
+        fail _cu_error(r6, "cuCtxSetCurrent")
+    return Device(dev, ctx, f"{_virtual_arch_prefix}{major}{minor}", str(nb[0:nlen]))
+
+task close_device(d: Device) -> None:
+    """Release the primary-context reference `open_device` took. A failure is
+    not reported (this is the `defer` path)."""
+    _primary_ctx_release(d.ordinal)
+
+task _nvrtc_fail(p: Program, rc: int, what: str) -> CudaError:
+    """The CudaError for NVRTC result `rc`, with the compile log if any."""
+    mut msg: str = f"{what}: {_nvrtc_error_string(rc)}"
+    lr, n = _nvrtc_log_size(p)
+    if int(lr) == 0 and n > 1:
+        mut log = Array[U8](n)
+        if int(_nvrtc_log(p, log)) == 0:
+            msg = msg + "\n" + str(log[0:n - 1])
+    return CudaError(rc, CudaSource.NVRTC, msg)
+
+task _nvrtc_release(p: Program) -> None:
+    """nvrtcDestroyProgram takes the program's ADDRESS: hand it a cell. (A
+    one-cell block that cannot be allocated leaks the program: out of memory
+    for 32 bytes, nothing better is possible here.)"""
+    cell: ArgBlock = _args_create(1)
+    if cell != None:
+        _args_set_program(cell, 0, p)
+        _nvrtc_destroy(_args_cell(cell, 0))
+        _args_destroy(cell)
+
+task compile(d: Device, source: str, name: str) -> Kernel ! CudaError:
+    """Compile CUDA C `source` with NVRTC to machine code (a cubin) for
+    `d`'s real architecture `sm_XY` and load the `extern "C"` kernel `name`
+    from it. The driver loads a cubin without a PTX JIT, so a toolkit newer
+    than the driver works; a toolkit that does not know the GPU fails with
+    NVRTC_ERROR_INVALID_OPTION. A source that does not compile is a
+    CudaError whose message carries NVRTC's log. Release with `unload`."""
+    rc, p = _nvrtc_create(source, f"{name}.cu", 0, None, None)
+    if int(rc) != 0:
+        fail CudaError(int(rc), CudaSource.NVRTC, "nvrtcCreateProgram: " +
+                       _nvrtc_error_string(int(rc)))
+    defer:
+        _nvrtc_release(p)
+    cc: str = d.arch[len(_virtual_arch_prefix):]
+    opts: List[str] = [f"--gpu-architecture=sm_{cc}"]
+    c = int(_nvrtc_compile(p, 1, opts))
+    if c != 0:
+        fail _nvrtc_fail(p, c, "nvrtcCompileProgram")
+    sr, n = _nvrtc_cubin_size(p)
+    if int(sr) != 0:
+        fail _nvrtc_fail(p, int(sr), "nvrtcGetCUBINSize")
+    mut cubin = Array[U8](n)
+    cr = int(_nvrtc_cubin(p, cubin))
+    if cr != 0:
+        fail _nvrtc_fail(p, cr, "nvrtcGetCUBIN")
+    mr, m = _module_load_data(cubin)
+    if int(mr) != 0:
+        fail _cu_error(int(mr), "cuModuleLoadData")
+    fr, f = _module_get_function(m, name)
+    if int(fr) != 0:
+        _module_unload(m)
+        fail _cu_error(int(fr), "cuModuleGetFunction")
+    return Kernel(m, f)
+
+task unload(k: Kernel) -> None:
+    """Unload a kernel's module. A failure is not reported (this is the
+    `defer` path)."""
+    _module_unload(k.module)
+
+task alloc(count: int) -> Buffer ! CudaError:
+    """Allocate `count` float32 elements of device memory (uninitialised).
+    Release with `free_buffer`."""
+    rc, ptr = _mem_alloc(count * 4)
+    if int(rc) != 0:
+        fail _cu_error(int(rc), "cuMemAlloc")
+    return Buffer(ptr, count)
+
+task free_buffer(b: Buffer) -> None:
+    """Release a device allocation. A failure is not reported (this is the
+    `defer` path)."""
+    _mem_free(b.ptr)
+
+task upload(a: Array[F32]) -> Buffer ! CudaError:
+    """Copy host array `a` to a new device allocation of the same length.
+    Release with `free_buffer`."""
+    b = alloc(len(a)) !
+    rc = int(_memcpy_htod(b.ptr, a, len(a) * 4))
+    if rc != 0:
+        free_buffer(b)
+        fail _cu_error(rc, "cuMemcpyHtoD")
+    return b
+
+task download(b: Buffer, out: Array[F32]) -> None ! CudaError:
+    """Copy `b` back into host array `out` (which must hold `b.count`
+    elements), after every launch before it has finished."""
+    if len(out) < b.count:
+        fail CudaError(1, CudaSource.DRIVER,
+                       f"download: the host array holds {len(out)} " +
+                       f"elements, the buffer {b.count}")
+    rc = int(_memcpy_dtoh(out, b.ptr, b.count * 4))
+    if rc != 0:
+        fail _cu_error(rc, "cuMemcpyDtoH")
+    return None
+
+task launch(k: Kernel, grid: int, block: int, a: Args) -> None ! CudaError:
+    """Launch `k` over a 1-D grid of `grid` blocks of `block` threads with
+    arguments `a`, on the default stream. Asynchronous: `download` waits for
+    it."""
+    n = len(a.kinds)
+    if n == 0:
+        fail CudaError(1, CudaSource.DRIVER,
+                       "launch: a kernel takes at least one argument here")
+    if n > 64:
+        fail CudaError(1, CudaSource.DRIVER,
+                       "launch: at most 64 kernel arguments")
+    blk: ArgBlock = _args_create(n)
+    if blk == None:
+        fail CudaError(2, CudaSource.DRIVER,
+                       "launch: out of memory for the argument block")
+    defer:
+        _args_destroy(blk)
+    mut i: int = 0
+    while i < n:
+        kind = a.kinds[i]
+        if kind == 0:
+            _args_set_u64(blk, i, a.ints[i])
+        elif kind == 1:
+            _args_set_i32(blk, i, a.ints[i])
+        else:
+            _args_set_f32(blk, i, a.floats[i])
+        i += 1
+    rc = int(_launch_kernel(k.function, grid, 1, 1, block, 1, 1, 0, None,
+                            _args_params(blk), None))
+    if rc != 0:
+        fail _cu_error(rc, "cuLaunchKernel")
+    return None

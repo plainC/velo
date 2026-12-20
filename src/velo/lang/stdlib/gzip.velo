@@ -1,0 +1,358 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `gzip` standard-library module: gzip streams over a File or a Socket,
+# read a slice or a line at a time and written as they come, over `zlib`'s
+# codec (docs/zlib-design.md section 5).
+#
+# A reader or writer holds a zlib stream, so like one it cannot move or be
+# copied: a deep copy FAULTS at its next call, and a shallow `.copy()` is
+# refused by the checker, as holding a `@nocopy` stream (zlib.velo's header).
+"""gzip: gzip streams in bounded memory: readers over a File or a Socket
+(a slice or a line at a time), writers, and the gzip one-shots.
+
+@author Velo"""
+
+import zlib
+
+# A stream's bytes as a raw str (velo/lang/zliblang.h), as `sock_read`
+# answers one: the consumer (a csv reader, `splitlines`) checks its UTF-8.
+@native[module="gzip", name="raw_text"]
+task _raw_text(data: bytes) -> str
+
+
+# The longest line `GzipReader.readline` answers by default (1 MiB): a line
+# is held while it is read, at about 20 times its bytes natively.
+const default_max_line_bytes: int = 1048576
+
+# Bytes asked of the source per read.
+const _PIECE: int = 65536
+
+
+task _misuse(msg: str):
+    """FAULTS: the program used the module wrongly."""
+    fault(f"gzip: {msg}")
+
+
+struct _FileSrc:
+    """A reader's File."""
+    f: File
+
+
+struct _SockSrc:
+    """A reader's Socket and the bound of each read (ms; None: none)."""
+    s: Socket
+    tmo: int | None
+
+
+type _Src = _FileSrc | _SockSrc
+
+
+task _inflater(max_output: int, max_ratio: int) -> zlib.Inflater:
+    """A gzip stream's inflater. FAULTS on a negative bound (zlib's)."""
+    return zlib.inflater(format=zlib.Format.GZIP, max_output=max_output,
+                         max_ratio=max_ratio)
+
+
+struct GzipReader:
+    """A gzip stream read from a File or a Socket: `next` answers at most
+    `zlib.slice_bytes` at a time, `readline` a line."""
+    # `_held` holds output `readline` has not answered yet, from `_hpos`;
+    # `_ended` once the source ended; `_io_*` a read's final error.
+    _z: zlib.Inflater
+    _src: _Src
+    _ended: bool
+    _held: str
+    _hpos: int
+    _io_failed: bool
+    _io_path: str
+    _io_code: int
+
+    def _slice(mut self) -> bytes ! zlib.ZlibError | IoError:
+        """The stream's next output, reading the source as it needs; b""
+        at the end of the stream. A failed read is final."""
+        if self._io_failed:
+            fail IoError(self._io_path, self._io_code)
+        first: bytes = self._z.next() !
+        if len(first) > 0 or self._ended:
+            return first
+        # The loop reads until output comes and stores nothing in the
+        # reader, so each pass rewinds: empty members, zero padding or a
+        # long header make no output, and a store per piece would keep them
+        # all. `tail` is the input zlib did not take without making output
+        # (a member's magic split between two reads), stepped again before
+        # the next piece; it starts as what the inflater held.
+        mut tail: bytes = self._z._held()
+        self._z._drop_held()
+        mut out: bytes = b""
+        mut rest: bytes = b""
+        mut eof: bool = False
+        mut failed: bool = False
+        mut epath: str = ""
+        mut ecode: int = 0
+        # The read is inline: a parking callee's answer would come back in
+        # a region of its own, which the pass's rewind does not free.
+        while True:
+            mut piece: bytes = b""
+            match self._src:
+                case _FileSrc(f):
+                    piece = read(f, _PIECE).encode()
+                case _SockSrc(s, tmo):
+                    match sock_read_bytes(s, _PIECE, timeout=tmo):
+                        case IoError(p, code):
+                            epath = p
+                            ecode = code
+                            failed = True
+                            break
+                        case got:
+                            piece = got
+            if len(piece) == 0:
+                eof = True
+                break
+            data: bytes = piece if len(tail) == 0 else tail + piece
+            out = self._z._take(data, zlib.slice_bytes) !
+            taken: int = self._z._taken()
+            if len(out) > 0:
+                rest = data[taken:]
+                break
+            tail = data[taken:]
+        if failed:
+            self._z.feed(tail)
+            self._io_path = epath
+            self._io_code = ecode
+            self._io_failed = True
+            fail IoError(epath, ecode)
+        if eof:
+            self._ended = True
+            self._z.feed(tail)
+            self._z.finish() !
+            return self._z.next() !
+        self._z.feed(rest)
+        return out
+
+    def next_bytes(mut self) -> bytes ! zlib.ZlibError | IoError:
+        """At most `zlib.slice_bytes` of the stream, parking while the
+        source has none; b"" at its end. Input that ends inside a gzip
+        member is `err_truncated`. An error is final: a later call
+        answers it again."""
+        if self._hpos < len(self._held):
+            rest: str = self._held[self._hpos:]
+            self._held = ""
+            self._hpos = 0
+            return rest.encode()
+        return self._slice() !
+
+    def next(mut self) -> str ! zlib.ZlibError | IoError:
+        """`next_bytes` as a raw str (not checked as UTF-8: a slice may end
+        inside a character); "" at the end."""
+        if self._hpos < len(self._held):
+            rest: str = self._held[self._hpos:]
+            self._held = ""
+            self._hpos = 0
+            return rest
+        return _raw_text(self._slice() !)
+
+    def readline(mut self, max_bytes: int = default_max_line_bytes) -> str ! zlib.ZlibError | IoError:
+        """The next line with its "\\n" (the last may have none), at most
+        `max_bytes` bytes (a longer line comes in pieces); "" at the end.
+        FAULTS when `max_bytes` is not positive."""
+        if max_bytes <= 0:
+            _misuse(f"max_bytes must be positive, got {max_bytes}")
+        mut parts: List[str] = []
+        mut got: int = 0
+        while got < max_bytes:
+            if self._hpos >= len(self._held):
+                b: bytes = self._slice() !
+                if len(b) == 0:
+                    break
+                self._held = _raw_text(b)
+                self._hpos = 0
+            nl: int = self._held.find("\n", self._hpos)
+            mut stop: int = len(self._held) if nl < 0 else nl + 1
+            if stop - self._hpos > max_bytes - got:
+                stop = self._hpos + max_bytes - got
+            parts.append(self._held[self._hpos:stop])
+            got += stop - self._hpos
+            self._hpos = stop
+            if nl >= 0 and stop == nl + 1:
+                break
+        return "".join(parts)
+
+    def is_done(self) -> bool:
+        """Did the stream (its last member) end?"""
+        return self._z.is_done() and self._hpos >= len(self._held)
+
+
+task file_reader(f: File, *, max_output: int = 0,
+                 max_ratio: int = 0) -> GzipReader:
+    """A reader of the gzip stream (every member) read from `f` in 64 KiB
+    pieces; `f` stays the caller's to close. `max_output` (0: none) bounds
+    the total output, `max_ratio` (0: off) the output over the input once
+    the output passes 1 MiB, as `zlib.inflater`'s do."""
+    # Built here, not by a helper, so a loop over the reader rewinds: its
+    # fields are fresh where the caller binds it.
+    return GzipReader(_inflater(max_output, max_ratio), _FileSrc(f), False,
+                      "", 0, False, "", 0)
+
+
+task socket_reader(s: Socket, *, io_timeout: int | None = None,
+                   max_output: int = 0, max_ratio: int = 0) -> GzipReader:
+    """A reader of the gzip stream read from `s` (a connection, a
+    subprocess's stdout), parking while no bytes have come; `io_timeout` (ms;
+    None: none) bounds each read. `s` stays the caller's to close. The
+    bounds are `file_reader`'s."""
+    return GzipReader(_inflater(max_output, max_ratio),
+                      _SockSrc(s, io_timeout), False, "", 0, False, "", 0)
+
+
+struct _FileDst:
+    """A writer's File."""
+    f: File
+
+
+struct _SockDst:
+    """A writer's Socket and the bound of each write (ms; None: none)."""
+    s: Socket
+    tmo: int | None
+
+
+type _Dst = _FileDst | _SockDst
+
+
+struct GzipWriter:
+    """A gzip stream written to a File or a Socket as it is made."""
+    # `_d` makes raw DEFLATE; this writer frames it: `_head` is the header
+    # not written yet, `_crc` and `_size` the trailer's CRC-32 and length;
+    # `_io_*` a write's final error (the stream has a hole after it).
+    _d: zlib.Deflater
+    _dst: _Dst
+    _head: bytes
+    _crc: int
+    _size: int
+    _closed: bool
+    _io_failed: bool
+    _io_path: str
+    _io_code: int
+
+    def _emit(mut self, b: bytes) -> None ! IoError:
+        """Write the pending header, then `b`. A failed write is final."""
+        mut out: bytes = b
+        if len(self._head) > 0:
+            out = self._head + b
+            self._head = b""
+        if len(out) == 0:
+            return None
+        match self._dst:
+            case _FileDst(f):
+                write(f, out)
+            case _SockDst(s, tmo):
+                match sock_write_bytes(s, out, timeout=tmo):
+                    case IoError(p, code):
+                        self._io_path = p
+                        self._io_code = code
+                        self._io_failed = True
+                        fail IoError(p, code)
+                    case n:
+                        pass
+        return None
+
+    def _failed(self) -> None ! IoError:
+        """The final error of an earlier write, if any."""
+        if self._io_failed:
+            fail IoError(self._io_path, self._io_code)
+        return None
+
+    def write_bytes(mut self, b: bytes) -> None ! IoError:
+        """Compress `b` and write what is ready (often nothing yet). An
+        IoError is final: every later call answers it again. FAULTS after
+        `close`."""
+        if self._closed:
+            _misuse("write after close")
+        self._failed() !
+        self._crc = zlib.crc32(b, self._crc)
+        self._size = (self._size + len(b)) & 0xFFFFFFFF
+        self._emit(self._d.feed(b)) !
+        return None
+
+    def write(mut self, s: str) -> None ! IoError:
+        """`write_bytes` of the str's bytes."""
+        self.write_bytes(s.encode()) !
+        return None
+
+    def flush(mut self) -> None ! IoError:
+        """Write everything so far so that a reader can decode it now (a
+        sync flush). FAULTS after `close`."""
+        if self._closed:
+            _misuse("flush after close")
+        self._failed() !
+        self._emit(self._d.flush()) !
+        return None
+
+    def close(mut self) -> None ! IoError:
+        """End the stream: the rest and the trailer. The File or Socket
+        stays open; a second `close` does nothing (after a failed write it
+        answers that error again)."""
+        self._failed() !
+        if self._closed:
+            return None
+        self._closed = True
+        tail: bytes = _le32(self._crc) + _le32(self._size)
+        self._emit(self._d.finish() + tail) !
+        return None
+
+
+task _le32(v: int) -> bytes:
+    """`v`'s low 32 bits, little-endian."""
+    return bytes([v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF,
+                  (v >> 24) & 0xFF])
+
+
+task _header(level: int, name: str) -> bytes:
+    """A gzip member's header: mtime 0, OS 255, zlib's XFL for `level`, and
+    FNAME when `name` is not empty. FAULTS on a NUL in `name`."""
+    if name.find("\x00") >= 0:
+        _misuse("a gzip name cannot hold a NUL byte")
+    mut xfl: int = 0
+    if level == 9:
+        xfl = 2
+    elif level == 0 or level == 1:
+        xfl = 4
+    head: bytes = bytes([0x1F, 0x8B, 8, 8 if name != "" else 0, 0, 0, 0, 0,
+                         xfl, 255])
+    if name == "":
+        return head
+    return head + name.encode() + bytes([0])
+
+
+task _writer(dst: _Dst, level: int, name: str) -> GzipWriter:
+    """A writer to `dst`. FAULTS as `zlib.deflater` does."""
+    d: zlib.Deflater = zlib.deflater(level=level, format=zlib.Format.RAW)
+    return GzipWriter(d, dst, _header(level, name), 0, 0, False, False, "",
+                      0)
+
+
+task writer(f: File, *, level: int = zlib.default_level,
+            name: str = "") -> GzipWriter:
+    """A writer of one gzip member to `f`, `name` its FNAME (none when
+    empty); mtime is always 0. `close` ends the member; `f` stays the
+    caller's to close. FAULTS on a level outside -1..9."""
+    return _writer(_FileDst(f), level, name)
+
+
+task socket_writer(s: Socket, *, level: int = zlib.default_level,
+                   io_timeout: int | None = None) -> GzipWriter:
+    """A writer of one gzip member to `s`, `io_timeout` (ms; None: none)
+    bounding each write. `s` stays the caller's to close."""
+    return _writer(_SockDst(s, io_timeout), level, "")
+
+
+task compress(data: bytes, *, level: int = zlib.default_level) -> bytes:
+    """`data` as one gzip member (mtime 0, OS 255)."""
+    return zlib.compress(data, level=level, format=zlib.Format.GZIP)
+
+
+task decompress(data: bytes, *,
+                max_output: int = zlib.default_max_output) -> bytes ! zlib.ZlibError:
+    """Every member of the gzip stream `data`, at most `max_output` bytes
+    (0: no cap; `err_too_large` past it)."""
+    return zlib.decompress(data, format=zlib.Format.GZIP,
+                           max_output=max_output) !

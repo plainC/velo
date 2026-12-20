@@ -1,0 +1,383 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# bible_test: the tests of apps-velo/bible/bible.velo (gitea #956, B3).
+# `velo --test --both apps-velo/bible/bible.velo` runs them (ctest case
+# bible_web_tests). The index is the tiny fixture tests/fixtures/bible
+# ($BIBLE_FIXTURES, else that path under the current directory) with its
+# vectors.txt; the server runs on an ephemeral 127.0.0.1 port in the same
+# Domain as the client, which walks the routes over real connections.
+"""bible_test: the Bible search server against its own client."""
+
+import fs
+import index
+import json
+import safetensors
+import sys
+from bible import BadParam, Bible, KEYS_JS, decode_query, load_vectors, vector_key
+from http import serve_ready
+
+
+const INJECTED: str = "<script>alert(1)</script> & <b>x</b>"
+
+
+task fixtures() -> str:
+    """The fixture directory."""
+    mut d: str = sys.getenv("BIBLE_FIXTURES")
+    if d == "":
+        d = "tests/fixtures/bible"
+    return d
+
+
+task fixture_bible() -> Bible:
+    """The routes over the tiny index, whose verse 2 carries INJECTED markup,
+    and the fixture's demo vectors; or a failed test."""
+    match index.load(fixtures()):
+        case safetensors.SafetensorsError(m, _):
+            assert False, m
+            return fixture_bible()
+        case IoError(p, _):
+            assert False, p
+            return fixture_bible()
+        case index.LoadError(m):
+            assert False, m
+            return fixture_bible()
+        case ix:
+            mut loaded = ix.deepcopy()
+            loaded.texts[2] = loaded.texts[2] + " " + INJECTED
+            match load_vectors(fixtures() + "/vectors.txt", ix.dim):
+                case IoError(p, _):
+                    assert False, p
+                    return fixture_bible()
+                case index.LoadError(m):
+                    assert False, m
+                    return fixture_bible()
+                case v:
+                    return Bible(loaded, v.by_key, v.texts)
+
+
+task exchange(port: int, raw: str) -> str:
+    """One request over its own connection; the whole reply, "" on failure."""
+    match connect("127.0.0.1", port, timeout=5s):
+        case IoError(p, code):
+            return ""
+        case c:
+            _ = sock_write(c, raw)
+            mut got: str = ""
+            mut more: bool = True
+            while more:
+                match sock_read(c, 65536, timeout=5s):
+                    case IoError(p2, code2):
+                        more = False
+                    case piece:
+                        if piece == "":
+                            more = False
+                        else:
+                            got += piece
+            close(c)
+            return got
+
+
+task get(port: int, method: str, target: str) -> str:
+    """The whole reply to one request."""
+    return exchange(port, f"{method} {target} HTTP/1.1\r\nHost: bible\r\nConnection: close\r\n\r\n")
+
+
+task status_of(reply: str) -> str:
+    """The status line's code and reason."""
+    return reply[9:reply.find("\r\n")]
+
+
+task body_of(reply: str) -> str:
+    """A reply's body."""
+    at: int = reply.find("\r\n\r\n")
+    return reply[at + 4:] if at >= 0 else ""
+
+
+task head_of(reply: str) -> str:
+    """A reply's status line and headers, lowercased."""
+    at: int = reply.find("\r\n\r\n")
+    return reply[0:at].lower() if at >= 0 else ""
+
+
+task verse_links(body: str) -> List[int]:
+    """The verses a results page links to, in page order."""
+    mut out: List[int] = []
+    for part in body.split("href=\"/verse/")[1:]:
+        digits = part[0:part.find("\"")]
+        match int(digits):
+            case ValueError(_, _):
+                pass
+            case v:
+                out.append(v)
+    return out
+
+
+task str_at(doc: json.Json, path: str) -> str:
+    """The string at `path`, or "!" and the error."""
+    match json.get_str(doc, path):
+        case json.JsonPathError(m, _):
+            return "!" + m
+        case s:
+            return s
+
+
+task int_at(doc: json.Json, path: str) -> int:
+    """The int at `path`, or -999999."""
+    match json.get_int(doc, path):
+        case json.JsonPathError(_, _):
+            return -999999
+        case v:
+            return v
+
+
+task float_at(doc: json.Json, path: str) -> float:
+    """The float at `path`, or -999999.0."""
+    match json.get_float(doc, path):
+        case json.JsonPathError(_, _):
+            return -999999.0
+        case v:
+            return v
+
+
+task count_at(doc: json.Json, path: str) -> int:
+    """The length of the array at `path`, or -1."""
+    match json.get_arr(doc, path):
+        case json.JsonPathError(_, _):
+            return -1
+        case a:
+            return len(a)
+
+
+task expect(mut bad: List[str], name: str, ok: bool) -> None:
+    """Record `name` as a failure unless ok."""
+    if not ok:
+        bad.append(name)
+
+
+task page_checks(port: int, mut bad: List[str]) -> None:
+    """The search page, the results page and its escaping."""
+    home = get(port, "GET", "/")
+    expect(bad, "home status", status_of(home) == "200 OK")
+    expect(bad, "home html", "content-type: text/html; charset=utf-8" in head_of(home))
+    expect(bad, "home form", "<form method=\"get\" action=\"/search\">" in body_of(home))
+    expect(bad, "home fields", "name=\"q\"" in body_of(home) and "name=\"testament\"" in body_of(home) and "name=\"emotion\"" in body_of(home) and "name=\"k\"" in body_of(home))
+    expect(bad, "home demos", "href=\"/search?q=love%20your%20enemies\"" in body_of(home) or "href=\"/search?q=love+your+enemies\"" in body_of(home))
+    meaning = get(port, "GET", "/search?q=love+your+enemies&k=5")
+    expect(bad, "meaning status", status_of(meaning) == "200 OK")
+    expect(bad, "meaning order", verse_links(body_of(meaning)) == [11, 12, 18, 6, 10])
+    expect(bad, "meaning says nothing of words", "searched by its words alone" not in body_of(meaning))
+    expect(bad, "meaning details", "<details><summary>" in body_of(meaning))
+    expect(bad, "meaning kept the query", "value=\"love your enemies\"" in body_of(meaning))
+    words = get(port, "GET", "/search?q=the+earth&k=3")
+    expect(bad, "words status", status_of(words) == "200 OK")
+    expect(bad, "words say so", "searched by its words alone" in body_of(words))
+    expect(bad, "words find verses", verse_links(body_of(words)) == [15, 0, 1])
+    expect(bad, "words only, details", "<p>words " in body_of(words) and "<p>meaning " not in body_of(words) and "<details><summary>" in body_of(words))
+    nothing = get(port, "GET", "/search?q=zzzz&k=3")
+    expect(bad, "nothing found", status_of(nothing) == "200 OK" and "Nothing found" in body_of(nothing) and len(verse_links(body_of(nothing))) == 0)
+    nt = get(port, "GET", "/search?q=love+your+enemies&k=20&testament=nt")
+    expect(bad, "nt only", len(verse_links(body_of(nt))) > 0 and min(verse_links(body_of(nt))) >= 13)
+    ot = get(port, "GET", "/search?q=love+your+enemies&k=20&testament=ot")
+    expect(bad, "ot only", len(verse_links(body_of(ot))) > 0 and max(verse_links(body_of(ot))) < 13)
+    book = get(port, "GET", "/search?q=the+earth&k=20&book=psalms")
+    expect(bad, "one book", len(verse_links(body_of(book))) > 0 and min(verse_links(body_of(book))) >= 7 and max(verse_links(body_of(book))) <= 12)
+    feeling = get(port, "GET", "/search?q=the+Lord+is+my+shepherd&k=10&emotion=fear&emotion_weight=2")
+    expect(bad, "feeling status", status_of(feeling) == "200 OK")
+    expect(bad, "feeling selected", "<option value=\"fear\" selected>fear</option>" in body_of(feeling))
+    expect(bad, "feeling steers", verse_links(body_of(feeling)) != verse_links(body_of(get(port, "GET", "/search?q=the+Lord+is+my+shepherd&k=10"))))
+    blank = get(port, "GET", "/search?q=&k=")
+    expect(bad, "blank query is the form", status_of(blank) == "200 OK" and "Nothing found" not in body_of(blank) and len(verse_links(body_of(blank))) == 0)
+    hostile = get(port, "GET", "/search?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E+%22%3E%3Cb%3E")
+    expect(bad, "query escaped", "<script>alert" not in body_of(hostile) and "&lt;script&gt;alert(1)&lt;/script&gt;" in body_of(hostile))
+    expect(bad, "query attribute escaped", "<b>" not in body_of(hostile))
+    seen = get(port, "GET", "/search?q=God+said+let+there+be+light&k=5")
+    expect(bad, "verse text escaped", "<script>alert(1)</script>" not in body_of(seen) and "&lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;b&gt;x&lt;/b&gt;" in body_of(seen))
+
+
+task verse_checks(port: int, mut bad: List[str]) -> None:
+    """The chapter view and its prev/next links at both ends."""
+    first = get(port, "GET", "/verse/0")
+    expect(bad, "first status", status_of(first) == "200 OK")
+    expect(bad, "first citation", "<h1>Genesis 1:1</h1>" in body_of(first))
+    expect(bad, "first has no prev", "rel=\"prev\"" not in body_of(first))
+    expect(bad, "first next", "<a rel=\"next\" href=\"/verse/1\">" in body_of(first))
+    expect(bad, "first marks itself", "<li id=\"0\" class=\"hit\">" in body_of(first))
+    mid = get(port, "GET", "/verse/3")
+    expect(bad, "middle both", "<a rel=\"prev\" href=\"/verse/2\">" in body_of(mid) and "<a rel=\"next\" href=\"/verse/4\">" in body_of(mid))
+    expect(bad, "chapter in place", "<li id=\"2\">" in body_of(mid) and "<li id=\"4\">" in body_of(mid))
+    expect(bad, "keys script linked", "<script src=\"/keys.js\"></script>" in body_of(mid))
+    expect(bad, "verse markup escaped", "<script>alert(1)</script>" not in body_of(mid) and "&lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;b&gt;x&lt;/b&gt;" in body_of(mid))
+    last = get(port, "GET", "/verse/19")
+    expect(bad, "last status", status_of(last) == "200 OK")
+    expect(bad, "last prev", "<a rel=\"prev\" href=\"/verse/18\">" in body_of(last))
+    expect(bad, "last has no next", "rel=\"next\"" not in body_of(last))
+    expect(bad, "past the end", status_of(get(port, "GET", "/verse/20")) == "404 Not Found")
+    expect(bad, "negative", status_of(get(port, "GET", "/verse/-1")) == "404 Not Found")
+    expect(bad, "not a number", status_of(get(port, "GET", "/verse/abc")) == "404 Not Found")
+    expect(bad, "padded number", status_of(get(port, "GET", "/verse/007")) == "404 Not Found")
+    expect(bad, "bare verse", status_of(get(port, "GET", "/verse/")) == "404 Not Found")
+
+
+task api_checks(port: int, mut bad: List[str]) -> None:
+    """/keys.js, the JSON API, the refusals."""
+    keys = get(port, "GET", "/keys.js")
+    expect(bad, "keys status", status_of(keys) == "200 OK")
+    expect(bad, "keys type", "content-type: text/javascript; charset=utf-8" in head_of(keys))
+    expect(bad, "keys body", body_of(keys) == KEYS_JS)
+    api = get(port, "GET", "/api/search?q=love+your+enemies&k=2")
+    expect(bad, "api status", status_of(api) == "200 OK")
+    expect(bad, "api type", "content-type: application/json" in head_of(api))
+    match json.parse(body_of(api)):
+        case json.JsonError(m, _):
+            bad.append("api is not json: " + m)
+        case doc:
+            expect(bad, "api query", str_at(doc, "$.query") == "love your enemies")
+            expect(bad, "api mode", str_at(doc, "$.mode") == "meaning")
+            expect(bad, "api k", int_at(doc, "$.k") == 2)
+            expect(bad, "api hit count", count_at(doc, "$.hits") == 2)
+            expect(bad, "api first verse", int_at(doc, "$.hits[0].verse") == 11)
+            expect(bad, "api second verse", int_at(doc, "$.hits[1].verse") == 12)
+            expect(bad, "api citation", str_at(doc, "$.hits[0].citation") == "Psalms 23:5")
+            expect(bad, "api text", str_at(doc, "$.hits[0].text").startswith("Thou preparest a table"))
+            expect(bad, "api score", float_at(doc, "$.hits[0].score") > 0.35)
+            expect(bad, "api parts", float_at(doc, "$.hits[0].semantic") < 0.0 and float_at(doc, "$.hits[0].lexical") == 1.0)
+    wordy = get(port, "GET", "/api/search?q=the+earth&k=1&testament=ot")
+    match json.parse(body_of(wordy)):
+        case json.JsonError(m2, _):
+            bad.append("words api is not json: " + m2)
+        case doc2:
+            expect(bad, "api words mode", str_at(doc2, "$.mode") == "words")
+    marked = get(port, "GET", "/api/search?q=God+said+let+there+be+light&k=1")
+    match json.parse(body_of(marked)):
+        case json.JsonError(m3, _):
+            bad.append("marked api is not json: " + m3)
+        case doc3:
+            expect(bad, "api carries the text as data", str_at(doc3, "$.hits[0].text").endswith(INJECTED))
+    nada = get(port, "GET", "/api/search?q=zzzz&k=3")
+    match json.parse(body_of(nada)):
+        case json.JsonError(m4, _):
+            bad.append("empty api is not json: " + m4)
+        case doc4:
+            expect(bad, "api finds nothing", count_at(doc4, "$.hits") == 0 and str_at(doc4, "$.mode") == "words")
+    for target in ["/api/search?q=" + "x" * 501, "/api/search", "/api/search?q=", "/api/search?q=x&k=0", "/api/search?q=x&k=101", "/api/search?q=x&k=two", "/search?q=x&alpha=2", "/search?q=x&alpha=nan", "/search?q=x&drama=-1", "/search?q=x&testament=both", "/search?q=x&emotion=zzz", "/search?q=x&no_boring=maybe", "/search?q=x&min_score=abc"]:
+        reply = get(port, "GET", target)
+        expect(bad, "400 for " + target, status_of(reply) == "400 Bad Request" and body_of(reply).startswith("400 Bad Request: "))
+    expect(bad, "400 names the parameter", "alpha" in body_of(get(port, "GET", "/search?q=x&alpha=2")))
+    expect(bad, "unknown path", status_of(get(port, "GET", "/nope")) == "404 Not Found")
+    expect(bad, "unknown nested path", status_of(get(port, "GET", "/api/verse/1")) == "404 Not Found")
+    posted = get(port, "POST", "/search")
+    expect(bad, "post refused", status_of(posted) == "405 Method Not Allowed" and "allow: get" in head_of(posted))
+    expect(bad, "post to nowhere", status_of(get(port, "POST", "/nope")) == "404 Not Found")
+
+
+task client(ready: Chan[int], stop: Chan[int]) -> List[str]:
+    """Walk every route; the names of the checks that failed."""
+    port: int = recv(ready)
+    mut bad: List[str] = []
+    if port < 0:
+        bad.append("server did not start")
+    else:
+        page_checks(port, bad)
+        verse_checks(port, bad)
+        api_checks(port, bad)
+    send(stop, 1)
+    return bad
+
+
+@test
+task the_routes_answer_over_loopback() -> None:
+    """Every route over real connections: pages, filters, the chapter view's
+    ends, /keys.js, the JSON API, 400, 404 and 405, and the escaping of a
+    query and of a verse."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan(1)
+    mut bad: List[str] = []
+    with Domain() as d:
+        srv = spawn serve_ready(0, fixture_bible(), ready, stop=stop, host="127.0.0.1") inside d
+        cli = spawn client(ready, stop) inside d
+        bad = await cli
+        served = await srv
+    for b in bad:
+        print("failed: " + b)
+    assert len(bad) == 0
+
+
+@test
+task the_parameters_decode_to_a_query() -> None:
+    """Defaults, every field, a blank value and a refusal."""
+    match decode_query({}):
+        case BadParam(_):
+            assert False
+        case q:
+            assert q.k == 10 and q.alpha == 0.6 and q.emotion == "" and not q.no_boring
+    match decode_query({"q": " God ", "k": "3", "alpha": "0.25", "emotion": "happy", "testament": "NT", "book": "gen, matt", "no_boring": "on", "min_score": "-1", "drama": ""}):
+        case BadParam(_):
+            assert False
+        case q2:
+            assert q2.q == "God" and q2.k == 3 and q2.alpha == 0.25 and q2.emotion == "happy"
+            assert q2.testament == "nt" and q2.book == "gen, matt" and q2.no_boring
+            assert q2.min_score == -1.0 and q2.drama == 0.0
+    match decode_query({"k": "1e3"}):
+        case BadParam(msg):
+            assert msg == "k is not a whole number"
+        case _:
+            assert False
+    assert vector_key("The  Lord, is my Shepherd!") == "the lord is my shepherd"
+
+
+task refuse(text: str, dim: int, want: str) -> None:
+    """A vectors file with `text` fails to load with a message holding `want`."""
+    name = "bible_test_vectors.tmp"
+    match fs.write_file(name, text):
+        case IoError(_, _):
+            assert False
+        case _:
+            pass
+    match load_vectors(name, dim):
+        case IoError(_, _):
+            assert False
+        case index.LoadError(msg):
+            assert want in msg, msg
+        case _:
+            assert False, text
+    _ = fs.remove_file(name)
+
+
+@test
+task the_vectors_file_is_checked() -> None:
+    """A fixture vectors file loads; a bad width, number or duplicate does not."""
+    loaded = load_vectors(fixtures() + "/vectors.txt", 16)
+    match loaded:
+        case IoError(_, _):
+            assert False
+        case index.LoadError(_):
+            assert False
+        case v:
+            assert len(v.texts) == 3
+            assert vector_key("Love your enemies") in v.by_key
+    refuse("a\t1\n", 2, "a vector has 1 numbers")
+    refuse("a\t1 x\n", 2, "non-number")
+    refuse("a\t0 0\n", 2, "all zeros")
+    refuse("no tab here\n", 2, "<query><TAB><numbers>")
+    refuse("Love you\t1 0\nlove, YOU\t0 1\n", 2, "two vectors")
+    match load_vectors(fixtures() + "/vectors.txt", 8):
+        case IoError(_, _):
+            assert False
+        case index.LoadError(msg):
+            assert "16 numbers" in msg
+        case _:
+            assert False
+    match load_vectors(fixtures() + "/no_such_file", 16):
+        case IoError(_, _):
+            pass
+        case index.LoadError(_):
+            assert False
+        case _:
+            assert False
+    match load_vectors("", 16):
+        case IoError(_, _):
+            assert False
+        case index.LoadError(_):
+            assert False
+        case v2:
+            assert len(v2.texts) == 0

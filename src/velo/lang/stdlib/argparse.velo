@@ -1,0 +1,561 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `argparse` standard-library module: command-line argument parsing.
+#
+# Ordinary velo over `str`, embedded into the binary at build time — nothing
+# here is @extern or @native. Its one input is a List[str], which `sys.args()`
+# supplies; keeping the argv source OUT of this module is what lets a program
+# parse a hand-built list in a test without touching the process's real
+# arguments.
+#
+# WHY IT LOOKS NOTHING LIKE PYTHON'S argparse, and this is the whole design:
+# Python's returns a Namespace whose attributes appear at run time. velo is
+# statically typed with no boxing, so there is no such value to return — a
+# parsed result cannot grow fields the checker has not seen. Two consequences
+# follow, and both are deliberate:
+#
+#   - THE SPECS ARE DECLARED UP FRONT, as a list handed to `parser`, rather
+#     than accumulated by mutating a parser object. It needs no constructor
+#     hook (velo has none — see Path's note) and reads as the interface
+#     description it is. NOTE `parser` BORROWS the list rather than copying
+#     it, so appending to the caller's list afterwards IS visible through the
+#     Parser: declarative is the claim, immutable is not.
+#   - VALUES COME BACK THROUGH TYPED GETTERS (`get_flag` / `get_int` /
+#     `get_str`), not attributes. Each option's type is fixed by the spec that
+#     declared it, so the getter's return type is static; asking for the wrong
+#     one is a mistake the reader can see, and asking for a name that was never
+#     declared FAULTS ("key not found") rather than answering with a zero value
+#     — the seeding below guarantees a declared name is always present, so a
+#     miss can only be a typo in the caller's own spec list.
+#
+# WHAT THIS COSTS, said plainly: an option name is a STRING at the access site,
+# so a typo in `get_int("cont")` is a run-time FAULT, not a compile-time
+# error — loud, but only when that line runs.
+# Closing that needs compile-time iteration over a struct's fields (a
+# `@derive[args]` synthesizing the getters from a declaration) — the meta layer
+# has `@has_field`/`@field_type` but no way to WALK a struct's fields, so that
+# is a language slice, not a module. This module is the useful thing that fits
+# today's language.
+#
+# ARGPARSE V2 (gitea #187, DEC-CLS-7): `parser(prog, about, specs)` REPLACES
+# `make` (retired, not aliased -- docs/lang/naming.md R49), and every option
+# NAME is now BARE (`opt_int("seed", 7, "help")`, not `opt_int("-s", "--seed",
+# 7, "help")`): the library adds the leading `-`/`--` itself, both when it
+# matches an argv token and when it prints the option in `format_help`, so
+# `Spec.long`/`Spec.short` hold the bare text and every dash a caller used to
+# have to spell by hand is GONE from the call site. `short` is an OPTIONAL
+# TRAILING parameter (velo has default parameter values, R3's
+# `greeting: str = "Hello"` shape) rather than a leading positional that was
+# `""` at nearly every call site: `opt_int("seed", 7, "help")` /
+# `opt_int("seed", 7, "help", "s")`. A NAME GIVEN WITH A LEADING DASH is a
+# run-time `ArgError` from `parse` -- not `parser`, which does no checking at
+# all (the makers never have; see `Spec`'s own docstring) -- so a
+# half-migrated caller that still writes `opt_int("--seed", ...)` fails
+# loudly the first time it is exercised, rather than silently matching
+# nothing (`_find_spec` would add a SECOND leading `--` and never match the
+# argv token `--seed`). Help/usage OUTPUT is unchanged: `format_help` still
+# prints `--seed`, built from the bare name at DISPLAY time exactly as
+# `parse` builds it at MATCH time, so a byte-identical help string is not a
+# coincidence -- both sides read the one dashing rule.
+#
+# THE MODULE NEVER EXITS THE PROCESS. `-h`/`--help` is reported through
+# `has_help()` and the text through `help()`; a library that called exit()
+# would be unusable from a test and would take the decision away from `main`.
+#
+# `Kind.FLOAT` / `opt_float` / `Args.get_float` / `_to_float` (gitea #109,
+# classifier epic slice C18): a genuine STDLIB gap found writing
+# `examples/classifier_train.velo`, which needs a `--lr` option -- a
+# learning rate is a float, and this module had no float option kind at
+# all (`FLAG`/`INT`/`STR` only). Fixed at the root, in the module that owns
+# option kinds, mirroring `opt_int`/`get_int`/`_to_int` exactly rather than
+# adding a special case: `Spec.def_float`/`Args.floats` are the same
+# per-kind seeded-default shape the other three kinds already use, and
+# `_to_float` reaches for the builtin `float()` conversion (`ValueError`)
+# the way `model.velo`'s `_parse_float` does, rather than a hand-rolled
+# digit scan -- a float's grammar is not worth a second implementation for
+# the same reason `_to_int`'s already is one (the error must name the
+# OPTION, not just the bad text). See docs/lang/naming.md R46.
+"""argparse: declare command-line options, parse argv, read typed values.
+
+@author Velo"""
+
+
+enum Kind:
+    """What an option carries."""
+    FLAG = 0
+    INT = 1
+    STR = 2
+    FLOAT = 3
+
+
+error struct ArgError:
+    """A malformed command line: the message names the offending argument."""
+    msg: str
+
+
+struct Spec:
+    """One declared option. Build with `flag` / `opt_int` / `opt_str` /
+    `opt_float` rather than directly; they name the kinds so a caller never
+    spells a `Kind`.
+
+    `short`/`long` hold BARE names (gitea #187, DEC-CLS-7) -- `long` is
+    `"seed"`, never `"--seed"` -- and the library adds the dashes itself, at
+    both `parse`'s match time and `format_help`'s display time (`_find_spec`
+    / `_spec_label`), so there is exactly one dashing rule for the two to
+    agree on rather than two copies that could drift.
+
+    The invariants the parser relies on -- a name that does not start with
+    `-` (bare, per the above), and no duplicate names -- are checked by
+    `parse`, NOT by the makers. An earlier version of this docstring said the
+    makers fixed them, which they never did."""
+    short: str
+    long: str
+    kind: Kind
+    help: str
+    def_int: int
+    def_str: str
+    def_float: float
+
+
+struct Parser:
+    """A program's declared interface. Build with `parser`."""
+    prog: str
+    about: str
+    specs: List[Spec]
+
+
+struct Args:
+    """A parsed command line. Read it with the typed getters; positional
+    arguments (and anything after a bare `--`) come back from `rest`."""
+    flags: Dict[str, bool]
+    ints: Dict[str, int]
+    strs: Dict[str, str]
+    floats: Dict[str, float]
+    positional: List[str]
+    saw_help: bool
+
+    def get_flag(self, name: str) -> bool:
+        """Whether flag `name` (bare, e.g. `"verbose"` not `"--verbose"`) was
+        given.
+
+        AN UNDECLARED NAME FAULTS ("key not found") rather than answering
+        False. Every declared option is seeded before parsing, so this lookup
+        cannot miss for a name the caller declared — a miss means the caller
+        asked for a name it never declared, which is a bug in the program and
+        not a condition to handle. Answering with a zero value instead would
+        make `get_int("cont")` indistinguishable from a real 0."""
+        return self.flags[name]
+
+    def get_int(self, name: str) -> int:
+        """Option `name`'s (bare) value, or its declared default if it was
+        absent.
+
+        Undeclared names fault; see `get_flag`."""
+        return self.ints[name]
+
+    def get_str(self, name: str) -> str:
+        """Option `name`'s (bare) value, or its declared default if it was
+        absent.
+
+        Undeclared names fault; see `get_flag`."""
+        return self.strs[name]
+
+    def get_float(self, name: str) -> float:
+        """Option `name`'s (bare) value, or its declared default if it was
+        absent.
+
+        Undeclared names fault; see `get_flag`."""
+        return self.floats[name]
+
+    def has(self, name: str) -> bool:
+        """Whether `name` (bare) was DECLARED — not whether it was given,
+        since a declared option is always present, seeded with its default.
+
+        The one legitimate way to reach a getter for a name you did not
+        declare is a spec list built CONDITIONALLY; this is how such a caller
+        asks first. Without it the alternative is reaching into the raw dicts,
+        which this struct's docstring forbids."""
+        return (name in self.flags or name in self.ints or name in self.strs
+                or name in self.floats)
+
+    def rest(self) -> List[str]:
+        """The positional arguments, in order.
+
+        BARE where its neighbours are `get_`-prefixed, which is deliberate
+        rather than an oversight: those three are KEYED lookups that take a
+        name, and `flag`/`int`/`str` are unavailable as method names anyway,
+        while this is R7's ordinary property getter for a field."""
+        return self.positional
+
+    def has_help(self) -> bool:
+        """Whether `-h` or `--help` was given. The caller decides what to do —
+        this module never exits."""
+        return self.saw_help
+
+
+task flag(name: str, help: str, short: str = "") -> Spec:
+    """A boolean option: present or absent, never carrying a value.
+
+    `name` and `short` (when given) are BARE -- no leading `-` -- e.g.
+    `flag("verbose", "loud")` or `flag("verbose", "loud", "v")` for the
+    `-v`/`--verbose` pair (gitea #187, DEC-CLS-7). The library adds the
+    dashes at match/display time; see `Spec`'s own docstring."""
+    return Spec(short, name, Kind.FLAG, help, 0, "", 0.0)
+
+
+task opt_int(name: str, default: int, help: str, short: str = "") -> Spec:
+    """An option carrying an integer, with the value used when it is absent.
+    `name`/`short` are bare; see `flag`."""
+    return Spec(short, name, Kind.INT, help, default, "", 0.0)
+
+
+task opt_str(name: str, default: str, help: str, short: str = "") -> Spec:
+    """An option carrying a string, with the value used when it is absent.
+    `name`/`short` are bare; see `flag`."""
+    return Spec(short, name, Kind.STR, help, 0, default, 0.0)
+
+
+task opt_float(name: str, default: float, help: str, short: str = "") -> Spec:
+    """An option carrying a floating-point number, with the value used when
+    it is absent (a learning rate, a fraction, a tolerance -- the class of
+    option `opt_int` cannot carry). `name`/`short` are bare; see `flag`."""
+    return Spec(short, name, Kind.FLOAT, help, 0, "", default)
+
+
+task parser(prog: str, about: str, specs: List[Spec]) -> Parser:
+    """A parser for `prog`, described by `about`, accepting `specs`.
+
+    Renamed from `make` (gitea #187, DEC-CLS-7; `make` is retired, not
+    aliased -- docs/lang/naming.md R49). Does no checking, same as `make`
+    never did -- see `Spec`'s own docstring for where the checking lives
+    (`parse`, on every call)."""
+    return Parser(prog, about, specs)
+
+
+task _find_spec(p: Parser, name: str) -> int:
+    """Index of the spec a DASHED cli token `name` (e.g. `"--seed"` or
+    `"-s"`) selects, or -1. `Spec.long`/`Spec.short` are bare, so this is the
+    one place that adds `--`/`-` to compare against an argv token (`_spec_
+    label` is the other, for display -- both read the same rule)."""
+    mut i: int = 0
+    while i < len(p.specs):
+        s: Spec = p.specs[i]
+        if "--" + s.long == name:
+            return i
+        if len(s.short) > 0 and "-" + s.short == name:
+            return i
+        i += 1
+    return -1
+
+
+task _to_int(text: str, name: str) -> int ! ArgError:
+    """`text` as an integer, or an ArgError naming the option it came from.
+
+    Written here rather than reached for as a builtin because the ERROR is half
+    the point: a bad `--count=x` must say which option was wrong, which a
+    conversion returning a sentinel could not."""
+    if len(text) == 0:
+        fail ArgError(f"{name}: expected an integer, got an empty value")
+    mut i: int = 0
+    mut sign: int = 1
+    if text[0] == "-":
+        if len(text) == 1:
+            fail ArgError(f"{name}: expected an integer, got '-'")
+        sign = -1
+        i = 1
+    mut n: int = 0
+    mut ndigits: int = 0
+    while i < len(text):
+        c: str = text[i]
+        if not c.isdigit():
+            fail ArgError(f"{name}: expected an integer, got '{text}'")
+        ndigits += 1
+        if ndigits > 18:
+            # BOUNDED, because argv is untrusted and velo's int wraps: without
+            # this, `--count=99999999999999999999999` came back as a plausible
+            # 200376420520689663 rather than a message. 18 digits cannot
+            # overflow int64 and lose nothing a command line needs. It is the
+            # one bad `--count` that would otherwise stay quiet, while the
+            # three rejections around it exist precisely to speak.
+            fail ArgError(f"{name}: integer out of range: '{text}'")
+        n = n * 10 + (ord(c) - 48)
+        i += 1
+    return n * sign
+
+
+task _to_float(text: str, name: str) -> float ! ArgError:
+    """`text` as a float, or an ArgError naming the option it came from --
+    the `_to_int` pattern, reached for the builtin `float()` conversion
+    (`ValueError`) rather than a hand-rolled scan since a float's grammar
+    (sign, digits, one optional `.`, an optional exponent) is not worth
+    reimplementing a second time for the same reason the error must still
+    name the OPTION, not just the bad text."""
+    match float(text):
+        case ValueError(msg, code):
+            fail ArgError(f"{name}: expected a number, got '{text}'")
+        case v:
+            return v
+
+
+task parse(p: Parser, argv: List[str]) -> Args ! ArgError:
+    """Parse `argv` against `p`'s specs.
+
+    Accepts `--long`, `--long=value`, `--long value`, and the short forms `-s`
+    and `-s value`. A bare `--` ends option parsing: everything after it is
+    positional, which is how a positional that looks like an option gets
+    through. `-h` and `--help` are recognised without a spec — UNLESS a spec
+    claims them (see below) — and reported by `has_help()`, so a program need
+    not declare the one option every program has.
+
+    Every declared option is seeded with its default first, so a getter never
+    depends on whether the option appeared.
+
+    Also true, and easier to meet than to guess: a repeated option is
+    LAST-WINS (`--count=1 --count=2` is 2); options may appear AFTER
+    positionals (GNU-style, so `file --verbose` sets the flag); a bare `-` is a
+    POSITIONAL by the stdin convention, not an option; `=` splits a LONG option
+    only, so `-n=5` is REJECTED as an unknown option rather than quietly
+    meaning `-n` with the value "=5" (this parser has no attached-value short
+    form at all — a short option's value is the next argument); a leading `+` in a
+    VALUE (`--count=+5`) is rejected where Python's `int()` would take it,
+    while the argv token `+5` is an ordinary positional. `-h`/`--help` are recognised ONLY when no spec
+    claims them, so a program may declare its own `-h` (a `--host`, say)
+    without losing it."""
+    mut flags: Dict[str, bool] = {}
+    mut ints: Dict[str, int] = {}
+    mut strs: Dict[str, str] = {}
+    mut floats: Dict[str, float] = {}
+    mut positional: List[str] = []
+    mut saw_help: bool = False
+
+    # VALIDATE THE SPECS FIRST. The makers do no checking -- an earlier
+    # docstring claimed they "fix the invariants the parser relies on", which
+    # they never did -- so a malformed or duplicated declaration used to go
+    # silently wrong: `opt_int("", ...)` left an option that could never match
+    # (its name reaching the parser as a positional), and two specs sharing a
+    # long name seeded two different value dicts under one key, so one
+    # spelling reported "takes no value" while the other worked. `parse` is
+    # already fallible, so saying so costs nothing at the type level.
+    #
+    # gitea #187 (DEC-CLS-7): names are BARE now (`Spec`'s own docstring), so
+    # the one new invariant is a LEADING DASH -- a caller who still writes the
+    # pre-#187 `opt_int("--seed", ...)` gets a loud ArgError here rather than
+    # an option that silently never matches an argv token (`_find_spec` would
+    # add a SECOND `--`, so `--seed` in argv would never find it).
+    mut vi: int = 0
+    while vi < len(p.specs):
+        v: Spec = p.specs[vi]
+        if len(v.long) == 0 or v.long.startswith("-"):
+            fail ArgError(f"spec '{v.long}': option name must be bare " +
+                          "(no leading '-') -- the library adds the dashes")
+        if len(v.short) > 0 and v.short.startswith("-"):
+            fail ArgError(f"spec '{v.long}': short name must be bare " +
+                          "(no leading '-') -- the library adds the dash")
+        mut vj: int = 0
+        while vj < vi:
+            w: Spec = p.specs[vj]
+            if w.long == v.long:
+                fail ArgError(f"spec '{v.long}': declared twice")
+            if len(v.short) > 0 and w.short == v.short:
+                # Built with `+`: velo does not concatenate ADJACENT string
+                # literals the way C and Python do.
+                msg: str = f"spec '{v.long}': short form '{v.short}'"
+                fail ArgError(msg + f" is already used by '{w.long}'")
+            vj += 1
+        vi += 1
+
+    mut si: int = 0
+    while si < len(p.specs):
+        s: Spec = p.specs[si]
+        match s.kind:
+            case Kind.FLAG:
+                flags[s.long] = False
+            case Kind.INT:
+                ints[s.long] = s.def_int
+            case Kind.STR:
+                strs[s.long] = s.def_str
+            case Kind.FLOAT:
+                floats[s.long] = s.def_float
+        si += 1
+
+    mut i: int = 0
+    mut only_positional: bool = False
+    while i < len(argv):
+        a: str = argv[i]
+        if only_positional:
+            positional.append(a)
+            i += 1
+            continue
+        if a == "--":
+            only_positional = True
+            i += 1
+            continue
+        if (a == "-h" or a == "--help") and _find_spec(p, a) < 0:
+            saw_help = True
+            i += 1
+            continue
+        if not a.startswith("-") or a == "-":
+            # A bare "-" is a positional by convention (stdin), not an option.
+            positional.append(a)
+            i += 1
+            continue
+
+        mut name: str = a
+        mut inline: str = ""
+        mut has_inline: bool = False
+        # `=` splits a LONG option only. There is no attached-value short form
+        # here (a short option's value is the next argument), so `-n=5` falls
+        # through as the unknown option "-n=5" -- which is a message, where
+        # accepting it silently as either 5 or "=5" would be a guess.
+        eq: int = -1
+        if a.startswith("--"):
+            eq = a.find("=")
+        if eq > 0:
+            name = a[0:eq]
+            inline = a[eq + 1:len(a)]
+            has_inline = True
+
+        idx: int = _find_spec(p, name)
+        if idx < 0:
+            fail ArgError(f"unknown option '{name}'")
+        s: Spec = p.specs[idx]
+
+        match s.kind:
+            case Kind.FLAG:
+                if has_inline:
+                    fail ArgError(f"{name}: takes no value")
+                flags[s.long] = True
+            case Kind.INT:
+                mut text: str = inline
+                if not has_inline:
+                    if i + 1 >= len(argv):
+                        fail ArgError(f"{name}: expected a value")
+                    i += 1
+                    text = argv[i]
+                # A LOCAL, not `ints[s.long] = _to_int(...)!` directly: the C
+                # backend declines a `!` result assigned straight into a
+                # subscript (measured, and minimised to `d["k"] = f()!`).
+                # Through a temporary it lowers, so this shape is what keeps
+                # the module native.
+                got: int = _to_int(text, name)!
+                ints[s.long] = got
+            case Kind.STR:
+                mut text2: str = inline
+                if not has_inline:
+                    if i + 1 >= len(argv):
+                        fail ArgError(f"{name}: expected a value")
+                    i += 1
+                    text2 = argv[i]
+                strs[s.long] = text2
+            case Kind.FLOAT:
+                mut text3: str = inline
+                if not has_inline:
+                    if i + 1 >= len(argv):
+                        fail ArgError(f"{name}: expected a value")
+                    i += 1
+                    text3 = argv[i]
+                # A LOCAL, not `floats[s.long] = _to_float(...)!` directly —
+                # the same C-backend `!`-into-a-subscript decline `_to_int`'s
+                # own comment above names.
+                gotf: float = _to_float(text3, name)!
+                floats[s.long] = gotf
+        i += 1
+
+    return Args(flags, ints, strs, floats, positional, saw_help)
+
+
+task _spec_label(s: Spec) -> str:
+    """The left column of a help line: `-s, --long VALUE`. Builds the DASHED
+    display form from `s`'s bare `short`/`long` -- the same rule `_find_spec`
+    applies at match time, so the two can never disagree on what a spec is
+    called (gitea #187, DEC-CLS-7)."""
+    mut head: str = ""
+    dashed_long: str = "--" + s.long
+    if len(s.short) > 0:
+        head = f"-{s.short}, {dashed_long}"
+    else:
+        head = f"    {dashed_long}"
+    match s.kind:
+        case Kind.FLAG:
+            return head
+        case Kind.INT:
+            return f"{head} N"
+        case Kind.FLOAT:
+            return f"{head} X"
+        case _:
+            # Kind.STR, folded into the catch-all rather than named beside it:
+            # an enum `match` has no exhaustiveness check, so a fourth named
+            # arm would still leave a path off the end of this `-> str` task
+            # — and a named arm PLUS a catch-all is the same string written
+            # twice.
+            return f"{head} VALUE"
+
+
+task _pad(text: str, width: int) -> str:
+    """`text` padded with spaces to `width` (unchanged if already wider)."""
+    mut out: str = text
+    while len(out) < width:
+        out = out + " "
+    return out
+
+
+task format_usage(p: Parser) -> str:
+    """The one-line usage summary."""
+    mut line: str = f"usage: {p.prog}"
+    if len(p.specs) > 0:
+        line = line + " [options]"
+    return line + " [args...]"
+
+
+task format_help(p: Parser) -> str:
+    """The full help text: usage, the description, then one line per option.
+
+    NAMED `format_help` RATHER THAN `help`, for two reasons that agree: it is
+    what Python's argparse calls the same thing, and a module task called
+    `help` would be SHADOWED by the `help` parameter every spec maker takes --
+    which the C backend declines to lower (measured: a parameter shadowing a
+    module task name makes the enclosing statement decline). The shadowing is
+    legal velo and runs fine on the VM; avoiding it here keeps this module
+    native on both backends.
+
+    Returned rather than printed, and `-h` is never acted on by this module —
+    a library that wrote to stdout or exited would take both decisions away
+    from `main`."""
+    mut out: str = format_usage(p) + "\n"
+    if len(p.about) > 0:
+        out = out + "\n" + p.about + "\n"
+    out = out + "\noptions:\n"
+    mut width: int = 0
+    mut i: int = 0
+    while i < len(p.specs):
+        w: int = len(_spec_label(p.specs[i]))
+        if w > width:
+            width = w
+        i += 1
+    if len("-h, --help") > width:
+        width = len("-h, --help")
+    i = 0
+    while i < len(p.specs):
+        s: Spec = p.specs[i]
+        mut tail: str = s.help
+        match s.kind:
+            case Kind.FLAG:
+                tail = s.help
+            case Kind.INT:
+                tail = f"{s.help} (default: {s.def_int})"
+            case Kind.STR:
+                tail = f"{s.help} (default: {s.def_str})"
+            case Kind.FLOAT:
+                tail = f"{s.help} (default: {s.def_float})"
+        out = out + "  " + _pad(_spec_label(s), width) + "  " + tail + "\n"
+        i += 1
+    # Only when no spec claims it -- otherwise the option appears twice, once
+    # from the spec loop above and once here.
+    # WHICHEVER SPELLING IS STILL FREE. Both-or-neither hid `--help` from the
+    # help text whenever a spec claimed only `-h` (a `--host`, say) -- while
+    # `parse` still honoured `--help`, so the text disagreed with the parser.
+    if _find_spec(p, "--help") < 0 and _find_spec(p, "-h") < 0:
+        out = out + "  " + _pad("-h, --help", width) + "  show this help\n"
+    elif _find_spec(p, "--help") < 0:
+        out = out + "  " + _pad("    --help", width) + "  show this help\n"
+    return out

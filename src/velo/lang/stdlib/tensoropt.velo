@@ -1,0 +1,1092 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `tensoropt` standard-library module: `@tensor_opt`, a task item
+# macro (TM-S3 precedent, `autograd.velo`'s `@grad`) performing ONLY
+# common-subexpression elimination (CSE) over a decorated task's body,
+# written entirely in velo over the curated `ast` surface (gitea #204).
+# This is NOT a C emitter pass: it runs in the macro system's pre-Pass-1
+# synthesis band, the same band `@grad`/`@elementwise` already run in, and
+# like them it NEVER sees a resolved type -- every decision below is
+# SYNTACTIC.
+#
+# WHY A SIBLING, NOT AN IN-PLACE REWRITE (the TM-S3 contract, `ast.velo`'s
+# own `TaskDecl` doc): a task-decorating item macro's `TaskDecl` output is
+# always APPENDED as a new top-level sibling, never substituted for the
+# decorated task. `@tensor_opt` therefore builds `<name>_opt`: the
+# ORIGINAL task is left completely untouched, and the sibling carries the
+# rewritten body. This is also EXACTLY the shape the correctness
+# requirement needs (docs/tensor-macro-design.md section 17, "macro vs
+# no-macro"): a pin calls both `<name>` and `<name>_opt` with the same
+# arguments and asserts bit-identical results.
+#
+# WHY ONLY CSE, AND WHY THIS SCOPE (gitea #204, docs/tensor-macro-
+# design.md section 17 -- read that section before touching this file):
+# an earlier version of this module additionally did constant folding,
+# dead-code elimination and a syntactic type-inference environment to
+# admit tensor METHOD calls as CSE candidates. Four independent review
+# rounds found 21 concrete soundness breaks in that design (one every
+# round, the last as late as the fourth), each fixed in turn, until a
+# ruling decided the right response to "every round still finds one more"
+# was to SCOPE DOWN rather than patch again. This file is the result: a
+# much smaller surface, chosen so the soundness argument below can be
+# read in one sitting and does not depend on any type inference at all.
+# docs/tensor-macro-design.md section 17.6 records what each removed
+# piece needs if it is ever rebuilt.
+#
+# THE SOUNDNESS ARGUMENT, in full (see docs/tensor-macro-design.md
+# section 17.3 for the long form with every review finding cross-
+# referenced):
+#
+#   1. A CSE CANDIDATE's every LEAF is either a literal, or an
+#      identifier that is a SAFE LEAF: a task parameter or a top-level
+#      `Let`, each with an EXPLICIT `Tensor[...]`/`int`/`float`/`bool`/
+#      `str` type annotation, that is never the target of any `Assign`
+#      anywhere in the task and never `Let`-bound a second time. A safe
+#      leaf's VALUE is therefore the same at every point in the task's
+#      execution -- there is no reassignment for it to be "stale"
+#      relative to, so two occurrences of the identical expression over
+#      safe leaves provably compute the identical VALUE (not merely
+#      "the same unless something changed it," because nothing CAN
+#      change it). An identifier that is reassigned anywhere, or whose
+#      type cannot be read off an explicit annotation (its kind would
+#      otherwise have to be INFERRED -- the single largest source of the
+#      21 findings), is simply never admitted as a leaf; an expression
+#      that reads anything else is never pure, never a candidate, and is
+#      left completely untouched.
+#   2. Every OPERATOR is in a closed WHITELIST of pure elementwise
+#      arithmetic: `Binary` `+`/`-`/`*` and unary `-`, nothing else. No
+#      method call, no free-function call, no `Index`/`MultiIndex`/
+#      `Attr` read, no container literal, no `!`-propagate. In
+#      particular NO tensor method (`.relu()`, `.sum()`, `.matmul(..)`,
+#      a view) is ever admitted: every one of those needs a type check
+#      to tell a built-in Tensor operation apart from a user struct's
+#      own identically-named, possibly side-effecting method or
+#      overloaded operator (reviews B6/N2/N3/R1/R2/R4-1, all five about
+#      exactly this), and this module no longer does ANY type inference
+#      to make that check -- so it does not admit the shapes that would
+#      need one. `+`/`-`/`*`/unary-`-` are the one class of operator
+#      this language gives NO user struct the ability to override here:
+#      see `_topt_is_pure`'s own doc for why that still has to be
+#      checked, not merely assumed.
+#   3. The BLOCK the two occurrences sit in must be straight-line: the
+#      task's own TOP-LEVEL statement list, and ONLY if that list
+#      contains no `if`/`while`/`for`/`Block`/`Opaque` ANYWHERE (not
+#      merely between the two occurrences -- anywhere at all). A task
+#      with any control flow at the top level is left COMPLETELY
+#      untouched; this is coarser than strictly necessary but removes an
+#      entire axis of the 21 findings (branch-conditional type/liveness
+#      facts, `Opaque` constructs such as `match`/`defer` hiding a
+#      read/write from every collector in this module) at once.
+#   4. Even with (1)-(3), a `Binary` ARITHMETIC expression over tensor
+#      leaves still ALLOCATES a fresh tensor each time it runs -- so
+#      merging two occurrences makes their result names ALIAS one
+#      object for the rest of the block, same as the removed design's
+#      own aliasing hazard (review B5/N5). The fix is unchanged:
+#      `_topt_stmt_is_risky` flags an in-place write to ANYTHING (not a
+#      bare-identifier `Assign` target) or a statement containing any
+#      call, and a merge is only performed when nothing risky exists
+#      from the FIRST occurrence's own statement to the END of the
+#      block (not merely between the two occurrences -- review B5's own
+#      correction, re-derived identically here).
+#   5. Hygiene: the compiler's own macro-binder renaming
+#      (`___X___<id>`) protects a TEMPLATE macro's binders spliced
+#      inline at an invocation site, but NOT a task-decorating item
+#      macro's brand-new sibling declaration (review B7) -- a hoisted
+#      temp's name is chosen to avoid every name the task's own source
+#      binds or reads, deep, falling back to the next candidate name on
+#      a collision.
+#   6. A top-level `Let` that SHADOWS a parameter, the task's own name,
+#      OR ANY outer name a read demonstrably precedes is never treated
+#      as introducing a safe leaf -- the WHOLE task is left untouched
+#      instead (`_topt_let_shadows_outer_name` + `_topt_read_before_
+#      let`, gitea #204 review finding D3, post-ship hardening, two
+#      rounds). Without this, a read of the shadowed name before the Let
+#      (the OUTER binding) and a read after (the NEW local) looked like
+#      the same safe leaf to `_topt_safe_leaves`, so two textually-
+#      identical expressions that compute DIFFERENT values at their two
+#      sites could be merged. `_topt_let_shadows_outer_name` catches a
+#      parameter or the task's own name UNCONDITIONALLY (the only two
+#      outer-name spellings this macro can enumerate from `td` alone);
+#      `_topt_read_before_let` catches the GENERAL case -- ANY outer
+#      name, a module-level `const` included -- by asking only whether
+#      the SAME SPELLING is read by an earlier statement, which needs no
+#      enumeration of what lies outside the task at all -- including
+#      the Let's own initializer (`g: int = g + a`). Neither needs
+#      visibility into the surrounding module. `_topt_read_before_let`'s
+#      TRUE answer is now PINNED end to end (gitea #355, fixed in
+#      typecheck_macro.c's item-macro hygiene-rename: a binder that ALSO
+#      denotes a parameter or a VISIBLE top-level declaration is left
+#      completely unrenamed, rather than renaming only the binder
+#      occurrence and leaving every other occurrence -- including a
+#      read of the OUTER binding -- pointing at a name nothing binds;
+#      an INVISIBLE match is renamed like any other local, since it
+#      never denoted anything reachable). Before that fix, no
+#      compiling `@tensor_opt` program could ever reach this predicate's
+#      TRUE answer at all: sibling reification itself failed outright on
+#      the general read-before-a-shadow shape, masking this point's own
+#      correctness argument from ever being exercised.
+#   7. A statement that would otherwise be admitted (`Let`/`Assign`/
+#      `ExprStmt`/`Return`/`Fail`) but whose OWN expression contains an
+#      `Opaque` node ANYWHERE -- not only at the statement's top level --
+#      also disables the whole task (`_topt_stmt_has_opaque`, gitea #204
+#      review finding D2, post-ship hardening). A ternary, a
+#      comprehension or a lambda buried inside an admitted statement's
+#      bound expression used to be invisible to the straight-line gate,
+#      even though point 3 already promised "Opaque ANYWHERE".
+#
+# WHAT THIS MODULE DOES NOT CLAIM: merging two allocating expressions can
+# let a program SUCCEED where the unmerged original would have failed a
+# SECOND allocation under a tight memory cap (review R4-2) -- ruled out
+# of scope (DEC-TM-45, docs/tensor-macro-design.md): every optimizing
+# compiler has this property, and "identical peak memory" was never part
+# of what CSE promises, only "identical values, or identical faults, for
+# identical inputs." Identical here means identical VALUES or identical
+# FAULT TEXT; a fault's reported POSITION is not promised to match --
+# every statement in the `_opt` sibling is MACRO-GENERATED (`reify`
+# drops positions, gitea #358), so a fault raised from inside it points
+# at the SIBLING TASK's own declaration line, never at the line the
+# corresponding statement occupies in the undecorated original.
+"""tensoropt: `@tensor_opt`, a task item macro performing ONLY common-
+subexpression elimination over pure elementwise tensor arithmetic,
+entirely in velo (tensor macro epic residue, gitea #204). Builds a
+`<name>_opt` sibling; the decorated task itself is untouched. See this
+module's own header for the full soundness argument and for why
+constant folding, dead-code elimination and a type-inference
+environment were REMOVED after four independent review rounds, rather
+than patched again.
+
+@author Velo"""
+
+from ast import *
+
+
+# ---------------------------------------------------------------------------
+# Is a type annotation one this module trusts WITHOUT inference: `Tensor`
+# (any dtype/shape) or one of the four primitives with no possible
+# operator override.
+# ---------------------------------------------------------------------------
+
+
+@macro
+task _topt_is_recognized_type(t: Type) -> bool:
+    """Is `t` `Tensor[...]` (any dtype/shape) or one of `int`/`float`/
+    `bool`/`str`? The ONLY type shapes this module ever trusts for a
+    leaf, read directly off an EXPLICIT annotation -- never inferred
+    from an initializer (see this module's header, point 1)."""
+    return (t.name == "Tensor" or t.name == "int" or t.name == "float" or
+            t.name == "bool" or t.name == "str")
+
+
+# ---------------------------------------------------------------------------
+# Scope gate: the task's top-level body must be straight-line (no
+# control flow, no uncurated node, ANYWHERE -- including nested inside an
+# otherwise-admitted statement's own expression, gitea #204 review
+# finding D2).
+# ---------------------------------------------------------------------------
+
+
+@macro
+task _topt_expr_has_opaque(e: Expr) -> bool:
+    """Does `e` contain an `Opaque` node anywhere -- at its own root or
+    nested inside any subexpression? `Opaque` is the curated `ast`
+    surface's stability valve for every uncurated shape (a ternary, a
+    comprehension, a lambda, or anything `ast.h` grows later) -- this
+    module's header, point 3, requires "no Opaque ANYWHERE", and that
+    has to mean anywhere in the EXPRESSION TREE, not merely at a
+    statement's own top level: `_topt_body_is_straight_line`'s per-
+    statement match only looks at the STATEMENT's own kind, so an
+    otherwise-admitted `Let`/`Assign`/`ExprStmt`/`Return`/`Fail` whose
+    bound/tested EXPRESSION itself contains a ternary or a comprehension
+    used to sail straight through it (gitea #204 review finding D2) --
+    this walker is what closes that gap. Every `Expr` variant that can
+    carry a nested expression is walked; a bare leaf
+    (`Ident`/`Int`/`Float`/`Str`/`Bool`/`NoneLit`) is never opaque
+    itself. The catch-all follows this module's own DEC-TM-26 precedent
+    (an uncurated shape is the CONSERVATIVE default, never the
+    permissive one): a future `Expr` variant this function has not been
+    taught about is treated as opaque, not as safe."""
+    match e:
+        case Opaque(handle, pos):
+            return True
+        case Ident(name, pos, builtin):
+            return False
+        case Int(text, pos):
+            return False
+        case Float(text, pos):
+            return False
+        case Str(text, pos):
+            return False
+        case Bool(value, pos):
+            return False
+        case NoneLit(pos):
+            return False
+        case Binary(op, lhs, rhs, pos):
+            return (_topt_expr_has_opaque(lhs) or
+                    _topt_expr_has_opaque(rhs))
+        case Unary(op, operand, pos):
+            return _topt_expr_has_opaque(operand)
+        case Call(callee, cargs, ckwargs, pos):
+            if _topt_expr_has_opaque(callee):
+                return True
+            mut i: int = 0
+            while i < len(cargs):
+                if _topt_expr_has_opaque(cargs[i]):
+                    return True
+                i += 1
+            # gitea #323 S3: `Call.kwargs` is now curated -- before, ANY
+            # keyword argument made the WHOLE call `Opaque`, caught by the
+            # top `case Opaque(handle, pos): return True` arm. A kwarg's own
+            # VALUE can carry an Opaque subexpression exactly as a
+            # positional argument can, so it must be walked the same way
+            # or this function's own documented invariant ("every
+            # subexpression is walked") silently stops holding for it.
+            mut ki: int = 0
+            while ki < len(ckwargs):
+                if _topt_expr_has_opaque(ckwargs[ki].value):
+                    return True
+                ki += 1
+            return False
+        case Attr(base, name2, pos):
+            return _topt_expr_has_opaque(base)
+        case Index(base2, index, pos):
+            return (_topt_expr_has_opaque(base2) or
+                    _topt_expr_has_opaque(index))
+        case MultiIndex(base3, indices, pos):
+            if _topt_expr_has_opaque(base3):
+                return True
+            mut j: int = 0
+            while j < len(indices):
+                if _topt_expr_has_opaque(indices[j]):
+                    return True
+                j += 1
+            return False
+        case Propagate(value2, pos):
+            return _topt_expr_has_opaque(value2)
+        case ListLit(elements, pos):
+            mut k: int = 0
+            while k < len(elements):
+                if _topt_expr_has_opaque(elements[k]):
+                    return True
+                k += 1
+            return False
+        case TupleLit(elements2, pos):
+            mut m: int = 0
+            while m < len(elements2):
+                if _topt_expr_has_opaque(elements2[m]):
+                    return True
+                m += 1
+            return False
+        case _:
+            return True
+
+
+@macro
+task _topt_stmt_has_opaque(s: Stmt) -> bool:
+    """Does `s`'s OWN expression(s) contain an `Opaque` node anywhere --
+    a `Let`'s initializer, an `Assign`'s target AND value, a bare
+    `ExprStmt`'s value, a `Return`'s value, or a `Fail`'s value? Called
+    on every statement `_topt_body_is_straight_line` would otherwise
+    admit, closing gitea #204 review finding D2 (a ternary/comprehension/
+    lambda buried inside an admitted statement's own expression used to
+    be invisible to the straight-line gate, even though this module's
+    header already promised "Opaque ANYWHERE"). The catch-all follows
+    the same DEC-TM-26 conservative-default precedent as
+    `_topt_expr_has_opaque`; in practice `_topt_body_is_straight_line`
+    has already narrowed `s` to one of the six admitted statement kinds
+    before this runs."""
+    match s:
+        case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+            if has_init:
+                return _topt_expr_has_opaque(init)
+            return False
+        case Assign(target, op, value, pos):
+            return (_topt_expr_has_opaque(target) or
+                    _topt_expr_has_opaque(value))
+        case ExprStmt(value2, pos):
+            return _topt_expr_has_opaque(value2)
+        case Return(has_value, value3, pos):
+            if has_value:
+                return _topt_expr_has_opaque(value3)
+            return False
+        case Fail(value4, pos):
+            return _topt_expr_has_opaque(value4)
+        case Pass(pos):
+            return False
+        case _:
+            return True
+
+
+@macro
+task _topt_body_is_straight_line(stmts: List[Stmt]) -> bool:
+    """Is every statement in `stmts` a `Let`/`Assign`/`ExprStmt`/
+    `Return`/`Fail`/`Pass` -- NO `If`/`While`/`For`/`Block`/`Opaque`
+    anywhere in the list, INCLUDING nested inside one of those six
+    statement kinds' own expressions (gitea #204 review finding D2,
+    `_topt_stmt_has_opaque`)? See this module's header, point 3: a task
+    whose top-level body is not entirely straight-line is left
+    completely untouched by this macro."""
+    mut i: int = 0
+    while i < len(stmts):
+        match stmts[i]:
+            case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+                pass
+            case Assign(target, op, value, pos):
+                pass
+            case ExprStmt(value, pos):
+                pass
+            case Return(has_value, value, pos):
+                pass
+            case Fail(value, pos):
+                pass
+            case Pass(pos):
+                pass
+            case _:
+                return False
+        if _topt_stmt_has_opaque(stmts[i]):
+            return False
+        i += 1
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Safe leaves: a parameter or a top-level `Let`, explicitly typed, never
+# reassigned, never bound a second time.
+# ---------------------------------------------------------------------------
+
+
+@macro
+task _topt_name_in_list(lst: List[str], name: str) -> bool:
+    """Is `name` an element of `lst`?"""
+    mut i: int = 0
+    while i < len(lst):
+        if lst[i] == name:
+            return True
+        i += 1
+    return False
+
+
+@macro
+task _topt_count_in_list(lst: List[str], name: str) -> int:
+    """How many times does `name` appear in `lst`?"""
+    mut n: int = 0
+    mut i: int = 0
+    while i < len(lst):
+        if lst[i] == name:
+            n += 1
+        i += 1
+    return n
+
+
+@macro
+task _topt_assign_targets(stmts: List[Stmt]) -> List[str]:
+    """Every bare-identifier `Assign` target in `stmts` (top level only
+    -- `_topt_body_is_straight_line` has already refused anything with
+    nested blocks). A non-bare-identifier target (`Index`/`MultiIndex`/
+    `Attr`) contributes nothing here -- it is not a NAME being
+    reassigned, and `_topt_stmt_is_risky` below is what treats it as an
+    in-place write instead."""
+    mut out: List[str] = []
+    mut i: int = 0
+    while i < len(stmts):
+        match stmts[i]:
+            case Assign(target, op, value, pos):
+                match target:
+                    case Ident(name, pos, builtin):
+                        out.append(name)
+                    case _:
+                        pass
+            case _:
+                pass
+        i += 1
+    return out
+
+
+@macro
+task _topt_let_names(stmts: List[Stmt]) -> List[str]:
+    """Every name `stmts` (top level only) binds via `Let`, in order,
+    duplicates included -- used to detect a name `Let`-bound more than
+    once."""
+    mut out: List[str] = []
+    mut i: int = 0
+    while i < len(stmts):
+        match stmts[i]:
+            case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+                out.append(name)
+            case _:
+                pass
+        i += 1
+    return out
+
+
+@macro
+task _topt_let_shadows_outer_name(td: TaskDecl, stmts: List[Stmt]) -> bool:
+    """Does ANY top-level `Let` in `stmts` bind a name that collides
+    with a name OUTSIDE the task's own CSE-local scope -- a parameter of
+    `td`, or `td`'s own declaration name (gitea #204 review finding D3)?
+    `_topt_safe_leaves`'s "explicit annotation, never assigned, Let-
+    bound once" test has no way to tell a Let that SHADOWS an outer
+    binding apart from an ordinary fresh local -- both look identical to
+    it -- so a read of the shadowed name BEFORE the Let (denoting the
+    OUTER binding) and a read AFTER (denoting the new LOCAL) were both
+    being folded into ONE safe leaf, silently merging two expressions
+    that compute DIFFERENT values at the two sites: `task f(a: int) ->
+    int: x: int = a + 1; a: int = 10; y: int = a + 1; return x*100 + y`
+    merges `y` with `x`, giving 202 instead of 211. This decline is
+    UNCONDITIONAL -- it fires whether or not any read actually precedes
+    the Let -- because it is cheap and exact for the two outer-name
+    SPELLINGS this macro can enumerate (`td.params`, `td.name`), and the
+    ruling on this finding is to tighten the gate rather than rely on
+    flow-sensitive reasoning alone. A SUPERSET of this function's own
+    two spellings: `_topt_read_before_let` below catches every ACTUAL
+    shadowing hazard (any outer name, not only a parameter or the task's
+    own), but only when a read demonstrably precedes the shadow; this
+    function additionally declines the "no read before" sub-case for
+    the two spellings it can name directly, which
+    `_topt_read_before_let` cannot (there, no read precedes the Let, so
+    nothing for it to see) -- keeping both is what closes D3 for a
+    parameter unconditionally while `_topt_read_before_let` closes it in
+    general."""
+    mut i: int = 0
+    while i < len(stmts):
+        match stmts[i]:
+            case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+                if name == td.name:
+                    return True
+                mut pi: int = 0
+                while pi < len(td.params):
+                    if td.params[pi].name == name:
+                        return True
+                    pi += 1
+            case _:
+                pass
+        i += 1
+    return False
+
+
+@macro
+task _topt_stmt_reads_name(s: Stmt, name: str) -> bool:
+    """Does `s` READ `name` anywhere in its own expression(s), via the
+    SAME deep `_topt_collect_idents` walker hygiene already uses -- a
+    `Let`'s initializer, an `Assign`'s target AND value, a bare
+    `ExprStmt`'s value, a `Return`'s value, or a `Fail`'s value? A
+    `Let`'s OWN bound name is never counted as a read of itself here --
+    binding is not reading -- which is what lets `_topt_read_before_let`
+    below ask "is `name` read by an EARLIER statement" without this
+    function also answering yes for the shadowing statement itself."""
+    match s:
+        case Let(name2, mutable, has_type, type_ann, has_init, init, pos):
+            if has_init:
+                return _topt_name_in_list(_topt_collect_idents(init), name)
+            return False
+        case Assign(target, op, value, pos):
+            return (_topt_name_in_list(_topt_collect_idents(target), name) or
+                    _topt_name_in_list(_topt_collect_idents(value), name))
+        case ExprStmt(value2, pos):
+            return _topt_name_in_list(_topt_collect_idents(value2), name)
+        case Return(has_value, value3, pos):
+            if has_value:
+                return _topt_name_in_list(_topt_collect_idents(value3), name)
+            return False
+        case Fail(value4, pos):
+            return _topt_name_in_list(_topt_collect_idents(value4), name)
+        case Pass(pos):
+            return False
+        case _:
+            return True
+
+
+@macro
+task _topt_read_before_let(stmts: List[Stmt]) -> bool:
+    """Does ANY top-level `Let` in `stmts` bind a name that is READ by
+    an EARLIER statement (gitea #204 review finding D3, post-ship
+    hardening round 2)? This is the GENERAL form of the shadowing
+    hazard `_topt_let_shadows_outer_name` above only half-closes: a read
+    before a `Let` denotes whatever binding is visible at that point --
+    a parameter, a module-level `const`, or (in a program this macro
+    never has to reason about, because the ORIGINAL task would already
+    be rejected on its own) nothing at all -- and a read after the SAME
+    `Let` denotes the new LOCAL. `_topt_safe_leaves` cannot tell those
+    two reads apart (both are just "the name `X`"), so folding them into
+    one safe leaf silently merges two expressions that compute DIFFERENT
+    values at their two sites: `x: int = g + a; g: int = 10; y: int = g
+    + a` would merge `y` with `x`, using the PRE-shadow value of `g` for
+    both. Unlike the parameter/task-name check above, this needs NO
+    enumeration of what `g` denotes outside the task -- it only asks
+    whether the SAME SPELLING is read before its own `Let`, which is
+    answerable purely from `stmts` -- so it also closes the shadowing
+    hazard for a module-level `const`, or any other outer name this
+    macro has no way to enumerate (docs/tensor-macro-design.md section
+    17.1 point 1 and section 17.7). This predicate does NOT by itself
+    distinguish WHY a name denotes something before its own `Let` --
+    gitea #355 (section 17.2) used to separately mean a program with an
+    ACTUAL read-before-shadow failed sibling reification outright,
+    before this predicate's own answer ever mattered for a compiled
+    program. The scan includes the Let's OWN initializer (`j <= i`):
+    `g: int = g + a` reads the OUTER `g` on its right-hand side and binds
+    the local on its left (focused review, gitea #204). PINNED end to
+    end since gitea #355's fix (typecheck_macro.c's item-macro hygiene-
+    rename now leaves a binder that also denotes a parameter or a
+    VISIBLE top-level declaration completely unrenamed, so a reified
+    sibling with an actual read-before-shadow compiles and runs
+    identically to its undecorated original): `tests/lang_cases/
+    codegen.velo`'s `tensor_opt_const_shadow_read_before_let_declines_
+    whole_task_exact` and `tensor_opt_self_init_shadow_declines_whole_
+    task_exact` are the module-const-shadow and self-initializer
+    end-to-end pins, each with an absolute count proving the two reads
+    of `g` survive TWICE, unmerged -- `+ a)`, not `g + a`, in the
+    emitted C: the checker's own unconditional const-fold turns the
+    PRE-shadow read of module-const `g` into the literal `5` (`5 + a`),
+    so the two occurrences are `(5 + a)` and `(g + a)`, both ending
+    `+ a)`."""
+    mut i: int = 0
+    while i < len(stmts):
+        match stmts[i]:
+            case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+                mut j: int = 0
+                while j <= i:
+                    if _topt_stmt_reads_name(stmts[j], name):
+                        return True
+                    j += 1
+            case _:
+                pass
+        i += 1
+    return False
+
+
+@macro
+task _topt_safe_leaves(params: List[Param], stmts: List[Stmt]) -> List[str]:
+    """Every name this module trusts as a CSE-candidate LEAF (this
+    module's header, point 1): a parameter, or a top-level `Let`, each
+    with an EXPLICIT recognized type annotation, that is never the
+    target of a plain `Assign` anywhere in `stmts` and -- for a `Let`
+    name -- bound exactly once. No type is ever INFERRED: a parameter or
+    `Let` with no annotation, or one this module does not recognize, is
+    simply never a safe leaf, regardless of what it is initialised
+    from."""
+    assigned: List[str] = _topt_assign_targets(stmts)
+    let_names: List[str] = _topt_let_names(stmts)
+    mut out: List[str] = []
+    mut pi: int = 0
+    while pi < len(params):
+        p: Param = params[pi]
+        if (p.has_type and _topt_is_recognized_type(p.type_ann) and
+                not _topt_name_in_list(assigned, p.name)):
+            out.append(p.name)
+        pi += 1
+    mut i: int = 0
+    while i < len(stmts):
+        match stmts[i]:
+            case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+                if (has_type and _topt_is_recognized_type(type_ann) and
+                        not _topt_name_in_list(assigned, name) and
+                        _topt_count_in_list(let_names, name) == 1):
+                    out.append(name)
+            case _:
+                pass
+        i += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Purity -- the closed elementwise-arithmetic whitelist, over safe leaves
+# only.
+# ---------------------------------------------------------------------------
+
+
+@macro
+task _topt_is_pure(safe_leaves: List[str], e: Expr) -> bool:
+    """Is `e` built ENTIRELY from literals and safe-leaf `Ident`s,
+    combined only via `+`/`-`/`*`/unary-`-` (this module's header, point
+    2)? No method call, no free-function call, no `Index`/`MultiIndex`/
+    `Attr` read, no container literal, no `!`-propagate -- every one of
+    those is excluded ON PURPOSE, not merely unimplemented: admitting
+    any of them is exactly what four review rounds spent finding ways to
+    break, each time because telling a built-in operation apart from a
+    user one needs a type check this module no longer performs. `+`/
+    `-`/`*`/unary-`-` are safe with NO type check only because this
+    language gives no user `struct` the ability to overload them
+    OUTSIDE the closed dunder set (`__add__`/`__sub__`/`__mul__`/
+    `__neg__`) -- which is exactly why `_topt_safe_leaves` additionally
+    requires every leaf to carry an EXPLICIT `Tensor`/primitive
+    annotation: an operator over two VALUES OF THOSE TYPES can never
+    reach a user dunder, because neither a built-in `Tensor` nor a
+    primitive scalar can define one. An untyped (inferred) leaf is
+    already excluded at the source (`_topt_safe_leaves` never admits
+    one), so this function does not need to re-check types itself --
+    it only has to trust the SET it is handed."""
+    match e:
+        case Int(text, pos):
+            return True
+        case Float(text, pos):
+            return True
+        case Ident(name, pos, builtin):
+            return _topt_name_in_list(safe_leaves, name)
+        case Binary(op, lhs, rhs, pos):
+            if op == BinOp.ADD or op == BinOp.SUB or op == BinOp.MUL:
+                return (_topt_is_pure(safe_leaves, lhs) and
+                        _topt_is_pure(safe_leaves, rhs))
+            return False
+        case Unary(op, operand, pos):
+            if op == UnOp.NEG:
+                return _topt_is_pure(safe_leaves, operand)
+            return False
+        case _:
+            return False
+
+
+@macro
+task _topt_has_any_ident(e: Expr) -> bool:
+    """Does `e` contain at least one `Ident` anywhere? A literal-only
+    expression (e.g. two occurrences of a bare `5`) is NEVER a CSE
+    candidate (gitea #204 review findings N6/N8): merging two literals
+    is not a real optimization, and doing so for some shapes actively
+    broke native lowering in the removed design -- simplest to exclude
+    the whole class here rather than re-litigate which literal kinds are
+    safe to merge."""
+    match e:
+        case Ident(name, pos, builtin):
+            return True
+        case Binary(op, lhs, rhs, pos):
+            return _topt_has_any_ident(lhs) or _topt_has_any_ident(rhs)
+        case Unary(op, operand, pos):
+            return _topt_has_any_ident(operand)
+        case _:
+            return False
+
+
+@macro
+task _topt_expr_eq(a: Expr, b: Expr) -> bool:
+    """Structural equality over the tiny shape `_topt_is_pure` admits:
+    `Int`/`Float` lexeme equality, `Ident` name equality, `Binary`/
+    `Unary` equality of operator and (recursively) operands. Two
+    expressions outside that shape are never compared here (nothing
+    outside it is ever a candidate in the first place)."""
+    match a:
+        case Int(atext, pos):
+            match b:
+                case Int(btext, pos):
+                    return atext == btext
+                case _:
+                    return False
+        case Float(atext2, pos):
+            match b:
+                case Float(btext2, pos):
+                    return atext2 == btext2
+                case _:
+                    return False
+        case Ident(aname, pos, builtin):
+            match b:
+                case Ident(bname, pos, builtin):
+                    return aname == bname
+                case _:
+                    return False
+        case Binary(aop, alhs, arhs, pos):
+            match b:
+                case Binary(bop, blhs, brhs, pos):
+                    return (aop == bop and _topt_expr_eq(alhs, blhs) and
+                            _topt_expr_eq(arhs, brhs))
+                case _:
+                    return False
+        case Unary(aop2, aoperand, pos):
+            match b:
+                case Unary(bop2, boperand, pos):
+                    return aop2 == bop2 and _topt_expr_eq(aoperand, boperand)
+                case _:
+                    return False
+        case _:
+            return False
+
+
+# ---------------------------------------------------------------------------
+# The mutable-aliasing gate: nothing risky from a candidate's first
+# occurrence to the end of the block (this module's header, point 4).
+# ---------------------------------------------------------------------------
+
+
+@macro
+task _topt_stmt_is_risky(safe_leaves: List[str], s: Stmt) -> bool:
+    """Is `s` anything other than a safe, whitelist-pure read/bind? A
+    `Let`/`Assign`-to-a-bare-identifier whose value is `_topt_is_pure`
+    is NOT risky; an `Assign` to anything else (`Index`/`MultiIndex`/
+    `Attr` -- an in-place write) IS; an `ExprStmt`/`Return`/`Fail` whose
+    value is not whitelist-pure (in particular, ANY call anywhere in it)
+    IS -- a call could mutate a tensor this module has no visibility
+    into, exactly the hazard this module's header, point 4, names.
+    `Pass` is never risky. `_topt_body_is_straight_line` has already
+    refused anything else, so no other `Stmt` shape reaches this
+    function in practice; the catch-all is risky regardless."""
+    match s:
+        case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+            if has_init:
+                return not _topt_is_pure(safe_leaves, init)
+            return False
+        case Assign(target, op, value, pos):
+            match target:
+                case Ident(name2, pos, builtin):
+                    if op == AssignOp.SET:
+                        return not _topt_is_pure(safe_leaves, value)
+                    return True
+                case _:
+                    return True
+        case ExprStmt(value, pos):
+            return not _topt_is_pure(safe_leaves, value)
+        case Return(has_value, value, pos):
+            if has_value:
+                return not _topt_is_pure(safe_leaves, value)
+            return False
+        case Fail(value, pos):
+            return not _topt_is_pure(safe_leaves, value)
+        case Pass(pos):
+            return False
+        case _:
+            return True
+
+
+# ---------------------------------------------------------------------------
+# "Simple binding" classification -- a `Let` or a plain `=` `Assign` to a
+# bare `Ident`, the only statement shape CSE ever rewrites.
+# ---------------------------------------------------------------------------
+
+
+struct _ToptBinding:
+    """The result of classifying one statement: `ok` is `False` for
+    anything but a `Let`/plain-`Assign`-to-a-bare-name; `name`/`expr` are
+    only meaningful when `ok` is `True`."""
+    ok: bool
+    name: str
+    expr: Expr
+
+
+@macro
+task _topt_as_binding(s: Stmt) -> _ToptBinding:
+    """Classify `s`. A `Let` with no initializer, or any other
+    statement shape, is not a binding this module touches."""
+    match s:
+        case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+            if has_init:
+                return _ToptBinding(True, name, init)
+            return _ToptBinding(False, "", Int("0"))
+        case Assign(target, op, value, pos):
+            if op == AssignOp.SET:
+                match target:
+                    case Ident(name2, pos, builtin):
+                        return _ToptBinding(True, name2, value)
+                    case _:
+                        return _ToptBinding(False, "", Int("0"))
+            return _ToptBinding(False, "", Int("0"))
+        case _:
+            return _ToptBinding(False, "", Int("0"))
+
+
+@macro
+task _topt_with_binding_expr(s: Stmt, new_expr: Expr) -> Stmt:
+    """Rebuild `s` (a `Let` or plain `Assign`, per `_topt_as_binding`)
+    with its bound expression replaced by `new_expr`. Only ever called
+    on a statement `_topt_as_binding` already accepted."""
+    match s:
+        case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+            return Let(name, mutable, has_type, type_ann, has_init, new_expr)
+        case Assign(target, op, value, pos):
+            return Assign(target, op, new_expr)
+        case _:
+            return s
+
+
+# ---------------------------------------------------------------------------
+# Hygiene: every name the task's own source binds or reads, deep -- a
+# hoisted temp must collide with none of them.
+# ---------------------------------------------------------------------------
+
+
+@macro
+task _topt_extend(mut dst: List[str], src: List[str]) -> List[str]:
+    """Append every element of `src` onto `dst`, in order, and return
+    `dst`."""
+    mut i: int = 0
+    while i < len(src):
+        dst.append(src[i])
+        i += 1
+    return dst
+
+
+@macro
+task _topt_collect_idents(e: Expr) -> List[str]:
+    """Every `Ident` name reachable from `e`, in no particular order,
+    duplicates allowed."""
+    match e:
+        case Ident(name, pos, builtin):
+            return [name]
+        case Binary(op, lhs, rhs, pos):
+            return _topt_extend(_topt_collect_idents(lhs),
+                                _topt_collect_idents(rhs))
+        case Unary(op, operand, pos):
+            return _topt_collect_idents(operand)
+        case Index(base, index, pos):
+            return _topt_extend(_topt_collect_idents(base),
+                                _topt_collect_idents(index))
+        case MultiIndex(base, indices, pos):
+            mut out: List[str] = _topt_collect_idents(base)
+            mut i: int = 0
+            while i < len(indices):
+                out = _topt_extend(out, _topt_collect_idents(indices[i]))
+                i += 1
+            return out
+        case Attr(base, name2, pos):
+            return _topt_collect_idents(base)
+        case Call(callee, cargs, ckwargs, pos):
+            mut out2: List[str] = _topt_collect_idents(callee)
+            mut j: int = 0
+            while j < len(cargs):
+                out2 = _topt_extend(out2, _topt_collect_idents(cargs[j]))
+                j += 1
+            # gitea #323 S3: a keyword argument's own VALUE can reference
+            # an Ident too (previously unreachable here -- any kwarg made
+            # the whole call `Opaque`, which this walker already treats
+            # as contributing no idents); skipping it would make the
+            # hygiene rename pick a "fresh" name that collides with one
+            # used only inside a kwarg value.
+            mut jk: int = 0
+            while jk < len(ckwargs):
+                out2 = _topt_extend(out2, _topt_collect_idents(ckwargs[jk].value))
+                jk += 1
+            return out2
+        case Propagate(value, pos):
+            return _topt_collect_idents(value)
+        case ListLit(elements, pos):
+            mut out3: List[str] = []
+            mut k: int = 0
+            while k < len(elements):
+                out3 = _topt_extend(out3, _topt_collect_idents(elements[k]))
+                k += 1
+            return out3
+        case TupleLit(elements2, pos):
+            mut out4: List[str] = []
+            mut m: int = 0
+            while m < len(elements2):
+                out4 = _topt_extend(out4, _topt_collect_idents(elements2[m]))
+                m += 1
+            return out4
+        case _:
+            return []
+
+
+@macro
+task _topt_stmt_all_idents(s: Stmt) -> List[str]:
+    """Every name `s` either binds or reads, at the top level (deep
+    inside its own expression, but `s` itself is already known to be
+    one of `_topt_body_is_straight_line`'s admitted shapes)."""
+    match s:
+        case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+            if has_init:
+                return _topt_extend([name], _topt_collect_idents(init))
+            return [name]
+        case Assign(target, op, value, pos):
+            return _topt_extend(_topt_collect_idents(target),
+                                _topt_collect_idents(value))
+        case ExprStmt(value, pos):
+            return _topt_collect_idents(value)
+        case Return(has_value, value, pos):
+            if has_value:
+                return _topt_collect_idents(value)
+            return []
+        case Fail(value, pos):
+            return _topt_collect_idents(value)
+        case _:
+            return []
+
+
+@macro
+task _topt_taken_names(td: TaskDecl) -> List[str]:
+    """Every name a hygienic CSE temp must not collide with: `td`'s own
+    name and every parameter, plus every name `td.body` binds or reads
+    at the top level."""
+    mut out: List[str] = [td.name]
+    mut i: int = 0
+    while i < len(td.params):
+        out.append(td.params[i].name)
+        i += 1
+    mut j: int = 0
+    while j < len(td.body):
+        out = _topt_extend(out, _topt_stmt_all_idents(td.body[j]))
+        j += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The CSE scan + rewrite.
+# ---------------------------------------------------------------------------
+
+
+struct _ToptCseCand:
+    """One LIVE candidate during the CSE scan: the pure expression
+    itself and the index (into the ORIGINAL statement list) of its
+    first occurrence. There is no "dead" flag and no leaf-reassignment
+    tracking here -- unlike the removed design, a safe leaf can NEVER
+    be reassigned anywhere in the task (`_topt_safe_leaves`'s own
+    definition), so a candidate's leaves can never go stale; the only
+    thing that can still disqualify a merge is the aliasing gate
+    below, keyed on `first_idx` alone."""
+    expr: Expr
+    first_idx: int
+
+
+struct _ToptCsePlan:
+    """The CSE rewrite plan, one entry per original statement index:
+    `need_temp[i]` -- insert a fresh `Let` for a hygienic temp
+    immediately before statement `i`, built from `i`'s OWN original
+    expression; `use_temp[i]` -- statement `i`'s bound expression
+    becomes `Ident(temp_name[i])` instead of its original value."""
+    need_temp: List[bool]
+    use_temp: List[bool]
+    temp_name: List[str]
+
+
+@macro
+task _topt_cse_plan(safe_leaves: List[str], stmts: List[Stmt],
+                    taken: List[str]) -> _ToptCsePlan:
+    """Scan `stmts` left to right, building the rewrite plan described
+    above. `risky_suffix[k]` is true iff ANY statement at index `k` or
+    later is `_topt_stmt_is_risky`; a match against a live candidate may
+    be merged only when `risky_suffix[candidate.first_idx + 1]` is
+    false -- nothing risky from the candidate's own first occurrence to
+    the end of the block (this module's header, point 4). This is a
+    fixed, index-only property of the candidate's first occurrence, so
+    it answers identically on every later match attempt against the
+    same candidate; when it fails, the current statement is left
+    completely untouched (no merge, no new candidate registered
+    either -- a missed optimization, never a correctness concern)."""
+    n: int = len(stmts)
+    mut need_temp: List[bool] = []
+    mut use_temp: List[bool] = []
+    mut temp_name: List[str] = []
+    mut i: int = 0
+    while i < n:
+        need_temp.append(False)
+        use_temp.append(False)
+        temp_name.append("")
+        i += 1
+
+    mut risky_suffix: List[bool] = []
+    mut k: int = 0
+    while k < n:
+        risky_suffix.append(False)
+        k += 1
+    mut any_after: bool = False
+    mut rj: int = n - 1
+    while rj >= 0:
+        if _topt_stmt_is_risky(safe_leaves, stmts[rj]):
+            any_after = True
+        risky_suffix[rj] = any_after
+        rj -= 1
+
+    mut cands: List[_ToptCseCand] = []
+    mut counter: int = 0
+    mut minted: List[str] = []
+    mut idx: int = 0
+    while idx < n:
+        s: Stmt = stmts[idx]
+        binding: _ToptBinding = _topt_as_binding(s)
+        if (binding.ok and _topt_is_pure(safe_leaves, binding.expr) and
+                _topt_has_any_ident(binding.expr)):
+            mut found: int = -1
+            mut ck: int = 0
+            while ck < len(cands):
+                if _topt_expr_eq(cands[ck].expr, binding.expr):
+                    found = ck
+                ck += 1
+            if found >= 0:
+                cand: _ToptCseCand = cands[found]
+                if not risky_suffix[cand.first_idx + 1]:
+                    first_idx: int = cand.first_idx
+                    if temp_name[first_idx] == "":
+                        counter += 1
+                        mut tn: str = f"topt_cse_{counter}"
+                        while (_topt_name_in_list(taken, tn) or
+                               _topt_name_in_list(minted, tn)):
+                            counter += 1
+                            tn = f"topt_cse_{counter}"
+                        minted.append(tn)
+                        temp_name[first_idx] = tn
+                        need_temp[first_idx] = True
+                        use_temp[first_idx] = True
+                    use_temp[idx] = True
+                    temp_name[idx] = temp_name[first_idx]
+            else:
+                cands.append(_ToptCseCand(binding.expr, idx))
+        idx += 1
+    return _ToptCsePlan(need_temp, use_temp, temp_name)
+
+
+@macro
+task _topt_cse_apply(stmts: List[Stmt], plan: _ToptCsePlan) -> List[Stmt]:
+    """Apply `plan` (from `_topt_cse_plan`) to `stmts`, producing the
+    rewritten statement list."""
+    mut out: List[Stmt] = []
+    mut i: int = 0
+    while i < len(stmts):
+        s: Stmt = stmts[i]
+        if plan.need_temp[i]:
+            orig: _ToptBinding = _topt_as_binding(s)
+            temp_let: Stmt = Let(plan.temp_name[i], False, False,
+                                 Type("", []), True, orig.expr)
+            out.append(temp_let)
+        if plan.use_temp[i]:
+            s = _topt_with_binding_expr(s, Ident(plan.temp_name[i]))
+        out.append(s)
+        i += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The macro itself.
+# ---------------------------------------------------------------------------
+
+
+@macro
+task tensor_opt(td: TaskDecl) -> List[TaskDecl] ! MacroError:
+    """Expand `@tensor_opt` on a decorated task `td`: common-
+    subexpression elimination ONLY, over `td`'s own top-level statement
+    list, and ONLY when that list is entirely straight-line with no
+    `Opaque` node anywhere (`_topt_body_is_straight_line`, gitea #204
+    review finding D2) AND no top-level `Let` shadows a parameter or
+    `td`'s own name (`_topt_let_shadows_outer_name`, review finding D3)
+    AND no top-level `Let` binds a name read by an earlier statement
+    (`_topt_read_before_let`, review finding D3, round 2) -- any of
+    those leaves the body COMPLETELY UNTOUCHED (this module's header,
+    point 3 and point 6, and both gates' own docs). Builds a
+    `<name>_opt` sibling; `td` itself is never modified (the
+    TM-S3 contract, see this module's header). Two refusals are
+    structural (an error, not a silent decline): a body-less task
+    (`has_body = False`, an `@extern`/`@native` binding) has no
+    statements to optimize, and a defaulted or `*args`/`**kwargs`
+    parameter cannot be REIFIED onto the sibling at all (`ast.velo`'s
+    own `Param` doc: "an item macro ... may not fabricate a new
+    defaulted or vararg one from nothing") -- decorating one would
+    otherwise fail with a generic reify error far from this macro's own
+    code, so it is refused here, by name, up front."""
+    if not td.has_body:
+        fail MacroError(
+            "tensor_opt: '" + td.name +
+            "' has no body to optimize (an @extern/@native task)")
+    mut pi: int = 0
+    while pi < len(td.params):
+        p: Param = td.params[pi]
+        if p.has_default or p.is_vararg:
+            fail MacroError(
+                "tensor_opt: '" + td.name + "' parameter '" + p.name +
+                "' is defaulted or '*args'/'**kwargs' -- a task-" +
+                "decorating item macro cannot reify a new one of " +
+                "either kind onto its sibling")
+        pi += 1
+    mut final_body: List[Stmt] = td.body
+    if (_topt_body_is_straight_line(td.body) and
+            not _topt_let_shadows_outer_name(td, td.body) and
+            not _topt_read_before_let(td.body)):
+        safe_leaves: List[str] = _topt_safe_leaves(td.params, td.body)
+        taken: List[str] = _topt_taken_names(td)
+        plan: _ToptCsePlan = _topt_cse_plan(safe_leaves, td.body, taken)
+        final_body = _topt_cse_apply(td.body, plan)
+    sib: TaskDecl = TaskDecl(td.name + "_opt", td.params, td.has_ret,
+                             td.ret_type, final_body, td.doc, td.is_async,
+                             True, td.is_generator)
+    return [sib]

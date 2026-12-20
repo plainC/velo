@@ -1,0 +1,217 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# velo-site-release: the box side of a site deploy (installed as
+# /usr/local/sbin/velo-site-release; run as root by tools/site_deploy.sh).
+#
+#   velo-site-release activate <release> <dir>   install <dir> (bin/site,
+#       www/) as /srv/velo/releases/<release>, switch /srv/velo/current to it
+#       atomically, restart, health-check; on a failed check switch back to
+#       the previous release and exit 1
+#   velo-site-release rollback    back to the release before the current one
+#   velo-site-release status      the current release, the history, health
+#   velo-site-release check       the health check alone
+#
+# /srv/velo/shared/history lists each activated release, oldest first; its
+# last line is the current one. A rollback drops the last line, so repeated
+# rollbacks walk back. VELO_SITE_KEEP (default 5) releases are kept.
+set -eu
+base=/srv/velo
+releases=$base/releases
+history=$base/shared/history
+keep=${VELO_SITE_KEEP:-5}
+case $keep in
+'' | *[!0-9]*)
+    echo "velo-site-release: VELO_SITE_KEEP must be a number" >&2
+    exit 2
+    ;;
+esac
+[ "$keep" -ge 2 ] || keep=2
+unit=velo-site.service
+
+die() {
+    echo "velo-site-release: $*" >&2
+    exit 1
+}
+
+valid_name() {
+    case $1 in
+    '' | *[!0-9a-zA-Z._-]* | .*) return 1 ;;
+    esac
+    return 0
+}
+
+current() {
+    if [ -L "$base/current" ]; then
+        basename "$(readlink "$base/current")"
+    fi
+}
+
+site_host() {
+    h=
+    if [ -r /etc/default/velo-site ]; then
+        h=$(sed -n 's/^SITE_HOST=//p' /etc/default/velo-site | tail -n 1)
+    fi
+    echo "${h:-velolang.org}"
+}
+
+tls_on() {
+    [ -r /etc/default/velo-site ] &&
+        grep -q '^SITE_TLS=..*--cert' /etc/default/velo-site
+}
+
+# One probe: the unit is up, /healthz answers on the plain port and, with
+# TLS on, over TLS with the certificate verified against the host name;
+# the home page answers 200 on the listener that serves it.
+probe() {
+    systemctl is-active --quiet "$unit" || return 1
+    curl -fs --max-time 3 -o /dev/null http://127.0.0.1/healthz || return 1
+    if tls_on; then
+        h=$(site_host)
+        curl -fs --max-time 3 -o /dev/null --resolve "$h:443:127.0.0.1" \
+            "https://$h/healthz" || return 1
+        curl -fs --max-time 3 -o /dev/null --resolve "$h:443:127.0.0.1" \
+            "https://$h/" || return 1
+    else
+        curl -fs --max-time 3 -o /dev/null http://127.0.0.1/ || return 1
+    fi
+    return 0
+}
+
+# Up to 10 probes a second apart: a restart takes a moment to listen.
+check() {
+    n=0
+    while [ $n -lt 10 ]; do
+        if probe; then
+            return 0
+        fi
+        n=$((n + 1))
+        sleep 1
+    done
+    return 1
+}
+
+switch_to() {
+    [ -x "$releases/$1/bin/site" ] || die "release $1 has no bin/site"
+    ln -sfn "releases/$1" "$base/.current.new"
+    mv -T "$base/.current.new" "$base/current"
+    systemctl restart "$unit"
+}
+
+prune() {
+    cur=$(current)
+    # The last $keep activations, and always the one before the current.
+    tail -n "$keep" "$history" 2>/dev/null > "$base/shared/.keep" || true
+    grep -vxF "$cur" "$history" 2>/dev/null | tail -n 1 >> "$base/shared/.keep" || true
+    for d in "$releases"/*; do
+        [ -d "$d" ] || continue
+        r=$(basename "$d")
+        [ "$r" = "$cur" ] && continue
+        case $r in .*) continue ;; esac
+        if ! grep -qxF "$r" "$base/shared/.keep"; then
+            rm -rf "$d"
+            echo "velo-site-release: pruned $r"
+        fi
+    done
+    rm -f "$base/shared/.keep"
+}
+
+activate() {
+    rel=$1
+    src=$2
+    valid_name "$rel" || die "bad release name '$rel'"
+    [ -x "$src/bin/site" ] && [ -d "$src/www" ] ||
+        die "$src holds no bin/site and www/"
+    prev=$(current)
+    if [ ! -d "$releases/$rel" ]; then
+        rm -rf "$releases/.$rel.new"
+        mkdir -p "$releases/.$rel.new"
+        cp -R "$src/bin" "$src/www" "$releases/.$rel.new/"
+        chown -R root:velo "$releases/.$rel.new"
+        find "$releases/.$rel.new" -type d -exec chmod 0750 {} +
+        find "$releases/.$rel.new" -type f -exec chmod 0640 {} +
+        chmod 0750 "$releases/.$rel.new/bin/site"
+        mv "$releases/.$rel.new" "$releases/$rel"
+    fi
+    switch_to "$rel"
+    if check; then
+        if [ "$(tail -n 1 "$history" 2>/dev/null)" != "$rel" ]; then
+            echo "$rel" >> "$history"
+        fi
+        prune
+        echo "velo-site-release: $rel is live"
+        return 0
+    fi
+    echo "velo-site-release: $rel failed its health check" >&2
+    journalctl -u "$unit" -n 20 --no-pager >&2 || true
+    if [ -n "$prev" ] && [ "$prev" != "$rel" ]; then
+        switch_to "$prev"
+        if check; then
+            echo "velo-site-release: rolled back to $prev" >&2
+        else
+            echo "velo-site-release: $prev fails too" >&2
+        fi
+    fi
+    exit 1
+}
+
+rollback() {
+    cur=$(current)
+    [ -n "$cur" ] || die "no current release"
+    [ -r "$history" ] || die "no history"
+    # The history without its trailing current entry; its last line that
+    # still exists on disk is the target.
+    grep -vxF "$cur" "$history" > "$history.new" || true
+    target=
+    while read -r r; do
+        [ -d "$releases/$r" ] && target=$r
+    done < "$history.new"
+    [ -n "$target" ] || {
+        rm -f "$history.new"
+        die "no earlier release to go back to"
+    }
+    switch_to "$target"
+    if check; then
+        # Drop the release rolled back from (every line of it), and any line
+        # after the target's last, so the history ends with the target.
+        awk -v t="$target" '{ l[NR] = $0; if ($0 == t) last = NR }
+            END { for (i = 1; i <= last; i++) print l[i] }' "$history.new" \
+            > "$history"
+        rm -f "$history.new"
+        echo "velo-site-release: rolled back from $cur to $target"
+        return 0
+    fi
+    rm -f "$history.new"
+    echo "velo-site-release: $target failed its health check; back to $cur" >&2
+    switch_to "$cur"
+    check || echo "velo-site-release: $cur fails too" >&2
+    exit 1
+}
+
+[ "$(id -u)" = 0 ] || die "run as root"
+mkdir -p "$releases"
+case ${1:-} in
+activate)
+    [ $# -eq 3 ] || die "usage: activate <release> <dir>"
+    activate "$2" "$3"
+    ;;
+rollback) rollback ;;
+check)
+    if check; then
+        echo "velo-site-release: healthy ($(current))"
+    else
+        die "unhealthy ($(current))"
+    fi
+    ;;
+status)
+    echo "current: $(current)"
+    echo "tls: $(tls_on && echo on || echo off)"
+    echo "history (oldest first):"
+    cat "$history" 2>/dev/null || true
+    if probe; then echo "health: ok"; else echo "health: FAILING"; fi
+    ;;
+*)
+    echo "usage: velo-site-release activate <release> <dir> | rollback | status | check" >&2
+    exit 2
+    ;;
+esac

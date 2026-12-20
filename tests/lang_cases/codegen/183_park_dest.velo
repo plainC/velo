@@ -1,0 +1,507 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# A parking callee takes its caller's destination for a `mut` parameter
+# (gitea #2104, docs/outer-mutation-rewind-design.md 7.11): natively the
+# hidden spawn hands the child the region and keeps the task holding it
+# alive; on the VM the callee is a frame. Each case reads the struct's
+# fields after a later loop reuses what the rewinds freed.
+
+# @case scope_rewind_park_dest_param
+"""A loop in a task over its `mut` parameter's parking method: the method's
+`str` stores keep into the task's region, read after the task returns and a
+later loop reuses the rewound memory."""
+struct Rd:
+    """A reader over a channel."""
+    src: Chan[int]
+    last: str = ""
+    err: str = ""
+    n: int = 0
+
+    def next(mut self) -> int:
+        """One item; replaces the reader's strings."""
+        k: int = recv(self.src)
+        if k < 0:
+            return -1
+        tmp: str = f"scratch {k} " * 8
+        self.last = f"row {k} " * 20
+        self.err = f"e{k}" + tmp[0:1]
+        self.n += 1
+        return k
+
+task drain(mut r: Rd) -> int:
+    """Sums until the end."""
+    mut t: int = 0
+    while True:
+        k: int = r.next()
+        if k < 0:
+            return t
+        t += k + len(r.last)
+    return t
+
+task feed(c: Chan[int], m: int) -> int:
+    """Sends 0..m-1 then -1."""
+    for i in range(m):
+        send(c, i)
+    send(c, -1)
+    return m
+
+task main() -> int:
+    """Drain, then read r's fields after a loop reuses memory."""
+    c: Chan[int] = Chan(4)
+    mut r: Rd = Rd(c)
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn feed(c, 20000) inside d
+        t = drain(r)
+        t += await f
+    mut u: int = 0
+    for j in range(300):
+        u += len(f"reuse {j} " * 30)
+    print(t, r.n, r.last[0:10], len(r.last), r.err, u)
+    return 0
+
+# @case scope_rewind_park_dest_cancel_mid_park
+"""The owner of the reader is cancelled while drain's next is parked: the
+owner's defer reads what the cut calls kept in drain's region."""
+struct Rd:
+    """A reader over a channel."""
+    src: Chan[int]
+    last: str = ""
+    n: int = 0
+
+    def next(mut self) -> int:
+        """One item; replaces the reader's string."""
+        k: int = recv(self.src)
+        self.last = f"row {k % 10} " * 20
+        self.n += 1
+        return k
+
+task drain(mut r: Rd) -> int:
+    """Never ends on its own."""
+    mut t: int = 0
+    while True:
+        t += r.next() + len(r.last)
+    return t
+
+task owner(c: Chan[int]) -> int:
+    """Holds the reader; its defer reads it after the cancel."""
+    mut r: Rd = Rd(c)
+    defer:
+        print("owner defer", r.last[0:4], len(r.last), r.n > 0)
+    return drain(r)
+
+task feed(c: Chan[int], ready: Chan[int], m: int) -> int:
+    """Sends m items, says so, then stops sending."""
+    for i in range(m):
+        send(c, i)
+    send(ready, 1)
+    return m
+
+task main() -> int:
+    """Cancel the owner mid-park."""
+    c: Chan[int] = Chan(4)
+    ready: Chan[int] = Chan(1)
+    with Domain(isolate=True) as e:
+        spawn owner(c) inside e
+        spawn feed(c, ready, 500) inside e
+        k: int = recv(ready)
+        e.cancel()
+    print("done")
+    return 0
+
+# @case scope_rewind_park_dest_fault
+"""The parking method fails mid-loop: drain propagates, the caller's
+errdefer and the code after it read what was kept."""
+error struct Stop:
+    """The end."""
+    at: int
+
+struct Rd:
+    """A reader over a channel."""
+    src: Chan[int]
+    last: str = ""
+    n: int = 0
+
+    def next(mut self) -> int ! Stop:
+        """One item, or Stop at a negative one."""
+        k: int = recv(self.src)
+        self.last = f"row {k % 10} " * 20
+        if k < 0:
+            fail Stop(self.n)
+        self.n += 1
+        return k
+
+task drain(mut r: Rd) -> int ! Stop:
+    """Sums until the reader fails."""
+    mut t: int = 0
+    while True:
+        t += r.next() ! + len(r.last)
+    return t
+
+task run(mut r: Rd) -> int ! Stop:
+    """The caller with an errdefer."""
+    errdefer:
+        print("errdefer", r.last[0:4], len(r.last), r.n)
+    return drain(r) !
+
+task feed(c: Chan[int], m: int) -> int:
+    """Sends m items then -1."""
+    for i in range(m):
+        send(c, i)
+    send(c, -1)
+    return m
+
+task main() -> int:
+    """The fault reaches main as a value."""
+    c: Chan[int] = Chan(4)
+    mut r: Rd = Rd(c)
+    mut got: int = 0
+    with Domain() as d:
+        f = spawn feed(c, 700) inside d
+        res = run(r)
+        match res:
+            case Stop(a):
+                got = a
+            case v:
+                got = -v
+        sent: int = await f
+        got += sent * 1000
+    mut u: int = 0
+    for j in range(300):
+        u += len(f"reuse {j} " * 30)
+    print(got, r.n, r.last[0:4], len(r.last), u)
+    return 0
+
+# @case scope_rewind_park_dest_nested
+"""pump's loop over its own `mut` parameter calls drain, which passes the
+parameter on to the parking method: the destination is forwarded twice."""
+struct Rd:
+    """A reader over a channel."""
+    src: Chan[int]
+    last: str = ""
+    n: int = 0
+
+    def next(mut self) -> int:
+        """One item; replaces the reader's string."""
+        k: int = recv(self.src)
+        self.last = f"row {k} " * 20
+        self.n += 1
+        return k
+
+task drain(mut r: Rd, m: int) -> int:
+    """m items."""
+    mut t: int = 0
+    for i in range(m):
+        t += r.next() + len(r.last)
+    return t
+
+task pump(mut r: Rd, rounds: int) -> int:
+    """rounds rounds of 50."""
+    mut t: int = 0
+    for i in range(rounds):
+        t += drain(r, 50)
+    return t
+
+task feed(c: Chan[int], m: int) -> int:
+    """Sends m items."""
+    for i in range(m):
+        send(c, i)
+    return m
+
+task main() -> int:
+    """Pump, then read."""
+    c: Chan[int] = Chan(4)
+    mut r: Rd = Rd(c)
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn feed(c, 10000) inside d
+        t = pump(r, 200)
+        t += await f
+    mut u: int = 0
+    for j in range(300):
+        u += len(f"reuse {j} " * 30)
+    print(t, r.n, r.last[0:9], len(r.last), u)
+    return 0
+
+# @case scope_rewind_park_dest_two
+"""One parking callee with two destination parameters from two sources:
+the loop's own region and a destination forwarded from the caller."""
+struct Rd:
+    """A reader."""
+    src: Chan[int]
+    last: str = ""
+
+struct Log:
+    """A log."""
+    lines: List[str]
+    tail: str = ""
+
+task take(mut r: Rd, mut lg: Log) -> int:
+    """Parks, then keeps into both."""
+    k: int = recv(r.src)
+    r.last = f"row {k} " * 20
+    lg.tail = f"tail {k} " * 10
+    if k % 100 == 0:
+        lg.lines.append(f"line {k}")
+    return k
+
+task drain(mut lg: Log, c: Chan[int], m: int) -> int:
+    """A reader of its own; the log is the caller's."""
+    mut r: Rd = Rd(c)
+    mut t: int = 0
+    for i in range(m):
+        t += take(r, lg) + len(r.last)
+    print(r.last[0:8], len(r.last))
+    return t
+
+task feed(c: Chan[int], m: int) -> int:
+    """Sends m items."""
+    for i in range(m):
+        send(c, i)
+    return m
+
+task main() -> int:
+    """Drain into the log, then read it."""
+    c: Chan[int] = Chan(4)
+    mut lg: Log = Log([])
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn feed(c, 5000) inside d
+        t = drain(lg, c, 5000)
+        t += await f
+    mut u: int = 0
+    for j in range(300):
+        u += len(f"reuse {j} " * 30)
+    print(t, len(lg.lines), lg.lines[49], lg.tail[0:9], len(lg.tail), u)
+    return 0
+
+# @case scope_rewind_park_dest_spawned
+"""A parking destination task both called from a rewinding loop and
+spawned: the spawn's struct is its own copy, the call's keeps are the
+caller's."""
+struct Rd:
+    """A reader."""
+    src: Chan[int]
+    last: str = ""
+    n: int = 0
+
+task step(mut r: Rd) -> int:
+    """Parks, then keeps."""
+    k: int = recv(r.src)
+    r.last = f"row {k} " * 20
+    r.n += 1
+    return k
+
+task drain(mut r: Rd, m: int) -> int:
+    """m steps."""
+    mut t: int = 0
+    for i in range(m):
+        t += step(r)
+    return t
+
+task feed(c: Chan[int], m: int) -> int:
+    """Sends m items."""
+    for i in range(m):
+        send(c, i)
+    return m
+
+task main() -> int:
+    """Called, then spawned on a second reader."""
+    c: Chan[int] = Chan(4)
+    mut r: Rd = Rd(c)
+    mut q: Rd = Rd(c)
+    mut t: int = 0
+    with Domain() as d:
+        f = spawn feed(c, 2001) inside d
+        t = drain(r, 2000)
+        g = spawn step(q) inside d
+        t += await g
+        t += await f
+    mut u: int = 0
+    for j in range(300):
+        u += len(f"reuse {j} " * 30)
+    print(t, r.n, r.last[0:10], q.n, len(q.last), u)
+    return 0
+
+# @case scope_rewind_park_dest_reply
+"""A reply-only method (a hidden spawn natively, though it parks nowhere)
+keeping through its receiver, called from a loop over a destination
+parameter (gitea #2107: its C did not compile)."""
+struct Box:
+    """A box."""
+    name: str = ""
+
+    def put(mut self, inbox: Chan[int, int], req: int) -> None:
+        """Replies, then stores."""
+        reply(inbox, req * 2)
+        self.name = f"v{req}" * 10
+
+task serve(mut b: Box, inbox: Chan[int, int], k: int) -> int:
+    """Serve k requests into b."""
+    mut i: int = 0
+    while i < k:
+        req = recv(inbox)
+        b.put(inbox, req)
+        i += 1
+    return len(b.name)
+
+task resource(inbox: Chan[int, int], k: int) -> int:
+    """Owns the box."""
+    mut b: Box = Box()
+    n: int = serve(b, inbox, k)
+    mut u: int = 0
+    for j in range(300):
+        u += len(f"reuse {j} " * 30)
+    return n + len(b.name) + u
+
+task main() -> int:
+    """Client."""
+    inbox: Chan[int, int] = Chan()
+    mut acc: int = 0
+    with Domain() as d:
+        f = spawn resource(inbox, 500) inside d
+        for q in range(500):
+            acc += ask(inbox, q)
+        acc += await f
+    print(acc)
+    return 0
+
+# @case borrow_giveup_park_dest
+"""The give-up edge of a destination (design 7.11): `giveup_holder` borrows
+the root's Box and its loop names its own region for it; `giveup_middle`
+passes the Box on to the parking `giveup_writer`, which gates its own
+cleanup (DEFERRED, disabled). Cancelled under a shutdown deadline, the
+middle gives up on the writer and the holder returns (its own defer keeping
+into its region first); the writer's late defer then keeps into the
+holder's region, so its destination keepalive keeps the holder's struct
+alive. Without a deadline it is an ordinary join: 1."""
+from velo.core import TaskPriority, set_deferred_enabled
+import time
+struct Box:
+    """b"""
+    tag: str
+    n: int
+
+task giveup_writer(mut b: Box, k: int) -> int:
+    """Keeps into b; on pass 3 gates itself and parks for good."""
+    if k == 3:
+        set_priority(TaskPriority.DEFERRED)
+    defer:
+        b.tag = f"late {k} " * 20
+    b.tag = f"pass {k} " * 20
+    b.n += 1
+    if k == 3:
+        time.sleep(5)
+        set_deferred_enabled(False)
+        time.sleep(10000)
+    time.sleep(1)
+    return k
+
+task giveup_middle(mut b: Box, k: int) -> int:
+    """Passes the Box on."""
+    return giveup_writer(b, k) + 1
+
+task giveup_holder(mut b: Box) -> int:
+    """Its loop names its own region for b."""
+    defer:
+        b.tag = b.tag[0:4] + "-holder-" * 10
+    mut t: int = 0
+    for k in range(6):
+        t += giveup_middle(b, k)
+    return t
+
+task giveup_root() -> int:
+    """Owns the frame."""
+    mut b: Box = Box("t", 0)
+    return giveup_holder(b)
+
+task giveup_opener() -> int:
+    """Reopens the gate long after a 50 ms budget is spent."""
+    time.sleep(600)
+    set_deferred_enabled(True)
+    return 1
+
+task churn() -> int:
+    """Slices so a freed header would leave the QSBR limbo."""
+    mut n: int = 0
+    for i in range(400):
+        time.sleep(1ms)
+        n = n + 1
+    return n
+
+task main() -> int:
+    """1."""
+    with Domain(isolate=True) as d:
+        spawn giveup_opener() inside d
+        spawn churn() inside d
+        with Domain(isolate=True) as e:
+            spawn giveup_root() inside e
+            time.sleep(60)
+            e.cancel()
+    print("done")
+    return 1
+
+# @case borrow_giveup_park_dest_scope
+"""The same with the holder the frame's owner: `giveup_root`'s own loop
+names its region for its Box, the middle gives up on the gated writer, and
+the writer's late defer keeps into the root's region. Without a deadline it
+is an ordinary join: 1."""
+from velo.core import TaskPriority, set_deferred_enabled
+import time
+struct Box:
+    """b"""
+    tag: str
+    n: int
+
+task giveup_writer(mut b: Box, k: int) -> int:
+    """Keeps into b; on pass 3 gates itself and parks for good."""
+    if k == 3:
+        set_priority(TaskPriority.DEFERRED)
+    defer:
+        b.tag = f"late {k} " * 20
+    b.tag = f"pass {k} " * 20
+    b.n += 1
+    if k == 3:
+        time.sleep(5)
+        set_deferred_enabled(False)
+        time.sleep(10000)
+    time.sleep(1)
+    return k
+
+task giveup_middle(mut b: Box, k: int) -> int:
+    """Passes the Box on."""
+    return giveup_writer(b, k) + 1
+
+task giveup_root() -> int:
+    """Owns the frame; its loop names its region for the Box."""
+    mut b: Box = Box("t", 0)
+    mut t: int = 0
+    for k in range(6):
+        t += giveup_middle(b, k)
+    return t + len(b.tag)
+
+task giveup_opener() -> int:
+    """Reopens the gate long after a 50 ms budget is spent."""
+    time.sleep(600)
+    set_deferred_enabled(True)
+    return 1
+
+task churn() -> int:
+    """Slices so a freed header would leave the QSBR limbo."""
+    mut n: int = 0
+    for i in range(400):
+        time.sleep(1ms)
+        n = n + 1
+    return n
+
+task main() -> int:
+    """1."""
+    with Domain(isolate=True) as d:
+        spawn giveup_opener() inside d
+        spawn churn() inside d
+        with Domain(isolate=True) as e:
+            spawn giveup_root() inside e
+            time.sleep(60)
+            e.cancel()
+    print("done")
+    return 1

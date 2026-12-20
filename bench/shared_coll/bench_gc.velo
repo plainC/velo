@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The GC's effect on a shared Dict (gitea #1031): readers time every read
+# through five phases while churn tasks rewrite the dict in two of them, and
+# a sampler task records RSS every 5 ms. A displaced trie node waits in its
+# scheduler's limbo until every scheduler has passed a quiescent state (a
+# slice boundary), so the limbo's growth shows as RSS over time; the second
+# churn phase tells nodes freed for reuse (RSS flat) from nodes never freed
+# (RSS climbs again).
+#   phase 0  readers alone (the baseline), phase_ms
+#   phase 1  readers + churn, 2 * phase_ms
+#   phase 2  readers alone again, phase_ms
+#   phase 3  readers + churn, 2 * phase_ms
+#   phase 4  readers alone, phase_ms
+# Every task reads the phase off the clock (phase_of), so a task that never
+# yields cannot hold the others in a phase. Arguments: keyset n readers
+# churners phase_ms churn yield
+#   churn replace (d[k] = v on the stable keys) | delins (del and re-insert
+#   of each churner's own 1024 keys). With yield 1 the readers' and
+#   churners' loops are `coop` loops (a yield every 1024 ops); with yield 0
+#   plain ones, so the schedulers they run on report no quiescent state
+#   until their loops end: the no-quiescence row.
+# bench/shared_coll/README.md lists the output rows.
+"""The reclaim's effect on shared Dict readers: latency and RSS over time."""
+
+import sys
+from datetime import monotonic_ns
+from bench_common import arg_int, arg_str, keyset_id, key_of, hist_new
+from bench_common import bucket, percentile, kind_count, rss_kb, peak_kb
+import time
+
+task phase_of(t_start: int, phase_ms: int) -> int:
+    """The phase the clock is in: boundaries at 1, 3, 4, 6 and 7 phase_ms
+    after t_start; 5 once the run is over."""
+    u: int = (monotonic_ns() - t_start) // (phase_ms * 1000000)
+    if u < 1:
+        return 0
+    if u < 3:
+        return 1
+    if u < 4:
+        return 2
+    if u < 6:
+        return 3
+    if u < 7:
+        return 4
+    return 5
+
+
+task reader(d: shared Dict[int, int], ks: int, n: int, r: int, t_start: int,
+            phase_ms: int, may_yield: bool, out: Chan[List[int]]) -> int:
+    """Reads random stable keys until phase 5. Histogram kind 2 * phase is
+    one read, 2 * phase + 1 a block of 1024 reads with the phase check and
+    any yield in it (a reclaim run on this scheduler lands in a block)."""
+    mut h: List[int] = hist_new(10)
+    mut rng: int = r * 7919 + 17
+    mut acc: int = 0
+    mut ph: int = phase_of(t_start, phase_ms)
+    mut cnt: int = 0
+    mut last: int = monotonic_ns()
+    if may_yield:
+        coop while ph < 5:
+            rng = (rng * 48271) % 2147483647
+            k: int = key_of(ks, rng % n)
+            t0: int = monotonic_ns()
+            acc += d[k]
+            b: int = ph * 10240 + bucket(monotonic_ns() - t0)
+            h[b] = h[b] + 1
+            cnt += 1
+            if cnt % 1024 == 0:
+                now: int = monotonic_ns()
+                cb: int = ph * 10240 + 5120 + bucket(now - last)
+                h[cb] = h[cb] + 1
+                last = now
+                ph = phase_of(t_start, phase_ms)
+    else:
+        while ph < 5:
+            rng = (rng * 48271) % 2147483647
+            k2: int = key_of(ks, rng % n)
+            t2: int = monotonic_ns()
+            acc += d[k2]
+            b2: int = ph * 10240 + bucket(monotonic_ns() - t2)
+            h[b2] = h[b2] + 1
+            cnt += 1
+            if cnt % 1024 == 0:
+                now2: int = monotonic_ns()
+                cb2: int = ph * 10240 + 5120 + bucket(now2 - last)
+                h[cb2] = h[cb2] + 1
+                last = now2
+                ph = phase_of(t_start, phase_ms)
+    h.append(acc)
+    send(out, h)
+    return acc
+
+
+task churn_op(d: shared Dict[int, int], ks: int, n: int, c: int, rng: int,
+              i: int, delins: bool) -> int:
+    """One churn step: a replace of the stable key rng picks, or the del and
+    re-insert of churner c's i-th own key. Returns the ops it made."""
+    if delins:
+        k: int = key_of(ks, n + c * 1024 + i)
+        del d[k]
+        d[k] = i
+        return 2
+    d[key_of(ks, rng % n)] = i
+    return 1
+
+
+task churner(d: shared Dict[int, int], ks: int, n: int, c: int,
+             t_start: int, phase_ms: int, delins: bool, may_yield: bool,
+             out: Chan[int]) -> int:
+    """Rewrites the dict in phases 1 and 3, spins on the clock in the
+    others, ends at phase 5; sends its op count."""
+    mut rng: int = c * 104729 + 31
+    mut ops: int = 0
+    mut i: int = 0
+    mut ph: int = phase_of(t_start, phase_ms)
+    if may_yield:
+        coop while ph < 5:
+            if ph == 1 or ph == 3:
+                rng = (rng * 48271) % 2147483647
+                ops += churn_op(d, ks, n, c, rng, i, delins)
+                i = (i + 1) % 1024
+                if i == 0:
+                    ph = phase_of(t_start, phase_ms)
+            else:
+                ph = phase_of(t_start, phase_ms)
+    else:
+        while ph < 5:
+            if ph == 1 or ph == 3:
+                rng = (rng * 48271) % 2147483647
+                ops += churn_op(d, ks, n, c, rng, i, delins)
+                i = (i + 1) % 1024
+                if i == 0:
+                    ph = phase_of(t_start, phase_ms)
+            else:
+                ph = phase_of(t_start, phase_ms)
+    send(out, ops)
+    return ops
+
+
+task sampler(t_start: int, phase_ms: int, out: Chan[List[int]]) -> int:
+    """Every 5 ms until phase 5: the time since t_start (us), the phase and
+    the RSS (KiB), three ints per sample. A sampler stranded behind a task
+    that never yields takes fewer samples."""
+    mut s: List[int] = []
+    mut ph: int = phase_of(t_start, phase_ms)
+    while ph < 5:
+        s.append((monotonic_ns() - t_start) // 1000)
+        s.append(ph)
+        s.append(rss_kb())
+        time.sleep(5ms)
+        ph = phase_of(t_start, phase_ms)
+    send(out, s)
+    return len(s)
+
+
+task main() -> int:
+    """Starts every task at once, collects; prints a GCPHASE row per phase,
+    the churn rate and the RSS series."""
+    a: List[str] = sys.args()
+    ksname: str = arg_str(a, 0, "rand")
+    ks: int = keyset_id(ksname)
+    n: int = arg_int(a, 1, 100000)
+    readers: int = arg_int(a, 2, 2)
+    churners: int = arg_int(a, 3, 2)
+    phase_ms: int = arg_int(a, 4, 300)
+    churn: str = arg_str(a, 5, "replace")
+    may_yield: bool = arg_int(a, 6, 1) == 1
+    if ks < 0 or n < 1 or readers < 1 or churners < 0 or phase_ms < 1:
+        print("usage: bench_gc.velo keyset n readers churners phase_ms",
+              "replace|delins yield")
+        return 2
+    delins: bool = churn == "delins"
+    d: shared Dict[int, int] = {}
+    for i in range(n + churners * 1024):
+        d[key_of(ks, i)] = i
+    mut h: List[int] = hist_new(10)
+    mut cops: int = 0
+    mut samples: List[int] = []
+    mut acc: int = 0
+    rss0: int = rss_kb()
+    t_start: int = monotonic_ns()
+    with Domain() as g:
+        out: Chan[List[int]] = Chan()
+        cout: Chan[int] = Chan()
+        sout: Chan[List[int]] = Chan()
+        spawn sampler(t_start, phase_ms, sout) inside g
+        for r in range(readers):
+            spawn reader(d, ks, n, r, t_start, phase_ms, may_yield, out) inside g
+        for c in range(churners):
+            spawn churner(d, ks, n, c, t_start, phase_ms, delins, may_yield, cout) inside g
+        for r in range(readers):
+            part: List[int] = recv(out)
+            for i in range(len(part) - 1):
+                h[i] = h[i] + part[i]
+            acc += part[len(part) - 1]
+        for c in range(churners):
+            cops += recv(cout)
+        samples = recv(sout)
+    ph_ms: List[int] = [phase_ms, 2 * phase_ms, phase_ms, 2 * phase_ms, phase_ms]
+    for ph in range(5):
+        reads: int = kind_count(h, 2 * ph)
+        kops: int = reads // ph_ms[ph]
+        print("GCPHASE", "phase=" + str(ph), "ms=" + str(ph_ms[ph]),
+              "reads=" + str(reads), "kops=" + str(kops),
+              "p50=" + str(percentile(h, 2 * ph, 50)),
+              "p99=" + str(percentile(h, 2 * ph, 99)),
+              "block_p50=" + str(percentile(h, 2 * ph + 1, 50)),
+              "block_p99=" + str(percentile(h, 2 * ph + 1, 99)))
+    ckops: int = cops // (4 * phase_ms)
+    mut rss_ph: List[int] = [-1, -1, -1, -1, -1, -1]
+    mut i: int = 0
+    while i + 2 < len(samples):
+        print("GCRSS", "t_us=" + str(samples[i]),
+              "phase=" + str(samples[i + 1]), "kb=" + str(samples[i + 2]))
+        p: int = samples[i + 1]
+        if p >= 0 and p < 6:
+            rss_ph[p] = samples[i + 2]
+        i += 3
+    print("GCCHURN", "keys=" + ksname, "n=" + str(n), "churn=" + churn,
+          "readers=" + str(readers), "churners=" + str(churners),
+          "yield=" + str(arg_int(a, 6, 1)), "ops=" + str(cops),
+          "kops=" + str(ckops), "rss_start_kb=" + str(rss0),
+          "rss_end0_kb=" + str(rss_ph[0]), "rss_end1_kb=" + str(rss_ph[1]),
+          "rss_end2_kb=" + str(rss_ph[2]), "rss_end3_kb=" + str(rss_ph[3]),
+          "rss_end4_kb=" + str(rss_ph[4]), "peak_kb=" + str(peak_kb()))
+    print("CHECK", "acc=" + str(acc % 1000003))
+    return 0

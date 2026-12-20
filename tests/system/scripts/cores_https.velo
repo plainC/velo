@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# --cores N (gitea #460): `http.serve_ready_tls` under the multi-core
+# runtime. The server loop stays on main's core (the context is MOVED into
+# it, DEC-460-1 (b)), and its per-connection handlers are PLACED across the
+# cores: each BORROWS the context the loop owns and frees only after joining
+# them. The HTTPS CLIENTS are placed too (they only send on a Chan), each
+# minting, using and freeing its own client context and sessions on whatever
+# core it landed on. `cores_https_placed.velo` is the discrimination twin. Ephemeral port + a Chan[int] ready
+# signal (no port literal, no sleep). Every response body is a CHECKSUM the
+# client recomputes, so a torn session or a reply to another connection's
+# request shows as `bad`, never as a flaky pass. The
+# same lines at every core count, VM and native:
+#
+#   oneshot ok 200 bad 0   8 clients x 25 HTTPS GETs, a TLS session each
+#   contained 1            a handler that FAULTS (`/boom`) closes ITS
+#                          connection only; the next request is answered
+#   silent 1               a client that connects and never sends a
+#                          ClientHello is dropped by the handshake deadline
+#                          (`read_timeout`, gitea #481): it reads EOF
+#   accepted 203           a graceful stop, then serve_ready_tls's count:
+#                          200 + /boom + /k/aaa + the silent client
+#
+# Arguments: the PEM certificate and key (tests/fixtures/tls/localhost.*).
+"""HTTPS handlers across cores: checksummed replies, a contained fault, a bounded handshake."""
+
+from sys import args
+from http import Request, Response, response, serve_ready_tls
+from httpclient import get, ClientError
+from tls import TlsContext, server_context
+
+task lcg(seed: int, steps: int) -> int:
+    """The checksum both sides compute: a few thousand LCG steps."""
+    mut a: int = seed + 11
+    mut k: int = 0
+    while k < steps:
+        a = (a * 1103515245 + 12345) % 2147483647
+        k += 1
+    return a
+
+
+struct CheckHandler:
+    """`/k/<unary n>` answers the checksum of n; `/boom` faults."""
+    def handle(self, req: Request) -> Response:
+        """Route by path."""
+        if req.path == "/boom":
+            xs: List[int] = []
+            return response(200, str(xs[5]))
+        n: int = len(req.path) - 3
+        return response(200, str(lcg(n, 2000)))
+
+
+task unary(n: int) -> str:
+    """n as a run of `a`s."""
+    mut s: str = ""
+    mut i: int = 0
+    while i < n:
+        s = s + "a"
+        i += 1
+    return s
+
+
+task one_shot(base: str, ca: str, n: int, out: Chan[int]) -> int:
+    """n HTTPS GETs, a fresh TLS session each; reports ok * 1000 + bad."""
+    mut ok: int = 0
+    mut bad: int = 0
+    mut k: int = 1
+    while k <= n:
+        match get(base + "/k/" + unary(k), 10000, ca):
+            case ClientError(msg, code):
+                bad += 1
+            case r:
+                if r.status == 200 and r.body == str(lcg(k, 2000)):
+                    ok += 1
+                else:
+                    bad += 1
+        k += 1
+    send(out, ok * 1000 + bad)
+    return ok
+
+
+task silent(port: int) -> int ! IoError:
+    """Connect and say nothing: the server's handshake deadline closes the
+    connection, which this side reads as EOF (1); anything else is 0."""
+    s: Socket = connect("127.0.0.1", port) !
+    mut got: int = 0
+    match sock_read(s, 1, timeout=20000):
+        case IoError(p, code):
+            got = 0
+        case data:
+            if data == "":
+                got = 1
+    close(s)
+    return got
+
+
+task main() -> int:
+    """Serve, bench, fault, drop a silent client, stop."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        print("usage: cores_https.velo <cert.pem> <key.pem>")
+        return 2
+    ctx: TlsContext = server_context(argv[0], argv[1])
+    if ctx == None:
+        print("no TLS context")
+        return 3
+    h = CheckHandler()
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    tallies: Chan[int] = Chan()
+    mut ok: int = 0
+    mut bad: int = 0
+    mut contained: int = 0
+    mut dropped: int = 0
+    mut accepted: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready_tls(0, ctx, h, ready, 0, 3000, 10000, stop, 500) inside d
+        port: int = recv(ready)
+        if port < 0:
+            # The listen itself failed (gitea #501: serve_ready says so
+            # with -1 rather than stranding this recv).
+            print("listen failed")
+        else:
+            base: str = "https://localhost:" + str(port)
+            mut c: int = 0
+            while c < 8:
+                spawn one_shot(base, argv[0], 25, tallies) inside d
+                c += 1
+            c = 0
+            while c < 8:
+                t: int = recv(tallies)
+                ok += t // 1000
+                bad += t % 1000
+                c += 1
+            match get(base + "/boom", 10000, argv[0]):
+                case ClientError(msg, code):
+                    match get(base + "/k/aaa", 10000, argv[0]):
+                        case ClientError(msg2, code2):
+                            contained = 0
+                        case r:
+                            if r.status == 200 and r.body == str(lcg(3, 2000)):
+                                contained = 1
+                case r0:
+                    contained = 0
+            sc = spawn silent(port) inside d
+            match await sc:
+                case IoError(sp, scode):
+                    print("silent client failed: " + sp)
+                    dropped = 0 - 1
+                case got:
+                    dropped = got
+            send(stop, 1)
+            rs = await srv
+            match rs:
+                case IoError(p, code):
+                    accepted = 0 - 1
+                case n:
+                    accepted = n
+    print("oneshot ok " + str(ok) + " bad " + str(bad))
+    print("contained " + str(contained))
+    print("silent " + str(dropped))
+    print("accepted " + str(accepted))
+    return 0

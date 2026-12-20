@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: 0BSD
+# A typed JSON web service: `@derive[json]` (gitea #1126) on the request and
+# response types, served by the `http` stdlib module. The handler decodes the
+# request body straight into an `Order` with `json.decode[Order]`, so a body of
+# the wrong shape is a `JsonPathError` naming where it went wrong, answered
+# with a 400 whose body is itself a derived struct; a good order is answered
+# with a `Receipt`, written by `json.encode`. No Json tree is walked by hand.
+#
+# `Order` shows every derived form: scalars, a list of structs, an enum
+# (written as its member's name) and a sum type (a tagged object, its variant
+# named by the "type" member).
+#
+# SELF-CONTAINED, like http_hello.velo: a client task under the same Domain
+# sends one good and one bad order over loopback, and prints each reply's
+# status line and body. `max_conns=2` bounds the accept loop.
+# Run it:  velo examples/json_orders.velo
+"""A typed JSON order service: decode the request, encode the reply."""
+
+import json
+from http import Request, Response, response_json, response_error, serve_ready
+
+
+@derive[json]
+enum Speed:
+    """How fast to ship."""
+    STANDARD
+    EXPRESS
+
+
+@derive[json]
+struct Card:
+    """Paid by card: only the last four digits travel."""
+    last4: str
+
+
+@derive[json]
+struct Invoice:
+    """Paid later, within `days` days."""
+    days: int
+
+
+@derive[json]
+type Payment = Card | Invoice
+
+
+@derive[json]
+struct Line:
+    """One line of an order."""
+    sku: str
+    qty: int
+    price: float
+
+
+@derive[json]
+struct Order:
+    """The request body."""
+    id: int
+    lines: List[Line]
+    speed: Speed
+    pay: Payment
+
+
+@derive[json]
+struct Receipt:
+    """The reply to a good order."""
+    id: int
+    items: int
+    total: float
+    speed: Speed
+
+
+@derive[json]
+struct Problem:
+    """The reply to a bad one: what went wrong, and where."""
+    msg: str
+    path: str
+
+
+task receipt_for(o: Order) -> Receipt:
+    """Add the order up; express shipping costs a flat 5.0."""
+    mut items: int = 0
+    mut total: float = 0.0
+    for l in o.lines:
+        items += l.qty
+        total += float(l.qty) * l.price
+    if o.speed == Speed.EXPRESS:
+        total += 5.0
+    return Receipt(o.id, items, total, o.speed)
+
+
+struct OrderHandler:
+    """`POST /orders` takes an `Order`; anything else is a 404."""
+    def handle(self, req: Request) -> Response:
+        """Decode, answer: 200 with a Receipt, or 400 with a Problem."""
+        if req.method != "POST" or req.path != "/orders":
+            return response_error(404)
+        match json.decode[Order](req.body, strict=True):
+            case json.JsonError(msg, pos):
+                return response_json(400, json.encode(Problem(msg, "")))
+            case json.JsonPathError(msg, path):
+                return response_json(400, json.encode(Problem(msg, path)))
+            case o:
+                return response_json(200, json.encode(receipt_for(o)))
+
+
+task post(port: int, body: str) -> int:
+    """One `POST /orders` with `body`; prints the reply's status line and
+    body. 1 when a reply came back."""
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            return 0
+        case c:
+            req: str = ("POST /orders HTTP/1.1\r\nHost: localhost\r\n" +
+                        f"Content-Length: {len(body)}\r\n\r\n" + body)
+            _ = sock_write(c, req)
+            resp = sock_read(c, 4096)
+            close(c)
+            match resp:
+                case IoError(ep2, code2):
+                    return 0
+                case text:
+                    lines = text.split("\r\n")
+                    print(lines[0])
+                    print(lines[len(lines) - 1])
+                    return 1
+
+
+task client(ready: Chan[int]) -> int:
+    """Waits for the server's port, then sends a good order and one whose
+    second line has a fractional quantity."""
+    port: int = recv(ready)
+    good: str = ("{\"id\": 7, \"speed\": \"EXPRESS\", " +
+                 "\"pay\": {\"type\": \"Card\", \"last4\": \"4242\"}, " +
+                 "\"lines\": [{\"sku\": \"tea\", \"qty\": 2, \"price\": 3.5}, " +
+                 "{\"sku\": \"cup\", \"qty\": 1, \"price\": 8.0}]}")
+    bad: str = ("{\"id\": 8, \"speed\": \"STANDARD\", " +
+                "\"pay\": {\"type\": \"Invoice\", \"days\": 30}, " +
+                "\"lines\": [{\"sku\": \"tea\", \"qty\": 1, \"price\": 3.5}, " +
+                "{\"sku\": \"pot\", \"qty\": 1.5, \"price\": 20.0}]}")
+    return post(port, good) + post(port, bad)
+
+
+task main() -> int:
+    """The server (two connections, then its accept loop ends) and the
+    client, under one Domain; returns how many replies came back."""
+    h = OrderHandler()
+    ready: Chan[int] = Chan()
+    mut got: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, h, ready, 2) inside d
+        cli = spawn client(ready) inside d
+        got = await cli
+        rs = await srv
+    return got

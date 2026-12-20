@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# rss-cap-kb: 32768
+# rss-arms: vm native
+# rss-args: @TLS@/localhost.cert.pem @TLS@/localhost.key.pem
+# rss-expect: 5000000 5000000
+"""rss pin: loops over a TLS session (MM v3 §2.5). A client writes 200k lines
+through a timed write-all loop to a server counting them through a timed read
+loop; a timed call binds its base operands and the session is an opaque
+`@extern` handle, so every pass rewinds. Keeping every pass held 87 MB on the
+VM and 154 MB natively."""
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls
+from tls import write_tls_bytes, close_conn
+
+task write_all(c: TlsConn, data: bytes) -> bool:
+    """Every byte of data."""
+    mut sent: int = 0
+    while sent < len(data):
+        put = write_tls_bytes(c, data[sent:len(data)], timeout=10000ms)
+        match put:
+            case TlsError(m, d):
+                return False
+            case k:
+                sent = sent + k
+    return True
+
+task read_count(c: TlsConn, want: int) -> int:
+    """Reads until `want` bytes arrived or the peer closed."""
+    mut got: int = 0
+    while got < want:
+        chunk = read_tls(c, 4096, timeout=10000ms)
+        match chunk:
+            case TlsError(m, d):
+                return got
+            case data:
+                if data == "":
+                    return got
+                got = got + len(data)
+    return got
+
+task server(cert: str, key: str, ready: Chan[int], want: int) -> int ! IoError:
+    """Counts what arrives and answers with the count."""
+    ctx: TlsContext = server_context(cert, key)
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    c: Socket = accept(s)!
+    mut tc: TlsConn = None
+    match accept_tls(ctx, c):
+        case TlsError(m, d):
+            print("server", m)
+        case t:
+            tc = t
+    match handshake_tls(tc, timeout=10000ms):
+        case TlsError(hm, hd):
+            print("server", hm)
+        case ok:
+            pass
+    n = read_count(tc, want)
+    ok2 = write_all(tc, f"{n}\n".encode())
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    close(s)
+    return n if ok2 else 0 - 2
+
+task client(ca: str, ready: Chan[int], lines: int) -> int ! IoError:
+    """Writes `lines` lines one at a time; answers what the server counted."""
+    port: int = recv(ready)
+    ctx: TlsContext = client_context(ca)
+    c: Socket = connect("127.0.0.1", port) !
+    mut tc: TlsConn = None
+    match connect_tls(ctx, c, "localhost"):
+        case TlsError(m, d):
+            print("client", m)
+        case t:
+            tc = t
+    match handshake_tls(tc, timeout=10000ms):
+        case TlsError(hm, hd):
+            print("client", hm)
+        case ok:
+            pass
+    mut sent: int = 0
+    for i in range(lines):
+        line = f"line {i:06d} of the batch\n"
+        if write_all(tc, line.encode()):
+            sent = sent + len(line)
+    mut counted: int = 0 - 3
+    match read_tls(tc, 64, timeout=10000ms):
+        case TlsError(rm, rd):
+            print("client", rm)
+        case body:
+            match int(body.strip()):
+                case ValueError(vm, vc):
+                    print("client", vm)
+                case k:
+                    counted = k
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return sent if counted == sent else counted
+
+task main():
+    """Bytes sent and bytes counted."""
+    argv: List[str] = args()
+    want: int = 200000 * len("line 000000 of the batch\n")
+    ready: Chan[int] = Chan()
+    mut a: int = 0
+    mut b: int = 0
+    with Domain() as d:
+        srv = spawn server(argv[0], argv[1], ready, want) inside d
+        cli = spawn client(argv[0], ready, 200000) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                a = 0 - code
+            case v:
+                a = v
+        rs = await srv
+        match rs:
+            case IoError(q2, code2):
+                b = 0 - code2
+            case v2:
+                b = v2
+    print(a, b)

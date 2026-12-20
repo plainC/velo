@@ -1,0 +1,271 @@
+# SPDX-License-Identifier: 0BSD
+# TEXT CLASSIFIER, THE SERVING HALF (gitea #109, classifier epic slice C19).
+#
+# Loads the model `classifier_train.velo` wrote and answers
+# `POST /classify` over HTTPS: a JSON body `{"text": "..."}` in, a JSON body
+# `{"label": "...", "score": 0.93}` out. TLS is terminated HERE (`tls.velo`
+# over OpenSSL), not by a proxy -- Nginx in front stays a supported
+# deployment, not the only one. `--plain` serves the same route over plain
+# HTTP instead (no TLS context at all): the mode for a TLS-terminating proxy
+# in front, and the one a build without a TLS backend can run.
+#
+# Run it:  velo examples/classifier_serve.velo spam.safetensors \
+#              --cert server.pem --key server-key.pem --port 8443
+# Try it:  curl --cacert ca.pem -d '{"text":"win cash now"}' \
+#              https://localhost:8443/classify
+# Plain:   velo examples/classifier_serve.velo spam.safetensors --plain \
+#              --port 8080
+# Stream:  `GET /stream` upgrades to a WebSocket (`wss://`, gitea #206 S2):
+#          every text frame in is classified, one JSON text frame out --
+#          `new WebSocket("wss://localhost:8443/stream")` in a browser.
+#
+# THIS FILE IS docs/classifier-app-design.md SECTION 1.5'S LISTING, BYTE FOR
+# BYTE (gitea #187, DEC-CLS-7) -- gated by the ctest case
+# `classifier_examples_match_listings` (tools/check_listing_match.sh). Every
+# naming/API delta the earlier slices (D-CS1..D-CS8) found and fixed at the
+# root -- the argparse hybrid surface and the two pre-existing bugs in the
+# dream's own `listen`/`server_context` calls included -- is folded into the
+# listing itself now rather than tracked here as a difference from it; see
+# the design doc's own C19 history for how each one closed.
+"""Serve a trained text classifier as POST /classify over HTTPS (or plain
+HTTP with --plain), and as a wss:// /stream of predictions."""
+
+from argparse import parser, flag, opt_str, opt_int, parse, Spec, ArgError
+from http import Request, Response, HttpError, Text, header_get, is_upgrade
+from http import accept_key
+from http import read_request, write_response
+from http import read_request_tls, write_response_tls
+from http import response_json, response_error
+from json import parse as json_parse, obj_get, as_str, JsonError
+from model import Classifier, load, ModelError
+from tls import TlsContext, TlsConn, TlsError, server_context, accept_tls
+from tls import close_conn as tls_close, error_string, write_tls
+from websocket import ws_recv_tls, ws_send_text_tls, ws_ping_tls
+from websocket import ws_close_tls, WsError, TEXT, CLOSE
+from base64 import b64decode, Base64Error
+
+
+task predict(m: Classifier, x: Tensor[F32]) -> Tensor[F32]:
+    """Forward pass only -- shared verbatim with the trainer (`+ m.b1` is
+    the singleton-axis broadcast of a `[1, k]` bias across every row)."""
+    if m.hidden == 0:
+        return (x.matmul(m.w1) + m.b1).sigmoid()
+    h = (x.matmul(m.w1) + m.b1).relu()
+    return (h.matmul(m.w2) + m.b2).sigmoid()
+
+
+task body_text(r: Response) -> str:
+    """`r`'s body text: `classify` always answers a `Text` body."""
+    match r.body:
+        case Text(t):
+            return t
+    return ""
+
+
+task classify(m: Classifier, text: str) -> Response:
+    """The whole application logic: one text in, one JSON response out."""
+    x = m.vocab.transform([text])
+    p = predict(m, x)  # shared with the trainer
+    score: float = p[0, 0]
+    label: str = "spam" if score >= 0.5 else "ham"
+    return response_json(200, f"{{\"label\":\"{label}\",\"score\":{score:.4f}}}")
+
+
+task route(m: Classifier, req: Request) -> Response:
+    """POST /classify, and nothing else."""
+    if req.path != "/classify":
+        return response_error(404)
+    if req.method != "POST":
+        return response_error(405)
+    match json_parse(req.body):
+        case JsonError(msg, pos):
+            return response_json(400, "{\"error\":\"body is not JSON\"}")
+        case doc:
+            return classify(m, as_str(obj_get(doc, "text")))
+
+
+task key_ok(key: str) -> bool:
+    """RFC 6455 §4.1's `Sec-WebSocket-Key`: base64 of exactly 16 bytes."""
+    if len(key) != 24:
+        return False
+    match b64decode(key):
+        case Base64Error(msg, pos):
+            return False
+        case raw:
+            return len(raw) == 16
+
+
+task upgrade(c: TlsConn, version: str, key: str) -> bool:
+    """Answer a `GET /stream` upgrade over the TLS session (gitea #206 S2):
+    `426` for a WebSocket version other than 13, `400` for a malformed key
+    (RFC 6455 §4.2.1 -- the checks `http.serve` makes for a `ws=` server),
+    else the raw 101 head. True when the session is now a WebSocket."""
+    if version.strip() != "13":
+        refused = write_tls(c, "HTTP/1.1 426 Upgrade Required\r\n" +
+                            "Sec-WebSocket-Version: 13\r\n" +
+                            "Content-Length: 0\r\n\r\n")
+        return False
+    if not key_ok(key):
+        bad = write_tls(c, "HTTP/1.1 400 Bad Request\r\n" +
+                        "Content-Length: 0\r\n\r\n")
+        return False
+    switched = write_tls(c, "HTTP/1.1 101 Switching Protocols\r\n" +
+                         "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+                         "Sec-WebSocket-Accept: " + accept_key(key) +
+                         "\r\n\r\n")
+    return True
+
+
+task handle(ctx: TlsContext, s: Socket, m: Classifier) -> int:
+    """One connection, handshake to response, entirely inside this task.
+    Both closes are `defer`s armed as soon as there is something to close,
+    so a handler cancelled while parked (mid-read, a Domain deadline) still
+    frees the session and the socket (gitea #154, #424). LIFO: the session
+    goes first, then the socket."""
+    defer:
+        close(s)
+    match accept_tls(ctx, s):
+        case TlsError(msg, detail):
+            return 1
+        case c:
+            defer:
+                tls_close(c)
+            match read_request_tls(c):
+                case HttpError(msg2, status, pos):
+                    return 1
+                case req if req.path == "/stream" and is_upgrade(req):
+                    # A stream of predictions (gitea #206 S2): one JSON
+                    # text frame out per text frame in, until a Close.
+                    # Inline, not a helper: a parking callee may only READ
+                    # the model's fields, and `classify` does more.
+                    upgraded: bool = upgrade(
+                        c, header_get(req, "sec-websocket-version"),
+                        header_get(req, "sec-websocket-key"))
+                    if not upgraded:
+                        return 1
+                    mut pinged: bool = False
+                    while True:
+                        got = ws_recv_tls(c)
+                        match got:
+                            case WsError(wmsg, close_code, io_code):
+                                # Idle for one read timeout: ping once and
+                                # keep listening; idle for two: give up.
+                                if io_code == 1504 and close_code == 0 and not pinged:
+                                    p = ws_ping_tls(c)
+                                    pinged = True
+                                else:
+                                    return 0
+                            case frame:
+                                pinged = False
+                                if frame.kind == CLOSE:
+                                    return 0
+                                if frame.kind == TEXT:
+                                    out = body_text(classify(m, frame.text))
+                                    sent = ws_send_text_tls(c, out)
+                                else:
+                                    # A binary frame: 1003, unsupported data.
+                                    bye = ws_close_tls(c, 1003)
+                                    return 0
+                    return 0
+                case req:
+                    match write_response_tls(c, route(m, req)):
+                        case TlsError(wmsg, wcode):
+                            return 1
+                        case written:
+                            return 0
+
+
+task handle_plain(s: Socket, m: Classifier) -> int:
+    """`handle` without the TLS session: one plain-HTTP connection, the same
+    route. The close is a `defer` for the same reason (gitea #154, #424)."""
+    defer:
+        close(s)
+    match read_request(s):
+        case HttpError(msg, status, pos):
+            return 1
+        case req:
+            match write_response(s, route(m, req)):
+                case IoError(wpath, wcode):
+                    return 1
+                case written:
+                    return 0
+
+
+task serve_plain(m: Classifier, port: int) -> int ! IoError:
+    """`serve` over plain HTTP: no TLS context, otherwise the same loop."""
+    listener = listen(port)!
+    print(f"listening on http://0.0.0.0:{port}/classify")
+    with Domain(isolate=True) as d:
+        while True:
+            conn = accept(listener)!
+            spawn handle_plain(conn, m) inside d
+    close(listener)
+    return 0
+
+
+task serve(m: Classifier, port: int,
+           cert: str, key: str) -> int ! TlsError | IoError:
+    """Accept forever, one task per connection, all under one Domain so a
+    shutdown cancels every live handler."""
+    ctx = server_context(cert, key)
+    if ctx == None:
+        fail TlsError("server_context", error_string())
+    listener = listen(port)!
+    print(f"listening on https://0.0.0.0:{port}/classify")
+    with Domain(isolate=True) as d:
+        while True:
+            conn = accept(listener)!
+            spawn handle(ctx, conn, m) inside d  # the model crosses
+    close(listener)
+    return 0
+
+
+task main(argv: List[str]) -> int:
+    """Load the model, then serve. `argv` is the entry PARAMETER (gitea #182
+    lowers `main(argv: List[str])` for an ASYNC entry too -- this one is
+    async only because it sync-calls `serve`, a Domain-opening callee)."""
+    mut specs: List[Spec] = []
+    specs.append(opt_int("port", 8443, "the TCP port to listen on"))
+    specs.append(flag("plain", "serve plain HTTP (no TLS; --cert/--key unused)"))
+    specs.append(opt_str("cert", "server.pem",
+                         "the server certificate chain (PEM)"))
+    specs.append(opt_str("key", "server-key.pem",
+                         "the server private key (PEM)"))
+    p = parser("classifier_serve", "serve a text classifier over HTTPS", specs)
+    match parse(p, argv):
+        case ArgError(amsg):
+            print(f"argument error: {amsg}")
+            return 2
+        case opts:
+            if len(opts.rest()) < 1:
+                print("argument error: missing model path " +
+                     "(usage: classifier_serve <model.safetensors> [options])")
+                return 2
+            match load(opts.rest()[0]):
+                case ModelError(mmsg, line):
+                    print(f"could not load the model: {mmsg}")
+                    return 2
+                case IoError(path, code):
+                    print(f"could not load the model: {path} ({code})")
+                    return 2
+                case m if opts.get_flag("plain"):
+                    match serve_plain(m, opts.get_int("port")):
+                        case IoError(path3, code3):
+                            print(f"io error: {path3} ({code3})")
+                            return 3
+                        case v2:
+                            return v2
+                case m:
+                    # `serve` opens its own `Domain` AND forwards `m` bare
+                    # into `spawn handle(ctx, conn, m) inside d` below.
+                    match serve(m, opts.get_int("port"),
+                               opts.get_str("cert"),
+                               opts.get_str("key")):
+                        case TlsError(msg2, detail):
+                            print(f"tls: {msg2} ({detail})")
+                            return 3
+                        case IoError(path2, code2):
+                            print(f"io error: {path2} ({code2})")
+                            return 3
+                        case v:
+                            return v

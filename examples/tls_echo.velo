@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: 0BSD
+# TLS over a TCP connection (gitea #126 + #127, DEC-CLS-4): a server task and a
+# client task shake hands on 127.0.0.1 and echo one message through the session.
+#
+# The certificate and key are COMMAND-LINE arguments -- never compiled in, never
+# environment-only (DEC-CLS-4(b)). With none given the program prints a usage
+# line and exits 0, so every sweep over examples/ can emit and run it without a
+# certificate:
+#
+#   velo examples/tls_echo.velo tests/fixtures/tls/localhost.cert.pem \
+#                               tests/fixtures/tls/localhost.key.pem
+#
+# THE CLIENT HALF IS TEST-ONLY. v1 is server-side (DEC-CLS-4(a)); `tls`
+# exposes a client pair purely so a round trip like this one needs no network
+# and no external `openssl s_client`, and it is not a lax path -- it verifies
+# the peer against a trust file AND against the hostname.
+#
+# EVERY WAIT HERE IS A COOPERATIVE PARK (gitea #127 / C16), which is what this
+# program used to demonstrate the ABSENCE of. The C15 version drove each step by
+# hand -- `while hs == int(Step.WANT_READ) or ...: time.sleep(1ms)`, three times per
+# task -- because an `@extern` call is synchronous and the waiting had to happen
+# in velo. `handshake_tls`, `read_tls` and `write_tls` are `@native` builtins
+# instead: the wait happens INSIDE the native, on `velo_io_wait`, on the
+# DIRECTION the TLS step itself names -- so the task leaves the ready queue
+# instead of spinning, and this file lost the six spin loops and their
+# iteration caps. The non-parking `Step` surface still exists for a caller that
+# wants to drive a session by hand; nothing here needs it.
+#
+# THE SOCKET'S fd IS NEVER NAMED. `accept_tls(ctx, s)` takes the `Socket` itself
+# and reads the descriptor inside C. C15 had a velo-level `sock_fd(s)` for this
+# and it is retired -- the fd stays hidden, and opening it later stays an
+# additive change.
+"""A TLS echo server and client over 127.0.0.1, server side in velo."""
+
+from sys import args
+from tls import TlsContext, TlsConn, TlsError
+from tls import available, server_context, client_context, close_context
+from tls import accept_tls, connect_tls, handshake_tls, read_tls, write_tls
+from tls import shutdown, close_conn
+from tls import error_string
+
+# THE SHAPE BELOW IS NO LONGER FORCED, and the correction is worth reading
+# before writing the next program like this. Each park here sits at the task's
+# TOP LEVEL with its result `match`ed in a FOLLOWING statement; that was once
+# the only spelling the C backend would take. Since gitea #156 the park may be
+# the `match` SUBJECT itself -- `match read_tls(tc, 256):` -- and it lowers
+# through the very same emitter this spelling uses, so the two are one
+# lowering. A park BIND nested in an `if`/`elif`/`else` or `match` arm lowers
+# too. This file keeps the flat spelling because it reads well, not because
+# anything demands it.
+#
+# A park LOOP nested inside an `if`/`match` arm lowers too since gitea #131,
+# which is what a real server needs (`listen()`'s union unwrapped by a `match`
+# puts the accept loop inside an arm). WHAT STILL DECLINES here is
+# `x = read_tls(c, n) !` -- a `!` over a park has no walker arm -- which is why
+# each failure is read out of a `match` rather than propagated.
+#
+# The other C15 shape is GONE with the loops: there is nothing left to factor
+# out. A task whose body can park still has no plain C symbol and so cannot be
+# called synchronously, which is why `server` and `client` stay whole rather
+# than sharing a `handshake(c)` helper.
+
+task listen_ready(ready: Chan[int]) -> Socket ! IoError:
+    """Listen on an ephemeral port and send the bound port on `ready` -- or
+    -1 when the listen fails, so the waiting client is never stranded in
+    `recv` (gitea #501; `http.serve_ready`'s rule)."""
+    match listen(0):
+        case IoError(ep, code):
+            send(ready, -1)
+            fail IoError(ep, code)
+        case s:
+            send(ready, sock_port(s))
+            return s
+
+
+task server(cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """Accept one TCP client, wrap it in TLS, and echo what it sends."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        print("tls: server context: " + error_string())
+        send(ready, -1)
+        return 0
+    s: Socket = listen_ready(ready) !
+    c: Socket = accept(s)!  # parks until the client arrives
+    sess = accept_tls(ctx, c)  # reads c's fd inside C; no handshake yet
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("tls: server " + m + ": " + d)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)  # PARKS on the direction each step names
+    match hs:
+        case TlsError(hm, hd):
+            print("tls: server " + hm + ": " + hd)
+        case ok:
+            pass
+    got = read_tls(tc, 256)  # PARKS
+    mut reply: str = ""
+    match got:
+        case TlsError(rm, rd):
+            print("tls: server " + rm + ": " + rd)
+        case body:
+            reply = "echo: " + body
+    put = write_tls(tc, reply)  # PARKS on WANT_WRITE (or WANT_READ)
+    mut n: int = 0
+    match put:
+        case TlsError(wm, wd):
+            print("tls: server " + wm + ": " + wd)
+        case w:
+            n = w
+    shutdown(tc)
+    close_conn(tc)  # the fd -- and its mode -- stay c's
+    close_context(ctx)
+    close(c)
+    close(s)
+    return n
+
+task client(ca: str, ready: Chan[int]) -> int ! IoError:
+    """Connect, shake hands against `ca`, send a line, print the echo.
+    Waits on `ready` (a `Chan[int]`) rather than guessing a `sleep`
+    duration -- see tcp_echo.velo's client for why."""
+    port: int = recv(ready)
+    if port < 0:
+        print("tls: client: the server never listened")
+        return 0
+    ctx: TlsContext = client_context(ca)
+    if ctx == None:
+        print("tls: client context: " + error_string())
+        return 0
+    c: Socket = connect("127.0.0.1", port) !
+    sess = connect_tls(ctx, c, "localhost")
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            print("tls: client " + m + ": " + d)
+        case t:
+            tc = t
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(hm, hd):
+            print("tls: client " + hm + ": " + hd)
+        case ok:
+            pass
+    put = write_tls(tc, "hello over tls")
+    match put:
+        case TlsError(wm, wd):
+            print("tls: client " + wm + ": " + wd)
+        case w:
+            pass
+    got = read_tls(tc, 256)
+    mut n: int = 0
+    match got:
+        case TlsError(rm, rd):
+            print("tls: client " + rm + ": " + rd)
+        case body:
+            print("tls: " + body)
+            n = len(body)
+    shutdown(tc)
+    close_conn(tc)
+    close_context(ctx)
+    close(c)
+    return n
+
+task borrow_server(cert: str, key: str, ready: Chan[int]) -> int ! IoError:
+    """THE FD IS BORROWED, AND SO ARE ITS FLAGS.
+
+    Begin a TLS session over an accepted connection and release it again
+    WITHOUT a handshake, then use the same Socket for plain bytes. `accept_tls`
+    puts the fd in non-blocking mode for the session's own benefit and
+    `close_conn` must put the original mode back -- every `sock_*` builtin does
+    one blocking read/write with no EAGAIN handling, so a leaked O_NONBLOCK
+    turns the next `sock_write` that fills the send buffer into a spurious
+    IoError on a Socket the program never asked to be non-blocking.
+
+    No handshake, so NO TLS bytes ever reach the wire and the plain exchange
+    below cannot be confused with a record. (The EAGAIN itself is not
+    reproducible from one engine -- a blocking write into a full buffer would
+    simply never return -- so the deterministic pin on that class is
+    tests/unit/test_tls_shim.c's restore case. This is the velo-level half: the
+    Socket still carries bytes, on both backends.)"""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        print("tls: borrow context: " + error_string())
+        send(ready, -1)
+        return 0
+    s: Socket = listen_ready(ready) !
+    c: Socket = accept(s)!
+    sess = accept_tls(ctx, c)
+    match sess:
+        case TlsError(m, d):
+            print("tls: borrow " + m + ": " + d)
+        case t:
+            close_conn(t)
+    close_context(ctx)
+    msg: str = sock_recv(c)
+    sock_send(c, "plain: " + msg)
+    close(c)
+    close(s)
+    return len(msg)
+
+task borrow_client(ready: Chan[int]) -> int ! IoError:
+    """Talk plain bytes to a server that released a TLS session on the fd.
+    Waits on `ready` rather than guessing a `sleep` duration."""
+    port: int = recv(ready)
+    if port < 0:
+        print("tls: borrow client: the server never listened")
+        return 0
+    c: Socket = connect("127.0.0.1", port) !
+    sock_send(c, "no tls here")
+    reply: str = sock_recv(c)
+    print("tls: " + reply)
+    close(c)
+    return len(reply)
+
+task main() -> int:
+    """Run the round trip when a certificate and key are given."""
+    argv: List[str] = args()
+    if len(argv) < 2:
+        print("usage: tls_echo <cert.pem> <key.pem>")
+        return 0
+    if not available():
+        print("tls: this velo was built without a TLS backend")
+        return 0
+    cert: str = argv[0]
+    key: str = argv[1]
+    ready: Chan[int] = Chan()
+    mut r: int = 0
+    with Domain() as d:
+        srv = spawn server(cert, key, ready) inside d
+        cli = spawn client(cert, ready) inside d
+        rc = await cli
+        match rc:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = r + v
+        rs = await srv
+        match rs:
+            case IoError(q, code):
+                r = 0 - code
+            case v:
+                r = r + v
+    # A second, plainer round: a session begun and released on an accepted
+    # Socket must leave that Socket exactly as it was (see borrow_server).
+    bready: Chan[int] = Chan()
+    with Domain() as d2:
+        bsrv = spawn borrow_server(cert, key, bready) inside d2
+        bcli = spawn borrow_client(bready) inside d2
+        brc = await bcli
+        match brc:
+            case IoError(q2, code2):
+                r = 0 - code2
+            case v2:
+                r = r + v2
+        brs = await bsrv
+        match brs:
+            case IoError(q3, code3):
+                r = 0 - code3
+            case v3:
+                r = r + v3
+    return r

@@ -1,0 +1,436 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The fixture behind tests/integration/test_lang_emit_lib.c — the END-TO-END
+# proof that `velo --emit-lib` produces something a C host can actually call.
+#
+# It is deliberately NOT a program: there is no `main`, because `--emit-lib`
+# refuses one (a library has no entry point). The build compiles the emitted C
+# and the generated header into the test binary, so a header that disagreed
+# with the unit would be a compile error here rather than a miscall at run
+# time.
+#
+# Each export covers one axis of the surface:
+#   add        - two int parameters, an int return, no arena and no fault path
+#   scale      - float in and out (the other scalar width)
+#   flip       - bool in and out
+#   pick       - FAULTS on a bad index, and its fault carries a source POSITION
+#                (the binding statement latches a fault site; see the test)
+#   ping       - `-> None`, so the wrapper is a `void` C function
+#   shout      - a str IN and OUT (gitea #350 S1, which closed #200): the
+#                host's bytes are borrowed and deep-copied for the call, the
+#                result is deep-copied into the host's result arena,
+#                NUL-terminated — cgexport.h's ownership contract, rules 1-2
+#   blen       - a bytes IN: `len` is authoritative, embedded NULs count
+#   echo_bytes - a bytes round trip, NULs and all
+#   name_at    - FAULTS with a str return: the host gets the zero value {"",0}
+#                and nothing allocated in its arena (rule 3)
+#   reenter    - calls BACK into the host through `@extern`, and the host test
+#                calls mathkit_add from inside that hook — the RE-ENTRANT call
+#                the library's busy flag refuses by name (rule 5, DEC-X-10)
+#   reenter_fini - the same shape, but the hook calls mathkit_fini mid-call:
+#                refused (the library stays up), where honouring it was an
+#                ASan-confirmed use-after-free of the arena the body runs in
+#   snap       - the IN-COPY's teeth (rule 1): its body calls a host hook that
+#                OVERWRITES the host's input buffer, then returns s. Only a
+#                body holding its own copy returns the original bytes; a
+#                neutered in-copy returns the scribbled ones (measured — the
+#                "free the input after the call" pin alone cannot see it)
+#
+# gitea #350 S2 — a non-generic STRUCT crosses as a pointer to its C mirror
+# (`struct mathkit_Point`), an enum as `enum mathkit_Color`, through generated
+# map-threaded converters:
+#   shift      - a Point IN and a Point OUT: every field kind a mirror carries
+#                (int, str, enum) round-trips, and a None `next` crosses as
+#                NULL both ways (a non-None `next` out is `after`/`ring`'s)
+#   flag_on    - a bool FIELD: the mirror spells it int64_t (the unit's own
+#                representation), so a host may write any value into it; the
+#                in-converter NORMALISES it to 0/1 (`.on = 2` reads as true)
+#   same       - two Point parameters: `a == b` is REFERENCE identity, so it
+#                answers true only if the two arguments were the SAME host
+#                struct and the in-copy preserved that (one map per call)
+#   ring_size  - walks `next` until it returns to the start: a host-built
+#                CYCLE crosses in intact (and the walk terminates)
+#   ring       - builds a cycle of n points and returns its head: a cycle
+#                crosses OUT intact, every node copied once
+#   twin       - returns a Line whose two ends are the same Point object:
+#                SHARING inside one result is preserved on the way out
+#   line_len   - a nested struct (Line holds two Points) IN
+#   after      - returns p.next: a None struct crosses out as NULL
+#   paint      - an enum IN and OUT by value (its mirror enum), a bad ordinal
+#                refused by name
+#   bad_point  - FAULTS with a struct return: the host gets NULL and nothing
+#                allocated in its arena (rule 3)
+#
+# gitea #350 S3 — a List[T] crosses BY VALUE as `struct mathkit_List_<T>
+# {items, len}` (DEC-X-5), one mirror per element kind, `{NULL, 0}` the empty
+# list, through generated ITERATIVE list converters (the struct nesting still
+# recurses; a list's length never does):
+#   total      - List[int] IN (the host's array is borrowed and copied; a
+#                malformed {items, len} is a named fault)
+#   empty_ints - List[int] OUT, always empty: the zero value {NULL, 0} on the
+#                SUCCESS path
+#   halves     - List[float] IN and OUT (a float rides an int64 slot bit-punned
+#                inside; the host sees doubles both ways)
+#   nots       - List[bool] IN and OUT (a bool element is a C `bool`)
+#   shout_all  - List[str] IN and OUT, every element deep-copied both ways
+#   lens       - List[bytes] IN (embedded NULs count), List[int] OUT
+#   echo_blobs - List[bytes] IN and OUT, NULs preserved
+#   next_colors- List[Color] IN and OUT; an ordinal outside the enum refused
+#   xs_of      - List[Point] IN: x of each element, -1 for a None element
+#   count_none - List[Point] IN: how many elements are None (NULL slots)
+#   same_slots - List[Point] IN: are slots 0 and 1 the SAME object — sharing
+#                between two list slots (and between a slot and a plain
+#                struct argument of the same call) is preserved on the way in
+#   pair       - returns [p, p]: two slots naming ONE struct on the way out
+#   make_points- builds n points and returns them: the 10^5-element pin's
+#                OUT half (iterative, hashed map — no quadratic path)
+#   sum_x      - List[Point] IN, sums x: the 10^5-element pin's IN half
+#   dup_all    - returns ps followed by ps again: 10^5 DISTINCT structs each
+#                in two slots — every second-half lookup must FIND a key the
+#                first half recorded, through every probe chain and every
+#                table growth of the hashed map (its collision/rehash teeth)
+#   twin_mismatches - the IN half of the same pin: for 2n slots, how many
+#                i < n have ps[i] and ps[i + n] NOT the same object
+#   bag_sum    - a struct with LIST FIELDS (Bag) IN
+#   mk_bag     - a Bag OUT, every list field filled
+#   self_kid   - a Node whose `kids` list holds the node itself: a CYCLE
+#                through a list back to its owner crosses in intact
+#   ouroboros  - builds that cycle inside and returns it: the cycle crosses
+#                OUT (kids.items[0] == the result)
+#   pick_list  - FAULTS with a list return: {NULL, 0} and nothing in the arena
+
+"""A tiny velo library, callable from C."""
+
+@extern[header="mathkit_host.h", name="mathkit_host_poke"]
+task host_poke(n: int) -> int
+
+@extern[header="mathkit_host.h", name="mathkit_host_fini_poke"]
+task host_fini_poke(n: int) -> int
+
+@extern[header="mathkit_host.h", name="mathkit_host_scribble"]
+task host_scribble(n: int) -> int
+
+@export
+task add(a: int, b: int) -> int:
+    """Return the sum of a and b."""
+    return a + b
+
+@export
+task scale(x: float, k: float) -> float:
+    """Return x multiplied by k."""
+    return x * k
+
+@export
+task flip(b: bool) -> bool:
+    """Return the logical negation of b."""
+    return not b
+
+@export
+task pick(i: int) -> int:
+    """Return the i'th of three constants; faults when i is out of range."""
+    xs: List[int] = [10, 20, 30]
+    v = xs[i]
+    return v
+
+@export
+task ping(n: int) -> None:
+    """Take an int and return nothing (a void C function)."""
+    _ = n + 1
+
+@export
+task shout(s: str) -> str:
+    """Return s with a bang appended."""
+    return s + "!"
+
+@export
+task blen(b: bytes) -> int:
+    """Return the byte count of b (embedded NULs count)."""
+    return len(b)
+
+@export
+task echo_bytes(b: bytes) -> bytes:
+    """Return b unchanged."""
+    return b
+
+@export
+task name_at(i: int) -> str:
+    """Return the i'th of two names; faults when i is out of range."""
+    names: List[str] = ["ann", "bob"]
+    v = names[i]
+    return v
+
+@export
+task reenter(n: int) -> int:
+    """Call the host's hook with n and return what it answers."""
+    return host_poke(n)
+
+@export
+task reenter_fini(n: int) -> int:
+    """Call a host hook that tries to tear the library down mid-call."""
+    return host_fini_poke(n)
+
+@export
+task snap(s: str) -> str:
+    """Return s after a host hook has run (it overwrites the host's buffer)."""
+    _ = host_scribble(len(s))
+    return s
+
+enum Color:
+    """A paint colour (the mirror is `enum mathkit_Color`)."""
+    RED
+    GREEN
+    BLUE
+
+struct Point:
+    """A labelled point in a chain: `next` is None at the end, or loops back."""
+    x: int
+    y: int
+    label: str
+    color: Color
+    next: Point
+
+struct Line:
+    """Two points — possibly the same object twice."""
+    a: Point
+    b: Point
+
+@export
+task shift(p: Point, dx: int) -> Point:
+    """Return a copy of p moved by dx along x (label, colour and next kept)."""
+    return Point(p.x + dx, p.y, p.label, p.color, p.next)
+
+@export
+task same(a: Point, b: Point) -> bool:
+    """Are a and b the SAME object? (struct == is reference identity)"""
+    return a == b
+
+@export
+task ring_size(p: Point) -> int:
+    """Follow `next` from p until it returns to p or ends (at most 64 steps)."""
+    mut n: int = 1
+    mut cur: Point = p.next
+    while cur != None and cur != p and n < 64:
+        n = n + 1
+        cur = cur.next
+    return n
+
+@export
+task ring(n: int) -> Point:
+    """Build a ring of n points labelled "0".."n-1" and return its head."""
+    mut head: Point = Point(0, 0, "0", Color.RED, None)
+    mut tail: Point = head
+    mut i: int = 1
+    while i < n:
+        mut q: Point = Point(i, 0, str(i), Color.GREEN, None)
+        tail.next = q
+        tail = q
+        i = i + 1
+    tail.next = head
+    return head
+
+@export
+task twin(p: Point) -> Line:
+    """Return a Line whose two ends are the SAME point object."""
+    return Line(p, p)
+
+@export
+task line_len(l: Line) -> int:
+    """Manhattan length of l."""
+    return abs(l.b.x - l.a.x) + abs(l.b.y - l.a.y)
+
+@export
+task after(p: Point) -> Point:
+    """Return p.next (None at the end of a chain)."""
+    return p.next
+
+@export
+task paint(c: Color) -> Color:
+    """Return the colour after c."""
+    if c == Color.RED:
+        return Color.GREEN
+    if c == Color.GREEN:
+        return Color.BLUE
+    return Color.RED
+
+struct Flag:
+    """A bool field — an int64_t in the mirror, normalised on the way in."""
+    on: bool
+
+@export
+task flag_on(f: Flag) -> int:
+    """1 if f.on else 0 — a velo bool is exactly one of two values."""
+    if f.on:
+        return 1
+    return 0
+
+@export
+task bad_point(i: int) -> Point:
+    """Faults when i is out of range; otherwise a point at (v, v)."""
+    xs: List[int] = [7]
+    v = xs[i]
+    return Point(v, v, "x", Color.RED, None)
+
+@export
+task total(xs: List[int]) -> int:
+    """Return the sum of xs."""
+    mut s: int = 0
+    for x in xs:
+        s = s + x
+    return s
+
+@export
+task empty_ints() -> List[int]:
+    """Return an empty list (the zero value on the success path)."""
+    r: List[int] = []
+    return r
+
+@export
+task halves(xs: List[float]) -> List[float]:
+    """Return every element of xs halved."""
+    return [x / 2.0 for x in xs]
+
+@export
+task nots(bs: List[bool]) -> List[bool]:
+    """Return every element of bs negated."""
+    return [not b for b in bs]
+
+@export
+task shout_all(ss: List[str]) -> List[str]:
+    """Return every element of ss with a bang appended."""
+    return [s + "!" for s in ss]
+
+@export
+task lens(bs: List[bytes]) -> List[int]:
+    """Return the byte count of every element of bs."""
+    return [len(b) for b in bs]
+
+@export
+task echo_blobs(bs: List[bytes]) -> List[bytes]:
+    """Return bs unchanged."""
+    return bs
+
+@export
+task next_colors(cs: List[Color]) -> List[Color]:
+    """Return the colour after each element of cs."""
+    return [paint(c) for c in cs]
+
+@export
+task xs_of(ps: List[Point]) -> List[int]:
+    """Return the x of every point, -1 for a None element."""
+    mut r: List[int] = []
+    for p in ps:
+        if p == None:
+            r.append(-1)
+        else:
+            r.append(p.x)
+    return r
+
+@export
+task count_none(ps: List[Point]) -> int:
+    """Return how many elements of ps are None."""
+    mut n: int = 0
+    for p in ps:
+        if p == None:
+            n = n + 1
+    return n
+
+@export
+task same_slots(ps: List[Point], q: Point) -> int:
+    """Bit 0: ps[0] is ps[1] (the same object); bit 1: ps[0] is q."""
+    mut r: int = 0
+    if ps[0] == ps[1]:
+        r = r + 1
+    if ps[0] == q:
+        r = r + 2
+    return r
+
+@export
+task pair(p: Point) -> List[Point]:
+    """Return a two-element list whose slots are both p."""
+    return [p, p]
+
+@export
+task make_points(n: int) -> List[Point]:
+    """Build n points at (i, 0) labelled "" and return them."""
+    mut ps: List[Point] = []
+    mut i: int = 0
+    while i < n:
+        ps.append(Point(i, 0, "", Color.RED, None))
+        i = i + 1
+    return ps
+
+@export
+task sum_x(ps: List[Point]) -> int:
+    """Return the sum of x over ps (None elements count 0)."""
+    mut s: int = 0
+    for p in ps:
+        if p != None:
+            s = s + p.x
+    return s
+
+@export
+task dup_all(ps: List[Point]) -> List[Point]:
+    """Return ps followed by ps again: every struct in two slots."""
+    mut r: List[Point] = []
+    for p in ps:
+        r.append(p)
+    for p in ps:
+        r.append(p)
+    return r
+
+@export
+task twin_mismatches(ps: List[Point]) -> int:
+    """For 2n slots, count the i < n whose ps[i] is not the object ps[i + n]."""
+    n: int = len(ps) // 2
+    mut bad: int = 0
+    mut i: int = 0
+    while i < n:
+        if ps[i] != ps[i + n]:
+            bad = bad + 1
+        i = i + 1
+    return bad
+
+struct Bag:
+    """A struct whose fields are lists."""
+    items: List[Point]
+    tags: List[str]
+    weights: List[float]
+
+@export
+task bag_sum(b: Bag) -> int:
+    """Sum of every point's x, plus the count of tags and of weights."""
+    return sum_x(b.items) + len(b.tags) + len(b.weights)
+
+@export
+task mk_bag(n: int) -> Bag:
+    """A Bag of n points, n tags "t" and the weights [0.5, 1.5]."""
+    mut tags: List[str] = []
+    mut i: int = 0
+    while i < n:
+        tags.append("t")
+        i = i + 1
+    return Bag(make_points(n), tags, [0.5, 1.5])
+
+struct Node:
+    """A node whose children are a list of nodes — a graph through a list."""
+    label: str
+    kids: List[Node]
+
+@export
+task self_kid(n: Node) -> bool:
+    """Is n its own first child (a cycle through the kids list)?"""
+    return len(n.kids) > 0 and n.kids[0] == n
+
+@export
+task ouroboros() -> Node:
+    """Build a node whose only child is itself and return it."""
+    mut n: Node = Node("o", [])
+    n.kids.append(n)
+    return n
+
+@export
+task pick_list(i: int) -> List[int]:
+    """Return a list; faults when i is out of range."""
+    xs: List[int] = [7]
+    v = xs[i]
+    return [v, v]

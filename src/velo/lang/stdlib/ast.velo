@@ -1,0 +1,1615 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `ast` standard-library module: a CURATED, VERSIONED view of velo's own
+# AST as ordinary, fully-static velo values (macro system S1,
+# docs/macros-design.md DEC-MACRO-4). This is NOT `velo_ast_node_t` exposed to
+# user code -- that struct has 109 commits in 90 days and ~68 kinds with
+# overloaded slots (a/b/c/items/text/op/flag/aux mean different things per
+# kind); freezing it would be dead on arrival. Instead this module names a
+# small, stable subset of expression and statement shapes as ordinary structs
+# and two sum types (`Expr`, `Stmt`); anything outside that subset -- an
+# internal kind not named here, or a kind `ast.h` grows later -- reflects as
+# `Opaque`, which a macro may carry and splice but not inspect. Widening the
+# curated set is additive and never breaks an existing macro; narrowing or
+# retyping a field is the "absolutely necessary" bar every other stdlib
+# breaking change already answers to.
+#
+# The C-side marshaller living beside this module (`src/velo/lang/
+# astvalue.c`) is the ONLY code that knows both this module's shape and
+# `velo_ast_node_t`'s -- reflect (node -> a value of this module's types) and
+# reify (a value of this module's types -> a freshly allocated node) are its
+# two directions. Nothing here is wired to any `@quote`/`@splice`/`@macro`
+# surface yet (that is S2/S3); S1 delivers the value type and the C
+# marshalling it needs, standalone.
+#
+# `Call.args`/`ListLit.elements`/`TupleLit.elements`/every statement block/
+# `TaskDecl.params`/`StructDecl.fields` are plain `List[Expr]`/`List[Stmt]`/
+# `List[Param]`/`List[Field]` (gitea #69 JL-S4, docs/json-lowering-design.md
+# DEC-JL-5(c)). An earlier revision of this module used a hand-rolled
+# Nil/Cons chain (`ExprList`/`StmtList`/`ParamList`/`FieldList`/`DeclList`)
+# instead, because a struct that is itself a MEMBER of a sum could not hold
+# `List[<that same sum>]` and lower natively at the time (S1's own probe
+# measured `Call.args: List[Expr]` emitting C that SEGFAULTED the compiler).
+# JL-S1 (the cycle-guarded boundary-copyability walk) and JL-S3 (the
+# map-threaded cgproto copy) fixed that gap in the emitter -- a self-
+# recursive `List[<sum>]` reachable from a member of that same sum now
+# lowers on both backends -- so this module was un-cons-listed to the
+# direct, `List[Expr]`-shaped surface a macro author would reach for first.
+# The removed types are gone outright, not kept as an alias: every consumer
+# was in-tree (pre-1.0, fix-don't-go-around), and a macro that still matches
+# `FieldCons`/`ExprNil`/etc. is now simply a compile error naming an unknown
+# type, never a silent double spelling.
+"""ast: a curated, versioned view of velo's own AST as ordinary, no-boxing
+velo values -- the macro system's foundation (docs/macros-design.md, S1).
+
+Two sum types anchor the module: `Expr` (23 variants: the 22 curated
+expression shapes plus `Opaque`) and `Stmt` (17 variants: the 16 curated
+statement shapes plus `Opaque`). `Opaque` is shared by both sums and is the
+stability valve for every `velo_ast_node_t` kind this module does not name.
+A "list of children" (`Call.args`, `Block.body`, an item macro's
+`StructDecl.fields`/`TaskDecl.params`, ...) is a plain `List[Expr]`/
+`List[Stmt]`/`List[Field]`/`List[Param]` (gitea #69 JL-S4) -- an ordinary,
+for-in-able generic list, not a hand-rolled Nil/Cons chain. `Type` is a
+plain leaf (name + generic args). `MacroError` is the error struct a
+`@macro` task's procedural body (S3) fails with. Every curated `Expr`/
+`Stmt` member also carries a trailing `pos: List[SourcePos] = []` (gitea #358):
+empty for a node a macro built from nothing, one real source position for
+a node reflect read off a real `velo_ast_node_t` -- see `SourcePos`'s own doc.
+
+@author Velo"""
+
+
+enum BinOp:
+    """The binary operators a `Binary` expression's `op` field may carry."""
+    ADD = 0
+    SUB = 1
+    MUL = 2
+    DIV = 3
+    FLOORDIV = 4
+    MOD = 5
+    POW = 6
+    SHL = 7
+    SHR = 8
+    BITAND = 9
+    BITOR = 10
+    BITXOR = 11
+    EQ = 12
+    NE = 13
+    LT = 14
+    LE = 15
+    GT = 16
+    GE = 17
+    AND = 18
+    OR = 19
+    IN = 20
+
+
+enum UnOp:
+    """The unary operators a `Unary` expression's `op` field may carry."""
+    NEG = 0
+    INVERT = 1
+    NOT = 2
+    POS = 3
+
+
+enum AssignOp:
+    """How an `Assign` statement combines its target with its value: plain
+    `=`, or a compound form (`+=` `-=` `*=` `/=` `//=` `%=` `**=` `<<=` `>>=`
+    `&=` `|=` `^=`)."""
+    SET = 0
+    ADD = 1
+    SUB = 2
+    MUL = 3
+    DIV = 4
+    FLOORDIV = 5
+    MOD = 6
+    POW = 7
+    SHL = 8
+    SHR = 9
+    BITAND = 10
+    BITOR = 11
+    BITXOR = 12
+
+
+enum PatKind:
+    """The kind of a `match` arm's `Pattern` (gitea #372). The ordinals
+    mirror the compiler's own pattern kinds one for one; the sequence,
+    mapping and refinement patterns are not curated (a `match` using one
+    anywhere reflects whole as `Opaque`)."""
+    WILDCARD = 0
+    CAPTURE = 1
+    LITERAL = 2
+    STRUCT = 3
+    OR = 4
+
+
+struct SourcePos:
+    """A source position (gitea #358): a 1-based `line`/`col` plus the file
+    `path` it is in -- `""` means the file being compiled, the same
+    NULL-means-main-file convention the runtime's own diagnostics use
+    (`velo_lang_diag_t.path`, docs/lang/resolved-ast.md). Every curated
+    `Expr`/`Stmt` member has its OWN trailing `pos: List[SourcePos] = []` field
+    (never a bare `SourcePos`, which would have no way to say "no position" --
+    see this module's header for why a 0-or-1-element `List` is this
+    module's existing idiom for an optional struct-typed field, e.g.
+    `Type.qualifier`): reflecting a real, already-parsed node fills it with
+    that node's own position; a node a `@macro`'s procedural body
+    CONSTRUCTS from scratch (`Ident("x")`, with no `pos=` argument) leaves
+    it at the default empty list, and reify then falls back to the
+    invocation's own position for it, exactly as every reified node did
+    before this struct existed.
+
+    Before gitea #358, EVERY node a `@macro`'s procedural body reified --
+    including one reflected whole, unchanged, from the task it decorates --
+    was anchored at the macro's own invocation/decorator line: a runtime
+    fault inside a macro-generated sibling task blamed that one line no
+    matter which of the sibling's OWN statements actually faulted, and a
+    debugger step through it never advanced. `pos` is what lets reify tell
+    "this statement really is the invocation site" (a macro-authored node)
+    apart from "this statement came from the task's own source and should
+    keep reporting its own line" (a reflected one) -- see astvalue.c's
+    `reflect_pos`/`reify_apply_pos` for the two sides of the carry.
+
+    A struct/task-decorating macro that INSPECTS a decorated declaration's
+    own body (`TaskDecl.body`, `StructDecl` -- see their own docs) and
+    splices some of its statements UNCHANGED into a sibling it returns gets
+    this for free: the spliced statement's `pos` still names its own
+    original line, so a fault or a debugger stop inside it lands there, not
+    on the macro's invocation. A statement the macro's own code BUILT
+    (a fresh `Let`/`If`/...) has no such anchor and keeps reporting the
+    invocation's line -- there is no "original" line to give it."""
+    path: str
+    line: int
+    col: int
+
+
+struct Type:
+    """A type annotation: a name plus its generic arguments -- `List[int]`
+    reflects as `Type(name="List", args=[Type(name="int", args=[])])`; a
+    plain name like `int` has an empty `args`. An ordinary (non-sum)
+    recursive struct, so `args: List[Type]` is the natural, directly
+    self-recursive shape and always lowered natively -- the same
+    `List[<sum>]`-reachable-from-a-member-of-that-sum gap `Expr`/`Stmt`
+    themselves once needed a Nil/Cons workaround for never applied here,
+    since `Type` is not a sum.
+
+    `extents` (gitea #50 TM-S4, docs/tensor-macro-design.md DEC-TM-6) is a
+    SEPARATE, additive field carrying a bracketed SHAPE list faithfully, as
+    the extent EXPRESSIONS it actually is rather than as more `Type`s:
+    `Tensor[F32, [2, 3]]` reflects as `Type("Tensor", [Type("F32", [])],
+    [Int("2"), Int("3")])` -- `args` holds only the dtype, and `extents`
+    holds the shape bracket's own elements in order (an `Int` for a literal
+    extent, an `Ident` for a T4b dimension variable, or any other curated
+    `Expr` a folded shape expression like `2 + 2` reflects to). Before this
+    field existed, `reflect_type` walked a shape-bracket `[2, 3]` node the
+    same way it walks a nested type, which read the LIST node's own (empty)
+    name and its children's digit text as if they were nested types --
+    `Type("", [Type("2", []), Type("3", [])])`: present, but unreadable as
+    an actual extent value and impossible to reify back into a real shape
+    (a `Type` always reified to a type-annotation node, never to the
+    `VELO_AST_LIST` a shape bracket actually is). `extents` defaults to `[]`
+    so every existing two-argument `Type(name, args)` construction (every
+    item-macro case already in this tree) still compiles unchanged; it is
+    populated ONLY for a bracket argument that is itself a `[...]` list (a
+    `Tensor[...]`-style shape), never for a bare, unbracketed extent
+    (`Array[F32, 8]`'s `8`) -- that spelling is semantically DIFFERENT (the
+    checker refuses a bracketed shape list on `Array` outright: "an Array
+    takes a LENGTH, not a shape list"), so leaving it in `args` exactly as
+    before keeps `extents`'s own presence an unambiguous signal that
+    reifying this `Type` must re-wrap it in a `[...]` list, never emit a
+    bare item -- see `reify_type`'s doc in `astvalue.c`. A rank-1
+    `Tensor[F32, [4]]` still reflects with a one-element `extents` (not
+    folded into `args`), preserving the brackets an `Array` never had.
+
+    `errors` (gitea #323 S2, found by the corpus-wide round-trip sweep) is a
+    second additive, trailing field, defaulting to `[]`: a FALLIBLE return
+    annotation (`-> T ! E1 | E2`) is not a plain `VELO_AST_TYPE` node at all
+    -- it is a distinct `VELO_AST_ERRUNION_TYPE` (`a` = the ok type, `items`
+    = the declared error type names), and before this field existed
+    `reflect_type` read such a node's OWN (empty) `text`/`items` as if it
+    were an ordinary type, silently reflecting `T ! E` as a bogus, nameless
+    `Type` with the ERROR names misread as generic ARGS and the real ok type
+    `T` dropped entirely -- caught as a structural MISMATCH (and worse, a
+    downstream crash) on every fallible task in the corpus. A `Type` with a
+    non-empty `errors` therefore reflects the ERRUNION_TYPE shape whole: its
+    own `name`/`args`/`extents` describe the OK type exactly as they would
+    for a plain annotation, and `errors` holds each declared error type,
+    reflected the same way (plain names, so each is a `Type` with empty
+    `args`/`extents` of its own). REIFY mirrors this: a non-empty `errors`
+    mints an `ERRUNION_TYPE` wrapping a plain `TYPE` node built from
+    `name`/`args`/`extents` as `a`, with `items` built from `errors` --
+    never ambiguous with a real `Type` argument list, the same way
+    `extents`'s own presence is never ambiguous with `args`.
+
+    `qualifier` (gitea #323 S2) is a third additive, trailing field,
+    defaulting to `[]`: a DOTTED type `module.Name` (gitea #26 slice 2)
+    stores the module name as a child `VELO_AST_TYPE` in `a` (parser.c's own
+    comment: "Store the module qualifier as a child TYPE node in `a`"), and
+    before this field existed `reflect_type` never read `node->a` for a
+    plain `VELO_AST_TYPE` at all, so `pq.Conn` silently reflected as a bare
+    `Conn` -- caught as a structural MISMATCH on every stdlib-qualified
+    parameter/field type in the corpus. 0 or 1 element, the same
+    0-or-1-List idiom `func_ret` below uses, never ambiguous with `args`
+    for the same reason `extents` is not. REIFY: a non-empty `qualifier`
+    reifies its single element and assigns it to the minted node's own `a`.
+
+    `is_func`/`func_ret` (gitea #323 S2) are a fourth and fifth additive,
+    trailing field pair, each defaulting to `False`/`[]`: a FUNCTION type
+    `(T0, T1) -> R` (a value-typed parameter like `h: (Request) -> Response`)
+    is not a `VELO_AST_TYPE` at all -- it is a distinct `VELO_AST_FUNC_TYPE`
+    (`items` = the parameter types, `a` = the return type), and before these
+    fields existed it suffered the exact same misreading `errors` now fixes
+    for `ERRUNION_TYPE`: the parameter types were read as if they were
+    generic `args` of a nameless type, and the real return type was dropped.
+    `is_func = True` reflects a `FUNC_TYPE`'s whole shape: `args` holds the
+    reified parameter types (reusing the existing field -- a function type
+    has no OTHER use for generic arguments), and `func_ret` holds exactly
+    one element, the reified return type (the same 0-or-1-List idiom
+    `qualifier` above uses). REIFY: `is_func = True` mints a `FUNC_TYPE`
+    with `items` built from `args` and `a` built from `func_ret[0]`
+    (refused -- a reification error, not a silently empty return type -- if
+    `func_ret` is empty, since a function type always has one).
+
+    `is_shared` is the `shared` type qualifier (`shared Dict[str, int]`,
+    DEC-68-24), defaulting to `False`: it reflects the TYPE node's flag and
+    reifies back onto it.
+
+    `nullable` is the optional type `T | None` (docs/optional-design.md
+    DEC-OPT-13), defaulting to `False`: `int | None` reflects as
+    `Type(name="int", args=[], nullable=True)`, and reify wraps the held
+    type in the optional node before any `errors` wrap, so
+    `-> int | None ! E` round-trips."""
+    name: str
+    args: List[Type]
+    extents: List[Expr] = []
+    errors: List[Type] = []
+    qualifier: List[Type] = []
+    is_func: bool = False
+    func_ret: List[Type] = []
+    is_shared: bool = False
+    nullable: bool = False
+
+
+struct Ident:
+    """A bare name reference, e.g. `x`. `builtin` is True for a name the
+    front end PINNED to the builtin of that name (gitea #442/#445): a user
+    binding of the same name in scope does not capture it. Reflect sets it
+    from the pin, reify re-pins when it is True and refuses a True on a name
+    that is not a builtin; a macro-built `Ident("x")`
+    is unpinned. It follows `pos`, so a positional pattern is
+    `Ident(name, pos, builtin)`."""
+    name: str
+    pos: List[SourcePos] = []
+    builtin: bool = False
+
+
+struct Int:
+    """An integer literal, held as its RAW source digits (so a hex/octal/
+    binary prefix or a value wider than fits an int64 round-trips exactly;
+    digit-group underscores are NOT part of the language, `1_000` is a parse
+    error) -- nothing here parses it to an int64. One leading `-` is
+    accepted in a macro-built text (`Int(str(0 - 3))`)."""
+    text: str
+    pos: List[SourcePos] = []
+
+
+struct Float:
+    """A float literal, held as its RAW source digits. One leading `-` is
+    accepted in a macro-built text (`Float("-2.5")`), as for `Int`."""
+    text: str
+    pos: List[SourcePos] = []
+
+
+struct Str:
+    """A string literal, held as its RAW source text INCLUDING the
+    surrounding quotes -- mirrors `velo_ast_node_t`'s own borrowed `text`
+    slice for a STRING node, so reflect/reify need no escape/unescape pass."""
+    text: str
+    pos: List[SourcePos] = []
+
+
+struct Bool:
+    """A `True`/`False` literal."""
+    value: bool
+    pos: List[SourcePos] = []
+
+
+struct NoneLit:
+    """The `None` literal. Carries no fields."""
+    pos: List[SourcePos] = []
+
+
+struct Char:
+    """A character literal `'…'`, held as its RAW source text INCLUDING the
+    surrounding quotes (one code point) -- mirrors `Str.text`'s own "no
+    escape/unescape pass" convention (gitea #323 S3)."""
+    text: str
+    pos: List[SourcePos] = []
+
+
+struct Bytes:
+    """A bytes literal `b"…"` (gitea #356), held as its RAW source text
+    INCLUDING the `b` prefix and quotes (gitea #323 S3) -- mirrors
+    `Str.text`'s own convention; both backends re-decode the body with
+    `velo_lang_bytes_unescape`, so this module carries it losslessly
+    rather than pre-decoding it itself."""
+    text: str
+    pos: List[SourcePos] = []
+
+
+struct Duration:
+    """A duration literal, e.g. `50ms` (gitea #323 S3), held as its RAW
+    source text -- mirrors `Int.text`'s own "no parsing here" convention.
+    Found live curating `Sleep` below: before this struct existed,
+    `sleep 50ms`'s own duration reflected as `Opaque` (a NEW gap the
+    census would otherwise have reported, since `Sleep` used to swallow
+    its whole statement, duration included, into one Opaque clone)."""
+    text: str
+    pos: List[SourcePos] = []
+
+
+struct Binary:
+    """A binary operator expression: `lhs op rhs`."""
+    op: BinOp
+    lhs: Expr
+    rhs: Expr
+    pos: List[SourcePos] = []
+
+
+struct Unary:
+    """A unary operator expression: `op operand`."""
+    op: UnOp
+    operand: Expr
+    pos: List[SourcePos] = []
+
+
+struct KwArg:
+    """One `name=value` keyword argument (gitea #184), e.g. inside a
+    `Call`'s `kwargs` below or a decorator `Meta`'s own `kwargs`."""
+    name: str
+    value: Expr
+
+
+struct Call:
+    """A call expression: `callee(args...)`, with its POSITIONAL arguments
+    in `args` and any KEYWORD arguments (`callee(a, b, name=value)`, gitea
+    #184) in `kwargs` -- a trailing, additive field defaulting to `[]`, so
+    every existing two-argument `Call(callee, args)` construction still
+    compiles unchanged and a call with no keyword arguments reflects
+    identically to before this field existed.
+
+    `kwargs` is threaded OUT of the parser's own `items` (where a keyword
+    argument lives as a `VELO_AST_KWARG` child, interleaved after every
+    positional one) into this separate, parallel list -- never ambiguous
+    about ORDER, because the checker refuses a positional argument
+    following a keyword one for every call in the language (`ast.c`'s
+    `velo_ast_bind_call`: "a positional argument cannot follow a keyword
+    argument"), so `args` followed by `kwargs` always reconstructs the
+    original `items` order exactly. Before this field existed, a `Call`
+    with ANY keyword argument reflected as `Opaque` outright (the gitea
+    #323 S2 baseline's CALL row) -- `kwargs` being non-empty is now the
+    only difference from an ordinary call."""
+    callee: Expr
+    args: List[Expr]
+    kwargs: List[KwArg] = []
+    pos: List[SourcePos] = []
+
+
+struct Attr:
+    """An attribute access: `base.name`."""
+    base: Expr
+    name: str
+    pos: List[SourcePos] = []
+
+
+struct Index:
+    """A single-argument subscript: `base[index]`. A multi-argument bracket
+    (`t[i, j]`, or an explicit generic instantiation like `f[8,4]`) is a
+    `MultiIndex`, not this struct -- see below."""
+    base: Expr
+    index: Expr
+    pos: List[SourcePos] = []
+
+
+struct MultiIndex:
+    """A multi-argument bracket: `base[indices[0], indices[1], ...]` -- a
+    rank-N tensor subscript like `t[i, j]` (gitea #50 TM-S2,
+    docs/tensor-macro-design.md DEC-TM-5), and equally an explicit generic
+    instantiation like `f[8, 4]` (the same node shape the checker already
+    refuses on a non-generic base; reifying a reflected `f[8, 4]` back is
+    refused identically, no new ambiguity). One WITH a keyword argument
+    (`Tensor[F32, [2,3], device=host]`) is still not curated and reflects as
+    `Opaque`."""
+    base: Expr
+    indices: List[Expr]
+    pos: List[SourcePos] = []
+
+
+struct Propagate:
+    """A postfix try-propagate expression: `value!`. Checked and lowered by
+    both backends exactly as a hand-written `!` is -- a `Propagate` at
+    anything but a `Let`/assign/return ROOT declines native lowering
+    (`native_tryprop_root_ok`), and the enclosing task's error set must
+    include the propagated error, same as the source form."""
+    value: Expr
+    pos: List[SourcePos] = []
+
+
+struct ListLit:
+    """A list literal: `[elements...]`."""
+    elements: List[Expr]
+    pos: List[SourcePos] = []
+
+
+struct TupleLit:
+    """A tuple literal: `(elements...)`."""
+    elements: List[Expr]
+    pos: List[SourcePos] = []
+
+
+struct SetLit:
+    """A set literal: `{elements...}` (gitea #323 S3) -- `set()` is the
+    empty set (an empty `{}` is an empty DICT instead, so there is no
+    ambiguity -- see `DictLit`'s own doc and `velo_ast_node_t`'s
+    VELO_AST_SET/VELO_AST_DICT doc)."""
+    elements: List[Expr]
+    pos: List[SourcePos] = []
+
+
+struct DictLit:
+    """A dict literal: `{k0: v0, k1: v1, ...}` (gitea #323 S3) -- `keys`/
+    `values` are PARALLEL lists, same length, in source order (the
+    parser's own alternating `items`, split into two for the same reason
+    `Call.args`/`Call.kwargs` are split rather than left interleaved). An
+    empty `{}` is an empty dict (both lists empty); an empty SET is
+    written `set()` instead, so a `DictLit` with no keys is never
+    ambiguous with an empty `SetLit`."""
+    keys: List[Expr]
+    values: List[Expr]
+    pos: List[SourcePos] = []
+
+
+struct Cond:
+    """A conditional (ternary) EXPRESSION (gitea #177, gitea #323 S3):
+    `then_expr if cond else else_expr` -- the expression-shaped twin of
+    `If`'s cond/then/else triple, read as a VALUE instead of run as a
+    statement. A chained `a if c1 else b if c2 else d` reflects with
+    `else_expr` itself a `Cond` (right-associative), exactly as the
+    source parses -- unlike `If`'s `elif`, there is no normalization to
+    document here."""
+    cond: Expr
+    then_expr: Expr
+    else_expr: Expr
+    pos: List[SourcePos] = []
+
+
+struct Slice:
+    """A slice expression: `base[start:stop:step]` (gitea #323 S3) -- any
+    of `start`/`stop`/`step` may be omitted (`has_start`/`has_stop`/
+    `has_step` tell an omitted bound apart from an explicit, literal
+    `0`)."""
+    base: Expr
+    has_start: bool
+    start: Expr
+    has_stop: bool
+    stop: Expr
+    has_step: bool
+    step: Expr
+    pos: List[SourcePos] = []
+
+
+struct Opaque:
+    """A node outside the curated `ast` surface -- an internal
+    `velo_ast_node_t` kind this module does not name, or one `ast.h` grows
+    later. A macro may carry and splice an `Opaque` value but not inspect
+    it: `handle` is a marshaller-private key, meaningful only to the C call
+    that produced it, and carries no meaning across two separate reflect
+    calls. Shared by both `Expr` and `Stmt` (a struct may be a member of more
+    than one sum type)."""
+    handle: int
+    pos: List[SourcePos] = []
+
+
+# `Expr`: every expression shape this module curates, plus the `Opaque`
+# stability valve. Anchored by `Call.args`/`MultiIndex.indices`/
+# `ListLit.elements`/`TupleLit.elements` (each a `List[Expr]`, self-recursive
+# through this very sum -- JL-S1/S3 make that lower natively) and every
+# expression-typed field above.
+type Expr = Ident | Int | Float | Str | Bool | NoneLit | Char | Bytes | Duration | Binary | Unary | Call | Attr | Index | MultiIndex | Propagate | ListLit | TupleLit | SetLit | DictLit | Cond | Slice | Opaque
+
+
+struct Let:
+    """A local declaration: `[mut] name[: type_ann] [= init]`."""
+    name: str
+    mutable: bool
+    has_type: bool
+    type_ann: Type
+    has_init: bool
+    init: Expr
+    pos: List[SourcePos] = []
+
+
+struct Assign:
+    """An assignment statement: `target op value` (`op` distinguishes plain
+    `=` from the compound forms)."""
+    target: Expr
+    op: AssignOp
+    value: Expr
+    pos: List[SourcePos] = []
+
+
+struct ExprStmt:
+    """An expression evaluated for its effect, its value discarded."""
+    value: Expr
+    pos: List[SourcePos] = []
+
+
+struct Return:
+    """A `return`, with or without a value."""
+    has_value: bool
+    value: Expr
+    pos: List[SourcePos] = []
+
+
+struct Fail:
+    """A `fail value` statement -- raises the enclosing task's declared
+    error type. Checked by the ordinary `fail` arm against the enclosing
+    task's `! E` set at the splice site, and lowered by both backends'
+    existing `fail` arms; a macro-emitted `Fail` needs no arm of its own in
+    either the checker or a backend."""
+    value: Expr
+    pos: List[SourcePos] = []
+
+
+struct If:
+    """An `if`/`elif`/`else` chain. `else_body` is empty for no `else`; an
+    `elif` reflects into a ONE-ELEMENT `else_body` whose sole statement is
+    another `If` -- exactly how an explicit `else:` containing a single `if`
+    parses, which is what `elif` already desugars to in the grammar, so this
+    loses no distinction the source itself preserves."""
+    cond: Expr
+    then_body: List[Stmt]
+    else_body: List[Stmt]
+    pos: List[SourcePos] = []
+
+
+struct While:
+    """A `while` loop, with an optional `as name` label.
+
+    `is_coop` (gitea #323 S2, found by the corpus-wide round-trip sweep) is
+    an additive, trailing field defaulting to `False`, so every existing
+    `While(cond, body, has_label, label)` construction still compiles
+    unchanged. A `coop while` loop (a COOPERATIVE loop that yields to the
+    scheduler after a tick budget) is NOT a distinct node kind -- it is the
+    ordinary `VELO_AST_WHILE` with `node->flag` set (parser.c's own comment:
+    "The loop node is the ordinary FOR/WHILE with `flag` set"), and before
+    this field existed `flag` was not reflected at all, so a `coop while`
+    silently reified as an ORDINARY (non-cooperative) one -- a real semantic
+    change, not merely a lost diagnostic, caught on every `coop while` in the
+    corpus. REFLECT: `node->flag`. REIFY: sets the minted node's own
+    `flag`."""
+    cond: Expr
+    body: List[Stmt]
+    has_label: bool
+    label: str
+    is_coop: bool = False
+    pos: List[SourcePos] = []
+
+
+struct For:
+    """A single-target `for name[: type_ann] in iterable [as label]` loop.
+    Multi-target `for a, b in ...` is not curated and reflects as `Opaque`.
+
+    `is_coop` (gitea #323 S2) is an additive, trailing field defaulting to
+    `False`, mirroring `While.is_coop` exactly -- see its doc for the full
+    argument (a `coop for` loop is the ordinary `VELO_AST_FOR` with
+    `node->flag` set, and reified as an ordinary, non-cooperative loop
+    without this field)."""
+    var_name: str
+    has_type: bool
+    var_type: Type
+    iterable: Expr
+    body: List[Stmt]
+    has_label: bool
+    label: str
+    is_coop: bool = False
+    pos: List[SourcePos] = []
+
+
+struct Block:
+    """A statement block."""
+    body: List[Stmt]
+    pos: List[SourcePos] = []
+
+
+struct Pass:
+    """A statement that does nothing, on purpose. Carries no fields."""
+    pos: List[SourcePos] = []
+
+
+struct Break:
+    """A `break` statement (gitea #323 S3), optionally naming the loop to
+    exit (`break name`, gitea #63) -- `has_label` tells an explicit label
+    apart from an unlabeled `break` exiting the innermost enclosing loop."""
+    has_label: bool
+    label: str
+    pos: List[SourcePos] = []
+
+
+struct Continue:
+    """A `continue` statement (gitea #323 S3), optionally naming the loop
+    to continue (`continue name`, gitea #63) -- mirrors `Break`'s own
+    `has_label`/`label` exactly."""
+    has_label: bool
+    label: str
+    pos: List[SourcePos] = []
+
+
+struct Sleep:
+    """The timer park a statement `time.sleep(<duration>)` is (gitea #323
+    S3). It does not keep the qualifier written, so its source is
+    `time.sleep(...)`, which re-parses where `import time` is in scope."""
+    duration: Expr
+    pos: List[SourcePos] = []
+
+
+struct Defer:
+    """A `defer:` / `errdefer:` block (gitea #323 S3) -- `on_error_only`
+    tells the two apart (an `errdefer` body runs only on an
+    error-propagation exit)."""
+    body: List[Stmt]
+    on_error_only: bool
+    pos: List[SourcePos] = []
+
+
+struct With:
+    """A structured-concurrency scope (gitea #372): `with Domain([deadline]
+    [, isolate=<literal>]) as name:` then `body`. `has_deadline` tells an
+    unbounded `Domain()` apart from one with a deadline expression (ms; a
+    `None` literal deadline is unbounded too, `Domain(None)`);
+    `has_isolate` tells an omitted `isolate=` apart from an explicit one
+    (the checker requires `isolate` to be a `Bool` literal). The file
+    form `with open(...) as f:` is not this node: the parser desugars it
+    into a block and a `defer`, which reflect as those."""
+    name: str
+    has_deadline: bool
+    deadline: Expr
+    has_isolate: bool
+    isolate: Expr
+    body: List[Stmt]
+    pos: List[SourcePos] = []
+
+
+struct Pattern:
+    """One `match` arm pattern (gitea #372), a plain recursive struct like
+    `Type`. `kind` says which fields are read: `WILDCARD` (`_`) none;
+    `CAPTURE` binds `name`; `LITERAL` compares against `literal`'s one
+    element (a literal or an enum member); `STRUCT` is `name(p0, ...)`
+    with `subpatterns` matched positionally, `name` spelled `mod.Name` for a
+    module-qualified one; `OR` is `p0 | p1 | ...` over `subpatterns`. `pos`
+    is the same zero-or-one source position every curated `Expr`/`Stmt`
+    member carries (`SourcePos`)."""
+    kind: PatKind
+    name: str
+    literal: List[Expr] = []
+    subpatterns: List[Pattern] = []
+    pos: List[SourcePos] = []
+
+
+struct MatchArm:
+    """One `case pattern [if guard]:` arm of a `Match` (gitea #372).
+    `has_guard` tells an unguarded arm apart from one whose guard is
+    present; `pos` as on `Pattern`."""
+    pattern: Pattern
+    has_guard: bool
+    guard: Expr
+    body: List[Stmt]
+    pos: List[SourcePos] = []
+
+
+struct Match:
+    """A `match subject:` statement (gitea #372): `arms` are tried in
+    order and the first matching one runs. A `match` with any uncurated
+    pattern kind (see `PatKind`) reflects whole as `Opaque`."""
+    subject: Expr
+    arms: List[MatchArm]
+    pos: List[SourcePos] = []
+
+
+# `Stmt`: every statement shape this module curates, plus the `Opaque`
+# stability valve. Anchored by `If.then_body`/`If.else_body`/`While.body`/
+# `For.body`/`Block.body` (each a `List[Stmt]`, self-recursive through this
+# very sum -- JL-S1/S3 make that lower natively) and every statement-typed
+# field above.
+type Stmt = Let | Assign | ExprStmt | Return | Fail | If | While | For | Block | Pass | Break | Continue | Sleep | Defer | With | Match | Opaque
+
+
+# ---------------------------------------------------------------------------
+# Item (declaration) macros -- macro system S4, docs/macros-design.md
+# DEC-MACRO-6. An item macro decorates a `struct` (`@my_macro`, or
+# `@my_macro[a, b]` with bracket arguments -- macro hardening MHF-S4,
+# docs/macro-hardening-design.md DEC-MHF-4, PROCEDURAL item macros only; a
+# TEMPLATE item macro's quote cannot name an argument, so it stays a bare
+# decorator) and is a `@macro` task whose FIRST parameter is `StructDecl`
+# (the decorated struct) and whose every further parameter is `Expr` (bound
+# from a bracket argument, one for one), returning `List[TaskDecl]`. It
+# INJECTS METHODS onto the struct it decorates -- the `@derive`
+# generalization read literally: `@derive` already synthesizes methods from
+# a struct's own fields (str/eq/hash/iter), and an item macro is that same
+# operation with the synthesis written in ordinary velo instead of
+# hardcoded in the compiler.
+#
+# S4 deliberately narrows the design doc's more general "`List[Decl]` that
+# REPLACES the decorated declaration" surface (which would also cover
+# replacing/removing a struct, or decorating a `task`/`enum`) down to
+# METHOD INJECTION ONLY, for two independent reasons, not one: (1) it sidesteps
+# the Pass-0 table-sizing question the design doc leaves open (a struct or
+# enum, once collected into the checker's `structs`/`enums` tables, cannot be
+# transparently swapped or removed without either growing every one of those
+# tables or re-deriving them -- injecting a method instead reuses `@derive`'s
+# own `derive_inject`, which only ever appends to the struct's OWN method
+# list, a child position no Pass-0 table indexes); (2) enum methods are not a
+# shipped language feature yet (gitea #68, queued), so an item macro that
+# could inject onto an enum has nothing to inject INTO today. TaskDecl/
+# StructDecl/Param/Field are the resulting curated shapes; there is no
+# separate `Decl` sum in S4 -- an item macro's return type is `List[TaskDecl]`
+# directly, since a method is the only declaration shape this slice ever
+# produces (a future widening to other declaration shapes is the `Decl` sum
+# DEC-MACRO-10 reserves the name for, not implemented by this slice).
+# ---------------------------------------------------------------------------
+
+
+struct Param:
+    """A task/method parameter: a name, its declared type, and whether it was
+    declared `mut` (gitea #50 TM-S3, `Param.mutable` -- additive, defaults to
+    `False`). BOTH directions since TM-S3: the marshaller reifies a Param
+    into a real parameter node (an item macro's OUTPUT, unchanged since S4)
+    and, new in TM-S3, reflects one out of an existing task's parameter list
+    (a task item macro's INPUT, via `TaskDecl.params` below) -- `mutable` is
+    what lets such a macro see a `mut` parameter for what it is, e.g. to
+    decide whether it may write through it. `mutable` is additive and
+    defaults to `False`, so every existing two-argument
+    `Param(name, type_ann)` construction still compiles unchanged.
+
+    `keyword_only`/`has_default`/`is_vararg` (gitea #50 TM-S7,
+    docs/tensor-macro-design.md DEC-TM-9) are three more additive, trailing
+    fields with the same `False` default and the same "existing construction
+    still compiles unchanged" guarantee -- the residual reflection gap
+    `@autograd`'s own TM-S5/S6 census found and could not close without
+    compiler-C work (see `autograd.velo`'s module header for the full
+    argument this closes). REFLECT: `keyword_only` = the param followed a
+    bare `*,` separator (`parse_fn_tail`'s own "mark keyword-only",
+    `p->op == VELO_TOK_STAR`); `has_default` = the param carries a
+    `= <expr>` default (`p->b != NULL`) -- the default EXPRESSION itself is
+    NOT carried (no field holds it), only its presence; `is_vararg` = the
+    param is `*args` or `**kwargs` (`p->aux != VELO_AST_PARAM_NORMAL`,
+    folding the two collector kinds into one bool the same way the C
+    builtin's own single combined refusal does -- neither kind's calling
+    convention is representable as an ordinary parameter, so a consumer
+    needs only to know "not ordinary", never which collector). REIFY (an
+    item macro's OUTPUT): `keyword_only = True` is supported (mints an
+    ordinary `VELO_AST_PARAM` with `op = VELO_TOK_STAR`, cheap -- no value
+    to carry, just a flag); `has_default = True` and `is_vararg = True` are
+    each REFUSED (there is no default VALUE captured to reify a `has_default`
+    param's initializer from, and `is_vararg` cannot say which of `*args`/
+    `**kwargs` to mint) -- constructing either is a reification error naming
+    the field, not a silently wrong or dropped parameter. Still narrower than
+    a real parameter in exactly this one remaining way: an item macro may
+    OBSERVE that a reflected parameter is vararg/keyword-only/defaulted, and
+    may reify a NEW keyword-only one, but may not fabricate a new defaulted
+    or vararg one from nothing -- the same v1 boundary macro system S3 always
+    drew at `Expr`-only procedural-macro parameters, now precisely at the
+    field level instead of by omission.
+
+    `has_type` (gitea #323 S2, found by the corpus-wide round-trip sweep) is
+    a seventh, additive, trailing field defaulting to `True`, so every
+    existing construction up to the full positional
+    `Param(name, type_ann, mutable, keyword_only, has_default, is_vararg)`
+    still compiles unchanged. A parameter's colon-type is actually OPTIONAL
+    in the grammar (`parse_param`: `if accept(COLON): n->a = parse_type()`),
+    not just for `self` -- the checker happens to require an explicit
+    annotation on every OTHER parameter today, but the AST shape itself does
+    not encode that as a certainty, and `self`/an enum method's receiver
+    param is a real, common case that reaches this field with no annotation
+    at all. Before this field existed, `type_ann` alone could not tell "no
+    annotation" apart from a real one (`reflect_type(NULL)` and a `Type`
+    with an empty name are the same value), so every `self` parameter
+    reified with a spurious, empty-named type node instead of staying
+    unannotated -- caught as a structural MISMATCH on every single `def`
+    method in the corpus. REFLECT: `p->a != NULL`. REIFY: `type_ann` is read
+    (and `reify_type` called) only when `has_type = True`; the minted
+    `VELO_AST_PARAM`'s own `a` is left `NULL` otherwise, exactly as a
+    hand-parsed `self` parameter's is -- never refused, since an unannotated
+    parameter is an ordinary, legal shape, not a v1 boundary.
+
+    `positional_only` (naming R31) is an eighth, additive, trailing field
+    defaulting to `False`: the parameter sits before a bare `/` in the list
+    (`task f(a, b, /, c)` gives `a` and `b` `positional_only = True`).
+    REFLECT: the parser's marking (`op == VELO_TOK_SLASH`) on every
+    parameter before the `/`. REIFY: the `True` parameters must form a
+    PREFIX of the list and none of them may be `keyword_only`; each is
+    marked as the parser marks it, so the `/` survives the round trip."""
+    name: str
+    type_ann: Type
+    mutable: bool = False
+    keyword_only: bool = False
+    has_default: bool = False
+    is_vararg: bool = False
+    has_type: bool = True
+    positional_only: bool = False
+
+
+struct Field:
+    """One field of a struct, reflected for an item macro's STRUCTURAL
+    inspection: its name and its declared type, exactly as written -- never a
+    resolved type, since an item macro runs in the pre-Pass-1 synthesis band
+    (docs/macros-design.md DEC-MACRO-6), before any type is resolved, and so
+    cannot consult one. INPUT only: the marshaller reflects a struct's fields
+    into a `List[Field]`; it never reifies one back (see StructDecl's own doc
+    for why a struct is never reconstructed)."""
+    name: str
+    type_ann: Type
+
+
+struct StructDecl:
+    """The decorated struct, reflected for an item macro to inspect
+    structurally: its name and its fields, in source order. INPUT only --
+    an item macro's signature must take `StructDecl` (or, since gitea #50
+    TM-S3, `TaskDecl` -- see that struct's own doc) as its FIRST parameter
+    (every further parameter is `Expr`, bound from a bracket argument at the
+    invocation -- macro hardening MHF-S4), and the marshaller never reifies
+    one back into a real declaration: a struct-decorating item macro injects
+    METHODS onto the struct it decorates (see TaskDecl), never replaces or
+    reconstructs the struct itself. Deliberately carries no
+    methods: an item macro's whole job is to ADD them, so echoing the
+    struct's current method set back as input would only invite a macro to
+    reconstruct the struct/methods split by hand -- exactly what method-only
+    injection exists to avoid needing."""
+    name: str
+    fields: List[Field]
+
+
+struct Meta:
+    """One `@name` / `@name[args]` DECORATOR attribute written above a
+    `TaskDecl` (gitea #323 S3, `TaskDecl.metas` below) -- e.g.
+    `@priority[HIGH]` or the bracketed, keyword-bearing
+    `@extern[header="matrix.h"]`. A task's own `metas` list only ever
+    holds the DECORATOR form (`node->metas`, `ast.h`'s own doc: "each a
+    VELO_AST_META node with flag false") -- the INVOCATION form
+    (`@compile_error(...)`) lives in a PROGRAM's separate `actions` list,
+    never a task's `metas`, so this struct never needs a bracket-vs-paren
+    bit to tell the two apart.
+
+    `args`/`kwargs` split the attribute's bracket arguments exactly as
+    `Call.args`/`Call.kwargs` do (gitea #184) -- the same
+    positional-then-keyword threading, reusing `KwArg`. INPUT only (like
+    `Field`/`StructDecl`): reflected for a decorated task's own
+    inspection; REIFY mints a fresh, unvalidated `@name`-shaped node from
+    whatever `name`/`args`/`kwargs` a macro supplies -- never checked
+    against `meta.c`'s own per-attribute rules at reify time (the same
+    honesty an `Opaque` value already carries: carried structurally, not
+    validated)."""
+    name: str
+    args: List[Expr]
+    kwargs: List[KwArg] = []
+
+
+struct TaskDecl:
+    """A task: a name, a parameter list, an optional return type, and a
+    body. BOTH directions since gitea #50 TM-S3 (docs/tensor-macro-design.md
+    DEC-TM-7): REIFIED when an item macro constructs one as OUTPUT -- reified
+    as an ordinary declaration and, for a struct-decorating macro, injected
+    onto the decorated struct's own method list via the same primitive
+    `@derive` uses (`derive_inject`); for a TASK-decorating macro, APPENDED
+    as a new top-level sibling task instead (never replacing the decorated
+    task) -- either way it is checked, monomorphized and lowered exactly
+    like hand-written code, no backend ever sees a TaskDecl VALUE, only the
+    real declaration it reifies to. REFLECTED when an item macro's signature
+    takes `TaskDecl` as its first parameter: the DECORATED task, given to the
+    macro STRUCTURALLY (`body: List[Stmt]` is the syntactic body, never a
+    resolved type or evaluated value -- this band runs before Pass 1, same
+    posture as `StructDecl.fields`'s `type_ann`). A PROCEDURAL item macro
+    returns `List[TaskDecl]` directly (an empty list is legal -- "no
+    siblings added"); there is no separate list-cell type, since `TaskDecl`
+    is an ordinary (non-sum) struct.
+
+    `doc` (gitea #50 TM-S7, docs/tensor-macro-design.md DEC-TM-9) is a
+    sixth, additive, trailing field with an empty-string default, so every
+    existing positional `TaskDecl(name, params, has_ret, ret_type, body)`
+    construction still compiles unchanged. It carries the RAW, quoted
+    docstring lexeme -- the same "raw source text INCLUDING the surrounding
+    quotes" convention `Str.text` already uses, so no escape/unescape pass
+    is needed here either. REFLECT: the decorated task's own `node->doc`
+    (ast.h) verbatim, or empty when the task has none. REIFY: when
+    non-empty, minted directly onto the new declaration's docstring slot --
+    but ONLY when it is well-formed, opening and closing with three
+    double-quote characters each (CLAUDE.md's Docstrings invariant: always
+    triple-quoted, since the C backend's comment reflow relies on that with
+    no fallback), else reification is refused rather than minting a
+    docstring slot the rest of the compiler cannot trust. An item macro that
+    wants its synthesized sibling to carry a docstring (and so print no "no
+    docstring" NOTE) must therefore write the surrounding quote characters
+    itself, the same three-quote-delimited form a hand-written docstring
+    uses.
+
+    `is_async` (gitea #50 TM-S7, DEC-TM-9 review follow-up) is a seventh,
+    additive, trailing field defaulting to `False`, so every existing
+    positional `TaskDecl(name, params, has_ret, ret_type, body[, doc])`
+    construction still compiles unchanged. REFLECT: the decorated task's
+    own `node->flag` (ast.h's async marker on a TASK_DECL) verbatim --
+    closes the one shape `@grad`'s own refusal fence could not previously
+    tell apart from a synchronous task, since nothing reflected it.
+    REIFY: set unconditionally on the minted declaration's own `flag` --
+    an item macro is free to synthesize an async sibling exactly as a
+    hand-written one could be declared async; nothing about minting a
+    TASK_DECL makes async illegal, so this field is never refused.
+
+    `has_body` (gitea #323 S2, found by the corpus-wide round-trip sweep) is
+    an eighth, additive, trailing field defaulting to `True`, so every
+    existing construction up to the full positional `TaskDecl(name, params,
+    has_ret, ret_type, body, doc, is_async)` still compiles unchanged. A
+    BODY-LESS task (an `@extern`/`@native` binding -- common in the stdlib's
+    FFI-heavy modules, e.g. `tlslang.velo`'s OpenSSL bindings) has
+    `node->b == NULL`; before this field existed `body: List[Stmt]` alone
+    could not tell that apart from an ordinary task with a genuinely EMPTY
+    body (both reflect to `[]`), so every body-less task reified with a
+    spurious, empty `{}` body -- caught as a structural MISMATCH on every
+    `@extern` task in the corpus. REFLECT: `node->b != NULL`. REIFY: a BLOCK
+    is minted (and `body` reified into it) only when `has_body = True`; the
+    minted `VELO_AST_TASK_DECL`'s own `b` is left `NULL` otherwise. This
+    narrows, not widens, what reify can produce: the `@extern`/`@native`
+    DECORATOR that makes a body-less task legal is a META attribute, not
+    curated by this module (see the module header), so a `has_body = False`
+    result is a structurally faithful but NOT by itself a re-checkable
+    declaration -- the same documented posture as an `Opaque` value, which
+    this module has always been honest about carrying without fully
+    understanding.
+
+    `is_generator` (gitea #323 S2, review follow-up) is a ninth, additive,
+    trailing field defaulting to `False`: a generator task (`-> yields T`)
+    carries its own dedicated `node->is_generator` marker (ast.h), separate
+    from `node->flag`'s `is_async` -- its return annotation is rewritten to
+    `List[T]` by the parser, but the body keeps its `yield` statements
+    (themselves uncurated, so they reflect as `Opaque` inside `body`). Before
+    this field existed, reify always produced an ORDINARY (non-generator)
+    task, silently dropping the marker -- found by the corpus-wide
+    round-trip once its comparator was extended to check it.
+
+    `metas` (gitea #323 S3) is a TENTH, additive, trailing field
+    defaulting to `[]`: the decorated task's own `@name`/`@name[args]`
+    attributes (`node->metas`, ast.h), reflected structurally, in source
+    order. Before this field existed, `TaskDecl` curated no decorator
+    surface at all, so a decorated task was a documented, unconditional
+    reflect/reify DECLINE (the gitea #323 S2 round-trip's own
+    `check_one_task`) -- every `@extern`/`@native`/`@priority`/... task
+    in the corpus, which is most of the stdlib's own FFI-heavy modules.
+    REIFY mints exactly the `metas` list it is handed, with NOTHING added
+    implicitly.
+
+    This default is deliberate, not merely convenient: a TASK-decorating
+    item macro's sibling is `metas=[]` unless its OWN construction asks
+    otherwise, so a sibling built from `TaskDecl(td.name + "_x", td.params,
+    ..., body)` -- every existing call shape in this tree, `@tensor_opt`'s
+    own `tensoropt.velo` included -- NEVER silently inherits the
+    decorated task's own decorators. A macro wanting its sibling to
+    carry (a filtered copy of) the original's decorators must pass
+    `metas=` explicitly. This matters beyond tidiness: a decorator that
+    is ITSELF the invoking item macro (`@tensor_opt` decorating `foo`
+    produces a sibling `foo_opt`) would, if inherited by default, leave
+    `foo_opt` ALSO decorated with `@tensor_opt` -- and a later check of
+    that sibling would invoke the very same macro on it again, recursing
+    without end. The safe default closes that trap structurally rather
+    than by every macro author remembering to filter it out.
+
+    `type_params` is an ELEVENTH, additive,
+    trailing field defaulting to `[]`: the names of a generic task's
+    `[T, U]`, in order, so a generic task round-trips. REFLECT: each type
+    parameter's name; a bound or a value parameter's annotation (`[T: P]`,
+    `[N: int]`) is not carried. REIFY: a non-empty list makes the minted
+    task generic over those plain names, in order; an empty name is
+    refused."""
+    name: str
+    params: List[Param]
+    has_ret: bool
+    ret_type: Type
+    body: List[Stmt]
+    doc: str = ""
+    is_async: bool = False
+    has_body: bool = True
+    is_generator: bool = False
+    metas: List[Meta] = []
+    type_params: List[str] = []
+
+
+error struct MacroError:
+    """Raised by a `@macro` task's procedural body (S3) to report a usage
+    error. The diagnostic lands at `pos` when it holds a position (pass the
+    offending node's own `pos`: `fail MacroError("not a column", lit.pos)`),
+    else at the macro invocation."""
+    msg: str
+    pos: List[SourcePos] = []
+
+
+task _hex(c: str) -> int:
+    """The value of hex digit `c`, or -1."""
+    o: int = ord(c)
+    if o >= 48 and o <= 57:
+        return o - 48
+    if o >= 97 and o <= 102:
+        return o - 87
+    if o >= 65 and o <= 70:
+        return o - 55
+    return -1
+
+
+task str_value(lit: Str) -> str ! MacroError:
+    """The value string literal `lit` spells: its raw lexeme (`Str.text`)
+    with the quotes stripped (three for a triple-quoted literal, else one)
+    and every escape decoded as the lexer decodes it (`\\n \\t \\r \\\\
+    \\" \\' \\{ \\}` and `\\xHH`, the code point U+00HH); a CR LF or lone CR
+    in the body reads as LF. A raw `r"..."` body is its text as written."""
+    t: str = lit.text
+    n: int = len(t)
+    if n >= 3 and t[0] == "r" and t[1] == "\"" and t[n - 1] == "\"":
+        return t[2:n - 1]
+    mut q: int = 1
+    if n >= 6 and t[0:3] == "\"\"\"" and t[n - 3:n] == "\"\"\"":
+        q = 3
+    if n < 2 or t[0] != "\"" or t[n - 1] != "\"":
+        fail MacroError(f"not a string literal: {t}", lit.pos)
+    mut out: str = ""
+    mut i: int = q
+    end: int = n - q
+    while i < end:
+        c: str = t[i]
+        if c == "\r":
+            if i + 1 < end and t[i + 1] == "\n":
+                i += 1
+            out += "\n"
+            i += 1
+            continue
+        if c != "\\" or i + 1 >= end:
+            out += c
+            i += 1
+            continue
+        e: str = t[i + 1]
+        i += 2
+        if e == "n":
+            out += "\n"
+        elif e == "t":
+            out += "\t"
+        elif e == "r":
+            out += "\r"
+        elif e == "x":
+            hi: int = _hex(t[i]) if i < end else -1
+            lo: int = _hex(t[i + 1]) if i + 1 < end else -1
+            if hi < 0 or lo < 0:
+                fail MacroError(f"a malformed \\x escape in {t}", lit.pos)
+            out += str(char(hi * 16 + lo))
+            i += 2
+        else:
+            out += e
+    return out
+
+
+task str_literal(text: str) -> Str:
+    """A `Str` whose lexeme spells `text`: double-quoted, with `\\`, `"`,
+    newline, tab and CR escaped and every other control byte as `\\xHH`,
+    so `str_value` of it is `text` again."""
+    digits: str = "0123456789abcdef"
+    mut out: str = "\""
+    for c in text:
+        o: int = ord(c)
+        if c == "\\":
+            out += "\\\\"
+        elif c == "\"":
+            out += "\\\""
+        elif c == "\n":
+            out += "\\n"
+        elif c == "\t":
+            out += "\\t"
+        elif c == "\r":
+            out += "\\r"
+        elif o < 32 or o == 127:
+            out += "\\x" + digits[o // 16] + digits[o % 16]
+        else:
+            out += c
+    return Str(out + "\"")
+
+
+# ---------------------------------------------------------------------------
+# The printer: curated `ast` values -> velo source text (gitea #323 S2).
+# VM-only today (gitea #349): the C backend declines every task below
+# natively, so a `@macro` or other program calling this printer still needs
+# the VM to run it -- unfixed by this slice, filed separately.
+# Generalises the differential fuzzer's own printer (tools/fuzz/gen.velo,
+# gitea #322) from "every shape the generator happens to produce" to "every
+# curated `Type`/`Expr`/`Stmt`/`TaskDecl` shape", so #231 (veloparse) and any
+# future macro that builds a tree with `ast`'s constructors can turn it back
+# into text without writing its own printer first. `tools/fuzz/gen.velo` now
+# CALLS these instead of keeping its own copy.
+#
+# Every binary/unary/compound expression is fully parenthesised, the same
+# posture the fuzzer's printer already had: it costs nothing structurally
+# (a re-parse sees the same tree either way) and never needs this printer to
+# know operator precedence.
+#
+# `Opaque` CANNOT be printed: it carries a marshaller-private handle, not
+# source text, and this module has no C hook to ask the original node for
+# its own spelling (astvalue.c's comment on `Opaque` -- "meaningful only to
+# the C call that produced it" -- is exactly why). `expr_to_source`/
+# `stmt_to_source` print the fixed, syntactically-valid-but-semantically-
+# inert placeholders below for it rather than failing outright, so a tree
+# that is MOSTLY curated still prints something a caller can read and a
+# parser can still swallow; a caller that cares whether the result is
+# faithful must check for an `Opaque` node itself before printing (e.g. via
+# a `match` arm) rather than trust the printed text.
+# ---------------------------------------------------------------------------
+
+
+task _join(xs: List[str], sep: str) -> str:
+    """Joins `xs` with `sep` -- a thin, named wrapper over the builtin
+    `sep.join(xs)` so every call site below reads uniformly."""
+    return sep.join(xs)
+
+
+task _indent(level: int) -> str:
+    """`level` indentation units (4 spaces each, this language's own
+    convention)."""
+    mut out: str = ""
+    mut i: int = 0
+    while i < level:
+        out = out + "    "
+        i = i + 1
+    return out
+
+
+task type_to_source(t: Type) -> str:
+    """A `Type` as a source-level annotation: `name`, `name[args...]`, a
+    dotted `qualifier.name[args...]`, a fallible `name ! e0 | e1`, a
+    function type `(p0, p1) -> ret` (`is_func`), a bracketed shape
+    `name[args..., [extents...]]`, a `shared name[...]` (`is_shared`) or an
+    optional `name | None` (`nullable`) --
+    every axis `Type` curates, composed in
+    the order a real annotation would read."""
+    if t.is_func:
+        mut fparts: List[str] = []
+        for p in t.args:
+            fparts.append(type_to_source(p))
+        mut fret: str = "None"
+        for r in t.func_ret:
+            fret = type_to_source(r)
+        return "(" + _join(fparts, ", ") + ") -> " + fret
+    mut base: str = t.name
+    for q in t.qualifier:
+        base = type_to_source(q) + "." + t.name
+    if len(t.args) > 0 or len(t.extents) > 0:
+        mut parts: List[str] = []
+        for a in t.args:
+            parts.append(type_to_source(a))
+        if len(t.extents) > 0:
+            mut eparts: List[str] = []
+            for e in t.extents:
+                eparts.append(expr_to_source(e))
+            parts.append("[" + _join(eparts, ", ") + "]")
+        base = base + "[" + _join(parts, ", ") + "]"
+    if t.is_shared:
+        base = "shared " + base
+    if t.nullable:
+        base = base + " | None"
+    if len(t.errors) > 0:
+        mut eparts2: List[str] = []
+        for er in t.errors:
+            eparts2.append(type_to_source(er))
+        base = base + " ! " + _join(eparts2, " | ")
+    return base
+
+
+task binop_to_source(op: BinOp) -> str:
+    """The source spelling of every `BinOp` member."""
+    match op:
+        case BinOp.ADD:
+            return "+"
+        case BinOp.SUB:
+            return "-"
+        case BinOp.MUL:
+            return "*"
+        case BinOp.DIV:
+            return "/"
+        case BinOp.FLOORDIV:
+            return "//"
+        case BinOp.MOD:
+            return "%"
+        case BinOp.POW:
+            return "**"
+        case BinOp.SHL:
+            return "<<"
+        case BinOp.SHR:
+            return ">>"
+        case BinOp.BITAND:
+            return "&"
+        case BinOp.BITOR:
+            return "|"
+        case BinOp.BITXOR:
+            return "^"
+        case BinOp.EQ:
+            return "=="
+        case BinOp.NE:
+            return "!="
+        case BinOp.LT:
+            return "<"
+        case BinOp.LE:
+            return "<="
+        case BinOp.GT:
+            return ">"
+        case BinOp.GE:
+            return ">="
+        case BinOp.AND:
+            return "and"
+        case BinOp.OR:
+            return "or"
+        case _:
+            return "in"
+
+
+task unop_to_source(op: UnOp) -> str:
+    """The source spelling of every `UnOp` member."""
+    match op:
+        case UnOp.NEG:
+            return "-"
+        case UnOp.NOT:
+            return "not "
+        case UnOp.POS:
+            return "+"
+        case _:
+            return "~"
+
+
+task assignop_to_source(op: AssignOp) -> str:
+    """The source spelling of every `AssignOp` member."""
+    match op:
+        case AssignOp.ADD:
+            return "+="
+        case AssignOp.SUB:
+            return "-="
+        case AssignOp.MUL:
+            return "*="
+        case AssignOp.DIV:
+            return "/="
+        case AssignOp.FLOORDIV:
+            return "//="
+        case AssignOp.MOD:
+            return "%="
+        case AssignOp.POW:
+            return "**="
+        case AssignOp.SHL:
+            return "<<="
+        case AssignOp.SHR:
+            return ">>="
+        case AssignOp.BITAND:
+            return "&="
+        case AssignOp.BITOR:
+            return "|="
+        case AssignOp.BITXOR:
+            return "^="
+        case _:
+            return "="
+
+
+task expr_to_source(e: Expr) -> str:
+    """Every curated `Expr` variant, printed as a single (never
+    newline-terminated) source fragment. `Opaque` prints as the fixed
+    placeholder `<opaque>` -- see this module's printer-section doc."""
+    match e:
+        case Ident(name, pos, builtin):
+            return name
+        case Int(text, pos):
+            return text
+        case Float(text, pos):
+            return text
+        case Str(text, pos):
+            return text
+        case Char(text, pos):
+            return text
+        case Bytes(text, pos):
+            return text
+        case Duration(text, pos):
+            return text
+        case Bool(value, pos):
+            if value:
+                return "True"
+            return "False"
+        case NoneLit(pos):
+            return "None"
+        case Binary(op, lhs, rhs, pos):
+            return "(" + expr_to_source(lhs) + " " + binop_to_source(op) + " " + expr_to_source(rhs) + ")"
+        case Unary(op, operand, pos):
+            return "(" + unop_to_source(op) + expr_to_source(operand) + ")"
+        case Call(callee, cargs, ckwargs, pos):
+            mut parts: List[str] = []
+            for a in cargs:
+                parts.append(expr_to_source(a))
+            for kw in ckwargs:
+                parts.append(kw.name + "=" + expr_to_source(kw.value))
+            return expr_to_source(callee) + "(" + _join(parts, ", ") + ")"
+        case Attr(base, name, pos):
+            return expr_to_source(base) + "." + name
+        case Index(base, index, pos):
+            return expr_to_source(base) + "[" + expr_to_source(index) + "]"
+        case MultiIndex(base, indices, pos):
+            mut iparts: List[str] = []
+            for ix in indices:
+                iparts.append(expr_to_source(ix))
+            return expr_to_source(base) + "[" + _join(iparts, ", ") + "]"
+        case Propagate(value, pos):
+            return expr_to_source(value) + "!"
+        case ListLit(elements, pos):
+            mut lparts: List[str] = []
+            for el in elements:
+                lparts.append(expr_to_source(el))
+            return "[" + _join(lparts, ", ") + "]"
+        case TupleLit(elements, pos):
+            mut tparts: List[str] = []
+            for el in elements:
+                tparts.append(expr_to_source(el))
+            return "(" + _join(tparts, ", ") + ")"
+        case SetLit(elements, pos):
+            if len(elements) == 0:
+                return "set()"
+            mut sparts: List[str] = []
+            for el in elements:
+                sparts.append(expr_to_source(el))
+            return "{" + _join(sparts, ", ") + "}"
+        case DictLit(keys, values, pos):
+            mut dparts: List[str] = []
+            mut di: int = 0
+            while di < len(keys):
+                dparts.append(expr_to_source(keys[di]) + ": " + expr_to_source(values[di]))
+                di = di + 1
+            return "{" + _join(dparts, ", ") + "}"
+        case Cond(cond, then_expr, else_expr, pos):
+            return "(" + expr_to_source(then_expr) + " if " + expr_to_source(cond) + " else " + expr_to_source(else_expr) + ")"
+        case Slice(base, has_start, start, has_stop, stop, has_step, step, pos):
+            mut sl: str = ""
+            if has_start:
+                sl = sl + expr_to_source(start)
+            sl = sl + ":"
+            if has_stop:
+                sl = sl + expr_to_source(stop)
+            if has_step:
+                sl = sl + ":" + expr_to_source(step)
+            return expr_to_source(base) + "[" + sl + "]"
+        case _:
+            return "<opaque>"
+
+
+task stmt_to_source(s: Stmt, level: int) -> str:
+    """Every curated `Stmt` variant, printed as one or more already-indented,
+    newline-terminated source lines. `Opaque` prints as `pass  # <opaque>`
+    -- syntactically valid, semantically a placeholder; see this module's
+    printer-section doc."""
+    ind: str = _indent(level)
+    match s:
+        case Let(name, mutable, has_type, type_ann, has_init, init, pos):
+            mut line: str = ind
+            if mutable:
+                line = line + "mut "
+            line = line + name
+            if has_type:
+                line = line + ": " + type_to_source(type_ann)
+            if has_init:
+                line = line + " = " + expr_to_source(init)
+            return line + "\n"
+        case Assign(target, op, value, pos):
+            return ind + expr_to_source(target) + " " + assignop_to_source(op) + " " + expr_to_source(value) + "\n"
+        case ExprStmt(value, pos):
+            return ind + expr_to_source(value) + "\n"
+        case Return(has_value, value, pos):
+            if has_value:
+                return ind + "return " + expr_to_source(value) + "\n"
+            return ind + "return\n"
+        case Fail(value, pos):
+            return ind + "fail " + expr_to_source(value) + "\n"
+        case If(cond, then_body, else_body, pos):
+            mut out: str = ind + "if " + expr_to_source(cond) + ":\n"
+            out = out + block_to_source(then_body, level + 1)
+            if len(else_body) > 0:
+                out = out + ind + "else:\n"
+                out = out + block_to_source(else_body, level + 1)
+            return out
+        case While(cond, body, has_label, label, is_coop, pos):
+            mut wout: str = ind
+            if is_coop:
+                wout = wout + "coop "
+            wout = wout + "while " + expr_to_source(cond)
+            if has_label:
+                wout = wout + " as " + label
+            wout = wout + ":\n"
+            wout = wout + block_to_source(body, level + 1)
+            return wout
+        case For(var_name, has_type, var_type, iterable, body, has_label,
+                 label, is_coop, pos):
+            mut fout: str = ind
+            if is_coop:
+                fout = fout + "coop "
+            fout = fout + "for " + var_name
+            if has_type:
+                fout = fout + ": " + type_to_source(var_type)
+            fout = fout + " in " + expr_to_source(iterable)
+            if has_label:
+                fout = fout + " as " + label
+            fout = fout + ":\n"
+            fout = fout + block_to_source(body, level + 1)
+            return fout
+        case Block(body, pos):
+            return block_to_source(body, level)
+        case Pass(pos):
+            return ind + "pass\n"
+        case Break(has_label, label, pos):
+            if has_label:
+                return ind + "break " + label + "\n"
+            return ind + "break\n"
+        case Continue(has_label, label, pos):
+            if has_label:
+                return ind + "continue " + label + "\n"
+            return ind + "continue\n"
+        case Sleep(duration, pos):
+            return ind + "time.sleep(" + expr_to_source(duration) + ")\n"
+        case Defer(body, on_error_only, pos):
+            mut dkw: str = "defer"
+            if on_error_only:
+                dkw = "errdefer"
+            return ind + dkw + ":\n" + block_to_source(body, level + 1)
+        case With(name, has_deadline, deadline, has_isolate, isolate, body,
+                  pos):
+            mut wargs: List[str] = []
+            if has_deadline:
+                wargs.append(expr_to_source(deadline))
+            if has_isolate:
+                wargs.append("isolate=" + expr_to_source(isolate))
+            return ind + "with Domain(" + ", ".join(wargs) + ") as " + name + ":\n" + block_to_source(body, level + 1)
+        case Match(subject, arms, pos):
+            mut mout: str = ind + "match " + expr_to_source(subject) + ":\n"
+            for arm in arms:
+                mout = mout + _indent(level + 1) + "case " + pattern_to_source(arm.pattern)
+                if arm.has_guard:
+                    mout = mout + " if " + expr_to_source(arm.guard)
+                mout = mout + ":\n" + block_to_source(arm.body, level + 2)
+            return mout
+        case _:
+            return ind + "pass  # <opaque>\n"
+
+
+task pattern_to_source(p: Pattern) -> str:
+    """A `match` arm pattern, printed as a single source fragment (gitea
+    #372)."""
+    mut parts: List[str] = []
+    for sp in p.subpatterns:
+        parts.append(pattern_to_source(sp))
+    if p.kind == PatKind.WILDCARD:
+        return "_"
+    if p.kind == PatKind.CAPTURE:
+        return p.name
+    if p.kind == PatKind.LITERAL:
+        if len(p.literal) == 0:
+            return "<opaque>"
+        return expr_to_source(p.literal[0])
+    if p.kind == PatKind.STRUCT:
+        return p.name + "(" + ", ".join(parts) + ")"
+    return " | ".join(parts)
+
+
+task block_to_source(stmts: List[Stmt], level: int) -> str:
+    """A `List[Stmt]` as an indented block -- `pass` for an empty one, since
+    velo has no empty-block syntax."""
+    mut out: str = ""
+    for s in stmts:
+        out = out + stmt_to_source(s, level)
+    if len(stmts) == 0:
+        out = out + _indent(level) + "pass\n"
+    return out
+
+
+task params_to_source(params: List[Param]) -> str:
+    """A parameter list as it appears between a task's parentheses --
+    `mut name: type` per curated parameter, `name` alone for an unannotated
+    one (`self`, see `Param.has_type`'s own doc), and a bare `*` inserted
+    right before the FIRST `keyword_only` parameter (the separator token
+    the parser itself consumes, re-synthesized here since every param after
+    it individually carries `keyword_only = True` rather than the
+    separator surviving as its own node -- parser.c's own comment, "every
+    param after it must be keyword-only")."""
+    mut parts: List[str] = []
+    mut emitted_star: bool = False
+    mut slash_at: int = -1
+    mut idx: int = 0
+    for p in params:
+        if p.positional_only:
+            slash_at = idx
+        idx = idx + 1
+    idx = 0
+    for p in params:
+        if p.keyword_only and not emitted_star:
+            parts.append("*")
+            emitted_star = True
+        mut one: str = ""
+        if p.mutable:
+            one = "mut "
+        one = one + p.name
+        if p.has_type:
+            one = one + ": " + type_to_source(p.type_ann)
+        parts.append(one)
+        if idx == slash_at:
+            parts.append("/")
+        idx = idx + 1
+    return _join(parts, ", ")
+
+
+task meta_to_source(m: Meta) -> str:
+    """One `@name` / `@name[args]` decorator line (gitea #323 S3), with no
+    trailing newline -- `task_to_source` indents and newline-terminates
+    it. No bracket at all when `args`/`kwargs` are both empty (`@name`,
+    the bare-decorator spelling), never an empty `[]`."""
+    mut parts: List[str] = []
+    for a in m.args:
+        parts.append(expr_to_source(a))
+    for kw in m.kwargs:
+        parts.append(kw.name + "=" + expr_to_source(kw.value))
+    if len(parts) == 0:
+        return "@" + m.name
+    return "@" + m.name + "[" + _join(parts, ", ") + "]"
+
+
+task task_to_source(t: TaskDecl, level: int, keyword: str) -> str:
+    """One `TaskDecl` as a top-level `task` or a struct-body `def`
+    (`keyword` names which). A body-less one (`has_body = False`, an
+    `@extern`/`@native` binding reflected for INSPECTION -- see this
+    struct's own `has_body` doc) still prints an empty body: this printer
+    cannot spell the decorator that would make that legal source, so the
+    result is readable but not necessarily re-checkable as printed, the
+    same honesty `has_body`'s own doc gives a macro that reifies one.
+
+    An EMPTY `t.doc` prints NO docstring line at all (a task's own is a
+    note, never mandatory -- docs/lang/README.md), never a fabricated
+    placeholder: an earlier cut of this printer invented a triple-quoted
+    'Generated.' stand-in for a doc-less task, which made EVERY doc-less
+    task mismatch the original on re-parse (gitea #323 S2, caught by the
+    print round-trip once the leg itself stopped crashing).
+
+    IGNORES `t.is_generator` entirely (review follow-up, gitea #323 S2):
+    the printed source is an ordinary, non-generator `task`/`def` even when
+    `is_generator = True`, with no `-> yields T` spelling minted from the
+    rewritten `List[T]` `ret_type`. Harmless TODAY only because every
+    generator body's `yield` statements are themselves uncurated (`Opaque`
+    inside `body`), which already makes the whole task skip the print leg
+    (ast_roundtrip.c's own Opaque-skip rule) before this gap could ever be
+    exercised -- not a general excuse to ignore a curated field, so revisit
+    this the day `yield` itself gets curated.
+
+    PRINTS every `t.metas` entry (gitea #323 S3) as its own `@name`/
+    `@name[args]` line directly above the head line, in source order --
+    unlike `is_generator` above, this one IS exercised: a decorated task
+    no longer declines reflect/reify, so a decorator line omitted here
+    would mismatch the reified tree's own `metas` on re-parse exactly the
+    way the removed 'Generated.' docstring placeholder once did.
+
+    PRINTS `t.type_params` as `name[T, U]`."""
+    ind: str = _indent(level)
+    mut out: str = ""
+    for m in t.metas:
+        out = out + ind + meta_to_source(m) + "\n"
+    mut head: str = ind
+    if t.is_async:
+        head = head + "async "
+    head = head + keyword + " " + t.name
+    if len(t.type_params) > 0:
+        head = head + "[" + _join(t.type_params, ", ") + "]"
+    head = head + "(" + params_to_source(t.params) + ")"
+    if t.has_ret:
+        head = head + " -> " + type_to_source(t.ret_type)
+    head = head + ":\n"
+    out = out + head
+    if len(t.doc) > 0:
+        out = out + _indent(level + 1) + t.doc + "\n"
+    out = out + block_to_source(t.body, level + 1)
+    return out

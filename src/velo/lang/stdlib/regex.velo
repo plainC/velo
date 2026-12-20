@@ -1,0 +1,444 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `regex` standard-library module: pattern matching over velo's own NFA
+# regex engine, bound through @native.
+#
+# This is a BINDING, not an implementation: the runtime already carries a
+# Thompson/Pike NFA engine (src/velo/lib/regex.c, linear-time, leftmost-longest)
+# that the lexer itself is built on. Each binding is a row of velo's builtin
+# registry naming a velo/lang/regexlang.h function: the VM calls it through the
+# row (no libffi, so the module runs on a build without it) and the C backend
+# emits a direct call linked against the same runtime.
+#
+# Patterns are best written as RAW strings so a backslash class survives as one
+# byte, not a doubled escape: regex.search(r"\d+", s), not "\\d+".
+#
+# The boolean predicates (search/fullmatch) answer "does it match". Capture
+# extraction comes in two flavours: group/groups are ANCHORED (re.match: the
+# match must start at position 0), while search_group/search_groups are
+# UNANCHORED (re.search: the LEFTMOST match anywhere). The POSIX
+# (leftmost-longest) engine can't report the leftmost match's captures from a
+# single `.*`-prefixed pass, so the leftmost search scans the start offset
+# (O(n*m)); `^`/`\b` keep true meaning.
+#
+# Every call that compiles or matches is fallible: a pattern that does not
+# compile, or a match that spends its step budget, is a RegexError. One C
+# entry, `_run_text`, answers every match, on both backends.
+#
+# A match whose caller can park (docs/regex-budget-design.md) yields its
+# scheduler thread every 65536 thread-steps, so other tasks run and a cancel
+# or a Domain deadline reaches it; the answer is the same either way. The
+# helpers below therefore bind each call before they use it
+# (`spans: List[int] = _run(...)!`): that is the shape a call parks in.
+"""Regular-expression search and matching over velo's built-in NFA engine.
+
+Every helper answers a pattern that does not compile, and a match that
+spends its step budget, as a `RegexError`; `compile` checks a pattern once
+and keeps it with its limits.
+
+@author Velo"""
+
+# What `_run` asks (velo_regex_run_mode_t): a match anywhere, one at byte 0,
+# one spanning the whole text, the leftmost one at `pos` or later.
+enum _Mode:
+    """How `_run` matches."""
+    SEARCH = 0
+    MATCH
+    FULL
+    LEFTMOST
+
+# `_run_text` answers one match as text: "M" and, but for SEARCH, each group's
+# "<start> <end>" (group 0 first, "-1 -1" for a group that did not take
+# part); "N" for no match; "E" for a pattern that does not compile under
+# `max_program`; "B <steps>" for a match that spent its budget of `max_steps`
+# thread-steps (0: the default); "F <code>" for a matcher that ran out of
+# memory.
+@native[module="regex", name="run"]
+task _run_text(pattern: str, text: str, mode: int, pos: int, max_program: int, max_steps: int) -> str
+
+@native[module="regex", name="line_budget"]
+task _line_budget(text: str, max_steps: int) -> int
+
+@native[module="regex", name="group_count"]
+task _group_count(pattern: str, max_program: int) -> int
+
+@native[module="regex", name="error_pos"]
+task _error_pos(pattern: str, max_program: int) -> int
+
+@native[module="regex", name="error_rule"]
+task _error_rule(pattern: str, max_program: int) -> str
+
+task _compile_error(pattern: str, max_program: int) -> RegexError:
+    """The RegexError for a pattern `_run` could not compile."""
+    at: int = _error_pos(pattern, max_program)
+    if at < 0:
+        return RegexError("out of memory", -1)
+    return RegexError(_error_rule(pattern, max_program), at)
+
+task _run(pattern: str, text: str, mode: _Mode, pos: int, max_program: int, max_steps: int) -> List[int] ! RegexError:
+    """One match of `pattern` over `text`: [] for none, else each group's
+    start and end ([0, 0] for a SEARCH, which has no spans)."""
+    answer: str = _run_text(pattern, text, int(mode), pos, max_program, max_steps)
+    spans: List[int] = _spans(pattern, answer, max_program)!
+    return spans
+
+task _spans(pattern: str, answer: str, max_program: int) -> List[int] ! RegexError:
+    """The spans `_run` answers for `_run_text`'s `answer`."""
+    mut out: List[int] = []
+    if answer == "N":
+        return out
+    if answer == "E":
+        fail _compile_error(pattern, max_program)
+    if answer.startswith("B "):
+        fail RegexError(f"step budget exhausted ({answer[2:]} steps)", -1)
+    if answer.startswith("F "):
+        fail RegexError(f"the matcher failed (error {answer[2:]})", -1)
+    if answer == "M":
+        return [0, 0]
+    for field in answer[2:].split(" "):
+        match int(field):
+            case ValueError(_, _):
+                fault("regex: a malformed match answer")
+            case v:
+                out.append(v)
+    return out
+
+task _group_text(text: str, spans: List[int], n: int) -> str:
+    """Group `n`'s text by `spans`: "" when there is no such group or it did
+    not take part."""
+    if n < 0 or n >= len(spans) // 2 or spans[2 * n] < 0:
+        return ""
+    return text[spans[2 * n]:spans[2 * n + 1]]
+
+task search(pattern: str, text: str) -> bool ! RegexError:
+    """True if `pattern` matches ANYWHERE in `text` (like Python's
+    re.search)."""
+    spans: List[int] = _run(pattern, text, _Mode.SEARCH, 0, 0, 0)!
+    return len(spans) > 0
+
+task fullmatch(pattern: str, text: str) -> bool ! RegexError:
+    """True if `pattern` matches the WHOLE of `text` (like re.fullmatch)."""
+    spans: List[int] = _run(pattern, text, _Mode.FULL, 0, 0, 0)!
+    return len(spans) > 0
+
+task group(pattern: str, text: str, n: int) -> str ! RegexError:
+    """The n-th capture group of an ANCHORED match (group 0 = the whole match),
+    like re.match(pattern, text).group(n). "" if `pattern` does not match at the
+    start of `text`, `n` is out of range, or the group did not participate. A
+    group inside a quantifier (`*`, `+`, `?`, `{n,m}`) is its LAST iteration:
+    group(r"([a-z],)+", "a,b,c,", 1) is "c,", as in Python. `Regex`'s
+    `Match` tells the four "" cases apart."""
+    spans: List[int] = _run(pattern, text, _Mode.MATCH, 0, 0, 0)!
+    return _group_text(text, spans, n)
+
+task _groups_of(text: str, spans: List[int]) -> List[str]:
+    """Groups 1..N of a match by `spans`: [] for no match, "" for a group
+    that did not take part."""
+    mut result: List[str] = []
+    mut i: int = 1
+    while i < len(spans) // 2:
+        result.append(_group_text(text, spans, i))
+        i += 1
+    return result
+
+task groups(pattern: str, text: str) -> List[str] ! RegexError:
+    """All capturing groups (1..N, excluding the whole-match group 0) of an
+    ANCHORED match, as a list of strings. Empty if `pattern` does not match at
+    the start of `text`. A non-participating group is "" (its slot is kept)."""
+    spans: List[int] = _run(pattern, text, _Mode.MATCH, 0, 0, 0)!
+    return _groups_of(text, spans)
+
+task search_group(pattern: str, text: str, n: int) -> str ! RegexError:
+    """The n-th capture group of the LEFTMOST match anywhere in `text` (group 0
+    = the whole match), like re.search(pattern, text).group(n). "" if `pattern`
+    matches nowhere, `n` is out of range, or the group did not participate."""
+    spans: List[int] = _run(pattern, text, _Mode.LEFTMOST, 0, 0, 0)!
+    return _group_text(text, spans, n)
+
+task search_groups(pattern: str, text: str) -> List[str] ! RegexError:
+    """All capturing groups (1..N) of the LEFTMOST match anywhere in `text`, as a
+    list of strings. Empty if `pattern` matches nowhere; a non-participating
+    group is "" (its slot is kept)."""
+    spans: List[int] = _run(pattern, text, _Mode.LEFTMOST, 0, 0, 0)!
+    return _groups_of(text, spans)
+
+task _span_of(spans: List[int], n: int) -> Tuple[int, int]:
+    """Group `n`'s span by `spans`: (-1, -1) when there is no such group or it
+    did not take part."""
+    if n < 0 or n >= len(spans) // 2:
+        return (-1, -1)
+    return (spans[2 * n], spans[2 * n + 1])
+
+task search_span(pattern: str, text: str, n: int) -> Tuple[int, int] ! RegexError:
+    """The byte offsets [start, end) of capture group `n` in the LEFTMOST match
+    anywhere in `text` (group 0 = the whole match), like
+    re.search(pattern, text).span(n). (-1, -1) if `pattern` matches nowhere,
+    `n` is out of range, or the group did not participate."""
+    span: Tuple[int, int] = search_span_from(pattern, text, 0, n)!
+    return span
+
+task search_span_from(pattern: str, text: str, pos: int, n: int, *, mut budget: StepBudget | None = None) -> Tuple[int, int] ! RegexError:
+    """Like `search_span`, but the match must begin at byte `pos` or later. The
+    offsets are into the whole `text`, and `^` and `\\b` see the bytes before
+    `pos`, so a caller can walk the matches of a long line without slicing it.
+    (-1, -1) if there is no such match or `pos` is outside `text`. With a
+    `budget` (from `step_budget(text)`) the search is charged to it rather
+    than getting a budget of its own: it may spend `budget.left`
+    thread-steps, what it spends comes off, and the search that finds it
+    spent fails with the same RegexError, naming `budget.total`."""
+    if budget != None:
+        within: List[int] = _run_within(pattern, text, _Mode.LEFTMOST, pos, 0, budget)!
+        return _span_of(within, n)
+    spans: List[int] = _run(pattern, text, _Mode.LEFTMOST, pos, 0, 0)!
+    return _span_of(spans, n)
+
+struct StepBudget:
+    """A step budget carried over several searches of one text: `left` is
+    the thread-steps still to spend and `total` the budget it began with
+    (what a failed search names). `step_budget` makes one; pass it as
+    `search_span_from(..., budget=b)`, which charges each search to it."""
+    left: int
+    total: int
+
+task step_budget(text: str, *, max_steps: int = 0) -> StepBudget:
+    """The budget a walk over `text` starts with: `max_steps` (0, the default:
+    2^25; a negative value reads as 0) plus 64 a byte of `text`, as a
+    `StepBudget` whose `left` is all of it. A caller walking a whole text
+    with many searches (sed's `s///g`) passes it as the `budget=` of each,
+    so the TEXT is bounded, not each match."""
+    total: int = _line_budget(text, max(max_steps, 0))
+    return StepBudget(total, total)
+
+task _run_within(pattern: str, text: str, mode: _Mode, pos: int, max_program: int, mut budget: StepBudget) -> List[int] ! RegexError:
+    """`_run` charged against `budget`: the run gets exactly `budget.left`
+    thread-steps and what it spends comes off it. A budget already spent
+    fails without running."""
+    if budget.left <= 0:
+        fail RegexError(f"step budget exhausted ({budget.total} steps)", -1)
+    answer: str = _run_text(pattern, text, int(mode), pos, max_program, -budget.left)
+    if answer.startswith("F "):
+        fail RegexError(f"the matcher failed (error {answer[2:]})", -1)
+    cut: int = answer.find(" ")
+    match int(answer[:cut]):
+        case ValueError(_, _):
+            fault("regex: a malformed budget answer")
+        case v:
+            budget.left = v
+    rest: str = answer[cut + 1:]
+    if rest.startswith("B "):
+        fail RegexError(f"step budget exhausted ({budget.total} steps)", -1)
+    spans: List[int] = _spans(pattern, rest, max_program)!
+    return spans
+
+task group_count(pattern: str) -> int ! RegexError:
+    """The number of capturing groups of `pattern` (not counting group 0)."""
+    at: int = _error_pos(pattern, 0)
+    if at >= 0:
+        fail RegexError(_error_rule(pattern, 0), at)
+    return _group_count(pattern, 0)
+
+# --- the compiled pattern ---------------------------------------------------
+# `compile` checks a pattern once, counts its groups and keeps its limits; a
+# `Regex` answers a `Match` or None. `Regex` keeps its source string: the
+# engine keeps the compiled program in its own cache, keyed by that string
+# (every helper above shares it), so a Regex used again does not compile
+# again. A `Match` holds every group's span from its one search; what the
+# value adds is the check made once, the group count, and a Match that tells
+# a group that did not take part (None) from a group number the pattern
+# lacks (RegexError).
+
+error struct RegexError:
+    """A pattern that does not compile, a match that spent its step budget,
+    or a group number its pattern does not have. `msg` names the broken rule
+    ("missing ')'"), the budget ("step budget exhausted (N steps)", N what the match got) or
+    the group ("no such group: 3"); `pos` is the 0-based BYTE offset into
+    the pattern where the rule broke, or -1."""
+    msg: str
+    pos: int
+
+    def __str__(self) -> str:
+        """`msg`, with the byte offset when there is one."""
+        if self.pos < 0:
+            return self.msg
+        return f"{self.msg} at byte {self.pos}"
+
+struct Match:
+    """One match of `re` in `string`: the leftmost one that begins at byte
+    `pos` or later. Groups are read by number, group 0 being the whole match;
+    offsets are bytes into the whole `string`. A Match comes from a `Regex`;
+    one built by hand searches again on its first span. The spans are the
+    ones its search found."""
+    re: Regex
+    string: str
+    pos: int
+    _found: List[int] = []
+
+    def span(self, n: int) -> Tuple[int, int] ! RegexError:
+        """The byte offsets [start, end) of group `n` (0 = the whole match),
+        or (-1, -1) when the group did not take part in the match. Fails when
+        the pattern has no group `n`, or when a hand-built Match's search
+        fails."""
+        if n < 0 or n > self.re.groups:
+            fail RegexError(f"no such group: {n}", -1)
+        if n < len(self._found) // 2:
+            return (self._found[2 * n], self._found[2 * n + 1])
+        answer: str = _run_text(self.re.pattern, self.string,
+                                int(_Mode.LEFTMOST), self.pos,
+                                self.re.max_program, self.re.max_steps)
+        return _span_of(_spans(self.re.pattern, answer,
+                               self.re.max_program)!, n)
+
+    def group(self, n: int) -> str | None ! RegexError:
+        """The text of group `n` (0 = the whole match), or None when the group
+        did not take part in the match ("" is a group that matched empty).
+        Fails when the pattern has no group `n`. A group inside a quantifier
+        is its LAST iteration, as in Python."""
+        start, end = self.span(n)!
+        if start < 0:
+            return None
+        return self.string[start:end]
+
+struct Regex:
+    """A pattern that compiles, from `compile`: `pattern` is its source,
+    `groups` the number of its capturing groups (not counting group 0), and
+    `max_program` / `max_steps` the limits it compiles and matches under (0:
+    the defaults). `search`/`search_from`/`fullmatch` answer the `Match`, or
+    None where the pattern does not match, and fail when a match spends its
+    step budget. A pattern anchored at the start writes `^`. One built by
+    hand skips `compile`'s check: its first search fails if it does not
+    compile."""
+    pattern: str
+    groups: int
+    max_program: int = 0
+    max_steps: int = 0
+
+    def search_from(self, text: str, pos: int) -> Match | None ! RegexError:
+        """The LEFTMOST match that begins at byte `pos` or later (Python's
+        `Pattern.search(text, pos)`); `^` and `\\b` see the bytes before
+        `pos`. None when there is none or `pos` is outside `text`."""
+        answer: str = _run_text(self.pattern, text, int(_Mode.LEFTMOST), pos,
+                                self.max_program, self.max_steps)
+        spans: List[int] = _spans(self.pattern, answer, self.max_program)!
+        if len(spans) == 0:
+            return None
+        return Match(self, text, pos, spans)
+
+    def search(self, text: str) -> Match | None ! RegexError:
+        """The LEFTMOST match anywhere in `text` (Python's `re.search`)."""
+        return self.search_from(text, 0)!
+
+    def fullmatch(self, text: str) -> Match | None ! RegexError:
+        """The match of the WHOLE of `text` (Python's `re.fullmatch`)."""
+        answer: str = _run_text(self.pattern, text, int(_Mode.FULL), 0,
+                                self.max_program, self.max_steps)
+        spans: List[int] = _spans(self.pattern, answer, self.max_program)!
+        if len(spans) == 0:
+            return None
+        return Match(self, text, 0, spans)
+
+task compile(pattern: str, *, max_program: int = 0, max_steps: int = 0) -> Regex ! RegexError:
+    """`pattern` as a `Regex`, or the RegexError naming the rule it breaks and
+    the byte offset where it breaks it (Python's `re.compile`). Groups nest
+    at most 250 deep: the `(` that opens one more is refused. The compiled
+    program may hold at most `max_program` instructions (0, the default:
+    65536); a counted bound that would pass it is refused as "pattern too
+    large" at its `{` before it is expanded, and compile work is bounded by
+    the cap (quadratic in it for a long alternation; a large bound over a
+    long operand can be refused below the cap), so a pattern from untrusted
+    input is safe to compile (`((a{1000}){1000}){1000}` is 10^9). Each
+    match may spend at most
+    `max_steps` thread-steps (0, the default: 2^25, about 0.2 s of a
+    Release build; a byte costs the threads it expands) plus 8 per byte of
+    the text, so a long text is not refused for its length; a match that
+    would spend more fails with "step budget exhausted". A negative limit
+    is a RegexError at -1."""
+    if max_program < 0:
+        fail RegexError(f"max_program must be 0 or more, not {max_program}", -1)
+    if max_steps < 0:
+        fail RegexError(f"max_steps must be 0 or more, not {max_steps}", -1)
+    at: int = _error_pos(pattern, max_program)
+    if at >= 0:
+        fail RegexError(_error_rule(pattern, max_program), at)
+    return Regex(pattern, _group_count(pattern, max_program), max_program,
+                 max_steps)
+
+task _bre_bracket(bre: str, at: int) -> Tuple[str, int]:
+    """The bracket expression at `bre[at]` (a `[`) as this engine's class, and
+    the index past it; ("", at) when it has no closing `]`. In POSIX a
+    backslash is a member and a leading `]` is one; the engine escapes both,
+    and also `(` and `[`, which it refuses bare."""
+    mut out: str = "["
+    mut i: int = at + 1
+    if i < len(bre) and bre[i] == "^":
+        out += "^"
+        i += 1
+    mut first: bool = True
+    while i < len(bre):
+        c: str = bre[i]
+        if c == "]" and not first:
+            return (out + "]", i + 1)
+        if c == "[" and i + 1 < len(bre) and bre[i + 1] in ":.=":
+            close: str = bre[i + 1] + "]"
+            j: int = i + 2
+            while j + 1 < len(bre) and bre[j:j + 2] != close:
+                j += 1
+            if j + 1 < len(bre):
+                out += bre[i:j + 2]
+                i = j + 2
+                first = False
+                continue
+        if c in "\\([]":
+            out += "\\" + c
+        else:
+            out += c
+        first = False
+        i += 1
+    return ("", at)
+
+task bre_to_ere(bre: str) -> str:
+    """A POSIX basic regular expression as this engine's extended one: `\\(`,
+    `\\)`, `\\{`, `\\}`, `\\|`, `\\+` and `\\?` are the operators and the
+    bare characters are literal; a `*` that opens the expression, a group or an
+    alternative is a literal; `\\<` and `\\>` are the engine's `\\b` (word edges
+    of either side); a bracket expression keeps its backslash and `(` as members.
+    A back-reference `\\1`..`\\9` becomes a pattern that does not compile (the
+    engine has none)."""
+    mut out: str = ""
+    mut i: int = 0
+    mut opens: bool = True
+    while i < len(bre):
+        c: str = bre[i]
+        if c == "\\" and i + 1 < len(bre):
+            n: str = bre[i + 1]
+            if n in "123456789":
+                return "\\1("
+            opens = n in "(|"
+            if n in "(){}|+?":
+                out += n
+            elif n == "<" or n == ">":
+                out += "\\b"
+            else:
+                out += c + n
+            i += 2
+        elif c == "[":
+            cls, past = _bre_bracket(bre, i)
+            if past == i:
+                out += c
+                i += 1
+            else:
+                out += cls
+                i = past
+            opens = False
+        elif c == "*" and opens:
+            out += "\\*"
+            i += 1
+            opens = False
+        elif c in "(){}|+?":
+            out += "\\" + c
+            i += 1
+            opens = False
+        else:
+            out += c
+            i += 1
+            opens = opens and c == "^"
+    return out

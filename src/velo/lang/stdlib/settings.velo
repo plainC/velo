@@ -1,0 +1,444 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `settings` standard-library module: a program's settings layered from
+# its code defaults, the system file, the user file, extra files, the
+# environment and `key=value` overrides into one typed value, and where each
+# value came from (docs/settings-design.md section 6).
+#
+# THE LAYERS each become a `toml.TTable`; they merge at the tree level, lowest
+# first (a table merges key by key, anything else replaces the lower value
+# whole), and the merged tree is decoded ONCE by the type's `@derive[toml]`
+# decoder, through the doors `settings.load[T]` and `settings.explain[T]`
+# that the derive mints when the type's module imports settings. Every entry
+# of the merged tree carries in `src` the layer it came from, so an error is
+# reported at the file (or the environment variable) that wrote the value.
+#
+# ENVIRONMENT AND OVERRIDE VALUES are text: they enter the tree as
+# `toml.TText`, which the decoder reads by the field's type (a `str` field
+# verbatim, anything else in TOML's syntax), so there is no implicit typing.
+"""settings: layered, typed settings with where-from reports.
+
+@author Velo"""
+
+import fs
+import os
+import path
+import toml
+
+struct Origin:
+    """Where one effective value came from: its `key` in TOML's spelling
+    (`server.port`), its `value` as TOML writes it, its `source` (a file's
+    path, `env NAME`, `override` or `default`) and its `line` in that file
+    (0 otherwise)."""
+    key: str
+    value: str
+    source: str
+    line: int
+
+struct _Layers:
+    """The merged tree, and each layer's name: an entry's `src` indexes
+    `names` (0 is the code defaults)."""
+    tree: toml.TTable
+    names: List[str]
+
+task system_dir(app: str) -> str:
+    """The directory of `app`'s system-wide settings file: `/etc/<app>`, on
+    Windows `%PROGRAMDATA%\\<app>`. Nothing is made."""
+    if path.is_windows():
+        base: str | None = os.getenv("PROGRAMDATA")
+        if base is None or base == "":
+            return "C:\\ProgramData\\" + app
+        return base + "\\" + app
+    return "/etc/" + app
+
+task user_dir(app: str) -> str:
+    """The directory of `app`'s per-user settings file:
+    `$XDG_CONFIG_HOME/<app>` (`~/.config/<app>` when it is unset, empty or
+    relative), also on macOS; on Windows `%APPDATA%\\<app>`. "" when no home
+    is known. Nothing is made."""
+    if path.is_windows():
+        base: str | None = os.getenv("APPDATA")
+        if base is None or base == "":
+            home: str = path.home()
+            if home == "":
+                return ""
+            return home + "\\AppData\\Roaming\\" + app
+        return base + "\\" + app
+    xdg: str | None = os.getenv("XDG_CONFIG_HOME")
+    if xdg is None or not xdg.startswith("/"):
+        home: str = path.home()
+        if home == "":
+            return ""
+        return home + "/.config/" + app
+    return xdg + "/" + app
+
+task _file_in(dir: str, app: str) -> str:
+    """`<dir>/<app>.toml`, "" for no directory."""
+    if dir == "":
+        return ""
+    return dir + path.sep() + app + ".toml"
+
+task _read(p: str, how: int) -> toml.TTable | None ! toml.TomlError:
+    """The file `p` parsed, or None when it may be skipped: an absent file
+    unless it is the `config_file` (`how` 2), and the implicit system or user
+    file (`how` 0) outside the --file-root too."""
+    match fs.read_file(p, toml.max_file_bytes):
+        case IoError(m, code):
+            kind: fs.ErrorKind = fs.error_kind(IoError(m, code))
+            if kind == fs.ErrorKind.NOT_FOUND and how != 2:
+                return None
+            if kind == fs.ErrorKind.SANDBOX and how == 0:
+                return None
+            fail toml.TomlError(_why(m, code), p, 0, 0, "")
+        case text:
+            return toml.parse(text, file=p) !
+
+task _why(m: str, code: int) -> str:
+    """A settings file's IoError as a TomlError's message, in toml.load's
+    words."""
+    kind: fs.ErrorKind = fs.error_kind(IoError(m, code))
+    if kind == fs.ErrorKind.TOO_LARGE:
+        return f"file larger than {toml.max_file_bytes} bytes"
+    if kind == fs.ErrorKind.NOT_FOUND:
+        return "no such file"
+    if kind == fs.ErrorKind.IS_DIR:
+        return "a directory, not a file"
+    if kind == fs.ErrorKind.SANDBOX:
+        return "outside the file root"
+    return f"cannot read the file (IoError {code} {m})"
+
+task _stamped(v: toml.Toml, src: int) -> toml.Toml:
+    """`v` with every entry under it marked as read from layer `src`."""
+    match v:
+        case toml.TTable(es, idx, l, c, inl):
+            mut out: List[toml.TEntry] = []
+            for e in es:
+                out.append(toml.TEntry(e.key, _stamped(e.value, src), e.line, e.col, src))
+            return toml.TTable(out, idx.copy(), l, c, inl)
+        case toml.TArr(items, l, c):
+            mut out: List[toml.Toml] = []
+            for x in items:
+                out.append(_stamped(x, src))
+            return toml.TArr(out, l, c)
+        case _:
+            return v
+
+task _merge(lo: toml.TTable, hi: toml.TTable, src: int) -> toml.TTable:
+    """`hi` (layer `src`) over `lo`: a table in both merges key by key,
+    anything else in `hi` replaces the lower value whole."""
+    mut es: List[toml.TEntry] = []
+    for e in lo.entries:
+        es.append(e)
+    mut idx: Dict[str, int] = lo.index.copy()
+    for e in hi.entries:
+        mut nv: toml.Toml = _stamped(e.value, src)
+        mut line: int = e.line
+        mut col: int = e.col
+        mut at_src: int = src
+        if e.key in idx:
+            old: toml.TEntry = es[idx[e.key]]
+            match old.value:
+                case toml.TTable(oes, oidx, ol, oc, oinl):
+                    match e.value:
+                        case toml.TTable(hes, hidx, hl, hc, hinl):
+                            # Both tables: the lower one keeps its place.
+                            nv = _merge(toml.TTable(oes, oidx, ol, oc, oinl),
+                                        toml.TTable(hes, hidx, hl, hc, hinl), src)
+                            line = old.line
+                            col = old.col
+                            at_src = old.src
+                        case _:
+                            pass
+                case _:
+                    pass
+            es[idx[e.key]] = toml.TEntry(e.key, nv, line, col, at_src)
+        else:
+            idx[e.key] = len(es)
+            es.append(toml.TEntry(e.key, nv, line, col, at_src))
+    return toml.TTable(es, idx, lo.line, lo.col, lo.inline)
+
+task _nest(keys: List[str], v: toml.Toml) -> toml.TTable:
+    """A tree holding `v` at the key path `keys`."""
+    mut cur: toml.Toml = v
+    mut k: int = len(keys) - 1
+    while k >= 0:
+        cur = toml.TTable([toml.TEntry(keys[k], cur, 0, 0, 0)], {keys[k]: 0}, 0, 0, False)
+        k -= 1
+    match cur:
+        case toml.TTable(es, idx, l, c, inl):
+            return toml.TTable(es, idx, l, c, inl)
+        case _:
+            return toml.TTable([], {}, 0, 0, False)
+
+task _segments(key: str) -> List[str] ! toml.TomlError:
+    """The keys of a dotted key path in TOML's spelling (`a."b.c".d`); an
+    array index (`[2]`) is a segment of its own, kept with its brackets."""
+    mut out: List[str] = []
+    mut cur: str = ""
+    mut quoted: bool = False
+    mut k: int = 0
+    n: int = len(key)
+    while k < n:
+        c: str = key[k]
+        if c == "'":
+            j: int = key.find(c, k + 1)
+            if j < 0:
+                fail toml.TomlError("an unterminated quoted key", "", 0, 0, key)
+            cur = cur + key[k + 1:j]
+            quoted = True
+            k = j + 1
+            continue
+        if c == "\"":
+            # A basic string: a backslash escapes the next character, and
+            # TOML's own reader decodes it (the inverse of the key's writer).
+            mut j: int = k + 1
+            while j < n and key[j] != "\"":
+                if key[j] == "\\":
+                    j += 1
+                j += 1
+            if j >= n:
+                fail toml.TomlError("an unterminated quoted key", "", 0, 0, key)
+            match toml.parse_value(key[k:j + 1]):
+                case toml.TomlError(_, _, _, _, _):
+                    fail toml.TomlError("a bad escape in a quoted key", "", 0, 0, key)
+                case v:
+                    match v:
+                        case toml.TStr(sv, _, _):
+                            cur = cur + sv
+                        case _:
+                            fail toml.TomlError("a bad quoted key", "", 0, 0, key)
+            quoted = True
+            k = j + 1
+            continue
+        if c == "." or c == "[":
+            if cur != "" or quoted:
+                out.append(cur)
+            elif c == "." and (k == 0 or key[k - 1] != "]"):
+                fail toml.TomlError("an empty key", "", 0, 0, key)
+            cur = ""
+            quoted = False
+            if c == "[":
+                j: int = key.find("]", k)
+                if j < 0:
+                    fail toml.TomlError("an unterminated index", "", 0, 0, key)
+                out.append(key[k:j + 1])
+                k = j + 1
+                continue
+            k += 1
+            continue
+        if c != " " and c != "\t":
+            cur = cur + c
+        k += 1
+    if cur != "" or quoted:
+        out.append(cur)
+    if len(out) == 0:
+        fail toml.TomlError("an empty key", "", 0, 0, key)
+    return out
+
+task _env_layers(prefix: str, mut names: List[str], tree: toml.TTable) -> toml.TTable:
+    """`tree` under every `<prefix>_<KEY>` variable of the environment, one
+    layer each: `__` steps into a table, the key is lower-cased."""
+    if prefix == "":
+        return tree
+    lead: str = prefix + "_"
+    mut out: toml.TTable = tree
+    for name, val in os.environ().items():
+        if name.startswith(lead) and len(name) > len(lead):
+            keys: List[str] = name[len(lead):].lower().split("__")
+            names.append("env " + name)
+            out = _merge(out, _nest(keys, toml.TText(val, 0, 0)), len(names) - 1)
+    return out
+
+task _layers(app: str, env_prefix: str, files: List[str], overrides: List[str],
+             config_file: str) -> _Layers ! toml.TomlError:
+    """Every layer of `app`'s settings merged, lowest first (section 6.1)."""
+    mut names: List[str] = ["default"]
+    mut tree: toml.TTable = toml.TTable([], {}, 0, 0, False)
+    mut paths: List[str] = []
+    mut hows: List[int] = []
+    if config_file != "":
+        paths.append(config_file)
+        hows.append(2)
+    else:
+        paths.append(_file_in(system_dir(app), app))
+        hows.append(0)
+        paths.append(_file_in(user_dir(app), app))
+        hows.append(0)
+    for f in files:
+        paths.append(f)
+        hows.append(1)
+    mut i: int = 0
+    while i < len(paths):
+        if paths[i] != "":
+            match _read(paths[i], hows[i]) !:
+                case None:
+                    pass
+                case t:
+                    names.append(paths[i])
+                    tree = _merge(tree, t, len(names) - 1)
+        i += 1
+    tree = _env_layers(env_prefix, names, tree)
+    for o in overrides:
+        eq: int = o.find("=")
+        if eq <= 0:
+            fail toml.TomlError("an override is key=value", "override", 0, 0, o)
+        keys: List[str] = _segments(o[0:eq]) !
+        for k in keys:
+            if k.startswith("["):
+                fail toml.TomlError("an override names a key, not an array element",
+                                    "override", 0, 0, o[0:eq].strip())
+        names.append("override")
+        tree = _merge(tree, _nest(keys, toml.TText(o[eq + 1:], 0, 0)), len(names) - 1)
+    return _Layers(tree, names)
+
+task _entry(l: _Layers, key: str, exact: bool) -> toml.TEntry | None:
+    """The entry of the merged tree that holds `key` or, unless `exact`,
+    the nearest one above it when there is none; else None."""
+    match _segments(key):
+        case toml.TomlError(_, _, _, _, _):
+            return None
+        case segs:
+            mut cur: toml.Toml = l.tree
+            mut found: toml.TEntry | None = None
+            for s in segs:
+                match cur:
+                    case toml.TTable(es, idx, _, _, _):
+                        if not (s in idx):
+                            return _near(found, exact)
+                        e: toml.TEntry = es[idx[s]]
+                        found = e
+                        cur = e.value
+                    case toml.TText(_, _, _):
+                        # Text an environment variable or an override gave
+                        # for a whole table: it holds every key below it.
+                        return found
+                    case toml.TArr(items, _, _):
+                        if not s.startswith("["):
+                            return _near(found, exact)
+                        match int(s[1:len(s) - 1]):
+                            case ValueError(_, _):
+                                return _near(found, exact)
+                            case i:
+                                if i < 0 or i >= len(items):
+                                    return _near(found, exact)
+                                cur = items[i]
+                    case _:
+                        return _near(found, exact)
+            return found
+
+task _near(found: toml.TEntry | None, exact: bool) -> toml.TEntry | None:
+    """`found`, the nearest entry above a key that is absent, unless only
+    the key's own entry will do."""
+    if exact:
+        return None
+    return found
+
+task _located(l: _Layers, e: toml.TomlError) -> toml.TomlError:
+    """`e`, a decode error of the merged tree, naming the layer that wrote
+    its key."""
+    match _entry(l, e.key, False):
+        case None:
+            return e
+        case en:
+            if en.src == 0:
+                return e
+            return toml.TomlError(e.msg, l.names[en.src], e.line, e.col, e.key)
+
+task _key(parent: str, k: str) -> str:
+    """Key `k` under the key path `parent`, quoted when it is not bare."""
+    mut bare: bool = len(k) > 0
+    for c in k:
+        o: int = ord(c)
+        if not ((o >= 65 and o <= 90) or (o >= 97 and o <= 122) or (o >= 48 and o <= 57) or o == 95 or o == 45):
+            bare = False
+    mut kk: str = k
+    if not bare:
+        kk = toml.encode_value(toml.TStr(k, 0, 0))
+    if parent == "":
+        return kk
+    return parent + "." + kk
+
+task _walk(l: _Layers, v: toml.Toml, key: str, mut out: List[Origin]) -> None:
+    """One Origin per leaf of the effective tree `v` (a table's keys are
+    walked; an array is one leaf)."""
+    match v:
+        case toml.TTable(es, _, _, _, _):
+            if key != "" and len(es) == 0:
+                out.append(Origin(key, "{}", _source(l, key), _line(l, key)))
+            for e in es:
+                _walk(l, e.value, _key(key, e.key), out)
+        case _:
+            out.append(Origin(key, toml.encode_value(v), _source(l, key), _line(l, key)))
+    return None
+
+task _source(l: _Layers, key: str) -> str:
+    """The layer that wrote `key` itself, or "default"."""
+    match _entry(l, key, True):
+        case None:
+            return "default"
+        case en:
+            return l.names[en.src]
+
+task _line(l: _Layers, key: str) -> int:
+    """The line `key` was written at in its file, 0 otherwise."""
+    match _entry(l, key, True):
+        case None:
+            return 0
+        case en:
+            return en.line
+
+task _origins(l: _Layers, v: toml.Toml) -> List[Origin]:
+    """One Origin per leaf of the effective value's tree `v`."""
+    mut out: List[Origin] = []
+    _walk(l, v, "", out)
+    return out
+
+task dump(origins: List[Origin]) -> str:
+    """The effective settings as a TOML document, each value followed by a
+    comment naming where it came from (`# ~/.config/app/app.toml:3`, `#
+    env APP_PORT`, `# default`): a `--print-config` report that is itself
+    valid TOML."""
+    mut groups: List[str] = [""]
+    mut lines: Dict[str, List[str]] = {"": []}
+    mut width: int = 0
+    for o in origins:
+        w: int = len(o.key) + len(o.value) + 3
+        if w > width:
+            width = w
+    if width > 48:
+        width = 48
+    for o in origins:
+        mut parent: str = ""
+        mut leaf: str = o.key
+        match _segments(o.key):
+            case toml.TomlError(_, _, _, _, _):
+                leaf = toml.encode_value(toml.TStr(o.key, 0, 0))
+            case segs:
+                mut k: int = 0
+                parent = ""
+                while k < len(segs) - 1:
+                    parent = _key(parent, segs[k])
+                    k += 1
+                leaf = _key("", segs[len(segs) - 1])
+        if not (parent in lines):
+            groups.append(parent)
+            lines[parent] = []
+        mut where: str = o.source
+        if o.line > 0:
+            where = where + f":{o.line}"
+        body: str = leaf + " = " + o.value
+        mut pad: str = "  "
+        if len(body) < width:
+            pad = " " * (width - len(body) + 2)
+        lines[parent].append(body + pad + "# " + where)
+    mut out: List[str] = []
+    for g in groups:
+        if g != "":
+            if len(out) > 0:
+                out.append("")
+            out.append("[" + g + "]")
+        for ln in lines[g]:
+            out.append(ln)
+    if len(out) == 0:
+        return ""
+    return "\n".join(out) + "\n"

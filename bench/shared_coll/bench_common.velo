@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Helpers shared by the shared-collection benchmark programs (gitea #1031):
+# argument reading, the key sets, the latency histogram and the RSS readers.
+# bench/shared_coll/README.md describes the programs and their rows.
+"""Helpers for the shared-collection benchmark programs."""
+
+from datetime import monotonic_ns
+
+
+task arg_int(a: List[str], i: int, dflt: int) -> int:
+    """The i-th program argument as an int, or dflt when absent or not a
+    number."""
+    if i >= len(a):
+        return dflt
+    match int(a[i]):
+        case ValueError(t, c):
+            return dflt
+        case v:
+            return v
+    return dflt
+
+
+task arg_str(a: List[str], i: int, dflt: str) -> str:
+    """The i-th program argument, or dflt when absent."""
+    if i >= len(a):
+        return dflt
+    return a[i]
+
+
+task keyset_id(name: str) -> int:
+    """The key-set code: 0 seq (keys 0..n-1, visited in random order), 1 rand
+    (scrambled keys, random order), 2 dense (keys 0..n-1 visited in order,
+    the list-like pattern); -1 for an unknown name."""
+    if name == "seq":
+        return 0
+    if name == "rand":
+        return 1
+    if name == "dense":
+        return 2
+    return -1
+
+
+task key_of(ks: int, i: int) -> int:
+    """The key at logical index i. The rand set maps i through a bijection of
+    [0, 2^31 - 1) and spreads it over 51 bits, so distinct indices stay
+    distinct keys."""
+    if ks == 1:
+        return ((i * 1000003) % 2147483647) * 1048583
+    return i
+
+
+task next_rng(r: int) -> int:
+    """One Park-Miller step: the access-order generator, seeded per task."""
+    return (r * 48271) % 2147483647
+
+
+task hist_size() -> int:
+    """Buckets per latency kind: 4096 of 4 ns, then 1024 of 16384 ns."""
+    return 5120
+
+
+task hist_kinds() -> int:
+    """Latency kinds: 0 get, 1 in-hit, 2 in-miss, 3 set, 4 add, 5 del, 6 ins,
+    7 batch round trip."""
+    return 8
+
+
+task kind_name(k: int) -> str:
+    """The row label of latency kind k."""
+    if k == 0:
+        return "get"
+    if k == 1:
+        return "in_hit"
+    if k == 2:
+        return "in_miss"
+    if k == 3:
+        return "set"
+    if k == 4:
+        return "add"
+    if k == 5:
+        return "del"
+    if k == 6:
+        return "ins"
+    return "batch"
+
+
+task bucket(ns: int) -> int:
+    """The histogram bucket of a latency in nanoseconds."""
+    if ns < 0:
+        return 0
+    if ns < 16384:
+        return ns // 4
+    b: int = ns // 16384
+    if b > 1023:
+        return 5119
+    return 4096 + b
+
+
+task bucket_ns(b: int) -> int:
+    """The midpoint of bucket b, in nanoseconds."""
+    if b < 4096:
+        return b * 4 + 2
+    return (b - 4096) * 16384 + 8192
+
+
+task hist_new(kinds: int) -> List[int]:
+    """A zeroed histogram for kinds latency kinds."""
+    mut h: List[int] = []
+    for i in range(kinds * hist_size()):
+        h.append(0)
+    return h
+
+
+task percentile(h: List[int], kind: int, pct: int) -> int:
+    """The pct-th percentile of kind's latencies in nanoseconds, or -1 when
+    the kind has no samples."""
+    base: int = kind * hist_size()
+    mut total: int = 0
+    for b in range(hist_size()):
+        total += h[base + b]
+    if total == 0:
+        return -1
+    want: int = (total * pct + 99) // 100
+    mut seen: int = 0
+    for b in range(hist_size()):
+        seen += h[base + b]
+        if seen >= want:
+            return bucket_ns(b)
+    return bucket_ns(hist_size() - 1)
+
+
+task kind_count(h: List[int], kind: int) -> int:
+    """The number of samples of latency kind."""
+    base: int = kind * hist_size()
+    mut total: int = 0
+    for b in range(hist_size()):
+        total += h[base + b]
+    return total
+
+
+task print_lat(h: List[int], kinds: int) -> int:
+    """One LAT line per latency kind that has samples."""
+    for k in range(kinds):
+        n: int = kind_count(h, k)
+        if n > 0:
+            print("LAT", "kind=" + kind_name(k), "n=" + str(n),
+                  "p50=" + str(percentile(h, k, 50)),
+                  "p99=" + str(percentile(h, k, 99)))
+    return 0
+
+
+task clock_cost() -> int:
+    """The p50 cost of one back-to-back monotonic_ns pair, to read the LAT
+    rows against (each timed op pays one pair)."""
+    mut h: List[int] = hist_new(1)
+    for i in range(20000):
+        t0: int = monotonic_ns()
+        t1: int = monotonic_ns()
+        b: int = bucket(t1 - t0)
+        h[b] = h[b] + 1
+    return percentile(h, 0, 50)
+
+
+task rss_kb() -> int:
+    """The resident set in KiB (/proc/self/statm, 4 KiB pages assumed: the
+    x86-64 and arm64 Linux default), -1 where unreadable."""
+    match open("/proc/self/statm"):
+        case IoError(path, code):
+            return -1
+        case f:
+            for line in lines(f):
+                parts: List[str] = line.split(" ")
+                if len(parts) < 2:
+                    return -1
+                match int(parts[1]):
+                    case ValueError(t, c):
+                        return -1
+                    case pages:
+                        return pages * 4
+    return -1
+
+
+task peak_kb() -> int:
+    """The peak resident set in KiB (VmHWM in /proc/self/status), -1 where
+    unreadable."""
+    match open("/proc/self/status"):
+        case IoError(path, code):
+            return -1
+        case f:
+            for line in lines(f):
+                if line.startswith("VmHWM:"):
+                    for part in line.replace("\t", " ").split(" "):
+                        if len(part) > 0 and part != "VmHWM:" and part != "kB":
+                            match int(part):
+                                case ValueError(t, c):
+                                    return -1
+                                case kb:
+                                    return kb
+    return -1

@@ -1,0 +1,568 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# the `supervise` stdlib module (gitea #74, docs/lang/supervise.md).
+# tests/unit/test_lang_codegen_supervise.c holds the absolute output.
+
+# @case supervise_give_up
+"""A PERMANENT child that faults every start and a TRANSIENT one that ends
+normally: the TRANSIENT one stays down, the other is restarted twice and the
+third fault gives up (`max_restarts=2`), which the owner reads as a
+`TaskFault` with the supervisor's text. Each child logs to its own channel."""
+import supervise
+from supervise import Child, ChildSpec, Restart, Supervisor
+import time
+struct Bomb:
+    """Faults every start."""
+    log: Chan[str]
+    def run(self) -> None:
+        """d"""
+        time.sleep(10ms)
+        send(self.log, "bomb")
+        fault("bomb")
+
+struct Once:
+    """Ends normally."""
+    log: Chan[str]
+    def run(self) -> None:
+        """d"""
+        time.sleep(5ms)
+        send(self.log, "once")
+
+task main() -> int:
+    """d"""
+    log: Chan[str] = Chan(100)
+    olog: Chan[str] = Chan(100)
+    top = Supervisor("top", [ChildSpec(Bomb(log), name="b"), ChildSpec(Once(olog), restart=Restart.TRANSIENT)], max_restarts=2, period=5s)
+    with Domain(isolate=True) as d:
+        h = spawn supervise.run(top) inside d
+        r = await h ! TaskFault
+    match r:
+        case TaskFault(name, text, code, line, spawn_line):
+            print("fault:", text)
+        case _:
+            print("ended")
+    close(log)
+    for m in log:
+        print(m)
+    close(olog)
+    for m in olog:
+        print(m)
+    return 0
+
+# @case supervise_tree_stop_order
+"""A two-level tree: `inner` gives up after its `Bomb` faults twice and
+stops its live children youngest first (`c`, then `a`: each one's `defer`
+reports before the next is stopped); `top` restarts `inner` once, then
+gives up and stops `x`. The fault texts nest."""
+import supervise
+from supervise import Child, ChildSpec, Restart, Supervisor
+import time
+struct Bomb:
+    """Faults every start."""
+    log: Chan[str]
+    def run(self) -> None:
+        """d"""
+        time.sleep(5ms)
+        send(self.log, "bomb")
+        fault("bomb")
+
+struct Sleeper:
+    """Runs until stopped; its defer says so."""
+    log: Chan[str]
+    tag: str
+    def run(self) -> None:
+        """d"""
+        defer:
+            send(self.log, f"stop {self.tag}")
+        time.sleep(10s)
+
+task main() -> int:
+    """d"""
+    log: Chan[str] = Chan()
+    inner = Supervisor("inner", [ChildSpec(Sleeper(log, "a")), ChildSpec(Bomb(log), name="b"), ChildSpec(Sleeper(log, "c"))], max_restarts=1, period=5s)
+    top = Supervisor("top", [ChildSpec(Sleeper(log, "x")), ChildSpec(inner, name="inner")], max_restarts=1, period=5s)
+    with Domain(isolate=True) as d:
+        h = spawn supervise.run(top) inside d
+        r = await h ! TaskFault
+    match r:
+        case TaskFault(name, text, code, line, spawn_line):
+            print("fault:", text)
+        case _:
+            print("ended")
+    close(log)
+    for m in log:
+        print(m)
+    return 0
+
+# @case supervise_restart_types
+"""The three restart types under ONE_FOR_ONE: TRANSIENT is restarted after
+each fault and stays down after its normal exit on start 3; TEMPORARY is
+never restarted; PERMANENT is restarted after a normal exit too, until the
+window gives up ("a normal exit"). A start counts itself through a shared
+channel, since each start runs a fresh copy of the spec's value."""
+import supervise
+from supervise import Child, ChildSpec, Restart, Supervisor
+import time
+struct Worker:
+    """Ends normally on start `ok_at`, faults on the starts before it;
+    counts its starts in `log`."""
+    log: Chan[str]
+    tag: str
+    starts: Chan[int]
+    ok_at: int
+
+    def run(self) -> None:
+        """d"""
+        k = recv(self.starts)
+        send(self.log, f"{self.tag} start {k}")
+        time.sleep(1ms)
+        if k < self.ok_at:
+            fault(f"{self.tag} {k}")
+
+task feed(ch: Chan[int], n: int) -> None:
+    """Puts 1..n on ch."""
+    for i in range(n):
+        send(ch, i + 1)
+
+task main() -> int:
+    """PERMANENT restarts after a normal exit too (until the window gives
+    up), TRANSIENT only after a fault, TEMPORARY never."""
+    log: Chan[str] = Chan()
+    tc: Chan[int] = Chan()
+    feed(tc, 9)
+    xc: Chan[int] = Chan()
+    feed(xc, 9)
+    tlog: Chan[str] = Chan()
+    tr = Supervisor("t", [ChildSpec(Worker(log, "tr", tc, 3), restart=Restart.TRANSIENT),
+                          ChildSpec(Worker(tlog, "tmp", xc, 5), restart=Restart.TEMPORARY)],
+                    max_restarts=5)
+    with Domain() as d:
+        spawn supervise.run(tr) inside d
+    pc: Chan[int] = Chan()
+    feed(pc, 9)
+    pe = Supervisor("p", [ChildSpec(Worker(log, "perm", pc, 1), name="perm")], max_restarts=2)
+    with Domain(isolate=True) as d2:
+        h = spawn supervise.run(pe) inside d2
+        r = await h ! TaskFault
+    match r:
+        case TaskFault(name, text, code, line, spawn_line):
+            print("fault:", text)
+        case _:
+            print("ended")
+    close(log)
+    for m in log:
+        print(m)
+    close(tlog)
+    for m in tlog:
+        print(m)
+    return 0
+
+# @case supervise_group_starts
+"""The three strategies over `quick` (TRANSIENT, ends at once), `a`,
+`flaky` (faults on its first two starts) and `c`, cut by a 100 ms deadline;
+a shared dict counts the starts. ONE_FOR_ONE restarts `flaky` alone;
+ONE_FOR_ALL restarts `a` and `c` with it, and `quick`, which ended
+normally, stays down; REST_FOR_ONE restarts `flaky` and `c`, after it."""
+import supervise
+from supervise import Child, ChildSpec, Restart, Strategy, Supervisor
+import time
+struct Svc:
+    """Counts its starts, then runs until stopped."""
+    tag: str
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts[self.tag] += 1
+        time.sleep(10s)
+
+struct Flaky:
+    """Faults on its first two starts, then runs until stopped."""
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts["flaky"] += 1
+        time.sleep(2ms)
+        if self.starts["flaky"] < 3:
+            fault("flaky broke")
+        time.sleep(10s)
+
+struct Quick:
+    """TRANSIENT, ends normally at once."""
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts["quick"] += 1
+
+task tree(strategy: Strategy) -> None:
+    """quick, a, flaky, c under one strategy; how often each started."""
+    st: shared Dict[str, int] = shared Dict[str, int]({"quick": 0, "a": 0, "flaky": 0, "c": 0})
+    s = Supervisor("s", [ChildSpec(Quick(st), restart=Restart.TRANSIENT),
+                         ChildSpec(Svc("a", st)), ChildSpec(Flaky(st)),
+                         ChildSpec(Svc("c", st))], max_restarts=5,
+                   strategy=strategy)
+    with Domain(100ms, isolate=True) as d:
+        spawn supervise.run(s) inside d
+    print("starts", st["quick"], st["a"], st["flaky"], st["c"])
+
+task main() -> int:
+    """All three strategies."""
+    tree(Strategy.ONE_FOR_ONE)
+    tree(Strategy.ONE_FOR_ALL)
+    tree(Strategy.REST_FOR_ONE)
+    return 0
+
+# @case supervise_rest_for_one_pending
+"""REST_FOR_ONE over `e`, `t` and `s`: `t` faults and, just before, lets
+`e` fault too. While the supervisor stops `s` for `t`'s restart, `e`'s exit
+arrives; `e` is outside the set, so its exit waits and is handled after the
+group is started again: `e` restarts once, and with it `t` and `s` a second
+time. `s`'s start of the first group restart is stopped by the second before
+its body runs (its watcher takes the stop at once), so the bodies count
+starts 2 3 2; an exit dropped there leaves 1 2 2."""
+import supervise
+from supervise import Child, ChildSpec, Restart, Strategy, Supervisor
+import time
+struct Early:
+    """Faults on its first start once `go` says so, then runs."""
+    go: Chan[int]
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts["e"] += 1
+        if self.starts["e"] == 1:
+            k = recv(self.go)
+            fault("early")
+        time.sleep(10s)
+
+struct Trigger:
+    """On its first start tells `go`, then faults."""
+    go: Chan[int]
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts["t"] += 1
+        time.sleep(1ms)
+        if self.starts["t"] == 1:
+            send(self.go, 1)
+            fault("trigger")
+        time.sleep(10s)
+
+struct Svc:
+    """Counts its starts, then runs until stopped."""
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts["s"] += 1
+        time.sleep(10s)
+
+task main() -> int:
+    """d"""
+    st: shared Dict[str, int] = shared Dict[str, int]({"e": 0, "t": 0, "s": 0})
+    go: Chan[int] = Chan()
+    s = Supervisor("s", [ChildSpec(Early(go, st)), ChildSpec(Trigger(go, st)),
+                         ChildSpec(Svc(st))], strategy=Strategy.REST_FOR_ONE)
+    with Domain(100ms, isolate=True) as d:
+        spawn supervise.run(s) inside d
+    print("starts", st["e"], st["t"], st["s"])
+    return 0
+
+# @case supervise_one_for_all_absorb
+"""ONE_FOR_ALL over `e`, `s` and `t`: `t` faults and lets `e` fault while
+the supervisor stops `s`. `e` is in the set, so its exit ends it where it
+stands and the one group restart starts all three again (starts 2 2 2); an
+exit queued instead would have the supervisor stop `e` again and wait for a
+report that never comes, until the deadline."""
+import supervise
+from supervise import Child, ChildSpec, Restart, Strategy, Supervisor
+import time
+struct Early:
+    """Faults on its first start once `go` says so, then runs."""
+    go: Chan[int]
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts["e"] += 1
+        if self.starts["e"] == 1:
+            k = recv(self.go)
+            fault("early")
+        time.sleep(10s)
+
+struct Trigger:
+    """On its first start tells `go`, then faults."""
+    go: Chan[int]
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts["t"] += 1
+        time.sleep(1ms)
+        if self.starts["t"] == 1:
+            send(self.go, 1)
+            fault("trigger")
+        time.sleep(10s)
+
+struct Svc:
+    """Counts its starts, then runs until stopped."""
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts["s"] += 1
+        time.sleep(10s)
+
+task main() -> int:
+    """d"""
+    st: shared Dict[str, int] = shared Dict[str, int]({"e": 0, "t": 0, "s": 0})
+    go: Chan[int] = Chan()
+    s = Supervisor("s", [ChildSpec(Early(go, st)), ChildSpec(Svc(st)),
+                         ChildSpec(Trigger(go, st))], strategy=Strategy.ONE_FOR_ALL)
+    with Domain(100ms, isolate=True) as d:
+        spawn supervise.run(s) inside d
+    print("starts", st["e"], st["t"], st["s"])
+    return 0
+
+# @case supervise_pending_give_up
+"""REST_FOR_ONE over `a`, `b`, `t` and `s` with `max_restarts=1`: `t`
+faults and lets `a` and `b` fault while `s` is stopped, so two outsiders'
+exits wait. The first one taken is the second restart and gives up, and the
+drain that follows must not wait on the other, whose exit already arrived:
+the supervisor faults with `early` at once (a hang would end at the 2 s
+deadline: `the Domain's deadline expired`)."""
+import supervise
+from supervise import Child, ChildSpec, Restart, Strategy, Supervisor
+import time
+struct Early:
+    """Faults on its first start once `go` says so, then runs until stopped."""
+    tag: str
+    go: Chan[int]
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts[self.tag] += 1
+        if self.starts[self.tag] == 1:
+            k = recv(self.go)
+            fault("early")
+        time.sleep(10s)
+
+struct Trigger:
+    """On its first start tells both, then faults."""
+    go: Chan[int]
+    go2: Chan[int]
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts["t"] += 1
+        time.sleep(1ms)
+        if self.starts["t"] == 1:
+            send(self.go, 1)
+            send(self.go2, 1)
+            fault("trigger")
+        time.sleep(10s)
+
+struct Svc:
+    """Counts its starts, then runs until stopped."""
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """d"""
+        self.starts["s"] += 1
+        time.sleep(10s)
+
+task main() -> int:
+    """The fault text; a hang would end at the 2 s deadline instead."""
+    st: shared Dict[str, int] = shared Dict[str, int]({"a": 0, "b": 0, "t": 0, "s": 0})
+    go: Chan[int] = Chan()
+    go2: Chan[int] = Chan()
+    s = Supervisor("s", [ChildSpec(Early("a", go, st)),
+                         ChildSpec(Early("b", go2, st)),
+                         ChildSpec(Trigger(go, go2, st)), ChildSpec(Svc(st))],
+                   max_restarts=1, strategy=Strategy.REST_FOR_ONE)
+    with Domain(2000ms, isolate=True) as d:
+        h = spawn supervise.run(s) inside d
+        r = await h ! TaskFault
+    match r:
+        case TaskFault(name, text, code, line, spawn_line):
+            print("fault:", text)
+        case _:
+            print("ended")
+    return 0
+
+# @case supervise_control
+"""A `Control` handle: its counters read while the tree runs (after
+`flaky`'s two restarts, which `flaky`'s third start announces on `ready`),
+then a stop request: the live children stop youngest first (`flaky`,
+restarted last, then `c`, then `a`; the two earlier `stop flaky` lines are
+the faulted starts' defers) and `run` returns. A supervisor with a handle
+whose child ends normally returns on its own; one that gives up counts
+`gave_up`."""
+import supervise
+from supervise import Child, ChildSpec, Restart, Supervisor
+import time
+struct Sleeper:
+    """Runs until stopped; its defer says so."""
+    log: Chan[str]
+    tag: str
+
+    def run(self) -> None:
+        """One start: sleeps until stopped."""
+        defer:
+            send(self.log, f"stop {self.tag}")
+        time.sleep(10s)
+
+struct Flaky:
+    """Faults on its first two starts; on the third says so on `ready` and
+    runs until stopped."""
+    log: Chan[str]
+    ready: Chan[int]
+    starts: shared Dict[str, int]
+
+    def run(self) -> None:
+        """One start."""
+        defer:
+            send(self.log, "stop flaky")
+        self.starts["n"] += 1
+        time.sleep(2ms)
+        if self.starts["n"] < 3:
+            fault("flaky broke")
+        send(self.ready, 1)
+        time.sleep(10s)
+
+struct Once:
+    """Ends normally."""
+    n: int
+
+    def run(self) -> None:
+        """One start."""
+        time.sleep(1ms)
+
+struct Bomb:
+    """Faults every start."""
+    n: int
+
+    def run(self) -> None:
+        """One start."""
+        time.sleep(1ms)
+        fault("bomb")
+
+task main() -> int:
+    """Counters, then the stop order."""
+    log: Chan[str] = Chan()
+    ready: Chan[int] = Chan()
+    st: shared Dict[str, int] = shared Dict[str, int]({"n": 0})
+    ctl = supervise.control()
+    s = Supervisor("s", [ChildSpec(Sleeper(log, "a")),
+                         ChildSpec(Flaky(log, ready, st), name="flaky"),
+                         ChildSpec(Sleeper(log, "c"))], control=ctl)
+    with Domain() as d:
+        spawn supervise.run(s) inside d
+        k = recv(ready)
+        print("restarts", ctl.counters["restarts"],
+              ctl.counters["flaky.restarts"], ctl.counters.get("gave_up", 0))
+        send(ctl.stop, 1)
+    close(log)
+    for m in log:
+        print(m)
+    c2 = supervise.control()
+    s2 = Supervisor("t", [ChildSpec(Once(1), restart=Restart.TRANSIENT)],
+                    control=c2)
+    with Domain() as d2:
+        spawn supervise.run(s2) inside d2
+    print("t ended", c2.counters.get("restarts", 0))
+    c3 = supervise.control()
+    s3 = Supervisor("u", [ChildSpec(Bomb(0), name="b")], max_restarts=1,
+                    control=c3)
+    with Domain(isolate=True) as d3:
+        spawn supervise.run(s3) inside d3
+    print("u", c3.counters["restarts"], c3.counters["b.restarts"],
+          c3.counters["gave_up"])
+    return 0
+
+# @case supervise_tasks_per_child
+"""A watcher costs exactly the tasks of a hand-written one of its shape (a
+start in an isolated Domain beside a `case k = recv(stop):` arm): the
+supervisor adds no helper task per child. Counted as the difference between
+three children and one, so each backend's own fixed overhead cancels; the
+count asks scheduler 0, so the case assumes one core."""
+import supervise
+from supervise import Child, ChildSpec, Supervisor
+from debug import tasks_request
+
+
+struct Waiter:
+    """Says it started, then waits until stopped."""
+    ready: Chan[int]
+    hold: Chan[int]
+
+    def run(self) -> None:
+        """One start."""
+        send(self.ready, 1)
+        k = recv(self.hold)
+
+
+task supervised(n: int) -> int:
+    """Tasks alive while a supervisor runs n waiting children."""
+    ready: Chan[int] = Chan(8)
+    hold: Chan[int] = Chan(8)
+    ctl = supervise.control()
+    mut specs: List[ChildSpec] = []
+    for i in range(n):
+        specs.append(ChildSpec(Waiter(ready, hold)))
+    mut live = 0
+    with Domain() as d:
+        spawn supervise.run(Supervisor("s", specs, control=ctl)) inside d
+        for i in range(n):
+            k = recv(ready)
+        live = tasks_request(0)
+        send(ctl.stop, 1)
+    return live
+
+
+task start(c: Child) -> None:
+    """One start of a child, as the supervisor's."""
+    c.run()
+
+
+task watch(c: Child, stop: Chan[int]) -> None:
+    """One watcher of the supervisor's shape: a start beside a stop arm."""
+    with Domain(isolate=True) as d:
+        h = spawn start(c) inside d
+        select:
+            case r = await h ! TaskFault:
+                d.cancel()
+            case k = recv(stop):
+                d.cancel()
+
+
+task watched(n: int) -> int:
+    """Tasks alive while n hand-written watchers run waiting children."""
+    ready: Chan[int] = Chan(8)
+    hold: Chan[int] = Chan(8)
+    stop: Chan[int] = Chan(8)
+    mut live = 0
+    with Domain() as d:
+        for i in range(n):
+            spawn watch(Waiter(ready, hold), stop) inside d
+        for i in range(n):
+            k = recv(ready)
+        live = tasks_request(0)
+        for i in range(n):
+            send(stop, 1)
+    return live
+
+
+task main() -> int:
+    """d"""
+    sup = (supervised(3) - supervised(1)) // 2
+    ref = (watched(3) - watched(1)) // 2
+    print("extra tasks per child", sup - ref, ref > 0)
+    return 0

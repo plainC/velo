@@ -1,0 +1,1552 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# landq_lease: requests and leases on a box registry (gitea #1569 L5, the
+# first piece of the resource allocator of gitea #1578; docs/landq-design.md
+# section 7). A module of apps-velo/landq.velo.
+#
+# A request is a directory `<state>/requests/<N>/` (creating it claims N)
+# holding `request` (written once), `state` (rewritten whole) and a
+# heartbeat file. A lease is a request whose state is `granted`: no other
+# file names it. Every move is under the store's submit lock and checks the
+# state it moves from. The grant pass (`pass_locked`) ends the requests
+# whose heartbeat is three periods old, flags a lease past four times its
+# estimate (never stops it), then grants in order: exclusive reservations
+# first, then by priority and number, each placed on the box that would
+# finish it soonest, a box it prefers winning a near tie.
+"""landq_lease: requests, leases, the box registry and placement."""
+
+import fs
+import subprocess
+from datetime import in_zone, TzError
+from landq_store import Answer, archive_age_s, field, flat, int_of, iso, lock, now_s, read_or_empty, sleep_beating, stop_grace_ms, stop_like, touch, unlock
+from landq_store import utc_s, write_flag
+import time
+
+# The heartbeat period a request gets unless it names one.
+const beat_default_s: int = 60
+# A request whose beat is this many periods old has ended.
+const missed_beats: int = 3
+# A lease past this many times its estimate raises the long-job flag.
+const long_factor: int = 4
+# How often a waiter runs the grant pass, at most (and at least once a
+# beat period).
+const wait_poll_ms: int = 5000
+# Measured rows an estimate is the median of.
+const est_window: int = 30
+# A preferred box wins against a finish within this many percent.
+const near_pct: int = 10
+# The start delay placement gives a box that is blocked by a gate or a
+# hold while running nothing (it may open at any moment).
+const blocked_delay_s: int = 300
+# Rows of each warmth a measured cold cost needs.
+const cold_rows: int = 5
+# The kinds of job.
+const kinds: List[str] = ["landing", "lane", "nightly", "bench", "proof", "stress"]
+# The header line of `boxes.tsv`.
+const box_header: str = "id\tos\tarch\tcores\tmem_g\tslots\tlimits\tload_max\tmem_min_g\ttw_max\tidle_load\tcold_s\tcaps\ttz\twindow\tverdict\treach\n"
+# A grant pass from a poll is skipped when one ran this recently.
+const pass_gap_s: int = 1
+
+
+struct Box:
+    """One row of `boxes.tsv` (docs 7.4); a number `-1` and a word `-`
+    mean none. `verdict_s` is the modification time of the `verdict` file
+    (-1 without one), read when the registry is loaded."""
+    id: str
+    os: str
+    arch: str
+    cores: int
+    mem_g: int
+    slots: int
+    limits: str
+    load_max: int
+    mem_min_g: int
+    tw_max: int
+    idle_load: int
+    cold_s: int
+    caps: str
+    tz: str
+    window: str
+    verdict: str
+    reach: str
+    verdict_s: int
+
+
+struct Request:
+    """What was asked (docs 7.1). `est` and `cold` are per box,
+    `<box>:<s>` comma-separated, measured at the request; `beat` is the
+    heartbeat file ("" for the request's own)."""
+    number: int
+    kind: str
+    who: str
+    needs: str
+    exclusive: bool
+    slots: int
+    prefer: str
+    tier: str
+    clone: str
+    est: str
+    cold: str
+    priority: int
+    after_s: int
+    in_window: bool
+    beat_s: int
+    beat: str
+    host: str
+    submitted: int
+
+
+struct Lease:
+    """Where a request is: `state` (waiting granted released expired
+    abandoned cancelled), since when, and once granted its box, slot,
+    grant time, whether it was flagged long, the result it ended with, the
+    load and free memory at the grant, whether the clone was warm and the
+    estimate on the granted box (-1 before the grant)."""
+    state: str
+    at: int
+    box: str
+    slot: int
+    granted_s: int
+    flagged: bool
+    result: str
+    load_start: str
+    mem_start: str
+    warm: str
+    est_s: int
+
+
+struct Held:
+    """A request and its state."""
+    req: Request
+    st: Lease
+
+
+struct Probe:
+    """This machine's readings for a `local` box's gates: the 1 min load,
+    MemAvailable in GiB and the TIME_WAIT sockets, each -1 unread."""
+    load: float
+    mem_g: float
+    tw: int
+
+
+struct Warm:
+    """A warm build: the box, the clone, its HEAD (10 hex digits) and when."""
+    box: str
+    clone: str
+    head: str
+    at: int
+
+
+task requests_dir(dir: str) -> str:
+    """Where the requests live."""
+    return dir + "/requests"
+
+
+task request_dir(dir: str, n: int) -> str:
+    """Request `n`'s directory."""
+    return f"{dir}/requests/{n}"
+
+
+task yes(b: bool) -> str:
+    """A flag as a file spells it."""
+    return "yes" if b else "no"
+
+
+task request_text(r: Request) -> str:
+    """The `request` file of `r`."""
+    return (f"number {r.number}\nkind {r.kind}\nwho {flat(r.who)}\nneeds {flat(r.needs)}\n"
+            + f"exclusive {yes(r.exclusive)}\nslots {r.slots}\nprefer {flat(r.prefer)}\n"
+            + f"tier {flat(r.tier)}\nclone {flat(r.clone)}\nest {r.est}\ncold {r.cold}\n"
+            + f"priority {r.priority}\nafter_s {r.after_s}\nin_window {yes(r.in_window)}\n"
+            + f"beat_s {r.beat_s}\nbeat {flat(r.beat)}\nhost {flat(r.host)}\n"
+            + f"submitted {iso(r.submitted)}\nsubmitted_s {r.submitted}\n")
+
+
+task request_of(text: str) -> Request:
+    """The request a `request` file holds; number -1 when it is not one."""
+    return Request(int_of(field(text, "number")), field(text, "kind"), field(text, "who"),
+                   field(text, "needs"), field(text, "exclusive") == "yes", int_of(field(text, "slots")),
+                   field(text, "prefer"), field(text, "tier"), field(text, "clone"), field(text, "est"),
+                   field(text, "cold"), int_of(field(text, "priority")), int_of(field(text, "after_s")),
+                   field(text, "in_window") == "yes", int_of(field(text, "beat_s")), field(text, "beat"),
+                   field(text, "host"), int_of(field(text, "submitted_s")))
+
+
+task lease_text(s: Lease) -> str:
+    """The `state` file of a request."""
+    return (f"state {s.state}\nat {iso(s.at)}\nat_s {s.at}\nbox {s.box}\nslot {s.slot}\n"
+            + f"granted_s {s.granted_s}\nflagged {yes(s.flagged)}\nresult {flat(s.result)}\n"
+            + f"load_start {s.load_start}\nmem_start_g {s.mem_start}\nwarm {s.warm}\nest_s {s.est_s}\n")
+
+
+task lease_of(text: str) -> Lease:
+    """The state a request's `state` file holds; `state` "" when it is not
+    one."""
+    return Lease(field(text, "state"), int_of(field(text, "at_s")), field(text, "box"),
+                 int_of(field(text, "slot")), int_of(field(text, "granted_s")),
+                 field(text, "flagged") == "yes", field(text, "result"), field(text, "load_start"),
+                 field(text, "mem_start_g"), field(text, "warm"), int_of(field(text, "est_s")))
+
+
+task waiting(at: int) -> Lease:
+    """A request's first state."""
+    return Lease("waiting", at, "-", 0, -1, False, "", "-", "-", "-", -1)
+
+
+task ended(s: Lease, st: str, at: int, result: str) -> Lease:
+    """`s` ended in the state `st` with `result`."""
+    return Lease(st, at, s.box, s.slot, s.granted_s, s.flagged, flat(result), s.load_start, s.mem_start, s.warm,
+                 s.est_s)
+
+
+task is_open(st: str) -> bool:
+    """A request the allocator still owns."""
+    return st == "waiting" or st == "granted"
+
+
+task beat_file(dir: str, r: Request) -> str:
+    """Request `r`'s heartbeat file."""
+    return r.beat if r.beat != "" else request_dir(dir, r.number) + "/beat"
+
+
+task mtime_s(path: str) -> int:
+    """`path`'s modification time in epoch seconds, -1 without it."""
+    match fs.stat(path):
+        case IoError(ep, code):
+            return -1
+        case st:
+            return st.modified_ns // 1000000000
+
+
+task load_requests(dir: str) -> List[Held]:
+    """Every request, by number; a directory without both files is a
+    request in progress or damaged, and skipped."""
+    mut nums: List[int] = []
+    match fs.list_dir(requests_dir(dir)):
+        case IoError(ep, code):
+            return []
+        case names:
+            for e in names:
+                n: int = int_of(e.name)
+                if n > 0 and e.kind == fs.FileType.DIR:
+                    nums.append(n)
+    nums.sort()
+    mut out: List[Held] = []
+    for n in nums:
+        r: Request = request_of(read_or_empty(request_dir(dir, n) + "/request"))
+        if r.number == n:
+            s: Lease = lease_of(read_or_empty(request_dir(dir, n) + "/state"))
+            if s.state != "":
+                out.append(Held(r, s))
+    return out
+
+
+task num_or_none(s: str) -> int:
+    """A registry number, -1 for `-` or a non-number."""
+    return int_of(s) if s != "-" else -1
+
+
+task implicit_box(id: str, arch: str) -> Box:
+    """The one row a registry without `boxes.tsv` has (docs 7.4)."""
+    return Box(id, "linux", arch, -1, -1, 3, "lane:2", -1, -1, -1, -1, 900, "-", "-", "-", "-", "local", -1)
+
+
+task box_of(cells: List[str]) -> Box:
+    """A `boxes.tsv` row's box."""
+    verdict: str = cells[15]
+    return Box(cells[0], cells[1], cells[2], num_or_none(cells[3]), num_or_none(cells[4]),
+               max(1, int_of(cells[5])), cells[6], num_or_none(cells[7]), num_or_none(cells[8]),
+               num_or_none(cells[9]), num_or_none(cells[10]), max(0, int_of(cells[11])), cells[12],
+               cells[13], cells[14], verdict, cells[16], mtime_s(verdict) if verdict != "-" else -1)
+
+
+task machine_arch() -> str:
+    """This machine's arch, as `boxes.tsv` spells it."""
+    a: str = read_or_empty("/proc/sys/kernel/arch").strip()
+    if a == "aarch64":
+        return "arm64"
+    return a if a != "" else "x86_64"
+
+
+task load_boxes(dir: str, default_id: str) -> List[Box]:
+    """The registry: `boxes.tsv`'s rows (a `#` line and the `id` header
+    skipped), or the implicit row named `default_id` without the file,
+    which is then written, so every later process sees the same row."""
+    text: str = read_or_empty(dir + "/boxes.tsv")
+    mut out: List[Box] = []
+    for line in text.split("\n"):
+        cells: List[str] = line.split("\t")
+        if len(cells) >= 17 and not line.startswith("#") and cells[0] != "id":
+            out.append(box_of(cells))
+    if len(out) == 0:
+        b: Box = implicit_box(default_id, machine_arch())
+        out.append(b)
+        if text == "":
+            row: str = (f"{b.id}\t{b.os}\t{b.arch}\t-\t-\t{b.slots}\t{b.limits}\t-\t-\t-\t-\t{b.cold_s}"
+                        + "\t-\t-\t-\t-\tlocal\n")
+            match fs.write_file(dir + "/boxes.tsv", box_header + row):
+                case IoError(ep, code):
+                    pass
+                case ok:
+                    pass
+    return out
+
+
+task load_warm(dir: str) -> List[Warm]:
+    """The rows of `warm.tsv`."""
+    mut out: List[Warm] = []
+    for line in read_or_empty(dir + "/warm.tsv").split("\n"):
+        c: List[str] = line.split("\t")
+        if len(c) == 4:
+            out.append(Warm(c[0], c[1], c[2], int_of(c[3])))
+    return out
+
+
+task has_word(csv: str, w: str) -> bool:
+    """`w` is one of the comma-separated words of `csv`."""
+    return w in csv.split(",")
+
+
+task meets(b: Box, needs: str) -> bool:
+    """Every word of `needs` matches the box: an os, an arch, `box:<id>`,
+    else a capability. A Linux box reached over ssh is met only by needs
+    naming it: `lease run` runs its command here, so only a job that
+    reaches the box itself (tools/remote_ladder.sh) may be placed there."""
+    if b.os == "linux" and b.reach != "local" and not has_word(needs, "box:" + b.id):
+        return False
+    for w in needs.split(","):
+        if w == "" or w == "-":
+            pass
+        elif w == "linux" or w == "macos" or w == "windows":
+            if b.os != w:
+                return False
+        elif w == "x86_64" or w == "arm64":
+            if b.arch != w:
+                return False
+        elif w.startswith("box:"):
+            if b.id != w[4:]:
+                return False
+        elif not has_word(b.caps, w):
+            return False
+    return True
+
+
+task minutes_of(hhmm: str) -> int:
+    """`HH:MM` as minutes after midnight, -1 when it is not one."""
+    if len(hhmm) != 5 or hhmm[2:3] != ":":
+        return -1
+    h: int = int_of(hhmm[0:2])
+    m: int = int_of(hhmm[3:5])
+    if h < 0 or h > 23 or m < 0 or m > 59:
+        return -1
+    return h * 60 + m
+
+
+task local_minutes(b: Box, now: int) -> int:
+    """The minutes after midnight on the box's clock (its `tz`; UTC for
+    `-` and for a zone this host's zoneinfo does not have)."""
+    if b.tz == "-" or b.tz == "":
+        return (now % 86400) // 60
+    match in_zone(now, b.tz):
+        case TzError(msg, zone):
+            return (now % 86400) // 60
+        case t:
+            return t.hour * 60 + t.minute
+
+
+task in_box_window(b: Box, now: int) -> bool:
+    """`now` is inside the box's window (docs 7.4): `HH:MM-HH:MM` (it may
+    wrap midnight), or `HH:MM+verdict`, from that time until the verdict
+    file is newer than its latest occurrence (a missing verdict keeps it
+    shut)."""
+    w: str = b.window
+    if w == "-" or w == "":
+        return False
+    m: int = local_minutes(b, now)
+    if w.endswith("+verdict"):
+        start: int = minutes_of(w[0:5])
+        if start < 0:
+            return False
+        back: int = m - start if m >= start else m + 1440 - start
+        opened: int = now - back * 60 - now % 60
+        return b.verdict_s < opened
+    parts: List[str] = w.split("-")
+    if len(parts) != 2:
+        return False
+    a: int = minutes_of(parts[0])
+    z: int = minutes_of(parts[1])
+    if a < 0 or z < 0:
+        return False
+    if a <= z:
+        return m >= a and m < z
+    return m >= a or m < z
+
+
+task window_start(b: Box) -> int:
+    """The minute after midnight the box's window opens, -1 for none."""
+    if b.window == "-" or b.window == "":
+        return -1
+    return minutes_of(b.window[0:5])
+
+
+task meets_size(b: Box, r: Request) -> bool:
+    """The box can ever take the request: its needs match and, but for a
+    landing or an exclusive job, it has the slots the request takes."""
+    return meets(b, r.needs) and (r.kind == "landing" or r.exclusive or r.slots <= b.slots)
+
+
+task fits(b: Box, r: Request, now: int) -> bool:
+    """The box fits the request: it can ever take it, and the request may
+    run in the box's window: with `in_window`, or when the window is
+    neither open now nor opens before the estimate there has run out."""
+    if not meets_size(b, r):
+        return False
+    if r.in_window:
+        return True
+    if in_box_window(b, now):
+        return False
+    start: int = window_start(b)
+    if start < 0:
+        return True
+    ahead: int = (start - local_minutes(b, now) + 1440) % 1440
+    return ahead * 60 >= est_on(r, b.id)
+
+
+task limit_of(limits: str, kind: str) -> int:
+    """The `limits` maximum of `kind` (`lane:2`), -1 for none."""
+    for w in limits.split(","):
+        if w.startswith(kind + ":"):
+            return int_of(w[len(kind) + 1:])
+    return -1
+
+
+task on_box(held: List[Held], box: str) -> List[Held]:
+    """The leases granted on `box`."""
+    mut out: List[Held] = []
+    for h in held:
+        if h.st.state == "granted" and h.st.box == box:
+            out.append(h)
+    return out
+
+
+task held_box(dir: str, box: str) -> bool:
+    """The orchestrator holds the box (`<state>/hold/<box>`)."""
+    return mtime_s(f"{dir}/hold/{box}") >= 0
+
+
+task gates_pass(b: Box, p: Probe) -> bool:
+    """A local box's gates against this machine's readings; an unread
+    reading, a remote box and a gate `-` pass."""
+    if b.reach != "local":
+        return True
+    if b.load_max >= 0 and p.load >= 0.0 and p.load > float(b.load_max):
+        return False
+    if b.mem_min_g >= 0 and p.mem_g >= 0.0 and p.mem_g < float(b.mem_min_g):
+        return False
+    return not (b.tw_max >= 0 and p.tw >= 0 and p.tw > b.tw_max)
+
+
+task is_idle(b: Box, p: Probe) -> bool:
+    """The box is idle enough for an `--after idle` job: a local box at or
+    below its `idle_load` (`-`: always); a remote one is never read idle."""
+    if b.reach != "local":
+        return False
+    return b.idle_load < 0 or (p.load >= 0.0 and p.load <= float(b.idle_load))
+
+
+task slots_used(held: List[Held], box: str) -> int:
+    """The slots the leases granted on `box` take (a landing takes none)."""
+    mut used: int = 0
+    for h in on_box(held, box):
+        if h.req.kind != "landing":
+            used += h.req.slots
+    return used
+
+
+task slots_free(b: Box, r: Request, held: List[Held]) -> bool:
+    """The box has the slots the request takes (a landing takes none)."""
+    if r.kind == "landing":
+        return True
+    return slots_used(held, b.id) + r.slots <= b.slots
+
+
+task can_take(b: Box, r: Request, held: List[Held], p: Probe, hold: bool, now: int) -> bool:
+    """The box can take the request now (docs 7.3): its start has come,
+    free slots, its kind under the box's limit, and, but for a landing
+    (one per box at a time, nothing else), no hold and the gates; nothing
+    but a landing starts beside an exclusive lease. A stress run is one
+    per box too: two would stack their loads."""
+    mut same: int = 0
+    mut beside_exclusive: bool = False
+    for h in on_box(held, b.id):
+        if h.req.exclusive:
+            beside_exclusive = True
+        if h.req.kind == r.kind:
+            same += 1
+    if r.kind == "landing":
+        return same == 0
+    if r.kind == "stress" and same > 0:
+        return False
+    if beside_exclusive:
+        return False
+    if r.after_s > now or (r.after_s == -1 and not is_idle(b, p)):
+        return False
+    if not slots_free(b, r, held):
+        return False
+    lim: int = limit_of(b.limits, r.kind)
+    if lim >= 0 and same >= lim:
+        return False
+    return not hold and gates_pass(b, p)
+
+
+task per_box(csv: str, box: str) -> int:
+    """The value of `box` in a `<box>:<s>` list, -1 without one."""
+    for w in csv.split(","):
+        if w.startswith(box + ":"):
+            return int_of(w[len(box) + 1:])
+    return -1
+
+
+task est_on(r: Request, box: str) -> int:
+    """The request's estimate on `box`."""
+    e: int = per_box(r.est, box)
+    return e if e >= 0 else default_est(r.kind)
+
+
+task default_est(kind: str) -> int:
+    """The estimate of a kind with nothing measured (docs 7.1)."""
+    if kind == "landing":
+        return 300
+    if kind == "nightly":
+        return 7200
+    if kind == "bench" or kind == "stress":
+        return 3600
+    return 1800
+
+
+task warm_on(warm: List[Warm], box: str, clone: str) -> bool:
+    """`warm.tsv` holds the clone on the box."""
+    for w in warm:
+        if w.box == box and w.clone == clone:
+            return True
+    return False
+
+
+task cold_on(r: Request, b: Box, warm: List[Warm]) -> int:
+    """What a cold build adds on the box: 0 when the request names no clone
+    or the box holds it warm, else the measured excess, else the row's
+    `cold_s`."""
+    if r.clone == "-" or r.clone == "" or warm_on(warm, b.id, r.clone):
+        return 0
+    c: int = per_box(r.cold, b.id)
+    return c if c >= 0 else b.cold_s
+
+
+task delay_on(b: Box, r: Request, held: List[Held], p: Probe, hold: bool, now: int) -> int:
+    """How long until the box could start the request: 0 now, else the
+    least remaining estimate of its leases, else `blocked_delay_s`."""
+    if can_take(b, r, held, p, hold, now):
+        return 0
+    mut best: int = -1
+    for h in on_box(held, b.id):
+        left: int = max(0, est_on(h.req, b.id) - (now - h.st.granted_s))
+        if best < 0 or left < best:
+            best = left
+    return best if best >= 0 else blocked_delay_s
+
+
+task prefers(r: Request, b: Box, warm: List[Warm]) -> bool:
+    """The request prefers the box: `box:<id>`, or `warm:<clone>` that the
+    box holds warm."""
+    for w in r.prefer.split(","):
+        if w == "box:" + b.id:
+            return True
+        if w.startswith("warm:") and warm_on(warm, b.id, w[5:]):
+            return True
+    return False
+
+
+task reserved_by(held: List[Held], boxes: List[Box], now: int) -> List[str]:
+    """The boxes waiting exclusive requests reserve: each one's first box
+    that fits it."""
+    mut out: List[str] = []
+    for h in held:
+        if h.st.state == "waiting" and h.req.exclusive and h.req.after_s <= now:
+            for b in boxes:
+                if fits(b, h.req, now):
+                    out.append(b.id)
+                    break
+    return out
+
+
+task place(boxes: List[Box], r: Request, held: List[Held], warm: List[Warm], p: Probe, holds: List[str],
+           reserved: List[str], now: int) -> str:
+    """The box placement picks for `r` (docs 7.5): the lowest expected
+    finish among the boxes that fit it, a preferred box winning within
+    `near_pct`; "" when none fits. A box an exclusive request reserves
+    takes only a landing, and so does a box held for a request waiting
+    for its slots (`reserved`)."""
+    mut best: int = -1
+    mut best_id: str = ""
+    mut pref: int = -1
+    mut pref_id: str = ""
+    for b in boxes:
+        if fits(b, r, now) and (r.kind == "landing" or not b.id in reserved):
+            hold: bool = b.id in holds
+            f: int = delay_on(b, r, held, p, hold, now) + est_on(r, b.id) + cold_on(r, b, warm)
+            if best < 0 or f < best:
+                best = f
+                best_id = b.id
+            if prefers(r, b, warm) and (pref < 0 or f < pref):
+                pref = f
+                pref_id = b.id
+    if pref >= 0 and pref * 100 <= best * (100 + near_pct):
+        return pref_id
+    return best_id
+
+
+task box_named(boxes: List[Box], id: str) -> int:
+    """The index of the box `id`, -1 for none."""
+    for i, b in enumerate(boxes):
+        if b.id == id:
+            return i
+    return -1
+
+
+task free_slot(held: List[Held], b: Box) -> int:
+    """The lowest slot number no lease on the box has."""
+    mut k: int = 1
+    while True:
+        mut taken: bool = False
+        for h in on_box(held, b.id):
+            if h.st.slot == k:
+                taken = True
+        if not taken:
+            return k
+        k += 1
+    return k
+
+
+task read_probe() -> Probe:
+    """This machine's load, MemAvailable (GiB) and TIME_WAIT sockets."""
+    mut load: float = -1.0
+    la: str = read_or_empty("/proc/loadavg")
+    if la != "":
+        match float(la.split(" ")[0]):
+            case ValueError(m, c):
+                pass
+            case x:
+                load = x
+    mut mem: float = -1.0
+    for line in read_or_empty("/proc/meminfo").split("\n"):
+        if line.startswith("MemAvailable:"):
+            kb: int = int_of(line[13:].strip().split(" ")[0])
+            if kb >= 0:
+                mem = kb / 1048576.0
+    mut tw: int = -1
+    for f in ["/proc/net/tcp", "/proc/net/tcp6"]:
+        text: str = read_or_empty(f)
+        if text != "":
+            tw = max(tw, 0)
+            for line in text.split("\n"):
+                c: List[str] = line.strip().split(" ")
+                mut seen: int = 0
+                for w in c:
+                    if w != "":
+                        seen += 1
+                        if seen == 4 and w == "06":
+                            tw += 1
+    return Probe(load, mem, tw)
+
+
+task probe_text(p: Probe) -> List[str]:
+    """The load and free memory a lease row records, `-` unread."""
+    return [f"{p.load:.2f}" if p.load >= 0.0 else "-", f"{p.mem_g:.1f}" if p.mem_g >= 0.0 else "-"]
+
+
+task clone_head(clone: str) -> str:
+    """The clone's HEAD in 10 hex digits, `-` without one."""
+    if clone == "-" or clone == "":
+        return "-"
+    match subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"]):
+        case IoError(ep, code):
+            return "-"
+        case c:
+            h: str = c.stdout.strip()
+            return h[0:10] if subprocess.ok(c) and len(h) >= 10 else "-"
+
+
+task row_of(h: Held, end: int, result: str, ladder_s: int, head: str) -> str:
+    """The request's `measure.tsv` row (docs 9.1)."""
+    r: Request = h.req
+    s: Lease = h.st
+    granted: bool = s.granted_s >= 0
+    wait: int = (s.granted_s if granted else end) - r.submitted
+    slot_s: int = end - s.granted_s if granted else -1
+    return (f"{iso(end)}\tlease-{r.number}\t{r.kind}\t{s.box}\t{r.tier}\t{flat(r.who)}\t-\t-\t{head}\t-\t"
+            + f"{wait}\t{slot_s}\t{ladder_s}\t{s.load_start}\t{s.mem_start}\t{flat(result)}\t{s.warm}\n")
+
+
+task append_row(dir: str, h: Held, end: int, result: str, ladder_s: int, head: str) -> None:
+    """Appends the request's row; a lease the daemon holds (it names the
+    daemon's heartbeat) writes none: its groups' rows stand."""
+    if h.req.kind == "landing" and h.req.beat != "":
+        return None
+    match fs.append_file(dir + "/measure.tsv", row_of(h, end, flat(result), ladder_s, head)):
+        case IoError(ep, code):
+            print(f"landq: cannot append measure.tsv: code {code}", file=stderr())
+        case ok:
+            pass
+    return None
+
+
+task is_local(dir: str, box: str) -> bool:
+    """The box's `reach` is `local` (an unknown box, or a registry not
+    written yet, is read as local). It only reads: no implicit row."""
+    if read_or_empty(dir + "/boxes.tsv") == "":
+        return True
+    for b in load_boxes(dir, "-"):
+        if b.id == box:
+            return b.reach == "local"
+    return True
+
+
+task write_lease(dir: str, n: int, s: Lease) -> bool:
+    """Rewrites request `n`'s state; whether it was written."""
+    match fs.write_file(request_dir(dir, n) + "/state", lease_text(s)):
+        case IoError(ep, code):
+            print(f"landq: cannot write request {n}'s state: code {code}", file=stderr())
+            return False
+        case ok:
+            return True
+
+
+task flag(dir: str, h: Held, now: int) -> None:
+    """Writes the long-job flag of a lease (docs 9.3) for the orchestrator."""
+    r: Request = h.req
+    ran: int = now - h.st.granted_s
+    write_flag(dir, "long-job", f"request-{r.number}",
+               f"what {r.kind} {flat(r.who)} on {h.st.box} has run {ran} s, over {long_factor}x its estimate of {h.st.est_s} s\n"
+               + f"request {r.number}\nbox {h.st.box}\nest_s {h.st.est_s}\nran_s {ran}\n", now)
+    return None
+
+
+task write_warm(dir: str, rows: List[Warm]) -> None:
+    """Rewrites `warm.tsv`."""
+    mut text: str = ""
+    for w in rows:
+        text += f"{w.box}\t{w.clone}\t{w.head}\t{w.at}\n"
+    match fs.write_file(dir + "/warm.tsv", text):
+        case IoError(ep, code):
+            print(f"landq: cannot write warm.tsv: code {code}", file=stderr())
+        case ok:
+            pass
+    return None
+
+
+task note_warm(dir: str, box: str, clone: str, head: str, now: int) -> None:
+    """Records that a job built `clone` on `box` (one row per pair)."""
+    if clone == "-" or clone == "":
+        return None
+    mut rows: List[Warm] = []
+    for w in load_warm(dir):
+        if not (w.box == box and w.clone == clone):
+            rows.append(w)
+    rows.append(Warm(box, clone, head, now))
+    write_warm(dir, rows)
+    return None
+
+
+task archive_locked(dir: str, now: int) -> None:
+    """Moves every ended request older than 14 days to
+    `<state>/archive/requests/`, raising `<state>/requests.next` first."""
+    for h in load_requests(dir):
+        n: int = h.req.number
+        if not is_open(h.st.state) and now - h.st.at > archive_age_s:
+            if n > max(0, int_of(read_or_empty(dir + "/requests.next"))):
+                match fs.write_file(dir + "/requests.next", f"{n}\n"):
+                    case IoError(ep, code):
+                        return None
+                    case ok:
+                        pass
+            match fs.make_dir(dir + "/archive/requests", parents=True):
+                case IoError(ep, code):
+                    return None
+                case ok:
+                    pass
+            match fs.rename(request_dir(dir, n), f"{dir}/archive/requests/{n}"):
+                case IoError(ep, code):
+                    return None
+                case ok:
+                    pass
+    return None
+
+
+task grant(dir: str, h: Held, b: Box, held: List[Held], warm: List[Warm], p: Probe, now: int) -> Held:
+    """Request `h` granted on the box (its state written; `h` unchanged
+    when it cannot be)."""
+    t: List[str] = probe_text(p) if b.reach == "local" else ["-", "-"]
+    w: str = "-" if h.req.clone == "-" or h.req.clone == "" else yes(warm_on(warm, b.id, h.req.clone))
+    s: Lease = Lease("granted", now, b.id, free_slot(held, b), now, False, "", t[0], t[1], w, est_on(h.req, b.id))
+    if write_lease(dir, h.req.number, s):
+        return Held(h.req, s)
+    return h
+
+
+task pass_locked(dir: str, default_box: str, p: Probe, now: int) -> List[Held]:
+    """One grant pass (docs 7.3), under the submit lock: ends the requests
+    a `lease run` marked `ended` and the stale ones, flags the long leases, grants the exclusive reservations on
+    empty boxes, then the others by priority and number. The requests as
+    the pass left them."""
+    archive_locked(dir, now)
+    boxes: List[Box] = load_boxes(dir, default_box)
+    warm: List[Warm] = load_warm(dir)
+    mut held: List[Held] = load_requests(dir)
+    mut holds: List[str] = []
+    for b in boxes:
+        if held_box(dir, b.id):
+            holds.append(b.id)
+    mut i: int = 0
+    while i < len(held):
+        h: Held = held[i]
+        mark: str = read_or_empty(request_dir(dir, h.req.number) + "/ended").strip()
+        if is_open(h.st.state) and mark != "":
+            g: bool = h.st.state == "granted"
+            mut s0: Lease = ended(h.st, "released" if g else "cancelled", now, mark if g else "cancelled")
+            if write_lease(dir, h.req.number, s0):
+                append_row(dir, h, now, s0.result, -1, "-")
+                if g and h.req.kind != "landing":
+                    note_warm(dir, h.st.box, h.req.clone, "-", now)
+                held[i] = Held(h.req, s0)
+        elif is_open(h.st.state):
+            last: int = mtime_s(beat_file(dir, h.req))
+            seen: int = last if last >= 0 else h.req.submitted
+            if now - seen > missed_beats * max(1, h.req.beat_s):
+                end: int = max(seen, h.st.granted_s)
+                st: str = "expired" if h.st.state == "granted" else "abandoned"
+                mut s: Lease = ended(h.st, st, now, st)
+                if write_lease(dir, h.req.number, s):
+                    append_row(dir, Held(h.req, h.st), end, st, -1, "-")
+                    held[i] = Held(h.req, s)
+            elif h.st.state == "granted" and not h.st.flagged and now - h.st.granted_s > long_factor * h.st.est_s:
+                mut s2: Lease = Lease(h.st.state, h.st.at, h.st.box, h.st.slot, h.st.granted_s, True, h.st.result,
+                                  h.st.load_start, h.st.mem_start, h.st.warm, h.st.est_s)
+                if write_lease(dir, h.req.number, s2):
+                    flag(dir, h, now)
+                    held[i] = Held(h.req, s2)
+        i += 1
+    # Exclusive reservations on an empty box go first.
+    i = 0
+    while i < len(held):
+        h3: Held = held[i]
+        if h3.st.state == "waiting" and h3.req.exclusive and h3.req.after_s <= now:
+            for b in boxes:
+                if fits(b, h3.req, now):
+                    free: bool = len(on_box(held, b.id)) == 0 and not b.id in holds and gates_pass(b, p)
+                    if free and (h3.req.after_s >= 0 or is_idle(b, p)):
+                        held[i] = grant(dir, h3, b, held, warm, p, now)
+                    break
+        i += 1
+    # The rest, by priority and number.
+    mut keys: List[int] = []
+    for k, h4 in enumerate(held):
+        if h4.st.state == "waiting" and not h4.req.exclusive:
+            keys.append(max(0, h4.req.priority) * 100000000 + k)
+    keys.sort()
+    # Boxes a request waiting for slots holds for the rest of the pass.
+    mut waited: List[str] = reserved_by(held, boxes, now)
+    for key in keys:
+        j: int = key % 100000000
+        h5: Held = held[j]
+        if h5.req.after_s <= now:
+            id: str = place(boxes, h5.req, held, warm, p, holds, waited, now)
+            bi: int = box_named(boxes, id)
+            if bi >= 0:
+                b2: Box = boxes[bi]
+                hold: bool = b2.id in holds
+                if can_take(b2, h5.req, held, p, hold, now):
+                    held[j] = grant(dir, h5, b2, held, warm, p, now)
+                elif not slots_free(b2, h5.req, held) and not b2.id in waited:
+                    waited.append(b2.id)
+    return held
+
+
+task grant_pass(dir: str, default_box: str, force: bool) -> str:
+    """A grant pass under the submit lock: "" once run (or skipped, for a
+    poll, when one ran less than `pass_gap_s` ago), else why not."""
+    now: int = now_s()
+    if not force and now - int_of(read_or_empty(dir + "/pass")) < pass_gap_s:
+        return ""
+    why: str = lock(dir)
+    if why != "":
+        return why
+    pass_locked(dir, default_box, read_probe(), now)
+    match fs.write_file(dir + "/pass", f"{now}\n"):
+        case IoError(ep, code):
+            pass
+        case ok:
+            pass
+    unlock(dir)
+    return ""
+
+
+task median_of(xs: List[int]) -> int:
+    """The median of `xs` (the lower middle), -1 for none."""
+    if len(xs) == 0:
+        return -1
+    s: List[int] = sorted(xs)
+    return s[(len(s) - 1) // 2]
+
+
+task measured(rows: List[List[str]], kind: str, tier: str, box: str, warm: str) -> List[int]:
+    """The `slot_s` of the last `est_window` rows of `kind` and `tier` on
+    `box` ("" for any) whose `warm` is `warm` ("" for any; `!no` for any
+    but a cold row)."""
+    mut out: List[int] = []
+    mut k: int = len(rows) - 1
+    while k >= 0 and len(out) < est_window:
+        c: List[str] = rows[k]
+        cw: str = c[16] if len(c) > 16 else "-"
+        if c[2] == kind and c[4] == tier and (box == "" or c[3] == box) and (warm == "" or cw == warm or (warm == "!no" and cw != "no")):
+            s: int = int_of(c[11])
+            if s >= 0:
+                out.append(s)
+        k -= 1
+    return out
+
+
+task estimates(dir: str, boxes: List[Box], kind: str, tier: str, given: int) -> List[str]:
+    """The request's `est` and `cold` lists over the boxes (docs 7.1, 7.5):
+    a given estimate on every box, else the median of the box's rows, of
+    any box's, else nothing (the kind's default); the cold cost where five
+    rows of each warmth exist."""
+    mut rows: List[List[str]] = []
+    for line in read_or_empty(dir + "/measure.tsv").split("\n"):
+        c: List[str] = line.split("\t")
+        if len(c) >= 16:
+            rows.append(c)
+    anywhere: int = median_of(measured(rows, kind, tier, "", "!no"))
+    mut est: List[str] = []
+    mut cold: List[str] = []
+    for b in boxes:
+        mut e: int = given
+        if e < 0:
+            e = median_of(measured(rows, kind, tier, b.id, "!no"))
+        if e < 0:
+            e = anywhere
+        if e >= 0:
+            est.append(f"{b.id}:{e}")
+        hot: List[int] = measured(rows, kind, tier, b.id, "yes")
+        cool: List[int] = measured(rows, kind, tier, b.id, "no")
+        if len(hot) >= cold_rows and len(cool) >= cold_rows:
+            cold.append(f"{b.id}:{max(0, median_of(cool) - median_of(hot))}")
+    return [",".join(est), ",".join(cold)]
+
+
+task claim(dir: str, first: int) -> int ! IoError:
+    """Claims the lowest free request number from `first` up."""
+    mut n: int = first
+    while True:
+        match fs.make_dir(request_dir(dir, n)):
+            case IoError(ep, code):
+                if fs.error_kind(IoError(ep, code)) != fs.ErrorKind.EXISTS:
+                    fail IoError(ep, code)
+            case ok:
+                return n
+        n += 1
+    return n
+
+
+task share_a_box(boxes: List[Box], a: Request, b: Request, now: int) -> bool:
+    """Some box meets both requests' needs (windows aside: a request
+    waiting for a window still has a place in line)."""
+    for x in boxes:
+        if meets(x, a.needs) and meets(x, b.needs):
+            return True
+    return False
+
+
+task ahead_of(boxes: List[Box], held: List[Held], h: Held, now: int) -> List[Held]:
+    """The waiting requests served before `h` on a box that fits it."""
+    mut out: List[Held] = []
+    for o in held:
+        if o.st.state == "waiting" and o.req.number != h.req.number and share_a_box(boxes, o.req, h.req, now):
+            if o.req.priority < h.req.priority or (o.req.priority == h.req.priority and o.req.number < h.req.number):
+                out.append(o)
+    return out
+
+
+task state_line(boxes: List[Box], held: List[Held], n: int, now: int) -> str:
+    """`request <N> <state>` with the position of a waiting one or the box
+    and slot of a granted one."""
+    for h in held:
+        if h.req.number == n:
+            if h.st.state == "waiting":
+                return f"request {n} waiting position {len(ahead_of(boxes, held, h, now)) + 1}"
+            if h.st.state == "granted":
+                return f"request {n} granted box {h.st.box} slot {h.st.slot}"
+            return f"request {n} {h.st.state}"
+    return f"request {n} unknown"
+
+
+task valid_word(w: str) -> bool:
+    """A field word: 1-4096 of `a-z A-Z 0-9 . _ - : , /`."""
+    if len(w) == 0 or len(w) > 4096:
+        return False
+    for c in w:
+        ok: bool = ((c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9")
+                    or c == "." or c == "_" or c == "-" or c == ":" or c == "," or c == "/")
+        if not ok:
+            return False
+    return True
+
+
+task hostname() -> str:
+    """This machine's name."""
+    h: str = read_or_empty("/proc/sys/kernel/hostname").strip()
+    return h if h != "" else "-"
+
+
+task request_locked(dir: str, r: Request, default_box: str) -> Answer ! IoError:
+    """A new request under the lock, then a grant pass."""
+    mut top: int = max(0, int_of(read_or_empty(dir + "/requests.next")))
+    for h in load_requests(dir):
+        top = max(top, h.req.number)
+    n: int = claim(dir, top + 1) !
+    mine: Request = Request(n, r.kind, r.who, r.needs, r.exclusive, r.slots, r.prefer, r.tier, r.clone,
+                            r.est, r.cold, r.priority, r.after_s, r.in_window, r.beat_s, r.beat, r.host,
+                            r.submitted)
+    fs.write_file(request_dir(dir, n) + "/state", lease_text(waiting(r.submitted))) !
+    touch(beat_file(dir, mine))
+    fs.write_file(request_dir(dir, n) + "/request", request_text(mine)) !
+    held: List[Held] = pass_locked(dir, default_box, read_probe(), now_s())
+    return Answer(0, state_line(load_boxes(dir, default_box), held, n, now_s()))
+
+
+task new_request(dir: str, r: Request, given_est: int, default_box: str) -> Answer:
+    """`landq lease request`: checks the fields, measures the estimates,
+    takes the lock, writes the request and runs a grant pass."""
+    if not r.kind in kinds:
+        return Answer(2, "landq: a kind is one of " + ", ".join(kinds) + f" (got '{r.kind}')")
+    if not valid_word(r.who) or not valid_word(r.needs) or not valid_word(r.prefer) or not valid_word(r.tier):
+        return Answer(2, "landq: --who, --needs, --prefer and --tier are words of a-z A-Z 0-9 . _ - : , /")
+    if r.clone != "-" and not r.clone.startswith("/"):
+        return Answer(2, f"landq: the clone is an absolute path (got '{r.clone}')")
+    if r.slots < 1 or r.beat_s < 1 or r.priority < 0:
+        return Answer(2, "landq: --slots and --beat are 1 or more, --priority 0 or more")
+    match fs.make_dir(requests_dir(dir), parents=True):
+        case IoError(ep, code):
+            return Answer(1, f"landq: cannot make {requests_dir(dir)} (code {code})")
+        case ok:
+            pass
+    boxes: List[Box] = load_boxes(dir, default_box)
+    mut can: bool = False
+    for b in boxes:
+        if meets_size(b, r):
+            can = True
+    if not can:
+        return Answer(3, f"landq: no box of the registry meets --needs {r.needs} with {r.slots} slot(s)")
+    e: List[str] = estimates(dir, boxes, r.kind, r.tier, given_est)
+    mine: Request = Request(0, r.kind, r.who, r.needs, r.exclusive, r.slots, r.prefer, r.tier, r.clone,
+                            e[0], e[1], r.priority, r.after_s, r.in_window, r.beat_s, r.beat, r.host,
+                            r.submitted)
+    why: str = lock(dir)
+    if why != "":
+        return Answer(1, why)
+    mut a: Answer = Answer(1, "")
+    match request_locked(dir, mine, default_box):
+        case IoError(ep, code):
+            a = Answer(1, f"landq: {ep}: code {code}")
+        case done:
+            a = done
+    unlock(dir)
+    return a
+
+
+task number_of(text: str) -> int:
+    """The request number a `request <N> ...` line names, -1 for none."""
+    w: List[str] = text.split(" ")
+    return int_of(w[1]) if len(w) > 1 and w[0] == "request" else -1
+
+
+task find(held: List[Held], n: int) -> int:
+    """The index of request `n`, -1 for none."""
+    for i, h in enumerate(held):
+        if h.req.number == n:
+            return i
+    return -1
+
+
+task end_request(dir: str, n: int, was: str, st: str, result: str, ladder_s: int) -> Answer:
+    """Moves request `n` from `was` to the ended state `st` with `result`,
+    under the lock, appending its row (and, for a release naming a clone,
+    the warm build); exit 3 when it is not `was`. The clone's HEAD is read
+    before the lock: git never runs under it."""
+    mut head: str = "-"
+    pre: List[Held] = load_requests(dir)
+    k: int = find(pre, n)
+    if k >= 0 and (pre[k].st.box == "-" or is_local(dir, pre[k].st.box)):
+        head = clone_head(pre[k].req.clone)
+    why: str = lock(dir)
+    if why != "":
+        return Answer(1, why)
+    held: List[Held] = load_requests(dir)
+    i: int = find(held, n)
+    mut a: Answer = Answer(1, f"landq: no request {n}")
+    if i >= 0:
+        h: Held = held[i]
+        if h.st.state != was:
+            a = Answer(3, f"request {n} is {h.st.state}; only a {was} request is {st}")
+        else:
+            now: int = now_s()
+            s: Lease = ended(h.st, st, now, result)
+            if write_lease(dir, n, s):
+                append_row(dir, h, now, result, ladder_s, head)
+                # A misplaced grant built nothing on its box.
+                if st == "released" and h.req.kind != "landing" and result != "misplaced":
+                    note_warm(dir, h.st.box, h.req.clone, head, now)
+                a = Answer(0, f"request {n} {st}")
+            else:
+                a = Answer(1, f"landq: cannot write request {n}'s state")
+    unlock(dir)
+    return a
+
+
+task release(dir: str, n: int, result: str, ladder_s: int, default_box: str) -> Answer:
+    """`landq lease release`: a granted request ends `released`; then a
+    grant pass, so its slot goes to the next waiter at once."""
+    a: Answer = end_request(dir, n, "granted", "released", result, ladder_s)
+    grant_pass(dir, default_box, True)
+    return a
+
+
+task cancel_request(dir: str, n: int) -> Answer:
+    """`landq lease cancel`: a waiting request only."""
+    return end_request(dir, n, "waiting", "cancelled", "cancelled", -1)
+
+
+task beat(dir: str, n: int, default_box: str) -> Answer:
+    """`landq lease beat`: touches the heartbeat of an open request (no
+    grant pass); exit 1 when the request has ended (its holder must
+    stop)."""
+    held: List[Held] = load_requests(dir)
+    i: int = find(held, n)
+    if i < 0:
+        return Answer(1, f"landq: no request {n}")
+    if not is_open(held[i].st.state):
+        return Answer(1, f"request {n} {held[i].st.state}")
+    touch(beat_file(dir, held[i].req))
+    return Answer(0, state_line(load_boxes(dir, default_box), held, n, now_s()))
+
+
+struct WaitStep:
+    """One poll of a wait: its answer once the wait is over (`done`), else
+    how long to sleep before the next poll."""
+    done: bool
+    answer: Answer
+    sleep_ms: int
+
+
+task wait_step(dir: str, n: int, default_box: str) -> WaitStep:
+    """One poll of `wait_granted`: request `n`'s answer when it is granted
+    or ended, else a beat and a grant pass."""
+    held: List[Held] = load_requests(dir)
+    i: int = find(held, n)
+    if i < 0:
+        return WaitStep(True, Answer(1, f"landq: no request {n}"), 0)
+    h: Held = held[i]
+    if h.st.state == "granted":
+        return WaitStep(True, Answer(0, state_line(load_boxes(dir, default_box), held, n, now_s())), 0)
+    if h.st.state != "waiting":
+        return WaitStep(True, Answer(1, f"request {n} {h.st.state}"), 0)
+    touch(beat_file(dir, h.req))
+    why: str = grant_pass(dir, default_box, False)
+    if why != "":
+        print(why, file=stderr())
+    h2: List[Held] = load_requests(dir)
+    k: int = find(h2, n)
+    if k >= 0 and h2[k].st.state == "waiting":
+        return WaitStep(False, Answer(0, ""), min(wait_poll_ms, h.req.beat_s * 1000))
+    return WaitStep(False, Answer(0, ""), 0)
+
+
+task wait_polls(dir: str, n: int, default_box: str, polls: int, poll_ms: int) -> Answer:
+    """`wait_granted` for at most `polls` polls (a negative count: no
+    limit), each sleep `poll_ms` long (negative: the request's own); exit 2
+    when the polls ran out. Each poll runs in a child task of its own, so
+    what it reads dies with it: a wait of hours stays flat."""
+    mut left: int = polls
+    while left != 0:
+        mut step: WaitStep = WaitStep(True, Answer(1, ""), 0)
+        with Domain() as d:
+            c = spawn wait_step(dir, n, default_box) inside d
+            step = await c
+        if step.done:
+            return step.answer
+        if step.sleep_ms > 0:
+            time.sleep(poll_ms if poll_ms >= 0 else step.sleep_ms)
+        if left > 0:
+            left -= 1
+    return Answer(2, f"request {n} still waiting after {polls} polls")
+
+
+task wait_granted(dir: str, n: int, default_box: str) -> Answer:
+    """`landq lease wait`: beats and runs the grant pass until request `n`
+    is granted; exit 1 when it ended instead."""
+    return wait_polls(dir, n, default_box, -1, -1)
+
+
+task eta_of(boxes: List[Box], held: List[Held], h: Held, now: int) -> int:
+    """Seconds until a waiting request may start, on the first box that
+    fits it: what runs there and what waits ahead, over its slots."""
+    for b in boxes:
+        if fits(b, h.req, now):
+            mut sum: int = 0
+            for o in on_box(held, b.id):
+                sum += max(0, est_on(o.req, b.id) - (now - o.st.granted_s))
+            for o in ahead_of(boxes, held, h, now):
+                if fits(b, o.req, now):
+                    sum += est_on(o.req, b.id)
+            return sum // max(1, b.slots)
+    return -1
+
+
+task status_text(dir: str, n: int, default_box: str) -> Answer:
+    """`landq lease status`: the request's fields and state; a waiting one's
+    position and ETA."""
+    held: List[Held] = load_requests(dir)
+    i: int = find(held, n)
+    if i < 0:
+        return Answer(1, f"landq: no request {n}")
+    h: Held = held[i]
+    r: Request = h.req
+    now: int = now_s()
+    boxes: List[Box] = load_boxes(dir, default_box)
+    mut out: str = (f"request {n}\nkind {r.kind}\nwho {r.who}\nstate {h.st.state}\nsince {iso(h.st.at)}\n"
+                    + f"needs {r.needs}\nprefer {r.prefer}\ntier {r.tier}\nclone {r.clone}\n"
+                    + f"priority {r.priority}\nest {r.est}\nhost {r.host}\nsubmitted {iso(r.submitted)}\n")
+    if h.st.state == "waiting":
+        eta: int = eta_of(boxes, held, h, now)
+        out += f"position {len(ahead_of(boxes, held, h, now)) + 1}\neta " + (f"{(eta + 59) // 60} min" if eta >= 0 else "unknown") + "\n"
+    if h.st.granted_s >= 0:
+        out += f"box {h.st.box}\nslot {h.st.slot}\ngranted {iso(h.st.granted_s)}\n"
+    if h.st.flagged:
+        out += "flagged long-job\n"
+    if h.st.result != "":
+        out += f"result {h.st.result}\n"
+    return Answer(0, out[0:len(out) - 1])
+
+
+task list_requests(dir: str, all: bool) -> str:
+    """`landq lease list`: one line per open request (every one with `all`)."""
+    mut lines: List[str] = []
+    for h in load_requests(dir):
+        if all or is_open(h.st.state):
+            lines.append(f"{h.req.number}\t{h.st.state}\t{h.req.kind}\t{h.req.who}\t{h.st.box}\t{iso(h.req.submitted)}")
+    return "\n".join(lines)
+
+
+task call_status(argv: List[str]) -> int:
+    """Runs `argv` on this process's own streams; its exit status, the
+    negative number of the signal that ended it, or 127 (as a shell says)
+    when it could not start."""
+    match subprocess.call(argv):
+        case IoError(ep, code):
+            print(f"landq: cannot start {argv[0]}: code {code}", file=stderr())
+            return 127
+        case subprocess.Exited(code):
+            return code
+        case subprocess.Signaled(signal):
+            return -signal
+        case subprocess.TimedOut():
+            return -2
+    return 127
+
+
+task run_beating(argv: List[str], beat: str, beat_ms: int) -> int:
+    """Runs `argv`, touching `beat` every `beat_ms` meanwhile; its exit
+    status. A stop cancels the Domain, which ends the command."""
+    mut r: int = -1
+    with Domain() as d:
+        h = spawn call_status(argv) inside d
+        mut going: bool = True
+        while going:
+            select:
+                case x = await h:
+                    r = x
+                    going = False
+                timeout beat_ms:
+                    touch(beat)
+        d.cancel()
+    return r
+
+
+task end_run(dir: str, n: int) -> None:
+    """A `lease run` ending early (a signal, a failed wait), from a defer,
+    which cannot wait for the lock: an open request gets an `ended` mark,
+    which the next grant pass turns into a `signal` release (a waiting
+    request: a cancel); an ended request is left alone."""
+    st: Lease = lease_of(read_or_empty(request_dir(dir, n) + "/state"))
+    if is_open(st.state):
+        match fs.write_file(request_dir(dir, n) + "/ended", "signal\n"):
+            case IoError(ep, code):
+                pass
+            case ok:
+                pass
+    return None
+
+
+task misplaced(boxes: List[Box], h: Held) -> bool:
+    """Request `h` was granted a box of the registry its needs do not meet
+    (a landq of older rules granted it): no command may run under it."""
+    bi: int = box_named(boxes, h.st.box)
+    return bi >= 0 and not meets(boxes[bi], h.req.needs)
+
+
+task run_lease(dir: str, r: Request, given_est: int, argv: List[str], default_box: str) -> int:
+    """`landq lease run`: request, wait, run the command beating the lease,
+    release with its status, exit with it (docs 7.6)."""
+    return run_lease_try(dir, r, given_est, argv, default_box, 1)
+
+
+task run_lease_try(dir: str, r: Request, given_est: int, argv: List[str], default_box: str, tries: int) -> int:
+    """`run_lease`'s attempt `tries`: a misplaced grant is released unused
+    and requested again, three times at most, then exit 3."""
+    a: Answer = new_request(dir, r, given_est, default_box)
+    if a.code != 0:
+        print(a.text, file=stderr())
+        return a.code
+    n: int = number_of(a.text)
+    print(a.text, file=stderr())
+    defer:
+        end_run(dir, n)
+    w: Answer = wait_granted(dir, n, default_box)
+    if w.code != 0:
+        print(w.text, file=stderr())
+        return w.code
+    if w.text != a.text:
+        print(w.text, file=stderr())
+    held: List[Held] = load_requests(dir)
+    h: Held = held[find(held, n)]
+    boxes: List[Box] = load_boxes(dir, default_box)
+    if misplaced(boxes, h):
+        mut rel0: Answer = release(dir, n, "misplaced", -1, default_box)
+        if rel0.code == 1:
+            rel0 = release(dir, n, "misplaced", -1, default_box)
+        if rel0.code != 0:
+            # The next grant pass releases it: the retry must not hold
+            # the ssh box's slot for the length of its own ladder.
+            end_run(dir, n)
+        print(f"landq: request {n} was granted box {h.st.box}, which its needs ({h.req.needs}) do not meet: "
+              + f"released unused ({rel0.text}); a landq process of older rules granted it", file=stderr())
+        if tries >= 3:
+            return 3
+        return run_lease_try(dir, r, given_est, argv, default_box, tries + 1)
+    bi: int = box_named(boxes, h.st.box)
+    reach: str = boxes[bi].reach if bi >= 0 else "local"
+    mut full: List[str] = ["env", f"LANDQ_REQUEST={n}", f"LANDQ_BOX={h.st.box}", f"LANDQ_SLOT={h.st.slot}",
+                           "LANDQ_REACH=" + (reach[4:] if reach.startswith("ssh:") else reach)]
+    full += argv
+    t0: int = now_s()
+    raw: int = run_beating(full, beat_file(dir, h.req), h.req.beat_s * 1000)
+    # A stop signals this process and the command at once, and the command
+    # can die first: wait for the stop, whose cancel leaves the mark.
+    if stop_like(raw):
+        sleep_beating(beat_file(dir, h.req), stop_grace_ms)
+    # A signal's death (a negative number) exits as a shell reports it.
+    status: int = 128 - raw if raw < 0 else raw
+    result: str = "ok" if raw == 0 else (f"signal {-raw}" if raw < 0 else f"exit {raw}")
+    mut rel: Answer = release(dir, n, result, now_s() - t0, default_box)
+    if rel.code == 1:
+        rel = release(dir, n, result, now_s() - t0, default_box)
+    if rel.code != 0:
+        print(f"landq: the lease of request {n} ended while its command ran ({rel.text})", file=stderr())
+    else:
+        print(rel.text, file=stderr())
+    return status
+
+
+task default_priority(kind: str) -> int:
+    """A kind's priority (docs 7.1): landing 0, lane and nightly 1, proof
+    2, bench and stress 3."""
+    if kind == "landing":
+        return 0
+    if kind == "lane" or kind == "nightly":
+        return 1
+    return 2 if kind == "proof" else 3
+
+
+task after_of(v: str, now: int) -> int:
+    """`--after` as epoch seconds (0 now, -1 idle); -2 when it is none of
+    `now`, epoch seconds, `YYYY-MM-DDTHH:MM:SSZ`, `HH:MM` (UTC) or `idle`."""
+    if v == "now":
+        return 0
+    if v == "idle":
+        return -1
+    m: int = minutes_of(v)
+    if m >= 0:
+        today: int = now - now % 86400
+        t: int = today + m * 60
+        return t if t > now else t + 86400
+    if len(v) == 20 and v[19:20] == "Z":
+        t: int = utc_s(v)
+        return t if t >= 0 else -2
+    n: int = int_of(v)
+    return n if n >= 0 else -2
+
+
+struct LeaseArgs:
+    """A `landq lease` command line: the verb, the state directory, the
+    request it builds, the given estimate (-1 none), the request number
+    the other verbs name, `--result`, `--all`, `--box`, the command after
+    `--` and a problem ("" when it parsed)."""
+    verb: str
+    state: str
+    req: Request
+    est: int
+    number: int
+    result: str
+    all: bool
+    box: str
+    cmd: List[str]
+    problem: str
+
+
+# The `lease` options that take a value.
+const lease_valued: List[str] = ["--state", "--kind", "--who", "--needs", "--prefer", "--tier", "--clone",
+                                 "--est", "--priority", "--after", "--slots", "--beat", "--box", "--result"]
+
+
+task lease_args(argv: List[str], state: str) -> LeaseArgs:
+    """Parses `lease <verb> ...` (argv without the program's name)."""
+    verb: str = argv[1] if len(argv) > 1 else ""
+    mut dir: str = state
+    mut kind: str = ""
+    mut who: str = ""
+    mut needs: str = "-"
+    mut prefer: str = "-"
+    mut tier: str = "-"
+    mut clone: str = "-"
+    mut est: int = -1
+    mut prio: int = -1
+    mut after: str = "now"
+    mut slots: int = -1
+    mut excl: bool = False
+    mut inw: bool = False
+    mut beat_s: int = beat_default_s
+    mut box: str = "super"
+    mut result: str = "ok"
+    mut all: bool = False
+    mut words: List[str] = []
+    mut cmd: List[str] = []
+    mut problem: str = ""
+    mut i: int = 2
+    while i < len(argv) and problem == "":
+        a: str = argv[i]
+        if a == "--":
+            cmd = argv[i + 1:]
+            i = len(argv)
+        elif a in lease_valued and i + 1 < len(argv):
+            v: str = argv[i + 1]
+            if a == "--state":
+                dir = v
+            elif a == "--kind":
+                kind = v
+            elif a == "--who":
+                who = v
+            elif a == "--needs":
+                needs = v
+            elif a == "--prefer":
+                prefer = v
+            elif a == "--tier":
+                tier = v
+            elif a == "--clone":
+                clone = v
+            elif a == "--est":
+                est = int_of(v)
+                if est < 0:
+                    problem = "--est is a number of seconds"
+            elif a == "--priority":
+                prio = int_of(v)
+                if prio < 0:
+                    problem = "--priority is 0 or more"
+            elif a == "--after":
+                after = v
+            elif a == "--slots":
+                slots = int_of(v)
+                if slots < 1:
+                    problem = "--slots is 1 or more"
+            elif a == "--beat":
+                beat_s = int_of(v)
+            elif a == "--box":
+                box = v
+            else:
+                result = v
+            i += 2
+        elif a == "--exclusive":
+            excl = True
+            i += 1
+        elif a == "--in-window":
+            inw = True
+            i += 1
+        elif a == "--all":
+            all = True
+            i += 1
+        elif a in lease_valued:
+            problem = f"{a} needs a value"
+        elif a.startswith("--"):
+            problem = f"unknown option {a}"
+        else:
+            words.append(a)
+            i += 1
+    now: int = now_s()
+    after_s: int = after_of(after, now)
+    if after_s == -2 and problem == "":
+        problem = f"--after is now, epoch seconds, YYYY-MM-DDTHH:MM:SSZ, HH:MM or idle (got '{after}')"
+    if slots < 0:
+        slots = 2 if kind == "nightly" or kind == "stress" else 1
+    r: Request = Request(0, kind, who, needs, excl, slots, prefer, tier, clone, "", "",
+                         prio if prio >= 0 else default_priority(kind), after_s, inw, beat_s, "",
+                         hostname(), now)
+    n: int = int_of(words[0]) if len(words) == 1 else -1
+    return LeaseArgs(verb, dir, r, est, n, result, all, box, cmd, problem)
+
+
+const lease_usage: str = """usage: landq lease request [--state DIR] --kind K --who W [--needs A,B] [--prefer P,Q]
+                          [--tier T] [--clone C] [--est S] [--priority P] [--after T]
+                          [--slots K] [--exclusive] [--in-window] [--beat S] [--box ID]
+       landq lease wait|beat|cancel|status [--state DIR] [--box ID] <N>
+       landq lease release [--state DIR] [--box ID] <N> [--result R]
+       landq lease list    [--state DIR] [--all]
+       landq lease run     [--state DIR] <request options> -- <command...>"""
+
+
+task lease_main(argv: List[str], state: str) -> Answer:
+    """`landq lease ...`: the request verbs (docs 7.6). `run` prints its
+    own lines and answers with the command's status and no text."""
+    o: LeaseArgs = lease_args(argv, state)
+    if o.problem != "":
+        return Answer(2, f"landq: {o.problem}\n{lease_usage}")
+    if o.verb == "request" or o.verb == "run":
+        if o.req.kind == "" or o.req.who == "":
+            return Answer(2, f"landq: a request needs --kind and --who\n{lease_usage}")
+        if o.verb == "request":
+            return new_request(o.state, o.req, o.est, o.box)
+        if len(o.cmd) == 0:
+            return Answer(2, f"landq: lease run needs a command after --\n{lease_usage}")
+        return Answer(run_lease(o.state, o.req, o.est, o.cmd, o.box), "")
+    if o.verb == "list":
+        return Answer(0, list_requests(o.state, o.all))
+    if o.number < 1:
+        return Answer(2, lease_usage)
+    if o.verb == "wait":
+        return wait_granted(o.state, o.number, o.box)
+    if o.verb == "beat":
+        return beat(o.state, o.number, o.box)
+    if o.verb == "release":
+        return release(o.state, o.number, o.result, -1, o.box)
+    if o.verb == "cancel":
+        return cancel_request(o.state, o.number)
+    if o.verb == "status":
+        return status_text(o.state, o.number, o.box)
+    return Answer(2, lease_usage)

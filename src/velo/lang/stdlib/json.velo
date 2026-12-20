@@ -1,0 +1,1323 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `json` standard-library module: parse and build JSON, without boxing.
+#
+# Ordinary velo over `str`, `List` and `Dict` — nothing here is `@extern` or
+# `@native`. Pure velo lowers natively and is parity-tested value-for-value on
+# both backends, and this module's whole reason for existing (gitea #50,
+# `docs/dap-design.md` DEC-D3-JSON) is that the DAP server needs exactly that:
+# a JSON layer with zero C, zero gate risk, built once and reused.
+#
+# `Json` IS A REAL RECURSIVE TREE OF VALUES (gitea #69, JL-S2) — the flat
+# `JsonDoc`/`JNode` table this module used to be is GONE. It existed only
+# because the C backend declined a `List[<sum>]` field reachable from a
+# member of that same sum (measured at the time: codegen.c:7171/11836), so a
+# recursive `type Json = JNull | JBool | JNum | JStr | JArr | JObj` with
+# `JArr.items: List[Json]` type-checked and ran on the VM but could not lower
+# natively — a checked-in stdlib module must lower natively (velo_apps links
+# into velo, so a `.velo` file emitted at BUILD time is the only kind this
+# tree can ship). `docs/json-lowering-design.md` (JL-S1/JL-S3) closed that
+# gap: the analysis now threads a cycle guard across a sum/protocol edge
+# exactly as it already did across a struct edge, and the emitter's deep-copy
+# threads the same `seen` map, so a recursive `Json` value lowers, crosses a
+# `spawn`/`await` boundary, and shares/cycles correctly on both backends —
+# `docs/json-lowering-design.md`'s probes (p1-p4c) are this module's own
+# shape, verbatim. (This module itself never spawns/awaits a `Json` — see
+# "WHAT DOES NOT LOWER (YET)" below for the one residual gap JL-S2 found and
+# fixed on the way.)
+#
+# THE SHAPE (DEC-JL-5(b)):
+#   type Json = JNull | JBool | JNum | JStr | JArr | JObj
+#   JArr.items: List[Json]
+#   JObj.entries: List[JEntry]   -- a List, NOT a Dict[str, Json]: a JSON
+#     object's member ORDER must survive a round trip, and DEC-JL-4 keeps
+#     dict VALUES out of the boundary-crossing admission anyway (no
+#     `velo_cgdict_proto_dup` helper exists — a Dict[K, <sum>] field is a
+#     clean decline, never a crash).
+#   JEntry{key: str, value: Json}
+# `parse` returns a `Json` DIRECTLY (the root value) rather than a handle
+# into a side table — `match json.parse(text): case JsonError(msg, pos): ...
+# case doc: ...` binds `doc: Json` as the parsed tree itself, ready to
+# `match` again or hand to the query tasks below.
+#
+# ACCESS IS `match` FIRST, plus a small set of free TASKS for the common
+# lookups (`obj_get`/`arr_len`/`arr_at`/`is_null`) — a sum type carries no
+# methods, so there is no `JsonDoc` object left to hang `obj_get`/`arr_at`
+# off of the way the flat table did (R18's old "query verbs are methods"
+# ruling no longer has a receiver to be a method ON; see the NAMING section
+# below for the re-argued shape). Reading a JSON OBJECT's members by name is
+# common enough (every DAP request does it, repeatedly) to deserve
+# `obj_get`; reading an ARRAY's elements by position likewise (`arr_len`/
+# `arr_at`); telling JSON `null` apart from every other kind likewise
+# (`is_null`). Everything else — telling `JBool` from a nested `JArr` from
+# the rest, walking a `JObj`'s `entries` in order, reading a scalar's own
+# value — is a `match` over the `Json` (or, for a `JObj`, a
+# `for e in entries:` over the `JEntry` list, whose `key`/`value` fields are
+# ordinary struct field reads); there is no flat-table-style
+# `obj_key(idx, i)`/`kind(idx)` pair, because `JEntry.key` and a
+# `case JObj(entries):` arm already say the same thing more directly.
+#
+# PATH ACCESSORS, THE FALLIBLE FORM: `get(v, path)` and its
+# typed twins `get_str`/`get_int`/`get_float`/`get_bool`/`get_arr`/`get_obj`
+# read the value at a JSON path below `v` (`$.user.name`, `$.items[3]`,
+# `$["e-mail"]`) and answer `T ! JsonPathError` when the document is not that
+# shape: "missing key at $.user.email", "index 3 out of range (length 2) at
+# $.items[3]", "expected string, got null at $.user.name". A missing key and
+# a present `null` stay apart. `JsonPathError(msg, path)` is a second error
+# struct, so `JsonError(msg, pos)` keeps meaning "this is not JSON" (R18).
+# Use them on input you do not control; the faulting `as_*` short forms are
+# for a shape already checked.
+#
+# THE WRONG-KIND-FAULTS CONTRACT CARRIES OVER UNCHANGED, extended by exactly
+# one case the flat table could not have: `as_str`/`as_bool`/`as_int`/
+# `as_float` FAULT (never answer a silent zero) when given a `Json` that is
+# not the matching variant — INCLUDING a bare `None` (a `Json` reference is
+# nullable like any struct/sum reference, but `None` matches no named variant
+# either, so it takes the same "wrong kind" arm). The fault is the
+# language's `fault(msg)`, through `_fault_wrong_kind` (below), and its
+# message names both kinds: "json: expected string, got number".
+# `obj_get`/`arr_len` keep their OLD non-faulting halves too: a missing
+# member or the wrong kind is an ordinary "not found"/"count is 0", never a
+# programmer error, so `obj_get` answers `None` (the DOM's own "not found"
+# sentinel — a `Json` this module builds internally is never `None`, so a
+# query returning `None` is unambiguous) and `arr_len` answers `0`.
+#
+# `JNum` KEEPS THE ORIGINAL SOURCE TEXT, unchanged from the flat design:
+# `as_int` reads a NUMBER's digits with a hand-rolled accumulator that WRAPS
+# on int64 overflow exactly like every other velo `int` (not an
+# arbitrary-precision integer), while `serialize` sidesteps that entirely by
+# re-emitting `JNum.text` VERBATIM rather than reconstructing it from
+# `as_int`/`as_float`, so a big integer or an exponent round-trips exactly
+# even though reading it AS an int can still wrap.
+#
+# `None` INSIDE THE TREE IS A PROGRAMMER ERROR, NEVER JSON `null` — that is
+# what the explicit `JNull` variant is FOR. A `List[Json]`/`JEntry.value`
+# holding a bare `None` (built by hand, never by `parse`) is exactly the
+# shape `serialize` faults on: `_write_value`'s `match` has no arm for
+# `None`, so its `case _:` faults saying a bare None met the tree.
+#
+# WHAT DOES NOT LOWER (YET): spawning a task that returns a `Json` (or
+# awaiting one) still DECLINES — the boundary-CROSSING admission
+# (`docs/json-lowering-design.md` DEC-JL-4) covers `List[<sum>]` and a bare
+# sum FIELD, not a bare sum used directly as a spawned task's OWN return
+# type; this module never needs that (the DAP server's `main` runs to
+# completion on the calling thread with no engine — see modules/dap/dap.velo
+# — so nothing here ever crosses a task boundary with a `Json`), so it is a
+# residual gap this dogfood did not need to close, not a claim that it is
+# closed. What JL-S2 DID find and fix, because `parse`'s own signature needs
+# it: a fallible task's return type `T ! E` did not admit a bare sum/protocol
+# T (`ctype_of_type`'s `VELO_LT_ERRUNION` arm, codegen.c) — a gap distinct
+# from DEC-JL-4's container/field scope, caught by this module's own `parse
+# -> Json ! JsonError` the moment JL-S1/JL-S3 made the shape otherwise
+# reachable. That admission is a same-task, synchronous `!` propagation
+# only (never a spawn/await), so it needed no deep-copy machinery — see the
+# fix's own comment in codegen.c for the argument.
+#
+# NAMING (`docs/lang/naming.md` R18), RE-ARGUED FOR THE DOM (the original
+# ruling was argued from the FLAT shape and is re-examined here per JL-S2,
+# not reversed): `parse`/`JsonError`/`JsonWriter` are unchanged from before.
+# Python's `loads`/`dumps` are STILL REJECTED FOR CAUSE, and the DOM makes
+# the original argument STRONGER rather than weaker: R3's borrowed-name
+# principle asks whether the semantics match, and `json.loads` returns
+# Python's DYNAMIC nested values (any type, checked at run time) while
+# `parse` returns a STATICALLY typed `Json` sum whose every read is
+# `match`-checked at compile time — further from `loads`' semantics than the
+# flat table's handle-plus-queries shape was, not closer to it. `JsonDoc`/
+# `JNode` are GONE (there is no handle and no node table left to name).
+# `obj_get`/`arr_len`/`arr_at`/`is_null` move from `JsonDoc` METHODS to free
+# TASKS, because a sum type carries no methods (R11's shape test — "a lookup
+# structure indexed by node id" — no longer applies: a `Json` is the value
+# itself, not an index into one); `obj_key` is dropped entirely, since
+# `JEntry.key` is a plain field read once `JObj.entries` is in hand.
+"""json: parse JSON into a recursive Json tree, and build JSON with an
+escaping writer.
+
+@author Velo"""
+
+
+# A parsed or hand-built JSON value: one of the six kinds below. See the
+# module docstring for the shape (DEC-JL-5(b)) and the "match first, plus a
+# small query set" access pattern.
+type Json = JNull | JBool | JNum | JStr | JArr | JObj
+
+
+struct JNull:
+    """The JSON `null` value. Carries no fields — never confuse this with a
+    bare `None`, which is a programmer error inside a `Json` tree (see the
+    module docstring's wrong-kind-faults section)."""
+
+
+struct JBool:
+    """A JSON boolean."""
+    v: bool
+
+
+struct JNum:
+    """A JSON number, holding its ORIGINAL source text (see the module
+    docstring on why) rather than a decoded int/float. Read it with
+    `as_int`/`as_float`."""
+    text: str
+
+
+struct JStr:
+    """A JSON string, already unescaped (see `as_str`)."""
+    v: str
+
+
+struct JArr:
+    """A JSON array: its elements, in source order. Never contains a bare
+    `None` element (a programmer error — see the module docstring)."""
+    items: List[Json]
+
+
+struct JEntry:
+    """One member of a `JObj`: `key` paired with `value`, in the object's
+    declaration order (a `List`, not a `Dict` — see the module docstring on
+    why order matters here)."""
+    key: str
+    value: Json
+
+
+struct JObj:
+    """A JSON object: its members, in source order. `value` is never a bare
+    `None` (a programmer error — see the module docstring)."""
+    entries: List[JEntry]
+
+
+error struct JsonError:
+    """A JSON syntax error. `pos` is the 0-based BYTE offset into the parsed
+    text where the problem was found (at or just after the offending
+    character, never past the end of the text)."""
+    msg: str
+    pos: int
+
+
+error struct JsonPathError:
+    """Valid JSON that is not the shape a path accessor asked for: a missing
+    key, an index out of range, or a value of another kind. `path` is the
+    JSON path where it went wrong (`$.user.name`, `$.items[3]`), and `msg`
+    says what went wrong there, the path included ("expected string, got
+    number at $.user.name"). A missing key and a JSON `null` stay apart: the
+    first is "missing key", the second is the kind `null`."""
+    msg: str
+    path: str
+
+
+task _kind_name(v: Json) -> str:
+    """The JSON name of `v`'s kind, for a wrong-kind message: `None` (never
+    built by `parse`) names itself."""
+    match v:
+        case JNull():
+            return "null"
+        case JBool(b):
+            return "bool"
+        case JNum(text):
+            return "number"
+        case JStr(s):
+            return "string"
+        case JArr(items):
+            return "array"
+        case JObj(entries):
+            return "object"
+        case _:
+            return "None"
+
+
+task _fault_wrong_kind(want: str, v: Json):
+    """FAULTS with "json: expected <want>, got <kind of v>": the module's
+    "wrong kind faults, never a silent zero" contract (see the module
+    docstring). Every accessor's `case _:` arm, which also catches a bare
+    `None`, calls this and then returns an ignored placeholder to satisfy
+    "every path must return"."""
+    fault(f"json: expected {want}, got {_kind_name(v)}")
+
+
+task is_null(v: Json) -> bool:
+    """Whether `v` is the JSON `null` value — a tiny `match` wrapper for the
+    one query so common it earns a name of its own, the way `obj_get`/
+    `arr_len`/`arr_at` do; everything else stays a `match` (see the module
+    docstring)."""
+    match v:
+        case JNull():
+            return True
+        case _:
+            return False
+
+
+task obj_get(v: Json, key: str) -> Json:
+    """The value of `v`'s member named `key`, or `None` if `v` has no such
+    member — INCLUDING when `v` is not a `JObj` at all, which has no members.
+    Not a fault: a missing key is an ordinary "not found", not a programming
+    error (the same split the old flat table's `obj_get` documented). A
+    `Json` this module builds internally is never `None`, so `None` here is
+    an unambiguous "not found" — check with `== None`, or fold the check into
+    a `match`. Linear scan over `entries` — fine at DAP message sizes, the
+    shape this module was built for."""
+    match v:
+        case JObj(entries):
+            for e in entries:
+                if e.key == key:
+                    return e.value
+            return None
+        case _:
+            return None
+
+
+task arr_len(v: Json) -> int:
+    """The number of children of `v`: elements for a `JArr`, members for a
+    `JObj`, 0 for any other kind (including `None`) — a count is
+    well-defined at 0 even for the wrong kind, so this never faults."""
+    match v:
+        case JArr(items):
+            return len(items)
+        case JObj(entries):
+            return len(entries)
+        case _:
+            return 0
+
+
+task arr_at(v: Json, i: int) -> Json:
+    """Element `i` of `JArr` `v`. FAULTS (index out of range) if `i` is out
+    of bounds, and FAULTS with "json: expected array, got <kind>" if `v` is
+    not a `JArr` at all: check `arr_len`/match first if unsure."""
+    match v:
+        case JArr(items):
+            return items[i]
+        case _:
+            _fault_wrong_kind("array", v)
+            return JNull()
+
+
+task as_str(v: Json) -> str:
+    """`v`'s string value. FAULTS if `v` is not a `JStr` — check with a
+    `match` first if unsure."""
+    match v:
+        case JStr(s):
+            return s
+        case _:
+            _fault_wrong_kind("string", v)
+            return ""
+
+
+task as_bool(v: Json) -> bool:
+    """`v`'s bool value. FAULTS if `v` is not a `JBool`."""
+    match v:
+        case JBool(b):
+            return b
+        case _:
+            _fault_wrong_kind("bool", v)
+            return False
+
+
+task as_int(v: Json) -> int:
+    """`v`'s number, read as an int: a fraction or exponent (if any) is
+    ignored — DAP's own numbers (line, column, seq) are always plain
+    integers, and this module does not claim more. WRAPS on int64 overflow
+    like every velo int (see the module docstring); `serialize` never routes
+    a `JNum` through this, so a big integer still round-trips exactly.
+    FAULTS if `v` is not a `JNum`."""
+    match v:
+        case JNum(text):
+            return _digits_to_int(text)
+        case _:
+            _fault_wrong_kind("number", v)
+            return 0
+
+
+task as_float(v: Json) -> float:
+    """`v`'s number, read as a float (fraction and exponent honoured).
+    FAULTS if `v` is not a `JNum`."""
+    match v:
+        case JNum(text):
+            return _text_to_float(text)
+        case _:
+            _fault_wrong_kind("number", v)
+            return 0.0
+
+
+# PATH ACCESSORS: `get_*(v, path)` read the value at `path` below `v` and
+# answer a `JsonPathError` naming the path when the JSON is not that shape. A
+# path is `$` followed by steps: `.key` (a key up to the next `.` or `[`,
+# taken literally otherwise), `[i]` (an array index, digits only) or
+# `["key"]` (any key, empty included, not holding a `"`). A repeated key
+# reads its first member, as `obj_get` does. The whole path is checked before
+# the walk, so a malformed path FAULTS whatever the document holds: it is a
+# programmer error, like a bad regex. Offsets in the fault are byte offsets.
+
+
+struct _PathStep:
+    """One step of a parsed path: a key or an index, and the byte offset
+    where the step ends (the path up to there names it)."""
+    is_index: bool
+    key: str
+    index: int
+    end: int
+
+
+task _path_fault(path: str, at: int, why: str):
+    """FAULTS: `path` is not a JSON path."""
+    fault(f"json: malformed path '{path}' at byte offset {at}: {why}")
+
+
+task _digits(path: str, lo: int, hi: int) -> int:
+    """The index spelled by path[lo:hi], which must be all digits and fit an
+    int."""
+    if hi <= lo:
+        _path_fault(path, lo, "an index needs digits")
+    mut n: int = 0
+    for i in range(lo, hi):
+        d = ord(path[i]) - ord("0")
+        if d < 0 or d > 9:
+            _path_fault(path, i, "an index is digits only")
+        if n > (9223372036854775807 - d) // 10:
+            _path_fault(path, lo, "an index is too large")
+        n = n * 10 + d
+    return n
+
+
+task _path_steps(path: str) -> List[_PathStep]:
+    """`path` parsed into its steps; FAULTS if it is malformed."""
+    n = len(path)
+    if n == 0 or path[0] != "$":
+        _path_fault(path, 0, "a path starts with '$'")
+    mut steps: List[_PathStep] = []
+    mut i: int = 1
+    while i < n:
+        c = path[i]
+        if c == ".":
+            mut j: int = i + 1
+            while j < n and path[j] != "." and path[j] != "[":
+                j = j + 1
+            if j == i + 1:
+                _path_fault(path, i, "an empty key")
+            steps.append(_PathStep(False, path[i + 1:j], 0, j))
+            i = j
+        elif c == "[":
+            if i + 1 < n and path[i + 1] == "\"":
+                mut j: int = i + 2
+                while j < n and path[j] != "\"":
+                    j = j + 1
+                if j + 1 >= n or path[j + 1] != "]":
+                    _path_fault(path, i, "an unclosed [\"key\"]")
+                steps.append(_PathStep(False, path[i + 2:j], 0, j + 2))
+                i = j + 2
+            else:
+                mut j: int = i + 1
+                while j < n and path[j] != "]":
+                    j = j + 1
+                if j >= n:
+                    _path_fault(path, i, "an unclosed [index]")
+                steps.append(_PathStep(True, "", _digits(path, i + 1, j),
+                                       j + 1))
+                i = j + 1
+        else:
+            _path_fault(path, i, "a step starts with '.' or '['")
+    return steps
+
+
+task get(v: Json, path: str) -> Json ! JsonPathError:
+    """The value at `path` below `v` (`$` is `v` itself); a present JSON
+    `null` is `JNull()`. Fails with the path where a key is missing, an
+    index is out of range, or a step meets the wrong kind; FAULTS if `path`
+    is malformed, whatever `v` holds."""
+    steps = _path_steps(path)
+    mut cur: Json = v
+    mut here: int = 1
+    for st in steps:
+        match cur:
+            case JObj(entries):
+                if st.is_index:
+                    fail JsonPathError(
+                        f"expected array, got object at {path[0:here]}",
+                        path[0:here])
+                mut found: bool = False
+                for e in entries:
+                    if not found and e.key == st.key:
+                        cur = e.value
+                        found = True
+                if not found:
+                    fail JsonPathError(f"missing key at {path[0:st.end]}",
+                                       path[0:st.end])
+            case JArr(items):
+                if not st.is_index:
+                    fail JsonPathError(
+                        f"expected object, got array at {path[0:here]}",
+                        path[0:here])
+                if st.index < 0 or st.index >= len(items):
+                    fail JsonPathError(
+                        f"index {st.index} out of range (length {len(items)}) at {path[0:st.end]}",
+                        path[0:st.end])
+                cur = items[st.index]
+            case _:
+                want = "array" if st.is_index else "object"
+                fail JsonPathError(
+                    f"expected {want}, got {_kind_name(cur)} at {path[0:here]}",
+                    path[0:here])
+        here = st.end
+    return cur
+
+
+task _wrong(want: str, v: Json, path: str) -> JsonPathError:
+    """The error a typed getter answers for a value of another kind."""
+    return JsonPathError(f"expected {want}, got {_kind_name(v)} at {path}",
+                         path)
+
+
+task get_str(v: Json, path: str) -> str ! JsonPathError:
+    """The string at `path` (see `get`)."""
+    w = get(v, path) !
+    match w:
+        case JStr(s):
+            return s
+        case _:
+            fail _wrong("string", w, path)
+
+
+task get_int(v: Json, path: str) -> int ! JsonPathError:
+    """The number at `path`, read as `as_int` reads it (see `get`)."""
+    w = get(v, path) !
+    match w:
+        case JNum(text):
+            return _digits_to_int(text)
+        case _:
+            fail _wrong("number", w, path)
+
+
+task get_float(v: Json, path: str) -> float ! JsonPathError:
+    """The number at `path`, read as `as_float` reads it (see `get`)."""
+    w = get(v, path) !
+    match w:
+        case JNum(text):
+            return _text_to_float(text)
+        case _:
+            fail _wrong("number", w, path)
+
+
+task get_bool(v: Json, path: str) -> bool ! JsonPathError:
+    """The bool at `path` (see `get`)."""
+    w = get(v, path) !
+    match w:
+        case JBool(b):
+            return b
+        case _:
+            fail _wrong("bool", w, path)
+
+
+task get_arr(v: Json, path: str) -> List[Json] ! JsonPathError:
+    """The elements of the array at `path` (see `get`)."""
+    w = get(v, path) !
+    match w:
+        case JArr(items):
+            return items
+        case _:
+            fail _wrong("array", w, path)
+
+
+task get_obj(v: Json, path: str) -> List[JEntry] ! JsonPathError:
+    """The members of the object at `path`, in source order (see `get`)."""
+    w = get(v, path) !
+    match w:
+        case JObj(entries):
+            return entries
+        case _:
+            fail _wrong("object", w, path)
+
+
+# TYPED DECODE AND ENCODE: `@derive[json]` on a struct, an enum or a sum type
+# mints `T.from_json(v, strict=False) -> T ! JsonPathError` and `x.to_json()
+# -> Json`, and the front doors `decode[T](text, strict=False) -> T !
+# JsonError | JsonPathError` and `encode(v) -> str`
+# (`serialize(v.to_json())`), both expanded at the call site into tasks minted
+# per type (typecheck_derive_json.c). The derived code is ordinary velo calling
+# the `_dj_*` / `_ej_*` tasks below; the checker lets a derived body reach
+# them.
+
+
+task _dj_obj(v: Json, path: str) -> List[JEntry] ! JsonPathError:
+    """The members of object `v`, or the error naming `path`."""
+    match v:
+        case JObj(entries):
+            return entries
+        case _:
+            fail _wrong("object", v, path)
+
+
+task _dj_member(es: List[JEntry], key: str) -> Json:
+    """The value of the first member named `key`, or None when there is
+    none (a present JSON null is `JNull()`)."""
+    for e in es:
+        if e.key == key:
+            return e.value
+    return None
+
+
+task _dj_req(es: List[JEntry], key: str, path: str) -> Json ! JsonPathError:
+    """The value of the member named `key` of the object at `path`, or a
+    "missing key" error."""
+    w = _dj_member(es, key)
+    if w == None:
+        p = _dj_key_path(path, key)
+        fail JsonPathError(f"missing key at {p}", p)
+    return w
+
+
+task _dj_absent(w: Json) -> bool:
+    """Whether a member is missing (None) or a JSON null."""
+    if w == None:
+        return True
+    return is_null(w)
+
+
+task _dj_key_path(path: str, key: str) -> str:
+    """`path` extended by member `key`: `.key` when the key reads back as
+    one step, else `["key"]` (a key holding `"` keeps the `.` form)."""
+    mut plain: bool = len(key) > 0
+    for c in key:
+        if c == "." or c == "[" or c == "]" or c == "\"" or c == " ":
+            plain = False
+    if plain or "\"" in key:
+        return path + "." + key
+    return path + "[\"" + key + "\"]"
+
+
+task _dj_known(es: List[JEntry], known: List[str], tag: str,
+               path: str) -> None ! JsonPathError:
+    """Fails naming the first member of `es` whose key is not in `known`
+    (the `strict=True` rule). A non-empty `tag` is the key a sum type's
+    variant is told by, known too."""
+    for e in es:
+        if not (e.key in known) and (tag == "" or e.key != tag):
+            p = _dj_key_path(path, e.key)
+            fail JsonPathError(f"unknown key at {p}", p)
+    return None
+
+
+task _dj_str(v: Json, path: str) -> str ! JsonPathError:
+    """The string `v`, or the error naming `path`."""
+    match v:
+        case JStr(s):
+            return s
+        case _:
+            fail _wrong("string", v, path)
+
+
+task _dj_bool(v: Json, path: str) -> bool ! JsonPathError:
+    """The bool `v`, or the error naming `path`."""
+    match v:
+        case JBool(b):
+            return b
+        case _:
+            fail _wrong("bool", v, path)
+
+
+task _dj_float(v: Json, path: str) -> float ! JsonPathError:
+    """The number `v` as a float, or the error naming `path`."""
+    match v:
+        case JNum(text):
+            match float(text):
+                case ValueError(_, _):
+                    fail JsonPathError(f"expected number, got {text} at {path}",
+                                       path)
+                case x:
+                    return x
+        case _:
+            fail _wrong("number", v, path)
+
+
+task _dj_int(v: Json, path: str) -> int ! JsonPathError:
+    """The number `v` as an int: a fraction, an exponent or a value outside
+    the int range is an error naming `path`, never a silent truncation."""
+    match v:
+        case JNum(text):
+            neg: bool = len(text) > 0 and text[0] == "-"
+            digits: str = text[1:] if neg else text
+            for c in digits:
+                if not c.isdigit():
+                    fail JsonPathError(
+                        f"expected integer, got {text} at {path}", path)
+            limit: str = "9223372036854775808" if neg else "9223372036854775807"
+            if len(digits) > 19 or (len(digits) == 19 and digits > limit):
+                fail JsonPathError(
+                    f"integer {text} out of range at {path}", path)
+            return _digits_to_int(text)
+        case _:
+            fail _wrong("number", v, path)
+
+
+task _dj_arr(v: Json, path: str) -> List[Json] ! JsonPathError:
+    """The elements of array `v`, or the error naming `path`."""
+    match v:
+        case JArr(items):
+            return items
+        case _:
+            fail _wrong("array", v, path)
+
+
+task _ej_float(x: float) -> Json:
+    """`x` as a JSON number (`_ej_float_text`)."""
+    return JNum(_ej_float_text(x))
+
+
+task _ej_float_text(x: float) -> str:
+    """`x` as JSON number text. FAULTS on nan or an infinity, which JSON
+    has no spelling for."""
+    s = str(x)
+    if x != x or s == "inf" or s == "-inf":
+        fault(f"json: cannot encode {s}: JSON has no nan or infinity")
+    return s
+
+
+task serialize(v: Json, *, max_depth: int = 512) -> str:
+    """Render `v` back to single-line JSON text. A `JNum` re-emits its
+    ORIGINAL source digits verbatim (never routed through `as_int`/
+    `as_float`), so round-tripping a big integer or an exponent loses
+    nothing even though reading it as an int can still wrap. FAULTS (via
+    `_write_value`'s `case _:`) if `v`, or any element/member value nested
+    inside it, is a bare `None` — the module's "never a silent zero"
+    contract, extended to the DOM's own new way to hold a wrong kind. It
+    also FAULTS on arrays and objects nested more than `max_depth` deep
+    (parse's bound and default), so a hand-built tree cannot run the
+    recursion out of stack; a negative `max_depth` faults too. Native
+    code's own limit is the thread's C stack, so a much higher
+    `max_depth` can end a native program with `call depth exceeded`
+    where the VM still serializes."""
+    if max_depth < 0:
+        fault(f"json: max_depth must not be negative ({max_depth})")
+    mut w: JsonWriter = make_writer()
+    _write_value(w, v, 0, max_depth)
+    return w.text()
+
+
+struct JsonWriter:
+    """Builds a JSON text incrementally, comma/colon-correct and with
+    escaping handled for you. Two method families, told apart by which
+    JSON context they write into: `elem_*` for an ARRAY element (or the
+    one top-level value), `member_*` for an OBJECT member (key and value
+    together, or `member_obj_begin`/`member_arr_begin` to open a nested
+    container under a key). Every `*_begin` must be matched by the plain
+    `obj_end`/`arr_end` in the right order — the writer does not check
+    balance, so an unmatched call yields a syntactically invalid document,
+    exactly as an unbalanced hand-built string would. Build with
+    `make_writer`; read the result with `text`."""
+    out: str
+    counts: List[int]
+
+    def _bump(mut self):
+        """The comma/count bookkeeping shared by every `elem_*` call and
+        every `*_begin` (both open- and member-shaped): a comma before any
+        child but the first in the innermost open container, then that
+        container's count goes up by one. A no-op at the top level (before
+        the first `*_begin`/`elem_*`, `counts` is empty)."""
+        d: int = len(self.counts)
+        if d > 0:
+            n: int = self.counts[d - 1]
+            if n > 0:
+                self.out = self.out + ","
+            self.counts[d - 1] = n + 1
+
+    def obj_begin(mut self):
+        """Open an object as an array element / the top-level value."""
+        self._bump()
+        self.out = self.out + "{"
+        self.counts.append(0)
+
+    def obj_end(mut self):
+        """Close the innermost open object (or array — the two share no
+        state, so a mismatched `arr_begin`/`obj_end` pair still balances
+        the brackets; it is the caller's job to keep them honest)."""
+        self.out = self.out + "}"
+        self.counts.pop()
+
+    def arr_begin(mut self):
+        """Open an array as an array element / the top-level value."""
+        self._bump()
+        self.out = self.out + "["
+        self.counts.append(0)
+
+    def arr_end(mut self):
+        """Close the innermost open array. See `obj_end`'s note."""
+        self.out = self.out + "]"
+        self.counts.pop()
+
+    def elem_str(mut self, s: str):
+        """Write `s` as an array element / the top-level value."""
+        self._bump()
+        self.out = self.out + "\"" + _escape_str(s) + "\""
+
+    def elem_int(mut self, v: int):
+        """Write int `v` as an array element / the top-level value."""
+        self._bump()
+        self.out = self.out + str(v)
+
+    def elem_float(mut self, v: float):
+        """Write float `v` as an array element / the top-level value."""
+        self._bump()
+        self.out = self.out + str(v)
+
+    def elem_bool(mut self, v: bool):
+        """Write bool `v` as an array element / the top-level value."""
+        self._bump()
+        self.out = self.out + _bool_text(v)
+
+    def elem_null(mut self):
+        """Write JSON `null` as an array element / the top-level value."""
+        self._bump()
+        self.out = self.out + "null"
+
+    def elem_raw(mut self, text: str):
+        """Write `text` VERBATIM as an array element / the top-level value
+        — no quoting, no escaping. An escape hatch for a value already
+        known to be valid JSON syntax (`serialize` uses it to re-emit a
+        `JNum`'s exact source digits); passing anything else produces
+        invalid JSON, same as `elem_str` would if it did not escape."""
+        self._bump()
+        self.out = self.out + text
+
+    def member_str(mut self, k: str, s: str):
+        """Write object member `k`: `s` (a string value)."""
+        self._bump()
+        head: str = "\"" + _escape_str(k) + "\":\""
+        self.out = self.out + head + _escape_str(s) + "\""
+
+    def member_int(mut self, k: str, v: int):
+        """Write object member `k`: `v` (an int value)."""
+        self._bump()
+        self.out = self.out + "\"" + _escape_str(k) + "\":" + str(v)
+
+    def member_float(mut self, k: str, v: float):
+        """Write object member `k`: `v` (a float value)."""
+        self._bump()
+        self.out = self.out + "\"" + _escape_str(k) + "\":" + str(v)
+
+    def member_bool(mut self, k: str, v: bool):
+        """Write object member `k`: `v` (a bool value)."""
+        self._bump()
+        self.out = self.out + "\"" + _escape_str(k) + "\":" + _bool_text(v)
+
+    def member_null(mut self, k: str):
+        """Write object member `k`: `null`."""
+        self._bump()
+        self.out = self.out + "\"" + _escape_str(k) + "\":null"
+
+    def member_raw(mut self, k: str, text: str):
+        """Write object member `k`: `text` VERBATIM (see `elem_raw`)."""
+        self._bump()
+        self.out = self.out + "\"" + _escape_str(k) + "\":" + text
+
+    def member_obj_begin(mut self, k: str):
+        """Open a nested object as member `k`'s value; close with the
+        plain `obj_end`."""
+        self._bump()
+        self.out = self.out + "\"" + _escape_str(k) + "\":{"
+        self.counts.append(0)
+
+    def member_arr_begin(mut self, k: str):
+        """Open a nested array as member `k`'s value; close with the
+        plain `arr_end`."""
+        self._bump()
+        self.out = self.out + "\"" + _escape_str(k) + "\":["
+        self.counts.append(0)
+
+    def text(self) -> str:
+        """The JSON text built so far."""
+        return self.out
+
+
+task make_writer() -> JsonWriter:
+    """A new, empty writer — start with `obj_begin`/`arr_begin`, or a bare
+    `elem_*` call for a lone top-level scalar."""
+    return JsonWriter("", [])
+
+
+task _bool_text(v: bool) -> str:
+    """JSON's lowercase spelling for `v` — velo's own `True`/`False` (R1)
+    is never valid JSON syntax."""
+    if v:
+        return "true"
+    return "false"
+
+
+task _escape_str(s: str) -> str:
+    """`s`, JSON-escaped, WITHOUT the surrounding quotes. Bytes 0x20..0x7E
+    other than `"`/`\\` pass through unchanged, and so does every byte
+    0x80..0xFF — `s` is UTF-8, and a continuation byte is never one of the
+    ASCII characters this function special-cases, so passing it through
+    reproduces the original multi-byte sequence exactly. Every other
+    control character (0x00..0x1F, minus the six with a short escape) goes
+    out as `\\u00XX` (R17's `f"\\u{o:04x}"`)."""
+    mut out: str = ""
+    mut i: int = 0
+    n: int = len(s)
+    while i < n:
+        c: str = s[i]
+        o: int = ord(c)
+        if c == "\"":
+            out = out + "\\\""
+        elif c == "\\":
+            out = out + "\\\\"
+        elif o == 8:
+            out = out + "\\b"
+        elif o == 9:
+            out = out + "\\t"
+        elif o == 10:
+            out = out + "\\n"
+        elif o == 12:
+            out = out + "\\f"
+        elif o == 13:
+            out = out + "\\r"
+        elif o < 32:
+            out = out + f"\\u{o:04x}"
+        else:
+            out = out + c
+        i += 1
+    return out
+
+
+task _check_depth(depth: int, max_depth: int):
+    """FAULT when `depth` open containers pass `max_depth`."""
+    if depth > max_depth:
+        fault(f"json: serialize nested deeper than max_depth ({max_depth})")
+
+
+task _write_value(mut w: JsonWriter, v: Json, depth: int, max_depth: int):
+    """Write `v` as an array element / the top-level value, recursing into
+    any children. See the module docstring: a bare `None` (matching no
+    named variant) FAULTS here, the same as any other wrong kind."""
+    match v:
+        case JNull():
+            w.elem_null()
+        case JBool(b):
+            w.elem_bool(b)
+        case JNum(text):
+            w.elem_raw(text)
+        case JStr(s):
+            w.elem_str(s)
+        case JArr(items):
+            _check_depth(depth + 1, max_depth)
+            w.arr_begin()
+            for it in items:
+                _write_value(w, it, depth + 1, max_depth)
+            w.arr_end()
+        case JObj(entries):
+            _check_depth(depth + 1, max_depth)
+            w.obj_begin()
+            for e in entries:
+                _write_member(w, e.key, e.value, depth + 1, max_depth)
+            w.obj_end()
+        case _:
+            fault("json: serialize met a bare None in the tree; " +
+                  "JSON null is JNull()")
+
+
+task _write_member(mut w: JsonWriter, key: str, v: Json, depth: int,
+                   max_depth: int):
+    """Write `v` as an OBJECT member named `key`, recursing into any
+    children. `_write_value`'s sibling — see there for why `JNum` bypasses
+    `as_int`/`as_float`, and for the `None`/wrong-kind fault."""
+    match v:
+        case JNull():
+            w.member_null(key)
+        case JBool(b):
+            w.member_bool(key, b)
+        case JNum(text):
+            w.member_raw(key, text)
+        case JStr(s):
+            w.member_str(key, s)
+        case JArr(items):
+            _check_depth(depth + 1, max_depth)
+            w.member_arr_begin(key)
+            for it in items:
+                _write_value(w, it, depth + 1, max_depth)
+            w.arr_end()
+        case JObj(entries):
+            _check_depth(depth + 1, max_depth)
+            w.member_obj_begin(key)
+            for e in entries:
+                _write_member(w, e.key, e.value, depth + 1, max_depth)
+            w.obj_end()
+        case _:
+            fault("json: serialize met a bare None in the tree; " +
+                  "JSON null is JNull()")
+
+
+task _digits_to_int(text: str) -> int:
+    """The integer part of number lexeme `text` (JSON number grammar: an
+    optional '-', digits, an optional '.digits', an optional exponent) —
+    the fraction and exponent are IGNORED, not evaluated; see `as_int`'s
+    docstring. WRAPS on overflow like every velo int (no digit-count cap —
+    a query accessor faults on the wrong KIND but never on a value merely
+    being large)."""
+    mut i: int = 0
+    n: int = len(text)
+    mut neg: bool = False
+    if i < n and text[i] == "-":
+        neg = True
+        i += 1
+    mut v: int = 0
+    while i < n and text[i].isdigit():
+        v = v * 10 + (ord(text[i]) - 48)
+        i += 1
+    if neg:
+        return 0 - v
+    return v
+
+
+task _text_to_float(text: str) -> float:
+    """`text` (JSON number grammar, as `_digits_to_int`) converted to a
+    float, fraction and exponent included. Never fails — `text` is only
+    ever a lexeme this module's own scanner already validated."""
+    mut i: int = 0
+    n: int = len(text)
+    mut neg: bool = False
+    if i < n and text[i] == "-":
+        neg = True
+        i += 1
+    mut mantissa: float = 0.0
+    while i < n and text[i].isdigit():
+        mantissa = mantissa * 10.0 + float(ord(text[i]) - 48)
+        i += 1
+    if i < n and text[i] == ".":
+        i += 1
+        mut frac: float = 0.1
+        while i < n and text[i].isdigit():
+            mantissa = mantissa + float(ord(text[i]) - 48) * frac
+            frac = frac / 10.0
+            i += 1
+    mut exp: int = 0
+    mut exp_neg: bool = False
+    if i < n and (text[i] == "e" or text[i] == "E"):
+        i += 1
+        if i < n and (text[i] == "+" or text[i] == "-"):
+            exp_neg = text[i] == "-"
+            i += 1
+        while i < n and text[i].isdigit():
+            exp = exp * 10 + (ord(text[i]) - 48)
+            i += 1
+    mut result: float = mantissa
+    mut k: int = 0
+    if exp_neg:
+        while k < exp:
+            result = result / 10.0
+            k += 1
+    else:
+        while k < exp:
+            result = result * 10.0
+            k += 1
+    if neg:
+        return 0.0 - result
+    return result
+
+
+struct _Parser:
+    """Recursive-descent JSON scanner: `text`/`n`/`pos` are the cursor.
+    Builds `Json` VALUES directly and recursively — no flat table, no
+    scalar side-tables (see the module docstring). Module-private —
+    `parse` is the only public entry point. `depth` counts the arrays and
+    objects open at the cursor; one more than `max_depth` is refused, so
+    the recursion stays bounded on both backends."""
+    text: str
+    n: int
+    pos: int
+    max_depth: int
+    depth: int
+
+    def _at_end(self) -> bool:
+        """Whether the cursor has consumed all of `text`."""
+        return self.pos >= self.n
+
+    def _peek(self) -> str:
+        """The character at the cursor. Callers check `_at_end` first —
+        this FAULTS (index out of range) past the end, same as indexing a
+        `str` anywhere else."""
+        return self.text[self.pos]
+
+    def _advance(mut self) -> str:
+        """The character at the cursor, then step past it."""
+        c: str = self.text[self.pos]
+        self.pos += 1
+        return c
+
+    def _skip_ws(mut self):
+        """Advance past any run of JSON whitespace (space, tab, LF, CR) at
+        the cursor."""
+        while not self._at_end():
+            c: str = self._peek()
+            if c == " " or c == "\t" or c == "\n" or c == "\r":
+                self._advance()
+            else:
+                break
+
+    def _expect_word(mut self, word: str) -> bool ! JsonError:
+        """Consume `word` literally (for `true`/`false`/`null`), starting
+        at the cursor. Returns True (the C backend does not lower a
+        fallible task whose ok half is `None` — CT_OTHER, not one of
+        `codegen.c`'s CT_ERRUNION-admitted ok types — so this returns a
+        bool purely to stay in the native-lowerable shape; callers
+        discard it)."""
+        start: int = self.pos
+        mut i: int = 0
+        n: int = len(word)
+        while i < n:
+            if self._at_end() or self._peek() != word[i]:
+                fail JsonError(f"expected '{word}'", start)
+            self._advance()
+            i += 1
+        return True
+
+    def _parse_string_text(mut self) -> str ! JsonError:
+        """Scan a quoted JSON string starting at the opening `"` (the
+        cursor must be ON it) and return its UNESCAPED content, leaving
+        the cursor just past the closing `"`. Shared by object keys and
+        STRING values — JSON draws no distinction between the two.
+
+        Lone surrogates (`\\uD800`..`\\uDFFF` with no partner) are a clean
+        `JsonError`, not a fault: this module does not join UTF-16
+        surrogate pairs, so a codepoint in that range can never be turned
+        into a valid `char`. Every OTHER `\\uXXXX` (the whole BMP minus
+        surrogates) round-trips through `char`/`str`."""
+        start_pos: int = self.pos
+        self._advance()
+        mut out: str = ""
+        while True:
+            if self._at_end():
+                fail JsonError("unterminated string", start_pos)
+            c: str = self._advance()
+            if c == "\"":
+                return out
+            if c == "\\":
+                if self._at_end():
+                    fail JsonError("unterminated escape", self.pos)
+                esc_pos: int = self.pos - 1
+                e: str = self._advance()
+                if e == "\"":
+                    out = out + "\""
+                elif e == "\\":
+                    out = out + "\\"
+                elif e == "/":
+                    out = out + "/"
+                elif e == "b":
+                    out = out + chr(8)
+                elif e == "f":
+                    out = out + chr(12)
+                elif e == "n":
+                    out = out + chr(10)
+                elif e == "r":
+                    out = out + chr(13)
+                elif e == "t":
+                    out = out + chr(9)
+                elif e == "u":
+                    cp: int = self._parse_hex4()!
+                    if cp >= 55296 and cp <= 57343:
+                        fail JsonError("lone UTF-16 surrogate in \\u escape",
+                                       esc_pos)
+                    out = out + str(char(cp))
+                else:
+                    fail JsonError(f"bad escape '\\{e}'", esc_pos)
+            else:
+                cc: int = ord(c)
+                if cc < 32:
+                    fail JsonError("control character in string literal",
+                                   self.pos - 1)
+                out = out + c
+        # Unreachable (the loop's only exits are the `return` above and the
+        # `fail`s throughout) but required: the checker does not treat
+        # `while True:` as an unconditional loop for return-coverage.
+        return out
+
+    def _parse_hex4(mut self) -> int ! JsonError:
+        """Four hex digits right after a `\\u`, as the code point they
+        spell."""
+        mut v: int = 0
+        mut i: int = 0
+        while i < 4:
+            if self._at_end():
+                fail JsonError("truncated \\u escape", self.pos)
+            c: str = self._advance()
+            d: int = _hex_digit(c)
+            if d < 0:
+                fail JsonError(f"bad hex digit '{c}' in \\u escape",
+                               self.pos - 1)
+            v = v * 16 + d
+            i += 1
+        return v
+
+    def _number(mut self) -> Json ! JsonError:
+        """Scan a NUMBER token (JSON grammar: an optional '-', digits, an
+        optional '.digits', an optional exponent) and record its RAW
+        source text (see the module docstring's note on why)."""
+        start: int = self.pos
+        if not self._at_end() and self._peek() == "-":
+            self._advance()
+        if self._at_end() or not self._peek().isdigit():
+            fail JsonError("invalid number", start)
+        if self._peek() == "0":
+            self._advance()
+        else:
+            while not self._at_end() and self._peek().isdigit():
+                self._advance()
+        if not self._at_end() and self._peek() == ".":
+            self._advance()
+            if self._at_end() or not self._peek().isdigit():
+                fail JsonError("expected a digit after '.' in number",
+                               self.pos)
+            while not self._at_end() and self._peek().isdigit():
+                self._advance()
+        if not self._at_end() and (self._peek() == "e" or self._peek() == "E"):
+            self._advance()
+            if not self._at_end() and (self._peek() == "+" or self._peek() == "-"):
+                self._advance()
+            if self._at_end() or not self._peek().isdigit():
+                fail JsonError("expected a digit in number exponent",
+                               self.pos)
+            while not self._at_end() and self._peek().isdigit():
+                self._advance()
+        text: str = self.text[start:self.pos]
+        return JNum(text)
+
+    def _string_value(mut self) -> Json ! JsonError:
+        """Scan a STRING node (a string used as a VALUE, not an object
+        key — see `_parse_string_text`)."""
+        s: str = self._parse_string_text()!
+        return JStr(s)
+
+    def _bool_literal(mut self, word: str, val: bool) -> Json ! JsonError:
+        """`true`/`false` share this shape; `val` is which of the two the
+        caller already knows it is scanning."""
+        matched: bool = self._expect_word(word)!
+        return JBool(val)
+
+    def _null_literal(mut self) -> Json ! JsonError:
+        """`null`."""
+        matched: bool = self._expect_word("null")!
+        return JNull()
+
+    def _open(mut self) -> bool ! JsonError:
+        """Enter an array or object, cursor on its opening bracket: refused
+        at that bracket past `max_depth` open containers."""
+        self.depth += 1
+        if self.depth > self.max_depth:
+            fail JsonError(f"nested deeper than max_depth ({self.max_depth})",
+                           self.pos)
+        self._advance()
+        return True
+
+    def _object(mut self) -> Json ! JsonError:
+        """Scan an OBJECT, cursor on its opening `{`, building `entries`
+        directly in declaration order."""
+        opened: bool = self._open()!
+        mut entries: List[JEntry] = []
+        self._skip_ws()
+        if not self._at_end() and self._peek() == "}":
+            self._advance()
+        else:
+            while True:
+                self._skip_ws()
+                if self._at_end() or self._peek() != "\"":
+                    fail JsonError("expected a string key", self.pos)
+                k: str = self._parse_string_text()!
+                self._skip_ws()
+                if self._at_end() or self._peek() != ":":
+                    fail JsonError("expected ':' after object key", self.pos)
+                self._advance()
+                v: Json = self._value()!
+                entries.append(JEntry(k, v))
+                self._skip_ws()
+                if self._at_end():
+                    fail JsonError("unterminated object", self.pos)
+                sep: str = self._advance()
+                if sep == "}":
+                    break
+                if sep != ",":
+                    fail JsonError("expected ',' or '}'", self.pos - 1)
+                self._skip_ws()
+                if not self._at_end() and self._peek() == "}":
+                    fail JsonError("trailing comma before '}'", self.pos)
+        self.depth -= 1
+        return JObj(entries)
+
+    def _array(mut self) -> Json ! JsonError:
+        """Scan an ARRAY, cursor on its opening `[`, building `items`
+        directly in source order."""
+        opened: bool = self._open()!
+        mut items: List[Json] = []
+        self._skip_ws()
+        if not self._at_end() and self._peek() == "]":
+            self._advance()
+        else:
+            while True:
+                v: Json = self._value()!
+                items.append(v)
+                self._skip_ws()
+                if self._at_end():
+                    fail JsonError("unterminated array", self.pos)
+                sep: str = self._advance()
+                if sep == "]":
+                    break
+                if sep != ",":
+                    fail JsonError("expected ',' or ']'", self.pos - 1)
+                self._skip_ws()
+                if not self._at_end() and self._peek() == "]":
+                    fail JsonError("trailing comma before ']'", self.pos)
+        self.depth -= 1
+        return JArr(items)
+
+    def _value(mut self) -> Json ! JsonError:
+        """Scan one JSON value of any kind at the cursor (after
+        whitespace) and return it."""
+        self._skip_ws()
+        if self._at_end():
+            fail JsonError("unexpected end of input", self.pos)
+        c: str = self._peek()
+        if c == "{":
+            return self._object()!
+        if c == "[":
+            return self._array()!
+        if c == "\"":
+            return self._string_value()!
+        if c == "t":
+            return self._bool_literal("true", True)!
+        if c == "f":
+            return self._bool_literal("false", False)!
+        if c == "n":
+            return self._null_literal()!
+        if c == "-" or c.isdigit():
+            return self._number()!
+        fail JsonError(f"unexpected character '{c}'", self.pos)
+
+
+task _hex_digit(c: str) -> int:
+    """`c`'s value as a hex digit (case-insensitive), or -1 if it is not
+    one."""
+    o: int = ord(c)
+    if o >= 48 and o <= 57:
+        return o - 48
+    if o >= 97 and o <= 102:
+        return o - 97 + 10
+    if o >= 65 and o <= 70:
+        return o - 65 + 10
+    return -1
+
+
+task parse(text: str, *, max_depth: int = 512) -> Json ! JsonError:
+    """Parse `text` as a single JSON value (object, array, string, number,
+    bool, or null — JSON's grammar allows any of these at the top level,
+    not only object/array) into a `Json` tree. Malformed input is a clean
+    `JsonError` naming the byte position, never a fault: an unterminated
+    string, a trailing comma, a bad `\\` escape, or input that ends
+    mid-value all take this path. Trailing non-whitespace after the one
+    top-level value is also rejected this way. So is nesting more than
+    `max_depth` arrays and objects deep, at the bracket that opens one too
+    many; a negative `max_depth` is refused at position 0. The default
+    512 is deeper than real documents go and keeps the parser's
+    recursion to a few hundred KB of stack: native code's limit is the
+    thread's C stack (about 20,000 levels on an 8 MB stack, an
+    eighth of that on a 1 MB one), so a much higher `max_depth` can end a
+    native program with `call depth exceeded` where the VM still parses."""
+    if max_depth < 0:
+        fail JsonError(f"max_depth must not be negative ({max_depth})", 0)
+    mut p: _Parser = _Parser(text, len(text), 0, max_depth, 0)
+    root: Json = p._value()!
+    p._skip_ws()
+    if p.pos != p.n:
+        fail JsonError("trailing data after JSON value", p.pos)
+    return root

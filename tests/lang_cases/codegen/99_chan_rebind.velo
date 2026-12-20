@@ -1,0 +1,513 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_chan_elem.c. This file: a received or minted
+# channel is released when its binding is rebound (gitea #1482 and #1673,
+# velo/lang/chan_bind_plan.h), this task's reference only, and never while a
+# copy of it lives.
+
+# @case chan_rebind_flat
+"""A long reply-channel server: every request carries a fresh reply channel.
+Each receive rebinds `r`, which releases the previous one, so the server's
+memory stays flat (it held one channel per request until it ended); a short
+client per request keeps the minter side flat too"""
+
+task rss_kb() -> int:
+    """the resident set in KiB (/proc/self/statm: the row runs on Linux
+    only; 4 KiB pages assumed, a larger page only loosens the bound), -1
+    where unreadable"""
+    match open("/proc/self/statm"):
+        case IoError(_, _):
+            return -1
+        case f:
+            for line in lines(f):
+                parts: List[str] = line.split(" ")
+                if len(parts) < 2:
+                    return -1
+                match int(parts[1]):
+                    case ValueError(_, _):
+                        return -1
+                    case pages:
+                        return pages * 4
+    return -1
+
+task server(reqs: Chan[Chan[int]], n: int) -> int:
+    """answers n requests; returns its RSS growth past the first tenth"""
+    mut i = 0
+    mut base = 0
+    while i < n:
+        r = recv(reqs)
+        send(r, i)
+        i += 1
+        if i == n / 10:
+            base = rss_kb()
+    return rss_kb() - base
+
+task client(reqs: Chan[Chan[int]]) -> int:
+    """asks once on a reply channel of its own"""
+    mine: Chan[int] = Chan()
+    send(reqs, mine)
+    return recv(mine)
+
+task main() -> None:
+    """20000 requests held about 8 MiB before the release; the bound is 2 MiB"""
+    n: int = 20000
+    reqs: Chan[Chan[int]] = Chan()
+    mut t = 0
+    mut g = 0
+    with Domain() as dom:
+        s = spawn server(reqs, n) inside dom
+        for k in range(n):
+            c = spawn client(reqs) inside dom
+            t += await c
+        g = await s
+    print(t, g >= 0 and g < 2048)
+
+# @case chan_rebind_shared
+"""Release drops the receiver's reference only: a channel two tasks received
+outlives the first one's rebind (the other still sends and receives on it,
+its minter gone), and a server rebinds before its clients have read the
+replies on the channels they sent"""
+
+task mint(a: Chan[Chan[int]], b: Chan[Chan[int]], spare: Chan[int]) -> None:
+    """mints one channel, hands it to both, then a spare to the first; ends"""
+    c: Chan[int] = Chan()
+    send(a, c)
+    send(b, c)
+    send(a, spare)
+
+task first(a: Chan[Chan[int]], go: Chan[int]) -> int:
+    """sends on the shared channel, rebinds away from it, lets the other on"""
+    mut r = recv(a)
+    send(r, 11)
+    r = recv(a)
+    send(r, 1)
+    send(go, 1)
+    return recv(r)
+
+task second(b: Chan[Chan[int]], go: Chan[int]) -> int:
+    """uses the shared channel only after the first task rebound its copy"""
+    mine = recv(b)
+    w = recv(go)
+    send(mine, 22)
+    return recv(mine) * 100 + recv(mine) + w
+
+task server(reqs: Chan[Chan[int]], n: int) -> int:
+    """replies, then at once takes the next request (the rebind) before the
+    previous client reads its reply"""
+    mut i = 0
+    while i < n:
+        r = recv(reqs)
+        send(r, i + 1)
+        i += 1
+    return i
+
+task late(reqs: Chan[Chan[int]], gate: Chan[int]) -> int:
+    """asks, then reads its reply only once the server served everyone"""
+    mine: Chan[int] = Chan()
+    send(reqs, mine)
+    g = recv(gate)
+    return recv(mine) + g
+
+task main() -> None:
+    """m"""
+    a: Chan[Chan[int]] = Chan()
+    b: Chan[Chan[int]] = Chan()
+    go: Chan[int] = Chan()
+    spare: Chan[int] = Chan()
+    with Domain() as dom:
+        spawn mint(a, b, spare) inside dom
+        f = spawn first(a, go) inside dom
+        s = spawn second(b, go) inside dom
+        rf = await f
+        rs = await s
+        print(rf, rs)
+    reqs: Chan[Chan[int]] = Chan()
+    gate: Chan[int] = Chan()
+    with Domain() as d2:
+        srv = spawn server(reqs, 3) inside d2
+        x = spawn late(reqs, gate) inside d2
+        y = spawn late(reqs, gate) inside d2
+        z = spawn late(reqs, gate) inside d2
+        served = await srv
+        for i in range(3):
+            send(gate, 100)
+        tx = await x
+        ty = await y
+        tz = await z
+        print(served, tx + ty + tz)
+
+# @case chan_rebind_contexts
+"""A received channel rebound in every block context: if/else arms, a nested
+loop, a match arm, a for over a channel, a Domain body, a select arm; and
+names whose value escapes keep the pool's hold (an alias, a list element, a
+spawn argument), each still used after the name was rebound (a lambda
+cannot capture a channel, nor a spawned task return one)"""
+
+task fill(up: Chan[Chan[int]], n: int, last: bool) -> None:
+    """sends n fresh channels up, the i-th holding i + 1; closes up if last"""
+    for i in range(n):
+        c: Chan[int] = Chan()
+        send(c, i + 1)
+        send(up, c)
+    if last:
+        close(up)
+
+task read(c: Chan[int]) -> int:
+    """reads one value"""
+    return recv(c)
+
+task idle() -> int:
+    """i"""
+    return 1
+
+task branches(up: Chan[Chan[int]], n: int) -> int:
+    """rebinds in if/else arms, a nested loop, a match arm"""
+    mut s = 0
+    for i in range(n):
+        if i % 2 == 0:
+            r = recv(up)
+            s += recv(r)
+        else:
+            r = recv(up)
+            s += recv(r) * 10
+    for j in range(2):
+        while True:
+            q = recv(up)
+            s += recv(q) * 100
+            break
+    match s > 0:
+        case True:
+            m = recv(up)
+            s += recv(m) * 1000
+        case _:
+            pass
+    return s
+
+task over(up: Chan[Chan[int]]) -> int:
+    """the loop variable of a for over a channel"""
+    mut s = 0
+    for c in up:
+        s += recv(c)
+    return s
+
+task keeps(up: Chan[Chan[int]]) -> str:
+    """each name escapes once, then is rebound; the escaped copy is read
+    after the rebind"""
+    a = recv(up)
+    keep = a
+    a = recv(up)
+    b = recv(up)
+    xs: List[Chan[int]] = [b]
+    b = recv(up)
+    c = recv(up)
+    mut out = 0
+    with Domain() as d:
+        h = spawn read(c) inside d
+        c = recv(up)
+        out = await h
+    return f"{recv(keep)} {recv(a)} {recv(xs[0])} {recv(b)} {out} {recv(c)}"
+
+task main() -> None:
+    """m"""
+    up: Chan[Chan[int]] = Chan()
+    with Domain() as dom:
+        spawn fill(up, 5, False) inside dom
+        bb = spawn branches(up, 2) inside dom
+        vb = await bb
+        print(vb)
+    with Domain() as d2:
+        spawn fill(up, 4, True) inside d2
+        o = spawn over(up) inside d2
+        vo = await o
+        print(vo)
+    up2: Chan[Chan[int]] = Chan()
+    mut got = 0
+    with Domain() as d3:
+        spawn fill(up2, 3, False) inside d3
+        r = recv(up2)
+        got += recv(r)
+        r = recv(up2)
+        got += recv(r) * 10
+        g = spawn idle() inside d3
+        select:
+            case v = await g:
+                r = recv(up2)
+                got += recv(r) * 100 + v
+    print(got)
+    up3: Chan[Chan[int]] = Chan()
+    with Domain() as d4:
+        spawn fill(up3, 6, False) inside d4
+        k = spawn keeps(up3) inside d4
+        vk = await k
+        print(vk)
+
+# @case chan_mint_flat
+"""The minter side (gitea #1673): one long-lived client mints a reply channel
+per request and sends it. Each mint rebinds `mine`, which releases the
+client's reference to the previous one, so the client's memory stays flat
+(it held one channel per request until it ended)"""
+
+task rss_kb() -> int:
+    """the resident set in KiB (/proc/self/statm, as chan_rebind_flat)"""
+    match open("/proc/self/statm"):
+        case IoError(_, _):
+            return -1
+        case f:
+            for line in lines(f):
+                parts: List[str] = line.split(" ")
+                if len(parts) < 2:
+                    return -1
+                match int(parts[1]):
+                    case ValueError(_, _):
+                        return -1
+                    case pages:
+                        return pages * 4
+    return -1
+
+task server(reqs: Chan[Chan[int]], n: int) -> int:
+    """answers n requests"""
+    mut i = 0
+    while i < n:
+        r = recv(reqs)
+        send(r, i)
+        i += 1
+    return i
+
+task client(reqs: Chan[Chan[int]], n: int) -> int:
+    """asks n times, each on a fresh reply channel; returns its RSS growth
+    past the first tenth"""
+    mut i = 0
+    mut t = 0
+    mut base = 0
+    while i < n:
+        mine: Chan[int] = Chan()
+        send(reqs, mine)
+        t += recv(mine)
+        i += 1
+        if i == n / 10:
+            base = rss_kb()
+    print(t)
+    return rss_kb() - base
+
+task main() -> None:
+    """20000 requests held about 8 MiB before the release; the bound is 2 MiB"""
+    n: int = 20000
+    reqs: Chan[Chan[int]] = Chan()
+    with Domain() as dom:
+        s = spawn server(reqs, n) inside dom
+        c = spawn client(reqs, n) inside dom
+        g = await c
+        served = await s
+        print(served, g >= 0 and g < 2048)
+
+# @case chan_mint_shared
+"""A minted channel's release drops the minter's reference only: a reader
+that was sent each minted channel reads it after the minter has rebound the
+name past it, and after the minter has ended; a minter closing each channel
+it rebinds keeps working (the close's own recycle and the rebind never
+both release it)"""
+
+task mint(out: Chan[Chan[int]], n: int) -> int:
+    """mints n channels into one name, fills each and sends it on"""
+    mut i = 0
+    while i < n:
+        mine: Chan[int] = Chan()
+        send(mine, i + 1)
+        send(mine, (i + 1) * 10)
+        send(out, mine)
+        i += 1
+    return i
+
+task reader(out: Chan[Chan[int]], gate: Chan[int], n: int) -> int:
+    """waits for the minter to end, then reads every channel it was sent"""
+    g = recv(gate)
+    mut s = 0
+    for i in range(n):
+        c = recv(out)
+        s += recv(c) + recv(c)
+    return s + g
+
+task closer(n: int) -> int:
+    """mints, uses and closes one channel per pass"""
+    mut s = 0
+    for i in range(n):
+        ch: Chan[int] = Chan()
+        send(ch, i)
+        s += recv(ch)
+        close(ch)
+    return s
+
+task main() -> None:
+    """m"""
+    out: Chan[Chan[int]] = Chan()
+    gate: Chan[int] = Chan()
+    with Domain() as dom:
+        m = spawn mint(out, 5) inside dom
+        r = spawn reader(out, gate, 5) inside dom
+        made = await m
+        send(gate, 1000)
+        got = await r
+        print(made, got)
+    with Domain() as d2:
+        k = spawn closer(50) inside d2
+        print(await k)
+
+# @case chan_mint_contexts
+"""A minted channel rebound in every block context: if/else arms, a nested
+loop, a match arm, a Domain body, a select arm, a name minted and received
+into by turns; and names whose value escapes keep the pool's reference (an
+alias, a list element, a spawn argument), each used after the name was
+minted again"""
+
+task echo(reqs: Chan[Chan[int]], n: int) -> None:
+    """answers n requests with 7"""
+    for i in range(n):
+        r = recv(reqs)
+        send(r, 7)
+
+task read(c: Chan[int]) -> int:
+    """reads one value"""
+    return recv(c)
+
+task idle() -> int:
+    """i"""
+    return 1
+
+task ask(reqs: Chan[Chan[int]], n: int) -> int:
+    """mints in if/else arms, a nested loop, a match arm"""
+    mut s = 0
+    for i in range(n):
+        if i % 2 == 0:
+            mine: Chan[int] = Chan()
+            send(reqs, mine)
+            s += recv(mine)
+        else:
+            mine: Chan[int] = Chan()
+            send(reqs, mine)
+            s += recv(mine) * 10
+    for j in range(2):
+        while True:
+            q: Chan[int] = Chan()
+            send(reqs, q)
+            s += recv(q) * 100
+            break
+    match s > 0:
+        case True:
+            m: Chan[int] = Chan()
+            send(reqs, m)
+            s += recv(m) * 1000
+        case _:
+            pass
+    return s
+
+task turns(up: Chan[Chan[int]]) -> int:
+    """one name, minted and received into by turns"""
+    mut s = 0
+    mut c: Chan[int] = Chan()
+    send(c, 1)
+    s += recv(c)
+    c = recv(up)
+    s += recv(c) * 10
+    c = Chan()
+    send(c, 3)
+    s += recv(c) * 100
+    c = recv(up)
+    return s + recv(c) * 1000
+
+task keeps() -> str:
+    """each name escapes once, then is minted again; the escaped copy is
+    read after the rebind"""
+    a: Chan[int] = Chan()
+    send(a, 1)
+    keep = a
+    a = Chan()
+    send(a, 2)
+    b: Chan[int] = Chan()
+    send(b, 3)
+    xs: List[Chan[int]] = [b]
+    b = Chan()
+    send(b, 4)
+    c: Chan[int] = Chan()
+    send(c, 5)
+    mut out = 0
+    with Domain() as d:
+        h = spawn read(c) inside d
+        c = Chan()
+        send(c, 6)
+        out = await h
+    return f"{recv(keep)} {recv(a)} {recv(xs[0])} {recv(b)} {out} {recv(c)}"
+
+task main() -> None:
+    """m"""
+    reqs: Chan[Chan[int]] = Chan()
+    with Domain() as dom:
+        spawn echo(reqs, 5) inside dom
+        a = spawn ask(reqs, 2) inside dom
+        print(await a)
+    up: Chan[Chan[int]] = Chan()
+    with Domain() as d2:
+        for v in range(2):
+            x: Chan[int] = Chan()
+            send(x, v + 2)
+            send(up, x)
+        t = spawn turns(up) inside d2
+        print(await t)
+    mut got = 0
+    with Domain() as d3:
+        spawn echo(reqs, 3) inside d3
+        r: Chan[int] = Chan()
+        send(reqs, r)
+        got += recv(r)
+        r = Chan()
+        send(reqs, r)
+        got += recv(r) * 10
+        g = spawn idle() inside d3
+        select:
+            case v = await g:
+                r = Chan()
+                send(reqs, r)
+                got += recv(r) * 100 + v
+    print(got)
+    with Domain() as d4:
+        k = spawn keeps() inside d4
+        print(await k)
+
+# @case chan_rebind_for_body
+"""A `for` over a name whose body rebinds the name keeps the channel it
+started on to the loop's end: the plan refuses the name (the loop holds the
+channel across its body), for a mint and for a received channel. The C
+backend declines the shape; the VM must still read every value"""
+
+task fill(up: Chan[Chan[int]]) -> None:
+    """sends two closed channels up, then ends"""
+    for k in range(2):
+        c: Chan[int] = Chan(2)
+        send(c, k + 10)
+        send(c, k + 20)
+        close(c)
+        send(up, c)
+
+task main() -> int:
+    """m"""
+    mut c: Chan[int] = Chan(2)
+    send(c, 1)
+    send(c, 2)
+    close(c)
+    mut s = 0
+    for v in c:
+        s += v
+        c = Chan()
+    up: Chan[Chan[int]] = Chan()
+    with Domain() as d:
+        f = spawn fill(up) inside d
+        await f
+    mut r = recv(up)
+    for v in r:
+        s += v * 100
+        if v == 10:
+            r = recv(up)
+    return s + recv(r) * 10000

@@ -1,0 +1,5991 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: enums with explicit values,
+# refinement types and invariants, fallible generators, fault positions,
+# sync calls, return expressions, sibling faults and Domain deadlines.
+
+# @case native_enum_negative_values
+"""NEGATIVE explicit enum values through the native path — the capability
+the stdlib now DEPENDS on (TaskPriority's bands are -4..+3, the #31
+signed ladder). int() of a negative member, of a positive one, and
+arithmetic over both; the C enum definition must carry the explicit
+values or the member would silently take its ordinal. From the
+sentinel-collision sweep after #31."""
+
+enum NLevel:
+    DEEP = -3
+    MID = 0
+    TOP = 2
+
+task main() -> int:
+    """-3, 2, -1."""
+    l: NLevel = NLevel.DEEP
+    print(int(l))
+    print(int(NLevel.TOP))
+    print(int(l) + int(NLevel.TOP))
+    return 0
+
+# @case native_enum_negative_match
+"""match over an @unique enum with negative values — the dispatch must
+compare the explicit values, not ordinals, on both backends."""
+
+@unique
+enum NDepth:
+    NLOW = -2
+    NZERO = 0
+    NHI = 2
+
+task nclassify(d: NDepth) -> int:
+    """d"""
+    match d:
+        case NDepth.NLOW:
+            return -20
+        case NDepth.NZERO:
+            return 0
+        case NDepth.NHI:
+            return 20
+    return 99
+
+task main() -> int:
+    """-20, 20, 0."""
+    print(nclassify(NDepth.NLOW))
+    print(nclassify(NDepth.NHI))
+    print(nclassify(NDepth.NZERO))
+    return 0
+
+# @case native_deferred_gate_lang
+"""THE DEFERRED GATE FROM THE LANGUAGE (gitea #31's follow-on): a
+monitoring task reopens the gate and only then may the DEFERRED child
+run — the ORDER is the pin ("reopening" strictly before "deferred ran";
+without the gate the deferred child would run as soon as main parks,
+long before the opener's 10ms sleep expires). Both backends reach the
+one C core (velo_priority_set_deferred_enabled), so a parity diff cannot
+catch a shared wrong answer — the ordering is what pins the behavior.
+NOTE the gate is process-global: the HARNESS restores it in tearDown
+(this program restores it only on its success path), and cases run
+sequentially. The ABSOLUTE ordering pin is
+examples/deferred_gate.velo's ordered-regex row — this differential
+case shares one C core across both backends and cannot see a shared
+inversion (review-measured)."""
+from velo.core import set_deferred_enabled, deferred_enabled
+import time
+@priority[DEFERRED]
+task dg_parked() -> int:
+    """May not run while the gate is closed."""
+    print("deferred ran")
+    return 5
+
+task dg_opener() -> int:
+    """Sleeps past main's queueing, then reopens."""
+    time.sleep(10ms)
+    print("reopening")
+    set_deferred_enabled(True)
+    return 1
+
+task main() -> int:
+    """closed, reopening, deferred ran, 6, True."""
+    set_deferred_enabled(False)
+    print("closed")
+    mut total: int = 0
+    with Domain() as d:
+        a = spawn dg_parked() inside d
+        b = spawn dg_opener() inside d
+        total = await a + await b
+    print(total)
+    print(deferred_enabled())
+    return 0
+
+# @case method_ret_inferred_native
+"""m"""
+struct Counter:
+    n: int
+    def bump(self):
+        """Forward method reference, unannotated."""
+        return self.peek() + 1
+    def peek(self):
+        """Unannotated leaf, inferred int."""
+        return self.n
+    def half(self):
+        """Inferred float return."""
+        return self.n / 2.0
+
+task main() -> int:
+    """d"""
+    c: Counter = Counter(20)
+    if c.half() > 5.0:
+        return c.bump() * 2
+    return 0
+
+# @case aug_assign_dunder_native
+"""m"""
+struct V:
+    n: int
+    def __add__(self, other: V) -> V:
+        """d"""
+        return V(self.n + other.n)
+    def __sub__(self, other: V) -> V:
+        """d"""
+        return V(self.n - other.n)
+
+task main() -> int:
+    """d"""
+    mut a: V = V(10)
+    a += V(4)
+    a -= V(2)
+    return a.n
+
+# @case floordiv_pow_dunder_native
+"""m"""
+struct V:
+    n: int
+    def __floordiv__(self, k: int) -> V:
+        """d"""
+        return V(self.n // k)
+    def __pow__(self, k: int) -> V:
+        """Reads k, so parity pins that the RHS reaches the method."""
+        return V(self.n * self.n + k)
+
+task main() -> int:
+    """d"""
+    v: V = V(7)
+    a: V = v // 2
+    b: V = v ** 2
+    return a.n + b.n
+
+# @case struct_match_native
+"""m"""
+struct P:
+    x: int
+    y: int
+
+task main() -> int:
+    """d"""
+    p: P = P(3, 4)
+    match p:
+        case P(x, y) if x > 2:
+            return x + y
+        case P(x, y):
+            return x
+        case _:
+            return 0
+
+# @case struct_match_none_subject
+"""The NULL guard: a None-holding struct subject matches NO struct arm
+(unguarded field binds deref NULL — the any-arm's recorded segfault
+class, concrete edition)."""
+struct P:
+    x: int
+    y: int
+
+task main() -> int:
+    """d"""
+    p: P = None
+    match p:
+        case P(x, y):
+            return x + y
+        case _:
+            return 99
+
+# @case struct_match_literal_str_capture
+"""m"""
+struct R:
+    kind: int
+    name: str
+
+task main() -> int:
+    """d"""
+    r: R = R(2, "beta")
+    match r:
+        case R(1, n):
+            return 10
+        case R(2, n) if len(n) > 3:
+            return 20 + len(n)
+        case _:
+            return 0
+
+# @case minmax_str_native
+"""m"""
+task main() -> int:
+    """d"""
+    lo: str = min("cherry", "apple", "banana")
+    hi: str = max("ab", "abc", "aa")
+    pfx: str = min("ab", "abc", "aa")
+    if lo == "apple" and hi == "abc" and pfx == "aa":
+        return 42
+    return 0
+
+# @case nested_comp_native
+"""m"""
+task main() -> int:
+    """d"""
+    m: List[List[int]] = [[y * x for y in range(3)] for x in range(1, 4)]
+    shadow: List[List[int]] = [[y + 1 for y in range(2)] for y in range(2)]
+    filt: List[List[int]] = [[y for y in range(4) if y > 1] for x in range(2)]
+    return m[2][2] * 100 + shadow[1][1] * 10 + len(filt[0]) + m[1][2]
+
+# @case minmax_char_native
+# DN2. The VM half was BROKEN before this landed, not merely absent:
+# as_double_kind had no char arm, so every char widened to 0.0, every compare
+# tied, and nat_minmax never moved off argument 0 — min AND max both returned
+# the first argument while the C backend folded correctly. That is a silent
+# backend divergence, which is why this case PRINTS the winners as well as
+# returning a computed int: an int-only expectation could be satisfied by the
+# wrong character.
+"""m"""
+task main() -> int:
+    """d"""
+    lo: char = min('c', 'a', 'b')
+    hi: char = max('a', 'z', 'm')
+    print(lo)
+    print(hi)
+    if lo == 'a' and hi == 'z':
+        return 42
+    return 0
+
+# @case coop_for_dict_keys_native
+# COOP-DICT: `coop for` over dict KEYS. The plain `for` has always done this;
+# the coop path needed one emitter change, which the fence-lift named rather
+# than reasoning finding: keys live in velo__keys, not velo__items, so the C
+# did not compile. Both key kinds ride, because CT_DICT_SI (str keys) and
+# CT_DICT_II (int-like keys) are different ctypes reaching the same arm.
+# ABSOLUTE values, not just parity: parity proves the backends agree, and two
+# loops that both visited NOTHING agree perfectly.
+# ALL THREE dict ctypes, because the widening added three and a review found
+# CT_DICT_STRUCT unpinned when only two were covered.
+"""m"""
+struct K:
+    """A hashable key."""
+    x: int
+
+    def __eq__(self, o: K) -> bool:
+        """Equality."""
+        return self.x == o.x
+
+    def __hash__(self) -> int:
+        """Hash."""
+        return self.x
+
+
+task main() -> int:
+    """d"""
+    ds: Dict[str, int] = {"aa": 1, "bbb": 2}
+    di: Dict[int, int] = {3: 1, 4: 2}
+    dk: Dict[K, int] = {K(5): 1, K(6): 2}
+    mut a = 0
+    mut b = 0
+    mut c = 0
+    coop for k in ds:
+        a = a + len(k)
+    coop for j in di:
+        b = b + j
+    coop for q in dk:
+        c = c + q.x
+    print(a)
+    print(b)
+    print(c)
+    return a * 10000 + b * 100 + c
+
+# @case lazy_gen_dict_keys_native
+# The SAME one-line widening admits the lazy generator's indexed for-in over a
+# dict — coop_for_iter_ctype_ok is read by six sites and this is one of them.
+# It DECLINED before COOP-DICT, so it gets its own pin rather than riding the
+# coop case: a shared predicate means a shared regression.
+"""m"""
+task keys_of(d: Dict[str, int]) -> yields str:
+    """Yield each key in insertion order."""
+    for k in d:
+        yield k
+
+
+task main() -> int:
+    """d"""
+    d: Dict[str, int] = {"aa": 1, "bbb": 2}
+    mut n = 0
+    for k in keys_of(d):
+        n = n + len(k)
+    print(n)
+    return n
+
+# @case neg_dunder_native
+# DN3: unary `-` over a struct defining __neg__ — the FIRST unary dunder
+# position. The checker rewrites it to a method call, so no backend sees a
+# dunder; this proves both lower it and AGREE. Prints the components as well
+# as returning a computed int: an int-only expectation could be satisfied by
+# a sign error on one component cancelling in the sum.
+"""m"""
+struct Vec2:
+    """A 2-vector."""
+    x: int
+    y: int
+
+    def __neg__(self) -> Vec2:
+        """Componentwise negation."""
+        return Vec2(0 - self.x, 0 - self.y)
+
+
+task main() -> int:
+    """d"""
+    v = Vec2(3, 4)
+    n = -v
+    print(n.x)
+    print(n.y)
+    return n.x * 10 + n.y
+
+# @case setitem_dunder_native
+# DN3: `obj[i] = v` through __setitem__, the WRITE half of the __getitem__
+# pair. The receiver must be `mut` because the method mutates through self.
+# Reads back through __getitem__ so the write is OBSERVED, not merely accepted.
+"""m"""
+struct Grid:
+    """Three cells."""
+    a: int
+    b: int
+    c: int
+
+    def __getitem__(self, i: int) -> int:
+        """Read a cell."""
+        if i == 0:
+            return self.a
+        if i == 1:
+            return self.b
+        return self.c
+
+    def __setitem__(self, i: int, v: int) -> None:
+        """Write a cell."""
+        if i == 0:
+            self.a = v
+        elif i == 1:
+            self.b = v
+        else:
+            self.c = v
+
+
+task main() -> int:
+    """d"""
+    mut g: Grid = Grid(1, 2, 3)
+    g[1] = 42
+    g[2] = 7
+    print(g[0])
+    print(g[1])
+    print(g[2])
+    return g[0] * 100 + g[1] + g[2]
+
+# @case nested_comp_str_iter_native
+# DN2: the inner comprehension's iterable is no longer fenced to int elements.
+# The old fence said the emitter declared the inner var int64_t; it declares it
+# at the binding's real type (velo_cgstr *) since the var became a hoisted
+# function local. PRINTS the elements — a length count cannot see a
+# representation bug in the element type, which is the whole risk.
+"""m"""
+enum Dir:
+    """Directions."""
+    NORTH, SOUTH
+
+
+task main() -> int:
+    """d"""
+    words: List[str] = ["ab", "cd"]
+    grids: List[List[str]] = [[c for c in w] for w in words]
+    d: Dict[str, int] = {"zz": 1}
+    keys: List[List[str]] = [[k for k in d] for w in words]
+    # The Dict[<enum>,_] KEY inner is the emit_enum_cname(NULL) class the
+    # gate comment names — an enum key bound at a bare CT_INT reached that
+    # NULL deref. Nothing else in the suite holds it, so it rides here.
+    e: Dict[Dir, int] = {Dir.NORTH: 1, Dir.SOUTH: 2}
+    # `ek`, NOT `k`: the inner var is a hoisted local sharing ONE C variable
+    # per name, so reusing `k` here (str above, Dir here) is a genuine
+    # rebound-at-another-ctype collision and declines — the shared-slot guard
+    # firing correctly on this very case while it was being written.
+    dirs: List[List[Dir]] = [[ek for ek in e] for w in words]
+    for g in grids:
+        for c in g:
+            print(c)
+    for kg in keys:
+        for k in kg:
+            print(k)
+    for dg in dirs:
+        for dk in dg:
+            print(dk)
+    return len(grids) + len(grids[0])
+
+# @case nested_comp_triple_native
+"""m"""
+task main() -> int:
+    """d"""
+    t: List[List[List[int]]] = [[[z for z in range(2)] for y in range(2)] for x in range(2)]
+    return len(t) * 100 + len(t[0]) * 10 + t[1][1][1]
+
+# @case nested_comp_shared_slot
+"""The same-named-binding shapes the XG2 review's four Blockers were about
+(an early block-scoping attempt diverged on all three while the ladder
+stayed green), now under the scope rule (gitea #626): the inner var no
+longer shares the outer `n`'s slot, so the inner's bound `range(n)`
+reads the task's 3 every time (lens 3,3,3), `n` and `p` keep 3 and 5,
+and the inner var is not readable after. 333532 = lens*1000 + p*100 +
+n*10 + len(q) (+ len(r) - 2, which is 0: r is built for its shape)."""
+task main() -> int:
+    """d"""
+    mut n: int = 3
+    m: List[List[int]] = [[n for n in range(n)] for x in range(3)]
+    lens: int = len(m[0]) * 100 + len(m[1]) * 10 + len(m[2])
+    mut p: int = 5
+    q: List[List[int]] = [[p for p in range(3)] for x in range(2)]
+    r: List[List[int]] = [[y for y in range(3)] for x in range(2)]
+    return lens * 1000 + p * 100 + n * 10 + len(q) + len(r) - 2
+
+# @case nested_comp_set_inner
+"""A SET inner rides velo_list_i64 by representation (velo_cgset_new
+returns it — the set IS an int-slot list); a DICT inner declines."""
+task main() -> int:
+    """d"""
+    m: List[Set[int]] = [{y % 2 for y in range(4)} for x in range(2)]
+    return len(m) * 10 + len(m[0])
+
+# @case mod_dunder_native
+"""m"""
+struct M:
+    v: int
+    def __mod__(self, other: M) -> int:
+        """d"""
+        return self.v % other.v
+
+task main() -> int:
+    """d"""
+    a: M = M(17)
+    b: M = M(5)
+    return a % b
+
+# A WRAPPER-forced Emit binding (a str parameter beside the pair): the
+# wrapper must FAN OUT — its signature takes the typed stub pointer AND
+# the envelope, and its call-through passes both. Collapsed to one
+# int64 this was uncompilable C behind a green --emit-c (the 7b
+# latent-find, live for every signal-shaped binding). Text-pinned, not
+# run: the C slot here is fictitious (h.h) — the runnable twins are
+# gi_signal_cancel.velo (cast path) and gi_emit_ticks.velo (no-cast).
+# @case emit_wrapper_fanout
+"""m"""
+@extern[header="h.h", name="reg_named", lib="x"]
+task _reg(tag: str, cb: Emit[int]) -> u32
+
+task main() -> int:
+    """d"""
+    ch: Chan[int] = Chan(2)
+    sid: int = _reg("t", (ch, 3))
+    return sid
+
+# An Emit pair in a SEQUENCED @extern call (gitea #627, #569 S4): the
+# pair's elements are hoisted into the call's own comma run at the pair's
+# source position, so f(1), the pair's f(2), then f(3) run in order and
+# the envelope reads the temps. Text-pinned like emit_wrapper_fanout (the
+# C slot is fictitious).
+# @case emit_arg_order
+"""m"""
+@extern[header="h.h", name="reg_three", lib="x"]
+task _reg(a: int, cb: Emit[int], b: int) -> u32
+
+task f(v: int) -> int:
+    """Side effect."""
+    print(v)
+    return v
+
+task main() -> int:
+    """d"""
+    ch: Chan[int] = Chan(2)
+    sid: int = _reg(f(1), (ch, f(2)), f(3))
+    return sid
+
+# len(<Chan>) natively (LEN-CHAN): the buffered count, shared with the
+# VM through the ONE core read (velo_chan_len). Three pins in one case:
+# the plain int position; the SIGN-COMPARE witness — `len(ch) > lo`
+# with lo an int VARIABLE is a -Werror=sign-compare without the
+# (int64_t) cast (review: the previous witness, `len(ch) == 0`, never
+# warns — gcc excuses unsigned comparisons against non-negative
+# CONSTANTS, so the cast was documented as pinned and was not); and
+# the GTK demo's REAL pump — a sleep-PARKING while over len(ch) in a
+# Domain body, which the ASYNC walker emits with the condition at TWO
+# sites (entry guard + loop-back), a different emitter path from a
+# sync while entirely.
+# @case native_len_chan
+"""m"""
+task feeder(ch: Chan[int]) -> int:
+    """Send after a delay, so the pump genuinely iterates."""
+    time.sleep(3)
+    send(ch, 7)
+    return 0
+
+task main() -> int:
+    """d"""
+    ch: Chan[int] = Chan(4)
+    send(ch, 1)
+    send(ch, 2)
+    n0: int = len(ch)
+    mut lo: int = 0 - 1
+    mut cmp: int = 0
+    if len(ch) > lo:
+        cmp = 1
+    a: int = recv(ch)
+    b: int = recv(ch)
+    mut budget: int = 50
+    mut got: int = 0
+    with Domain() as d:
+        p = spawn feeder(ch) inside d
+        while len(ch) == 0 and budget > 0:
+            time.sleep(1)
+            budget = budget - 1
+        got = recv(ch)
+        r: int = await p
+    return n0 * 1000 + cmp * 100 + got + a + b
+import time
+# @case native_call_root_containers
+"""m"""
+task slow(n: int) -> int:
+    """One park, then the value."""
+    time.sleep(1)
+    return n
+
+task main() -> int:
+    """Call roots in a top-level if and while (the implicit-owner
+    shapes). NO Domain in this task, deliberately: mixing a top-level
+    container call root with a Domain DECLINES (the WITH owns the
+    nursery lifecycle) — the Domain-side twin is the case below."""
+    mut total: int = 0
+    if 1 > 0:
+        a: int = slow(1)
+        total = total + a
+    mut i: int = 0
+    while i < 2:
+        b: int = slow(10)
+        total = total + b
+        i = i + 1
+    return total
+import time
+# @case native_call_root_domain_containers
+"""m"""
+task slow(n: int) -> int:
+    """One park, then the value."""
+    time.sleep(1)
+    return n
+
+task main() -> int:
+    """Call roots in a Domain-body if and while — the spawns ride the
+    Domain's own nursery (the twin of the implicit-owner case above)."""
+    mut r: int = 0
+    with Domain() as d:
+        if 1 > 0:
+            c: int = slow(100)
+            r = r + c
+        mut j: int = 0
+        while j < 2:
+            e: int = slow(1000)
+            r = r + e
+            j = j + 1
+    return r
+import time
+# @case gen_lazy_for_struct_list
+"""m"""
+struct Run:
+    """d"""
+    ch: str
+    n: int
+
+task expand(rs: List[Run]) -> yields str:
+    """The velofmt shape outliving velofmt: an indexed for over a STRUCT
+    list with a yield-bearing nested while (the run-length emitter)."""
+    for r in rs:
+        mut i: int = 0
+        while i < r.n:
+            yield r.ch
+            i = i + 1
+
+task main() -> int:
+    """ab-runs: a x2, b x3 -> 5 pulls, interleaved."""
+    rs: List[Run] = [Run("a", 2), Run("b", 3)]
+    mut n: int = 0
+    for c in expand(rs):
+        print("c", c)
+        n += 1
+    return n
+
+# A refinement is ERASED, so a program declaring one lowers exactly as if it
+# did not: same C, same answer, on both backends. NOTE what this case can and
+# cannot do -- slice 1 has no way to CONSTRUCT a refined value (`Pos.of` is
+# slice 3, `case Pos as p:` is slice 2), so `scaled` is declared and never
+# called. What is pinned is that the DECLARATION reaches program_is_native's
+# whitelist and is skipped by name rather than hitting its catch-all decline.
+# @case refine_erases_native
+"""m"""
+type Pos = int where self > 0
+
+task scaled(p: Pos) -> int:
+    """Uncallable until slice 3 gives a way to make a Pos; it still has to
+    type-check and lower."""
+    return p + p
+
+task main() -> int:
+    """d"""
+    mut total: int = 0
+    for i in range(4):
+        total = total + i
+    return total
+
+# gitea #749: a STRUCT-refinement type-test arm (`case Good as g:`) lowers
+# natively: the subject struct is bound whole at the refinement and the
+# predicate (`self != None`) is the arm's guard. Hits read a field THROUGH the
+# refined binding, a None subject misses to the next arm, and a user guard
+# after the predicate still runs only on a hit. ABSOLUTE rows: 30 / -1 / 7.
+# @case refine_struct_case_arm
+"""m"""
+struct P:
+    x: int
+
+type Good = P where self != None
+
+task want(g: Good) -> int:
+    """d"""
+    return g.x * 10
+
+task pick(p: P) -> int:
+    """d"""
+    match p:
+        case Good as g if g.x > 5:
+            return 7
+        case Good as g:
+            return want(g)
+        case _:
+            return -1
+
+task main() -> int:
+    """d"""
+    nop: P = None
+    print(pick(P(3)))
+    print(pick(nop))
+    print(pick(P(9)))
+    return 0
+
+# gitea #737: a generic instantiated at a REFINED type keeps the refinement
+# everywhere: the clone's `List[T]` parameter is `List[Pos]` (containers are
+# invariant, so `List[int]` rejected the very argument that inferred T), and
+# `id(p)` comes back a Pos, not an int. ABSOLUTE rows: 3 / 3 / 7.
+# @case refine_generic_instantiation
+"""m"""
+type Pos = int where self > 0
+
+task first[T](xs: List[T]) -> T:
+    """d"""
+    return xs[0]
+
+task ident[T](x: T) -> T:
+    """d"""
+    return x
+
+task run(p: Pos, r: Pos) -> int:
+    """d"""
+    xs: List[Pos] = [p, r]
+    f: Pos = first(xs)
+    q: Pos = ident(p)
+    print(f)
+    print(q)
+    print(first(xs[1:]))
+    return 0
+
+task main() -> int:
+    """d"""
+    match 3:
+        case Pos as p:
+            match 7:
+                case Pos as r:
+                    return run(p, r)
+                case _:
+                    return 1
+        case _:
+            return 2
+
+# gitea #737 review: one generic instantiated at int AND at a refinement (both
+# orders), and at two refinements of one base, is SEPARATE clones (the clone key
+# counts the refinement); before, the first call site's spelling decided and the
+# other was refused. ABSOLUTE: 5+3-4 + firsts 10+3-4 = 13.
+# @case refine_generic_mixed_instantiation
+"""m"""
+type Pos = int where self > 0
+type Neg = int where self < 0
+
+task ident[T](x: T) -> T:
+    """d"""
+    return x
+
+task first[T](xs: List[T]) -> T:
+    """d"""
+    return xs[0]
+
+task run(p: Pos, n: Neg) -> int:
+    """d"""
+    a: int = ident(5)
+    b: int = ident(p)
+    c: int = ident(n)
+    ps: List[Pos] = [p]
+    ns: List[Neg] = [n]
+    xs: List[int] = [10]
+    return a + b + c + first(xs) + first(ps) + first(ns)
+
+task main() -> int:
+    """d"""
+    match 3:
+        case Pos as p:
+            match -4:
+                case Neg as n:
+                    print(run(p, n))
+                case _:
+                    return 1
+        case _:
+            return 2
+    return 0
+
+# gitea #750: a generic STRUCT instantiated at a refinement keeps it: Box[Pos]
+# and Box[int] are two clones (keyed like a task clone, refinement counted), so
+# Box[Pos].get() returns a Pos a Pos-only consumer accepts, in either order of
+# first instantiation, and nested (a List of Box[Pos], a Box of List[Pos]).
+# ABSOLUTE: want 3 + q 3 + c -5 + want 3 + len 2 = 6, both orders.
+# @case refine_generic_struct_both_orders
+"""m"""
+type Pos = int where self > 0
+
+struct Box[T]:
+    """b"""
+    x: T
+
+    def get(self) -> T:
+        """g"""
+        return self.x
+
+task want(p: Pos) -> int:
+    """d"""
+    return p
+
+task pos_first(p: Pos) -> int:
+    """d"""
+    a: Box[Pos] = Box(p)
+    q: Pos = a.get()
+    b: Box[int] = Box(-5)
+    c: int = b.get()
+    bs: List[Box[Pos]] = [a, Box(p)]
+    lb: Box[List[Pos]] = Box([p, p])
+    return want(a.get()) + q + c + want(bs[1].get()) + len(lb.get())
+
+task int_first(p: Pos) -> int:
+    """d"""
+    b: Box[int] = Box(-5)
+    c: int = b.get()
+    lb: Box[List[Pos]] = Box([p, p])
+    a: Box[Pos] = Box(p)
+    q: Pos = a.get()
+    bs: List[Box[Pos]] = [Box(p), a]
+    return want(a.get()) + q + c + want(bs[0].get()) + len(lb.get())
+
+task main() -> int:
+    """d"""
+    match 3:
+        case Pos as p:
+            print(pos_first(p))
+            print(int_first(p))
+        case _:
+            return 2
+    return 0
+
+# gitea #750 review: a refinement OVER a methodful generic instance (`G` over
+# Box[int]) carried by a second methodful generic (`Wrap[G]`): the inner
+# clone's normalized form keeps the refinement, so the repoint pass finds
+# Wrap[G]'s clone. ABSOLUTE: 4.
+# @case refine_over_generic_struct_in_generic_struct
+"""m"""
+struct Box[T]:
+    """b"""
+    x: T
+
+    def get(self) -> T:
+        """g"""
+        return self.x
+
+type G = Box[int] where self != None
+
+struct Wrap[T]:
+    """w"""
+    v: T
+
+    def get(self) -> T:
+        """g"""
+        return self.v
+
+task run(g: G) -> int:
+    """d"""
+    w: Wrap[G] = Wrap(g)
+    h: G = w.get()
+    return h.get()
+
+task main() -> int:
+    """d"""
+    b: Box[int] = Box(4)
+    match b:
+        case G as g:
+            print(run(g))
+        case _:
+            return 2
+    return 0
+
+# gitea #750 review: a generic TASK over a generic STRUCT at a refinement:
+# idb's T binds Pos through Box[Pos], so idb(a) is a Pos a Pos-only consumer
+# takes, beside idb at Box[int]. Before, it type-checked and then faulted at
+# run time returning an int from a task declared to return Pos. ABSOLUTE: 2.
+# @case refine_generic_task_over_generic_struct
+"""m"""
+type Pos = int where self > 0
+
+struct Box[T]:
+    """b"""
+    x: T
+
+    def get(self) -> T:
+        """g"""
+        return self.x
+
+task idb[T](b: Box[T]) -> T:
+    """d"""
+    return b.get()
+
+task want(p: Pos) -> int:
+    """d"""
+    return p
+
+task run(p: Pos) -> int:
+    """d"""
+    a: Box[Pos] = Box(p)
+    b: Box[int] = Box(-1)
+    return want(idb(a)) + idb(b)
+
+task main() -> int:
+    """d"""
+    match 3:
+        case Pos as p:
+            print(run(p))
+        case _:
+            return 2
+    return 0
+
+# gitea #44 slice 2: `case <Type> as <name>:` -- the form that makes a
+# refinement INHABITABLE. These RUN, which is the point: slice 1's cases could
+# only type-check, so nothing pinned a predicate actually deciding an arm.
+# @case refine_pat_runs_the_predicate
+"""m"""
+type Pos = int where self > 0
+
+task want(p: Pos) -> int:
+    """Uncallable before this slice: only the pattern can produce a Pos."""
+    return p * 10
+
+task main() -> int:
+    """Each subject takes the arm its predicate admits, and the bound name is
+    accepted by a task that only takes a Pos."""
+    mut total: int = 0
+    for n in [5, -3, 0, 7]:
+        match n:
+            case Pos as p:
+                total = total + want(p)
+            case _:
+                total = total - 1
+    return total
+
+# THE PREDICATE RUNS BEFORE THE USER'S GUARD, and that order is what makes a
+# guard that treats the name AS the refinement sound. `and` short-circuits on
+# both backends, so `big(p)` is reached only once `p > 0` has said p is a Pos.
+# @case refine_pat_predicate_precedes_the_guard
+"""m"""
+type Pos = int where self > 0
+
+task big(p: Pos) -> bool:
+    """d"""
+    return p > 100
+
+task main() -> int:
+    """d"""
+    mut total: int = 0
+    for n in [500, 5, -7]:
+        match n:
+            case Pos as p if big(p):
+                total = total + 1000
+            case Pos as p:
+                total = total + 100
+            case _:
+                total = total + 10
+    return total
+
+# A refinement pattern NESTS, because a pattern does. Before the splice walked
+# the whole pattern, `case P(Pos as a, b):` matched P(-3, 2) and handed -3 to a
+# task taking a Pos -- accepted by the checker, wrong at runtime, on BOTH
+# backends alike (which is why parity alone could never have caught it).
+# @case refine_pat_nested_in_a_struct
+"""m"""
+type Pos = int where self > 0
+
+struct P:
+    x: int
+    y: int
+
+task want(p: Pos) -> int:
+    """d"""
+    return p * 10
+
+task main() -> int:
+    """d"""
+    mut total: int = 0
+    for q in [P(5, 1), P(-3, 2)]:
+        match q:
+            case P(Pos as a, b):
+                total = total + want(a) + b
+            case _:
+                total = total - 1
+    return total
+
+# The same nesting through a SEQUENCE pattern, and in a PARK-BEARING arm --
+# the async emitter's path, which lowers the binds in goto form.
+# @case refine_pat_nested_in_a_sequence_with_a_park
+"""m"""
+type Pos = int where self > 0
+
+task main() -> int:
+    """d"""
+    mut total: int = 0
+    n: int = 7
+    match n:
+        case Pos as p:
+            time.sleep(1)
+            total = total + p
+        case _:
+            total = total - 1
+    xs: List[int] = [3, -5]
+    match xs:
+        case [Pos as a, b]:
+            time.sleep(1)
+            total = total + a + b
+        case _:
+            total = total + 100
+    return total
+import time
+# A str base: the refinement is erased to velo_cgstr* and the predicate is an
+# ordinary str comparison in the guard.
+# @case refine_pat_str_base
+"""m"""
+type NonEmpty = str where self != ""
+
+task shout(s: NonEmpty) -> str:
+    """d"""
+    return s + "!"
+
+task main() -> int:
+    """d"""
+    mut total: int = 0
+    for s in ["hi", "", "yo"]:
+        match s:
+            case NonEmpty as t:
+                total = total + len(shout(t))
+            case _:
+                total = total + 100
+    return total
+
+# A DUPLICATE bound name follows the language's existing last-wins capture rule
+# (`case P(a, a):` already binds the second field and is accepted today), so
+# both predicates test that FINAL binding -- P(-5, 7) matches, because the test
+# that ran was 7 > 0, twice. RECORDED here rather than left to chance: it is
+# not unsound (the name really does hold a positive value, so it really is a
+# Pos), but it is surprising, and rejecting duplicate pattern names would be a
+# change to plain captures too -- a separate decision, not this slice's.
+# @case refine_pat_duplicate_name_is_last_wins
+"""m"""
+type Pos = int where self > 0
+
+struct P:
+    x: int
+    y: int
+
+task main() -> int:
+    """d"""
+    mut total: int = 0
+    for q in [P(5, 7), P(5, -7), P(-5, 7)]:
+        match q:
+            case P(Pos as a, Pos as a):
+                total = total + a
+            case _:
+                total = total - 1
+    return total
+
+# gitea #44 slice 3: `<Refine>.of(v)` -- the CONSTRUCTOR. Slice 2's pattern can
+# only narrow a value that is being matched; this is the form for one that is
+# not, and the one that can be PROPAGATED with `!` instead of branched on.
+# @case refine_of_runs_the_predicate
+"""m"""
+type Pos = int where self > 0
+
+task cost(p: Pos) -> int:
+    """Takes a Pos, so only a value the constructor admitted reaches it."""
+    return p * 10
+
+task main() -> int:
+    """The error half is an ordinary match arm; the ok half binds the refined
+    value, which is what makes cost() callable."""
+    mut total: int = 0
+    for n in [5, -3, 0, 7]:
+        match Pos.of(n):
+            case RefineError(name, code):
+                total = total - 1
+            case p:
+                total = total + cost(p)
+    return total
+
+# THE POINT OF THE FORM: `!` propagates the failure, so the happy path reads
+# straight down. `p: Pos = Pos.of(n) !` is also the assignment slice 1 refuses
+# for a plain int -- the ok half really is the REFINEMENT, not the base.
+# @case refine_of_propagates_with_bang
+"""m"""
+type Pos = int where self > 0
+
+task cost(p: Pos) -> int:
+    """d"""
+    return p * 10
+
+task use(n: int) -> int ! RefineError:
+    """d"""
+    p: Pos = Pos.of(n) !
+    return cost(p)
+
+task main() -> int:
+    """d"""
+    mut total: int = 0
+    for n in [4, -4]:
+        match use(n):
+            case RefineError(name, code):
+                total = total + 1
+            case v:
+                total = total + v
+    return total
+
+# ONE RefineError for every refinement, discriminated by the type NAME it
+# carries -- not one error type per refinement, which would explode the surface
+# for no discrimination gain. Both fields are read, so a constructor that
+# filled either of them wrongly moves this number.
+# @case refine_of_error_carries_the_name_and_code
+"""m"""
+type Pos = int where self > 0
+type Neg = int where self < 0
+
+task main() -> int:
+    """len("Pos") + 1700, then len("Neg")."""
+    mut total: int = 0
+    match Pos.of(-1):
+        case RefineError(name, code):
+            total = total + len(name) + code
+        case p:
+            total = total - 1
+    match Neg.of(1):
+        case RefineError(name, code):
+            total = total + len(name)
+        case q:
+            total = total - 1
+    return total
+
+# A str base: the constructor is the refinement's base type, whatever that is.
+# @case refine_of_str_base
+"""m"""
+type NonEmpty = str where self != ""
+
+task label(s: NonEmpty) -> int:
+    """d"""
+    return len(s)
+
+task main() -> int:
+    """d"""
+    mut total: int = 0
+    for s in ["hi", "", "abc"]:
+        match NonEmpty.of(s):
+            case RefineError(name, code):
+                total = total + 100
+            case t:
+                total = total + label(t)
+    return total
+
+# TWO CALL SITES, ONE CONSTRUCTOR. The mint is per REFINEMENT, not per site;
+# test_lang_codegen also counts the emitted definition, which is the half of
+# this that a wrong answer could not move.
+# @case refine_of_two_call_sites
+"""m"""
+type Pos = int where self > 0
+
+task first(n: int) -> int:
+    """d"""
+    match Pos.of(n):
+        case RefineError(name, code):
+            return 0
+        case p:
+            return p
+
+task second(n: int) -> int:
+    """d"""
+    match Pos.of(n):
+        case RefineError(name, code):
+            return 0
+        case p:
+            return p * 2
+
+task main() -> int:
+    """d"""
+    return first(3) + second(4) + first(-1)
+
+# REVIEW: a dead constructor is not merely dead code. The mint is a scope-blind
+# pre-scan, and this program calls `.of` on a LOCAL that shadows the refinement
+# -- so the constructor it mints is called by nobody. Left in, its body (a
+# `match` on a float) does not lower natively and the whole program DECLINES,
+# though it contains no refinement constructor call at all.
+# @case refine_of_dead_mint_is_dropped
+"""m"""
+type Frac = float where self > 0.5
+
+struct H:
+    v: int
+
+    def of(self, n: int) -> int:
+        """d"""
+        return self.v + n
+
+task main() -> int:
+    """d"""
+    Frac: H = H(1)
+    return Frac.of(2)
+
+# ...and the same for a `.of` the checker later drops with its `@if` arm.
+# @case refine_of_dead_meta_arm_is_dropped
+"""m"""
+type Frac = float where self > 0.5
+
+task main() -> int:
+    """d"""
+    @if False:
+        match Frac.of(0.9):
+            case RefineError(name, code):
+                return 1
+            case f:
+                return 2
+    return 3
+
+# gitea #44 slice 4b: a STRUCT INVARIANT, RUN on both backends. Everything the
+# slice adds is checker desugar — a `let`, an `if`, a `fail` and a `return`
+# both backends already lower — so these are parity cases for the same reason
+# the refinement constructor's are: the slice is about a predicate DECIDING.
+#
+# And, as there, every case carries an ABSOLUTE value. A defect in this
+# desugaring is a CHECKER defect, which both backends lower faithfully and
+# identically; a differential assertion cannot see one.
+# @case invariant_construction_runs_the_predicate
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task span(a: int, b: int) -> int:
+    """d"""
+    match Range(a, b):
+        case RefineError(name, code):
+            return 0 - 1
+        case r:
+            return r.hi - r.lo
+
+task main() -> int:
+    """(3,9) -> 6, (9,3) -> -1, (4,4) -> 0. The middle row is the one the
+    predicate decides."""
+    return span(3, 9) + span(9, 3) + span(4, 4)
+
+# ONE `RefineError` carrying the struct's NAME and the shared code, exactly as
+# a refinement's does — both fields are read, so a constructor that filled
+# either wrongly moves this number.
+# @case invariant_error_carries_the_name_and_code
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task main() -> int:
+    """len("Range") + 1700 = 5 + 1700."""
+    mut total: int = 0
+    for n in [9]:
+        match Range(n, 3):
+            case RefineError(name, code):
+                total = total + len(name) + code
+            case r:
+                total = total - 1
+    return total
+
+# `!` PROPAGATES the failure, so the happy path reads straight down — and the
+# ok half really is the STRUCT, since `width` takes one.
+# @case invariant_propagates_with_bang
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task width(r: Range) -> int:
+    """d"""
+    return r.hi - r.lo
+
+task use(a: int, b: int) -> int ! RefineError:
+    """d"""
+    r: Range = Range(a, b) !
+    return width(r)
+
+task main() -> int:
+    """use(2, 6) -> 4; use(8, 6) fails its invariant, so `!` propagates and the
+    error arm adds 1. 5."""
+    mut total: int = 0
+    for lo in [2, 8]:
+        match use(lo, 6):
+            case RefineError(name, code):
+                total = total + 1
+            case v:
+                total = total + v
+    return total
+
+# LITERAL FOLDING: every argument is a compile-time constant and the predicate
+# holds, so the construction stays RAW and INFALLIBLE. This case does not
+# COMPILE if the fold breaks — there is no `!` and no match, so a construction
+# typed `Range ! RefineError` is a type error. That is the pin: an ordinary
+# value assertion could not tell a folded construction from a checked one.
+# @case invariant_literal_true_stays_raw
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task main() -> int:
+    """d"""
+    r: Range = Range(3, 9)
+    s: Range = Range(0 - 2, 0 - 1)
+    return r.hi + s.hi
+
+# THE DERIVED FORM, run. X has Base's fields and its own condition; Base's
+# methods do not travel, and X is nominally distinct.
+# @case invariant_derived_form_runs
+"""m"""
+struct Point:
+    x: int
+    y: int
+
+struct Quadrant1 = Point where self.x >= 0 and self.y >= 0
+    """d"""
+
+task place(a: int, b: int) -> int:
+    """d"""
+    match Quadrant1(a, b):
+        case RefineError(name, code):
+            return 0 - 1
+        case q:
+            return q.x + q.y
+
+task main() -> int:
+    """(2,3) -> 5, (-1,3) -> -1, (3,-1) -> -1. 3."""
+    return place(2, 3) + place(0 - 1, 3) + place(3, 0 - 1)
+
+# TWO CONSTRUCTION SITES, ONE minted constructor. Minting per site emits two
+# definitions of one C symbol, which is C that does not compile — so this case
+# is a compile pin as much as a value one.
+# @case invariant_two_construction_sites_run
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task first(a: int) -> int:
+    """d"""
+    match Range(a, 5):
+        case RefineError(name, code):
+            return 0
+        case r:
+            return r.hi
+
+task second(a: int) -> int:
+    """d"""
+    match Range(a, 7):
+        case RefineError(name, code):
+            return 0
+        case r:
+            return r.hi
+
+task main() -> int:
+    """first(1) -> 5, second(2) -> 7, first(9) -> 0. 12."""
+    return first(1) + second(2) + first(9)
+
+# A DEFAULTED FIELD: the minted constructor carries the default too, so the
+# arities the raw construction accepts are exactly the ones the checked one
+# does — and the invariant sees the default's value.
+# @case invariant_field_default_is_checked
+"""m"""
+struct Span:
+    lo: int
+    hi: int = 4
+    where self.lo <= self.hi
+
+task make(a: int) -> int:
+    """d"""
+    match Span(a):
+        case RefineError(name, code):
+            return 0 - 1
+        case s:
+            return s.hi - s.lo
+
+task main() -> int:
+    """make(1) -> 3, make(9) -> -1 (9 > the default 4). 2."""
+    return make(1) + make(9)
+
+# gitea #44 slice 4b-2: MUTATION CHECK POINTS. A write to a field of an
+# invariant-carrying struct is followed by a re-test of the predicate; a write
+# that keeps it proceeds, and one that breaks it FAULTS.
+#
+# THE FAULT CASES ARE ORDINARY assert_codegen CASES: the oracle's marker is `E`
+# for a faulting run, so "both backends fault, after printing the same thing"
+# is the same assertion as "both backends agree", which is exactly the property
+# that matters. Each prints before the breaking write and after it — the second
+# marker must appear on NEITHER backend.
+# @case invariant_mutation_keeps_the_invariant
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task widen(mut r: Range, n: int) -> int:
+    """d"""
+    r.hi = n
+    return r.hi
+
+task main() -> int:
+    """widen to 20 then 30 -> 50."""
+    mut r: Range = Range(1, 5)
+    return widen(r, 20) + widen(r, 30)
+
+# `+=` IS A WRITE, so it is a check point too — and the ONLY difference from
+# the case above is the operator, which is what makes this pin the op-agnostic
+# half of the rule.
+# @case invariant_augmented_mutation_keeps_the_invariant
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task bump(mut r: Range) -> int:
+    """d"""
+    r.hi += 4
+    return r.hi
+
+task main() -> int:
+    """hi goes 5 -> 9 -> 13, and each call returns it: 9 + 13 = 22."""
+    mut r: Range = Range(1, 5)
+    return bump(r) + bump(r)
+
+# A METHOD writing its own receiver is the same write, and `self` is the base
+# the check re-reads.
+# @case invariant_method_mutation_keeps_the_invariant
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+    def widen(mut self, n: int) -> int:
+        """d"""
+        self.hi = n
+        return self.hi
+
+task main() -> int:
+    """d"""
+    mut r: Range = Range(1, 5)
+    return r.widen(20)
+
+# A NESTED target checks the ASSIGNED FIELD'S owner, so `o.r.hi = …` re-tests
+# `Inner`'s predicate over `o.r` — not `Outer`'s.
+# @case invariant_nested_mutation_keeps_the_invariant
+"""m"""
+struct Inner:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+struct Outer:
+    r: Inner
+
+task main() -> int:
+    """d"""
+    mut o: Outer = Outer(Inner(1, 5))
+    o.r.hi = 20
+    return o.r.hi
+
+# ...and the check is legal wherever the assignment is. `with Domain()` has its
+# own statement allow-list on BOTH backends (is_domain_stmt in the VM,
+# native_domain_ok plus the Domain emitter in the C backend), so a spliced
+# statement that those refused would be a gate/emitter drift — the segfault
+# class. One statement, an `if` over a call-free condition, so it already fits.
+# @case invariant_mutation_in_a_domain_block
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task main() -> int:
+    """d"""
+    mut r: Range = Range(1, 5)
+    with Domain() as d:
+        r.hi = 20
+    return r.hi
+
+# THE FAULTS. A breaking write is a BUG, not an expected outcome, so it faults
+# rather than returning a `! RefineError` — the split construction does not
+# have (DEC-4-FAULT).
+# @case invariant_break_by_assignment_faults
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task main() -> int:
+    """`before` prints on both backends; `after` must print on neither."""
+    mut r: Range = Range(1, 5)
+    print("before")
+    r.lo = 99
+    print("after")
+    return r.lo
+
+# @case invariant_break_by_augmented_faults
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task main() -> int:
+    """d"""
+    mut r: Range = Range(1, 5)
+    print("before")
+    r.lo += 99
+    print("after")
+    return r.lo
+
+# THROUGH A MUT PARAMETER — the shape that made slice 4b-1's fence necessary in
+# the first place: a callee holding an alias can break what its caller proved.
+# @case invariant_break_through_a_mut_param_faults
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task wreck(mut r: Range) -> int:
+    """d"""
+    print("in callee")
+    r.lo = 99
+    print("after")
+    return r.lo
+
+task main() -> int:
+    """d"""
+    mut r: Range = Range(1, 5)
+    return wreck(r)
+
+# @case invariant_break_in_a_method_faults
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+    def wreck(mut self) -> int:
+        """d"""
+        print("in method")
+        self.lo = 99
+        print("after")
+        return self.lo
+
+task main() -> int:
+    """d"""
+    mut r: Range = Range(1, 5)
+    return r.wreck()
+
+# @case invariant_break_nested_owner_faults
+"""m"""
+struct Inner:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+struct Outer:
+    r: Inner
+
+task main() -> int:
+    """d"""
+    mut o: Outer = Outer(Inner(1, 5))
+    print("before")
+    o.r.lo = 99
+    print("after")
+    return o.r.lo
+
+# THE CHECK READS THE VALUE **AFTER** THE WRITE, and this is the case that
+# proves it rather than assuming it. The struct holds (1, 5), which satisfies
+# `lo <= hi`; the write makes it (1, 0), which does not. A check evaluated
+# BEFORE the write would test the OLD pair, pass, and print "after" — so the
+# absence of "after" here is the ordering, not merely the rule.
+#
+# (The broken value really is in the struct at fault time. That is not
+# observable from inside the program — a fault skips the `defer` edges too, on
+# both backends — so it is documented rather than pinned.)
+# @case invariant_check_reads_the_value_after_the_write
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task main() -> int:
+    """d"""
+    mut r: Range = Range(1, 5)
+    print("before")
+    r.hi = 0
+    print("after")
+    return r.hi
+
+# RECONSTRUCTION needs no order reasoning, because separate per-field
+# writes are ORDER-DEPENDENT (one destructuring store, `r.lo, r.hi = 1, 2`, is
+# re-tested once after its last store: 100_pyunpack.velo's
+# pyunpack_invariant). Moving (10, 20) to (1, 2) in two statements re-tests
+# the invariant between them: `lo` first passes through (1, 20) and holds, `hi` first passes through
+# (10, 2) and FAULTS. Both measured. A per-field update is therefore fine when
+# every intermediate state holds — and the programmer has to reason about the
+# order to know that it does. Building a new value has no intermediate state.
+# @case invariant_reconstruction_is_the_relational_idiom
+"""m"""
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task shift(r: Range, lo: int, hi: int) -> Range ! RefineError:
+    """(10, 20) -> (1, 2) CAN be done field by field, but only in one order:
+    `lo` first passes through (1, 20), which holds, while `hi` first passes
+    through (10, 2), which faults. Reconstructing has no intermediate state, so
+    it needs no order reasoning at all."""
+    return Range(lo, hi) !
+
+task main() -> int:
+    """d"""
+    mut r: Range = Range(10, 20)
+    match shift(r, 1, 2):
+        case RefineError(name, code):
+            return 0 - 1
+        case n:
+            return n.lo + n.hi
+
+# gitea #44 slice 4c: the DERIVED PAIR'S COPY CONVERSIONS, run on both
+# backends. Everything is checker desugar again — two minted tasks whose
+# bodies are a field-by-field construction and a return — so the expected
+# backend delta is ZERO, and these carry absolute values because a differential
+# assertion cannot see a defect both backends lower faithfully.
+# @case invariant_conversion_round_trip
+"""m"""
+struct Base:
+    lo: int
+    hi: int
+
+struct X = Base where self.lo <= self.hi
+    """d"""
+
+task span(x: X) -> int:
+    """Takes an X, so only a value the conversion admitted reaches it."""
+    return x.hi - x.lo
+
+task main() -> int:
+    """Base -> X -> Base and back again: span 4, then the base's 1 + 5. 10."""
+    b: Base = Base(1, 5)
+    match X(b):
+        case RefineError(name, code):
+            return 0 - 1
+        case x:
+            back: Base = Base(x)
+            return span(x) + back.lo + back.hi
+
+# THE CHECK IS REAL: a base value that does not satisfy the predicate comes
+# back as a RefineError naming the DERIVED type, with the shared code.
+# @case invariant_conversion_refuses_and_names_the_type
+"""m"""
+struct Base:
+    lo: int
+    hi: int
+
+struct X = Base where self.lo <= self.hi
+    """d"""
+
+task main() -> int:
+    """Base(9, 3) breaks lo <= hi: len("X") + 1700 -> 1701."""
+    b: Base = Base(9, 3)
+    match X(b):
+        case RefineError(name, code):
+            return len(name) + code
+        case x:
+            return 0 - 1
+
+# ...and the failure PROPAGATES with `!`, so the happy path reads straight
+# down — the conversion really is an ordinary fallible call.
+# @case invariant_conversion_propagates_with_bang
+"""m"""
+struct Base:
+    lo: int
+    hi: int
+
+struct X = Base where self.lo <= self.hi
+    """d"""
+
+task span(lo: int, hi: int) -> int ! RefineError:
+    """d"""
+    x: X = X(Base(lo, hi)) !
+    return x.hi - x.lo
+
+task main() -> int:
+    """span(1, 5) -> 4; span(9, 3) fails and the error arm adds 1. 5."""
+    mut total: int = 0
+    for lo in [1, 9]:
+        match span(lo, 5 + lo - lo):
+            case RefineError(name, code):
+                total = total + 1
+            case v:
+                total = total + v
+    return total
+
+# CONVERSIONS COPY, NEVER ALIAS — and this is the case that proves it in the
+# direction that matters. The conversion is forced to copy because `mut` is a
+# property of a BINDING, not of a value: no "the result is immutable" rule
+# could be sound, since the very next binding could be `mut`. Aliasing here
+# would be slice 4a's hole all over again — a proved invariant invalidated
+# through the other name.
+# @case invariant_conversion_copies_in
+"""m"""
+struct Base:
+    lo: int
+    hi: int
+
+struct X = Base where self.lo <= self.hi
+    """d"""
+
+task main() -> int:
+    """The X is made from (1, 5); breaking the BASE afterwards must not move
+    it. An aliasing conversion returns 99 here, a copying one 1."""
+    mut b: Base = Base(1, 5)
+    match X(b):
+        case RefineError(name, code):
+            return 0 - 1
+        case x:
+            b.lo = 99
+            return x.lo
+
+# ...and the same OUT of the derivation: mutating the produced Base must not
+# reach back through the X (which the mutation check would fault on).
+# @case invariant_conversion_copies_out
+"""m"""
+struct Base:
+    lo: int
+    hi: int
+
+struct X = Base where self.lo <= self.hi
+    """d"""
+
+task main() -> int:
+    """b.lo = 99 leaves the X at 1; an alias would move it (and, being an X,
+    would fault on the mutation check instead)."""
+    src: Base = Base(1, 5)
+    match X(src):
+        case RefineError(name, code):
+            return 0 - 1
+        case x:
+            mut b: Base = Base(x)
+            b.lo = 99
+            return x.lo + b.lo
+
+# THE COPY IS SHALLOW, and that is sound rather than lucky: DEC-4-OWNFIELDS
+# lets a predicate read only the struct's own VALUE-TYPED fields, so nothing it
+# observes is reachable through a shared referent. A by-REFERENCE field IS
+# shared, which this pins in both halves — the value field is independent, the
+# list is the same list.
+# @case invariant_conversion_shares_by_reference_fields
+"""m"""
+struct Base:
+    n: int
+    xs: List[int]
+
+struct X = Base where self.n > 0
+    """The predicate reads only `n`, the value field."""
+
+task main() -> int:
+    """n is copied (stays 1 while the base goes to 99); xs is SHARED, so an
+    append through the base is visible through the copy: 1 + 2 -> 3."""
+    mut b: Base = Base(1, [10])
+    match X(b):
+        case RefineError(name, code):
+            return 0 - 1
+        case x:
+            b.n = 99
+            b.xs.append(20)
+            return x.n + len(x.xs)
+
+# THE ARGUMENT IS EVALUATED ONCE, which is why the conversion is a minted TASK
+# and not an inline field expansion at the call site: `X(mk())` expanded inline
+# would call `mk` once per field.
+# @case invariant_conversion_evaluates_its_argument_once
+"""m"""
+struct Base:
+    lo: int
+    hi: int
+
+struct X = Base where self.lo <= self.hi
+    """d"""
+
+task mk() -> Base:
+    """d"""
+    print("mk")
+    return Base(1, 5)
+
+task main() -> int:
+    """One `mk` line, whatever the field count. Then 5."""
+    match X(mk()):
+        case RefineError(name, code):
+            return 0 - 1
+        case x:
+            return x.hi
+
+# FIELD CONSTRUCTION WINS a tie, and the shape is reachable: a self-referential
+# base gives its derivation a single field of the base's own type, so `X(b)` is
+# ALREADY a legal field construction. It keeps that meaning — the existing
+# meaning of a compiling program never changes — and the conversion is simply
+# unreachable by this spelling. Observable: the result's field IS the argument,
+# which a copy conversion would have replaced with a copy of it.
+# @case invariant_conversion_field_construction_wins
+"""m"""
+struct Base:
+    v: Base
+
+struct X = Base where True
+    """d"""
+
+task main() -> int:
+    """A field construction puts `b` itself in `x.v` -> 7."""
+    b: Base = Base(None)
+    x: X = X(b)
+    if x.v == b:
+        return 7
+    return 0
+
+# ...and the same in the other direction, when the BASE's single field is typed
+# as its own derivation.
+# @case invariant_conversion_field_construction_wins_out
+"""m"""
+struct Base:
+    v: X
+
+struct X = Base where True
+    """d"""
+
+task main() -> int:
+    """d"""
+    x: X = None
+    b: Base = Base(x)
+    if b.v == x:
+        return 7
+    return 0
+
+# TWO DERIVATIONS OF ONE BASE. The pair's mints cost THREE table entries (the
+# checked constructor plus two conversions) against ONE declaration, and the
+# BASE is shared — so a table sized one-per-declaration overflowed on exactly
+# this program: an assert abort in Debug, and under NDEBUG a heap-buffer-
+# overflow WRITE one entry past the end. Both directions are constructed
+# through, so every minting arm runs.
+# @case invariant_conversion_two_derivations_of_one_base
+"""m"""
+struct Base:
+    lo: int
+    hi: int
+
+struct X = Base where self.lo <= self.hi
+    """d"""
+
+struct Y = Base where self.lo >= self.hi
+    """d"""
+
+task main() -> int:
+    """Base(1, 5) satisfies X and not Y; then Y's own value converts back out.
+    5 + 100 + (9 + 3) -> 117."""
+    mut total: int = 0
+    b: Base = Base(1, 5)
+    match X(b):
+        case RefineError(name, code):
+            total = total + 1
+        case x:
+            total = total + x.hi
+    match Y(b):
+        case RefineError(name2, code2):
+            total = total + 100
+        case y:
+            total = total + y.hi
+    match Y(Base(9, 3)):
+        case RefineError(name3, code3):
+            total = total + 1
+        case y2:
+            back: Base = Base(y2)
+            total = total + back.lo + back.hi
+    return total
+
+# A TRAILING DEFAULTED FIELD makes a ONE-ARGUMENT field construction legal for
+# a struct with several fields — so the precedence rule is about the ADMITTED
+# ARITY RANGE (nreq <= 1 <= nf), not about the field count. Keyed on `nf == 1`
+# the conversion HIJACKED this, silently: the value went from 107 to 3 with no
+# diagnostic at all.
+# @case invariant_conversion_default_field_keeps_field_construction
+"""m"""
+struct Base:
+    v: X
+    n: int = 7
+
+struct X = Base where True
+    """d"""
+
+task main() -> int:
+    """A field construction fills `n` from its default and puts `x` itself in
+    `v`: 100 + 7. A conversion would copy x's fields instead and answer 3."""
+    x: X = X(None)
+    b: Base = Base(x)
+    if b.v == x:
+        return 100 + b.n
+    return 3
+
+# ...and the mirror. Here the hijack did not change a value, it flipped a
+# compiling program into "cannot assign X ! RefineError to 'x' of type X".
+# @case invariant_conversion_default_field_keeps_field_construction_out
+"""m"""
+struct Base:
+    v: Base
+    n: int = 7
+
+struct X = Base where True
+    """d"""
+
+task main() -> int:
+    """d"""
+    b: Base = Base(None)
+    x: X = X(b)
+    if x.v == b:
+        return 100 + x.n
+    return 3
+
+# THE CROSS-BACKEND TWIN of vm.velo's case of the same name (a duplicate case
+# name across GROUPS is legal — cases_gate_selftest case 5 pins it). The
+# premise it carries is the reason the definite-return rule refuses to treat a
+# complete sum dispatch as total: a sum slot is a NULLABLE POINTER, so a `None`
+# subject matches NEITHER variant arm and reaches the catch-all. The measured
+# segfault that premise guards against was on BOTH backends, so the premise is
+# pinned on both: this compiles and RUNS the emitted C and diffs it against the
+# VM.
+# @case none_reaches_a_sum_match_catch_all
+"""m"""
+struct Square:
+    side: int
+
+struct Circle:
+    radius: int
+
+type Shape = Square | Circle
+
+task area(s: Shape) -> int:
+    """Every declared variant is covered, and the catch-all is still reachable."""
+    match s:
+        case Square(side):
+            return side * side
+        case Circle(radius):
+            return radius * radius * 3
+        case _:
+            return 0 - 1
+
+task main() -> int:
+    """A None in a Shape slot matches no variant arm: 9 + (-1) = 8."""
+    mut s: Shape = Square(3)
+    mut total: int = area(s)
+    s = None
+    return total + area(s)
+
+# `return <a fallible call>` with NO `!` — the union goes back to the caller AS
+# IS. Both backends must agree, and before the passthrough arm in
+# lower_eu_return_value the C backend WRAPPED it ("incompatible types when
+# initializing type 'long int' using type 'velo_cgeu_i64_Oops_0'": the emitted C
+# did not compile, while the checker accepted and the VM ran it).
+# @case eu_bare_return
+"""m"""
+
+error struct Oops:
+    code: int
+
+task inner(n: int) -> int ! Oops:
+    """d"""
+    if n < 0:
+        fail Oops(40)
+    return n * 2
+
+task outer(n: int) -> int ! Oops:
+    """Returns inner's fallible result AS IS."""
+    return inner(n)
+
+task relay(n: int) -> int ! Oops:
+    """A CHAIN: a bare return of a task that itself bare-returns."""
+    return outer(n)
+
+task main() -> int:
+    """The ok half travels out through two bare returns (6), then the error
+    half through the same two (40): 46."""
+    mut total: int = 0
+    match relay(3):
+        case Oops(code):
+            total = total + 1000
+        case v:
+            total = total + v
+    match relay(0 - 1):
+        case Oops(code):
+            total = total + code
+        case v:
+            total = total + 1000
+    return total
+
+# The same passthrough at every OTHER return position the census found legal:
+# inside an `if` arm, inside a `match` arm, and off an INFERRED local holding
+# the union (a local may not be ANNOTATED with one — `v: int ! Oops` is a parse
+# error — so inference is the only way to name it).
+# @case eu_bare_return_arms
+"""m"""
+
+error struct Oops:
+    code: int
+
+task inner(n: int) -> int ! Oops:
+    """d"""
+    if n < 0:
+        fail Oops(7)
+    return n
+
+task from_if(n: int) -> int ! Oops:
+    """A bare fallible return inside an `if` arm."""
+    if n != 0:
+        return inner(n)
+    return 100
+
+task from_match(n: int) -> int ! Oops:
+    """A bare fallible return inside a `match` arm."""
+    match n:
+        case 0:
+            return 200
+        case _:
+            return inner(n)
+
+task from_local(n: int) -> int ! Oops:
+    """The union through an inferred local, then a bare return of it."""
+    v = inner(n)
+    return v
+
+task main() -> int:
+    """3 + 100 + 7 + 200 + 5 + 7 = 322."""
+    mut total: int = 0
+    match from_if(3):
+        case Oops(code):
+            total = total + 1000
+        case v:
+            total = total + v
+    match from_if(0):
+        case Oops(code):
+            total = total + 1000
+        case v:
+            total = total + v
+    match from_match(0 - 1):
+        case Oops(code):
+            total = total + code
+        case v:
+            total = total + 1000
+    match from_match(0):
+        case Oops(code):
+            total = total + 1000
+        case v:
+            total = total + v
+    match from_local(5):
+        case Oops(code):
+            total = total + 1000
+        case v:
+            total = total + v
+    match from_local(0 - 2):
+        case Oops(code):
+            total = total + code
+        case v:
+            total = total + 1000
+    return total
+
+# THE CROSS-BACKEND TWIN of vm.velo's case of the same name (a duplicate case
+# name across GROUPS is legal — cases_gate_selftest case 5 pins it). WHICH
+# defers run is the semantic difference between the two spellings, so the VM
+# side pins the literal stream absolutely and this side pins that native agrees.
+# @case eu_bare_return_defers
+"""m"""
+
+error struct Oops:
+    code: int
+
+task inner(n: int) -> int ! Oops:
+    """d"""
+    if n < 0:
+        fail Oops(9)
+    return n
+
+task bare(n: int) -> int ! Oops:
+    """A bare fallible return is a NORMAL return that happens to carry a
+    union: the plain defer runs at it, the errdefer does NOT — even when the
+    union carries an error."""
+    defer:
+        print("bare defer")
+    errdefer:
+        print("bare errdefer")
+    return inner(n)
+
+task viabang(n: int) -> int ! Oops:
+    """The CONTRAST: `!` takes the ERROR exit, so the errdefer runs too
+    (LIFO — armed last, run first)."""
+    defer:
+        print("bang defer")
+    errdefer:
+        print("bang errdefer")
+    return inner(n) !
+
+task main() -> int:
+    """Both spellings on the ERROR path: 9 + 9 = 18."""
+    mut total: int = 0
+    match bare(0 - 1):
+        case Oops(code):
+            total = total + code
+        case v:
+            total = total + 1000
+    match viabang(0 - 1):
+        case Oops(code):
+            total = total + code
+        case v:
+            total = total + 1000
+    return total
+
+# THE TWO ASYNC RETURN SITES, which the sync cases above cannot reach: a task
+# that lowers as a state-machine run_fn stores its value into the persisted
+# result slot instead of returning it, and a return ESCAPING a Domain block
+# takes a fourth emitter arm again. Both hold the error union for a fallible
+# task, so both need the passthrough — reachable only through a SPAWNED
+# fallible task (a CALLED one has no plain symbol and the call site declines).
+# The error struct carries a `str`, so the union crossing a Domain boundary
+# also drags a by-reference member: `asan_runtime_tier` runs this binary from
+# `build-asan`, where VELO_CG_SAN splices `-fsanitize=address` into the
+# generated program's own compile — which an uninstrumented parity run could
+# not see. (`codegen_parity_asan` globs examples/ only and never runs a
+# lang_cases case.)
+# @case eu_bare_return_async
+"""m"""
+
+error struct Oops:
+    why: str
+
+task child(n: int) -> str ! Oops:
+    """d"""
+    if n < 0:
+        fail Oops("neg")
+    return "ok"
+
+task viadomain(n: int) -> str ! Oops:
+    """The Domain-ESCAPE return of an awaited union."""
+    with Domain() as d:
+        h = spawn child(n) inside d
+        r = await h
+        return r
+    return "x"
+
+task viatop(n: int) -> str ! Oops:
+    """An ASYNC task (it owns a Domain) whose TOP-LEVEL return is a bare
+    fallible call — the run_fn result store."""
+    with Domain() as d:
+        _ = spawn child(n) inside d
+    return child(n)
+
+task main() -> int:
+    """Both async sites on both paths: len("ok") + len("neg") twice = 10."""
+    mut total: int = 0
+    with Domain() as g:
+        a = spawn viadomain(3) inside g
+        qa = await a
+        match qa:
+            case Oops(why):
+                total = total + 1000
+            case v:
+                total = total + len(v)
+        b = spawn viadomain(0 - 1) inside g
+        qb = await b
+        match qb:
+            case Oops(why):
+                total = total + len(why)
+            case v:
+                total = total + 1000
+        c = spawn viatop(3) inside g
+        qc = await c
+        match qc:
+            case Oops(why):
+                total = total + 1000
+            case v:
+                total = total + len(v)
+        e = spawn viatop(0 - 1) inside g
+        qe = await e
+        match qe:
+            case Oops(why):
+                total = total + len(why)
+            case v:
+                total = total + 1000
+    return total
+
+# @case gen_fallible_lazy_interleave
+"""m"""
+
+error struct Bad:
+    why: str
+
+task g(n: int) -> yields int ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 3:
+            fail Bad("at three")
+        print("p", i)
+        yield i
+
+task consume() -> int ! Bad:
+    """d"""
+    mut total: int = 0
+    for v in g(5)!:
+        print("c", v)
+        total += v
+    return total
+
+task main() -> int:
+    """A FALLIBLE generator pulls LAZILY on both backends (FALLIBLE-GEN
+    slice 2b) and its failure arrives at the pull that raised it. The
+    p/c INTERLEAVING is the pin: an eager collect prints p 0..p 2 before
+    the first c, and delivers ZERO elements on a failed iteration. Here
+    0, 1 and 2 are delivered first and only then does the error surface,
+    so a consumer with side effects sees them."""
+    match consume():
+        case Bad(why):
+            print("caught", why)
+            return 7
+        case t:
+            return t
+
+# @case gen_fallible_ok_path
+"""m"""
+
+error struct Bad:
+    why: str
+
+task g(n: int) -> yields int ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 99:
+            fail Bad("never")
+        print("p", i)
+        yield i
+
+task consume() -> int ! Bad:
+    """d"""
+    mut total: int = 0
+    for v in g(4)!:
+        print("c", v)
+        total += v
+    return total
+
+task main() -> int:
+    """The stream that never fails still interleaves — the ok path of the
+    same step machine, so a failure-only regression cannot hide here."""
+    match consume():
+        case Bad(why):
+            return 0 - 1
+        case t:
+            return t
+
+# @case gen_fallible_lazy_kwarg_default
+"""m"""
+
+error struct Bad:
+    why: str
+
+task g(n: int = 3) -> yields int ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 2:
+            fail Bad("two")
+        print("p", i)
+        yield i
+
+task consume() -> int ! Bad:
+    """d"""
+    mut t: int = 0
+    for v in g(n=2)!:
+        print("a", v)
+        t += v
+    for w in g()!:
+        print("b", w)
+        t += w
+    return t
+
+task main() -> int:
+    """A KEYWORD call and an OMITTED DEFAULT both bind into the fallible
+    step machine's parameter members — the first stream exhausts (n=2
+    never reaches the boom), the second fails at 2 after delivering 0
+    and 1."""
+    match consume():
+        case Bad(why):
+            print("caught", why)
+            return 7
+        case t:
+            return t
+
+# @case gen_fallible_lazy_method
+"""m"""
+
+error struct Bad:
+    why: str
+
+struct Box:
+    k: int
+
+    def scaled(self, n: int) -> yields int ! Bad:
+        """d"""
+        for i in range(n):
+            if i == 3:
+                fail Bad("three")
+            print("p", i * self.k)
+            yield i * self.k
+
+task consume() -> int ! Bad:
+    """d"""
+    b: Box = Box(2)
+    mut t: int = 0
+    for v in b.scaled(5)!:
+        print("c", v)
+        t += v
+    return t
+
+task main() -> int:
+    """A fallible generator METHOD on a concrete struct receiver: self
+    rides as argument 0 of the same step machine, and the failure takes
+    the same third outcome."""
+    match consume():
+        case Bad(why):
+            print("caught", why)
+            return 7
+        case t:
+            return t
+
+# @case gen_fallible_lazy_delegate
+"""m"""
+
+error struct Bad:
+    why: str
+
+task inner(n: int) -> yields int ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 3:
+            fail Bad("three")
+        print("i", i)
+        yield i
+
+task outer(n: int) -> yields int ! Bad:
+    """d"""
+    print("o start")
+    yield from inner(n)!
+    print("o end")
+
+task consume() -> int ! Bad:
+    """d"""
+    mut t: int = 0
+    for v in outer(5)!:
+        print("c", v)
+        t += v
+    return t
+
+task main() -> int:
+    """DELEGATION: the inner step's FAILED outcome propagates through the
+    OUTER step (its own error-exit defers first) and out to the consumer's
+    pull site. `o end` must NOT print — the delegation loop left through
+    the failed edge, not the exhausted one."""
+    match consume():
+        case Bad(why):
+            print("caught", why)
+            return 7
+        case t:
+            return t
+
+# @case gen_fallible_eager_bind
+"""m"""
+
+error struct Bad:
+    why: str
+
+task g(n: int) -> yields int ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 99:
+            fail Bad("never")
+        print("p", i)
+        yield i
+
+task consume() -> int ! Bad:
+    """d"""
+    xs: List[int] = g(3)!
+    mut t: int = 0
+    for v in xs:
+        print("c", v)
+        t += v
+    return t
+
+task main() -> int:
+    """Binding the whole call is EAGER by design, exactly as it is for a
+    plain generator: every p prints before the first c. That is the
+    COLLECTING form of the same body, whose C return type is the declared
+    `List[int] ! Bad` — an ok exhaustion wraps velo__gen_acc into it."""
+    match consume():
+        case Bad(why):
+            return 0 - 1
+        case t:
+            return t
+
+# @case gen_fallible_eager_bind_fails
+"""m"""
+
+error struct Bad:
+    why: str
+
+task g(n: int) -> yields int ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 2:
+            fail Bad("two")
+        print("p", i)
+        yield i
+
+task consume() -> int ! Bad:
+    """d"""
+    xs: List[int] = g(5)!
+    return len(xs)
+
+task main() -> int:
+    """The EAGER binding's failure path: the collect fn returns the error
+    half of the union and the `!` at the binding propagates it. The
+    stream shows p 0 and p 1 and NO consumer output — an eager failed
+    iteration delivers nothing, which is the half that differs from the
+    lazy pull above."""
+    match consume():
+        case Bad(why):
+            print("caught", why)
+            return 7
+        case t:
+            return t
+
+# @case gen_fallible_break_reuse
+"""m"""
+
+error struct Bad:
+    why: str
+
+task g(n: int, boom: int) -> yields int ! Bad:
+    """d"""
+    for i in range(n):
+        if i == boom:
+            fail Bad("boom")
+        print("p", i)
+        yield i
+
+task run() -> int ! Bad:
+    """d"""
+    mut a: int = 0
+    for x in g(9, 7)!:
+        a += x
+        if x == 2:
+            break
+    mut b: int = 0
+    for y in g(3, 9)!:
+        b += y
+    return a * 100 + b
+
+task main() -> int:
+    """BREAK BEFORE THE FAILURE, then a fresh instance. The break stops
+    production three elements in (an eager collect would have run to the
+    boom at 7 and failed), and the per-site error cgproto is left unset —
+    so the propagate path after the loop must do NOTHING. The second loop
+    proves nothing leaked between instances: natively the flag is a
+    per-site local, so unlike the VM's per-vm_state gen_failed there is
+    nothing to clear."""
+    match run():
+        case Bad(why):
+            return 1
+        case v:
+            return v
+
+# @case gen_fallible_infinite_break
+"""m"""
+
+error struct Bad:
+    why: str
+
+task nat() -> yields int ! Bad:
+    """d"""
+    mut i: int = 0
+    while True:
+        if i == 100:
+            fail Bad("far")
+        print("p", i)
+        yield i
+        i += 1
+
+task consume() -> int ! Bad:
+    """d"""
+    mut t: int = 0
+    for v in nat()!:
+        print("c", v)
+        t += v
+        if v == 3:
+            break
+    return t
+
+task main() -> int:
+    """AN INFINITE fallible generator under a breaking loop — the
+    laziness proof. Only four pulls happen; an eager collect would run to
+    the fail at 100 (or forever, without one) and the stream would be
+    100 p lines rather than four interleaved pairs."""
+    match consume():
+        case Bad(why):
+            return 0 - 1
+        case t:
+            return t
+
+# @case gen_fallible_defer_streams
+"""m"""
+
+error struct Bad:
+    why: str
+
+task g(n: int) -> yields int ! Bad:
+    """d"""
+    defer:
+        print("g defer")
+    errdefer:
+        print("g errdefer")
+    for i in range(n):
+        if i == 2:
+            fail Bad("two")
+        print("p", i)
+        yield i
+
+task consume() -> int ! Bad:
+    """d"""
+    defer:
+        print("c defer")
+    errdefer:
+        print("c errdefer")
+    mut t: int = 0
+    for v in g(5)!:
+        print("c", v)
+        t += v
+    return t
+
+task main() -> int:
+    """THE ERRDEFER-THEN-DEFER STREAM ON BOTH SIDES OF THE PULL. The
+    generator's own error-exit defers run inside its step before the
+    FAILED outcome leaves it; the consumer's run at its propagate path
+    after the loop. Ordering across the two is the pin — a propagate
+    edge that forgot either side, or ran the plain defers on an error
+    exit, changes this stream."""
+    match consume():
+        case Bad(why):
+            print("caught", why)
+            return 7
+        case t:
+            return t
+
+# @case gen_fallible_nested_pull_in_step
+"""m"""
+
+error struct Bad:
+    why: str
+
+task inner(n: int) -> yields int ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 3:
+            fail Bad("three")
+        print("i", i)
+        yield i
+
+task outer(n: int) -> yields int ! Bad:
+    """d"""
+    mut acc: int = 0
+    for v in inner(n)!:
+        acc += v
+        print("a", acc)
+    yield acc
+    yield acc * 2
+
+task consume(n: int) -> int ! Bad:
+    """d"""
+    mut t: int = 0
+    for w in outer(n)!:
+        print("c", w)
+        t += w
+    return t
+
+task main() -> int:
+    """A fallible pull nested INSIDE another generator's step, in a
+    NON-yielding loop: that loop lowers through the ordinary sync
+    lower_native_for, not the step walker's delegation arm, so its
+    propagate path must still route to the enclosing STEP's failure
+    outcome rather than emit a `return <union>` the step cannot type.
+    n=3 exhausts; n=5 fails after two `a` lines."""
+    mut t: int = 0
+    match consume(3):
+        case Bad(w1):
+            return 0 - 1
+        case v1:
+            t = v1
+    match consume(5):
+        case Bad(w2):
+            print("caught", w2)
+            return t
+        case v2:
+            return 0 - 2
+
+# @case gen_fallible_listeu_task
+"""m"""
+
+error struct Bad:
+    why: str
+
+task build(n: int) -> List[int] ! Bad:
+    """d"""
+    if n < 0:
+        fail Bad("neg")
+    mut xs: List[int] = []
+    for i in range(n):
+        xs.append(i * 2)
+    return xs
+
+task run(n: int) -> int ! Bad:
+    """d"""
+    ys: List[int] = build(n)!
+    mut t: int = 0
+    for y in ys:
+        t += y
+    return t
+
+task main() -> int:
+    """THE WIDENING ITSELF, outside any generator. Admitting `List[T] ! E`
+    as a native error union is what gives a fallible generator's eager
+    COLLECTING form a C return type; an ordinary `-> List[int] ! Bad`
+    task gains it too, so it is pinned here rather than only implied."""
+    match run(4):
+        case Bad(w):
+            return 0 - 1
+        case v:
+            print("sum", v)
+    match run(0 - 1):
+        case Bad(w2):
+            print("caught", w2)
+            return 7
+        case v2:
+            return v2
+
+# @case eu_typedef_name_collision
+"""m"""
+
+error struct Bad:
+    why: str
+
+task ai(n: int) -> int ! Bad:
+    """d"""
+    if n < 0:
+        fail Bad("neg")
+    return n
+
+task ac(n: int) -> char ! Bad:
+    """d"""
+    if n < 0:
+        fail Bad("neg")
+    return 'x'
+
+task main() -> int:
+    """TWO DISTINCT velo unions that emit ONE typedef name. `int ! Bad` and
+    `char ! Bad` are different types, but a char is int-represented, so both
+    tokenize to `velo_cgeu_i64_Bad_0` and both lower to the same C struct.
+    Deduping the typedef emission by velo type rather than by NAME emitted
+    it twice: `error: conflicting types`, uncompilable C out of an --emit-c
+    that exits 0. PRE-EXISTING (reproduced at d8916323); its sibling below
+    is the shape FALLIBLE-GEN slice 2b's `List[T] ! E` widening added."""
+    mut t: int = 0
+    match ai(3):
+        case Bad(w):
+            return 0 - 1
+        case v:
+            t += v
+    match ac(1):
+        case Bad(w2):
+            return 0 - 2
+        case c:
+            t += 1
+    return t
+
+# @case gen_fallible_two_elem_types
+"""m"""
+
+error struct Bad:
+    why: str
+
+struct Pt:
+    x: int
+    y: int
+
+task pts(n: int) -> yields Pt ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 3:
+            fail Bad("three")
+        print("p", i)
+        yield Pt(i, i * 2)
+
+task names(n: int) -> yields str ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 2:
+            fail Bad("two")
+        yield "s"
+
+task consume() -> int ! Bad:
+    """d"""
+    mut t: int = 0
+    for p in pts(5)!:
+        print("c", p.x, p.y)
+        t += p.x + p.y
+    return t
+
+task consume2() -> int ! Bad:
+    """d"""
+    mut t: int = 0
+    for s in names(5)!:
+        t += len(s)
+    return t
+
+task main() -> int:
+    """TWO FALLIBLE GENERATORS WITH DIFFERENT ELEMENT TYPES — the collision
+    above in the shape this slice made ordinary. `List[Pt] ! Bad` and
+    `List[str] ! Bad` are different velo types that both tokenize to
+    `velo_cgeu_list_Bad_0` and both lower to `velo_list_i64 *velo__ok`, so
+    one typedef serves both and a second emission does not compile. Also
+    pins a STRUCT and a `str` element through the fallible step protocol,
+    each with a mid-stream failure."""
+    mut r: int = 0
+    match consume():
+        case Bad(w):
+            print("caught", w)
+            r = 7
+        case v:
+            r = v
+    match consume2():
+        case Bad(w2):
+            print("caught2", w2)
+            r += 100
+        case v2:
+            r += v2
+    return r
+
+# @case gen_fallible_delegate_defers
+"""m"""
+
+error struct Bad:
+    why: str
+
+task inner(n: int) -> yields int ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 2:
+            fail Bad("two")
+        print("i", i)
+        yield i
+
+task outer(n: int) -> yields int ! Bad:
+    """d"""
+    defer:
+        print("o defer")
+    errdefer:
+        print("o errdefer")
+    yield from inner(n)!
+    print("o end")
+
+task consume() -> int ! Bad:
+    """d"""
+    mut t: int = 0
+    for v in outer(5)!:
+        print("c", v)
+        t += v
+    return t
+
+task main() -> int:
+    """THE OUTER GENERATOR'S OWN ERROR-EXIT DEFERS on the delegation's
+    FAILED edge. The inner step returns VELO_GEN_FAILED; before the outer
+    hands that error on it must run its errdefer AND its defer, and must
+    NOT reach `o end` — the failed edge is not the exhausted one. A
+    delegation arm that jumped straight to the outer's failure would print
+    neither defer, and one that took the DONE label would print both plus
+    `o end` and lose the error entirely."""
+    match consume():
+        case Bad(why):
+            print("caught", why)
+            return 7
+        case r:
+            return r
+
+# @case gen_fallible_spawned_child_pull
+"""m"""
+import time
+error struct Bad:
+    why: str
+
+task g(n: int) -> yields int ! Bad:
+    """d"""
+    for i in range(n):
+        if i == 3:
+            fail Bad("three")
+        print("p", i)
+        yield i
+
+task worker(n: int) -> int ! Bad:
+    """d"""
+    time.sleep(1)
+    mut t: int = 0
+    for v in g(n)!:
+        print("c", v)
+        t += v
+    return t
+
+task main() -> int:
+    """A SPAWNED fallible child doing a fallible lazy pull. Its body is
+    emitted into a run_fn (the sleep makes it a state machine), so the
+    pull site's propagate path takes the in_native_main_task arm: store
+    the re-wrapped union into velo__result and `goto velo__terminate`
+    rather than `return` it — a `return <union>` from a run_fn does not
+    compile against velo_task_status_t. This is the ONLY shape that
+    reaches that arm, and without it the arm would be unreachable emitter
+    code. The union then crosses the await boundary as any fallible
+    child's result does."""
+    mut out: int = 0
+    with Domain() as d:
+        h = spawn worker(5) inside d
+        r = await h
+        match r:
+            case Bad(w):
+                print("caught", w)
+                out = 7
+            case v:
+                out = v
+    return out
+
+# @case constgen_two_values
+"""m"""
+
+task scale[N: int](x: int) -> int:
+    """Multiplies by the const-generic N."""
+    return x * N
+
+task main() -> int:
+    """TWO instantiations of one const-generic task, at DIFFERENT values,
+    must be two clones computing two different answers — the whole point
+    of keying clone identity on the folded value. 4*3 = 12, 4*5 = 20, and
+    the sum 32 is the absolute expectation: "it compiled" would pass even
+    if both calls reached one clone."""
+    a: int = scale[3](4)
+    b: int = scale[5](4)
+    print(a, b)
+    return a + b
+
+# @case constgen_mixed_type_and_value
+"""m"""
+
+task rep[T, N: int](x: T) -> List[T]:
+    """Repeats x N times."""
+    mut out: List[T] = []
+    mut i: int = 0
+    while i < N:
+        out.append(x)
+        i = i + 1
+    return out
+
+task main() -> int:
+    """A MIXED parameter list — one type parameter, one value parameter —
+    spelled in declaration order at the call. The type argument decides
+    the element type and the value argument the length, so the two
+    instantiations differ on BOTH axes: 3 ints and 2 strs."""
+    xs: List[int] = rep[int, 3](7)
+    ys: List[str] = rep[str, 2]("a")
+    print(xs, ys)
+    return len(xs) * 10 + len(ys)
+
+# @case constgen_folded_value_is_one_clone
+"""m"""
+
+const SIZE: int = 8
+
+task box[N: int]() -> int:
+    """The value, as the clone sees it."""
+    return N
+
+task main() -> int:
+    """CANONICALIZATION: `box[8]`, `box[4 + 4]` and `box[SIZE]` are ONE
+    instantiation, because clone identity keys on the FOLDED value and
+    every one of the three folds to 8 through the one constant evaluator
+    (a `const` reference is folded into its literal before the fold even
+    sees it). The emitted-C definition COUNT is pinned in the unit test
+    beside this; here the answer 24 pins that all three ran and each
+    returned 8."""
+    return box[8]() + box[4 + 4]() + box[SIZE]()
+
+# @case constgen_bounded_unroll
+"""m"""
+
+task sum_to[N: int]() -> int:
+    """Sums N down to 1, unrolled at compile time."""
+    @if N <= 0:
+        return 0
+    @else:
+        return N + sum_to[N - 1]()
+
+task main() -> int:
+    """CONST-GENERIC RECURSION, which is the shape the instantiation
+    ceiling exists to bound and the shape a legitimate program writes: a
+    task instantiating ITSELF at N - 1, terminated by an `@if` on the
+    value. Each round is a distinct clone, so the recursion is entirely a
+    front-end unroll — 12 + 11 + … + 1 = 78.
+
+    TWELVE rounds, not five, and the depth is the pin: a changed VALUE must
+    not score as type GROWTH (tuple_grows), whose ceiling is 8 steps. At five
+    this case passes either way; at twelve it fails the moment a value is
+    treated as a growing type."""
+    return sum_to[12]()
+
+# @case constgen_negative_and_zero
+"""m"""
+
+task off[N: int](x: int) -> int:
+    """Adds the const-generic offset."""
+    return x + N
+
+task main() -> int:
+    """NEGATIVE and ZERO values are ordinary ints — nothing about a
+    dimension count is assumed in T1, so no range is imposed. They also
+    exercise the mangle's sign spelling: `off[-3]` and `off[3]` must be
+    two clones, not one whose name lost the sign. 7 + 10 + 13 = 30."""
+    print(off[-3](10), off[0](10), off[3](10))
+    return off[-3](10) + off[0](10) + off[3](10)
+
+# RUNTIME FAULT POSITIONS (T2b). Each case's fault is in a statement whose first
+# token is a UNIQUE string in the case, so the test can COMPUTE the expected
+# line and column from the source instead of writing them down — a hardcoded
+# column keeps passing while pinning nothing the moment somebody reflows the
+# case. Both backends are asserted against the same computed pair, which is the
+# point: the VM stamps the position from its chunk's side table and the C
+# backend from its emitted fault-site table, and a divergence between the two
+# is a silent wrong answer no output diff would catch.
+# @case fault_position_list_index
+"""m"""
+task main() -> int:
+    """An out-of-range list index is reported at the statement it is in."""
+    xs: List[int] = [1, 2, 3]
+    pos_index_read: int = xs[9]
+    return pos_index_read
+
+# @case fault_position_dict_key
+"""m"""
+task main() -> int:
+    """A missing dict key is reported at the statement it is in."""
+    d: Dict[str, int] = {"a": 1}
+    pos_key_read: int = d["z"]
+    return pos_key_read
+
+# @case fault_position_div_zero
+"""m"""
+task main() -> int:
+    """A division by zero is reported at the statement it is in."""
+    n: int = 0
+    pos_div_result: int = 10 // n
+    return pos_div_result
+
+# @case fault_position_invariant
+"""m"""
+struct PosRange:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+task main() -> int:
+    """A write that breaks an invariant is reported at the WRITE — the
+    position the #44 fault builtin's spliced call was stamped with."""
+    mut r: PosRange = PosRange(1, 5)
+    r.lo = 99
+    return r.lo
+
+# @case fault_position_chan_closed
+"""m"""
+task main() -> int:
+    """A send on a closed channel is reported at the send."""
+    ch: Chan[int] = Chan()
+    close(ch)
+    send(ch, 7)
+    return 0
+
+# @case fault_position_chan_close_twice
+"""m"""
+task main() -> int:
+    """A second close() on the same channel is reported at that close."""
+    ch: Chan[int] = Chan()
+    close(ch)
+    close(ch)  # pos_second_close
+    return 0
+
+# @case fault_position_mod_zero
+"""m"""
+task main() -> int:
+    """A modulo by zero is reported at the statement it is in."""
+    n: int = 0
+    pos_mod_result: int = 10 % n
+    return pos_mod_result
+
+# @case fault_position_shift_range
+"""m"""
+task main() -> int:
+    """A shift amount outside [0, 63] is reported at the statement it is
+    in."""
+    n: int = 64
+    pos_shift_result: int = 1 << n
+    return pos_shift_result
+
+# @case fault_position_none_field_get
+"""m"""
+struct PosBox:
+    v: int
+
+task main() -> int:
+    """Reading a field of a None struct is reported at the read."""
+    b: PosBox = None
+    pos_none_get: int = b.v
+    return pos_none_get
+
+# @case fault_position_none_field_set
+"""m"""
+struct PosBox2:
+    v: int
+
+task main() -> int:
+    """Assigning a field of a None struct is reported at the write."""
+    mut b: PosBox2 = None
+    b.v = 5
+    return b.v
+
+# @case fault_position_async_child
+"""m"""
+task pos_kid(n: int) -> int:
+    """Reads past the end."""
+    xs: List[int] = [1, 2]
+    v: int = xs[n]
+    return v
+
+task main() -> int:
+    """A child's fault surfaces at the AWAIT, not at the child's own line —
+    the parent adopted it, and that is the statement the parent stopped on.
+    This is also the one case that pins the per-entry reset of the native
+    site slot: without it the parent would still be holding the CHILD's
+    site, first-wins would keep it, and the report would name line 6."""
+    with Domain() as d:
+        h = spawn pos_kid(9) inside d
+        pos_awaited: int = await h
+        return pos_awaited
+    return 0
+
+# gitea #183: a SYNC-CALL-TO-ASYNC callee's fault — a plain `f(...)` of a task
+# that parks, which natively lowers as spawn + immediate await — is blamed at
+# the CALLEE's faulting statement with the callee's own message, the ordinary
+# synchronous-call rule (docs/lang/README.md "Runtime faults"). This is the
+# OPPOSITE of fault_position_async_child just above: there the source WROTE
+# `spawn` + `await`, and the await is the parent's statement. Here the source
+# wrote a plain call, the VM runs the callee in a frame of the caller's own
+# VM, and natively the child now hands its site and message through the
+# future (velo_cgfuture_fail) for the caller's await edge to adopt
+# (velo_cgfault_adopt). Before the fix native named the CALL line with the
+# explicit-await wording ("awaited task failed"). One case per root emitter
+# that lowers the shape, plus the callee-side forms the adopted site has to
+# survive (a nested sync call, a loop/branch, a Domain-owning callee, a
+# callee that itself awaits a spawned child, a chain of two sync calls).
+
+# @case sync_call_async_fault_binding
+"""m"""
+task sca_kid(n: int) -> int:
+    """A Domain-less callee that parks (sleep), so the call is async."""
+    time.sleep(1)
+    d: int = n - n
+    sca_k: int = 10 // d
+    return sca_k
+
+task main() -> int:
+    """The task-top binding root."""
+    r: int = sca_kid(3)
+    print(r)
+    return 0
+import time
+# @case sync_call_async_fault_domain_callee
+"""m"""
+task scb_helper(n: int) -> int:
+    """d"""
+    return n
+
+task scb_kid(n: int) -> int:
+    """A Domain-OWNING callee: async because it spawns and awaits."""
+    with Domain() as dd:
+        h = spawn scb_helper(n) inside dd
+        v: int = await h
+        d: int = v - v
+        scb_k: int = 10 // d
+        return scb_k
+    return 0
+
+task main() -> int:
+    """d"""
+    r: int = scb_kid(3)
+    print(r)
+    return 0
+
+# @case sync_call_async_fault_nested_sync_call
+"""m"""
+task scc_inner(n: int) -> int:
+    """A plain sync helper the async callee calls: the innermost faulting
+    statement wins, as it does for any sync call chain."""
+    d: int = n - n
+    scc_k: int = 10 // d
+    return scc_k
+
+task scc_kid(n: int) -> int:
+    """d"""
+    time.sleep(1)
+    k: int = scc_inner(n)
+    return k
+
+task main() -> int:
+    """d"""
+    r: int = scc_kid(3)
+    print(r)
+    return 0
+import time
+# @case sync_call_async_fault_in_callee_loop
+"""m"""
+task scd_kid(n: int) -> int:
+    """The fault sits in a branch of a loop in the callee."""
+    time.sleep(1)
+    mut t: int = 0
+    for i in range(n):
+        if i == 2:
+            d: int = i - i
+            t += 10 // d  # scd_fault
+        else:
+            t += i
+    return t
+
+task main() -> int:
+    """d"""
+    r: int = scd_kid(3)
+    print(r)
+    return 0
+import time
+# @case sync_call_async_fault_match_subject
+"""m"""
+task sce_kid(n: int) -> int:
+    """d"""
+    time.sleep(1)
+    d: int = n - n
+    sce_k: int = 10 // d
+    return sce_k
+
+task main() -> int:
+    """A hoisted `match` SUBJECT root (gitea #167)."""
+    match sce_kid(3):
+        case 0:
+            print(0)
+        case _:
+            print(1)
+    return 0
+import time
+# @case sync_call_async_fault_discarded_in_branch
+"""m"""
+task scf_kid(n: int) -> int:
+    """d"""
+    time.sleep(1)
+    d: int = n - n
+    scf_k: int = 10 // d
+    return scf_k
+
+task main() -> int:
+    """A DISCARDED call statement (gitea #169), in a loop branch."""
+    for i in range(2):
+        if i == 1:
+            scf_kid(3)
+    return 0
+import time
+# @case sync_call_async_fault_discarded_none
+"""m"""
+task scl_kid(n: int) -> None:
+    """A `-> None` callee, called as a discarded statement."""
+    time.sleep(1)
+    d: int = n - n
+    scl_k: int = 10 // d
+    print(scl_k)
+
+task main() -> int:
+    """d"""
+    scl_kid(3)
+    return 0
+import time
+# @case sync_call_async_fault_discarded_none_domain
+"""m"""
+task scm_kid(n: int) -> None:
+    """d"""
+    time.sleep(1)
+    d: int = n - n
+    scm_k: int = 10 // d
+    print(scm_k)
+
+task main() -> int:
+    """The same `-> None` discard, in a Domain-body loop branch."""
+    with Domain() as dd:
+        for i in range(2):
+            if i == 1:
+                scm_kid(3)
+    return 0
+import time
+# @case sync_call_async_fault_domain_body
+"""m"""
+task scg_kid(n: int) -> int:
+    """d"""
+    time.sleep(1)
+    d: int = n - n
+    scg_k: int = 10 // d
+    return scg_k
+
+task main() -> int:
+    """The Domain-BODY binding root."""
+    with Domain() as dd:
+        r: int = scg_kid(3)
+        print(r)
+    return 0
+import time
+# @case sync_call_async_fault_tryprop_chain
+"""m"""
+error struct ScBad:
+    """e"""
+    code: int
+
+task sch_kid(n: int) -> int ! ScBad:
+    """A FALLIBLE async callee — the fault is not its error, it is a fault."""
+    time.sleep(1)
+    if n > 100:
+        fail ScBad(n)
+    d: int = n - n
+    sch_k: int = 10 // d
+    return sch_k
+
+task sch_mid() -> int ! ScBad:
+    """The TRYPROP-bound root (gitea #107), itself sync-called below — so
+    the site must survive TWO await edges, re-carried by this task's own
+    terminate."""
+    r: int = sch_kid(3)!
+    return r
+
+task main() -> int:
+    """A fallible `match` subject root over the chain."""
+    match sch_mid():
+        case ScBad(c):
+            print(c)
+        case v:
+            print(v)
+    return 0
+import time
+# @case sync_call_async_fault_tryprop_discarded
+"""m"""
+error struct ScBad:
+    """e"""
+    code: int
+
+task sci_kid(n: int) -> int ! ScBad:
+    """d"""
+    time.sleep(1)
+    if n > 100:
+        fail ScBad(n)
+    d: int = n - n
+    sci_k: int = 10 // d
+    return sci_k
+
+task sci_mid() -> int ! ScBad:
+    """The DISCARDED TRYPROP root (gitea #148)."""
+    sci_kid(3)!
+    return 0
+
+task main() -> int:
+    """d"""
+    match sci_mid():
+        case ScBad(c):
+            print(c)
+        case v:
+            print(v)
+    return 0
+import time
+# @case sync_call_async_fault_callee_awaits_child
+"""m"""
+task scj_grandchild(n: int) -> int:
+    """d"""
+    xs: List[int] = [1]
+    return xs[n]
+
+task scj_kid(n: int) -> int:
+    """The callee itself AWAITS a spawned child that faults: that inner
+    fault is an explicit await, blamed at THIS await with its own wording,
+    and that is the site the outer sync call must adopt."""
+    with Domain() as dd:
+        h = spawn scj_grandchild(n) inside dd
+        scj_v: int = await h
+        return scj_v
+    return 0
+
+task main() -> int:
+    """d"""
+    r: int = scj_kid(3)
+    print(r)
+    return 0
+
+# @case sync_call_async_fault_method
+"""m"""
+struct ScBox:
+    """b"""
+    v: int
+
+    def get(self, n: int) -> int:
+        """An async METHOD called synchronously."""
+        time.sleep(1)
+        d: int = n - n
+        sck_k: int = self.v // d
+        return sck_k
+
+task main() -> int:
+    """d"""
+    b: ScBox = ScBox(4)
+    r: int = b.get(3)
+    print(r)
+    return 0
+
+# gitea #384: a FORMATTED fault message (one baking in a run-time value — here
+# a reshape's element counts) carried across #183's sync-call adopt survives a
+# SECOND formatted fault on the same thread before the caller resumes. Native
+# formats such a message into a per-thread buffer; the child's failed future
+# used to carry a POINTER into it, so the sibling's later fault overwrote the
+# text and the caller reported the right POSITION with the SIBLING's message.
+# The schedule is FIFO and timer-free (each callee parks on a spawned
+# helper's await): main's callee faults first and wakes main, then the
+# sibling's callee faults before main runs again. The sibling's message
+# differs only in the count ("8" vs "10"), so a stale pointer reads as a
+# wrong message, never a coincidental match.
+import time
+# @case sync_call_async_fault_formatted_message_survives_sibling
+"""m"""
+task fma_helper(n: int) -> int:
+    """d"""
+    return n
+
+task fma_first(n: int) -> int:
+    """A Domain-owning callee: async because it spawns and awaits."""
+    with Domain() as dd:
+        h = spawn fma_helper(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        fma_t = a.reshape[r, 4]()
+        return len(fma_t)
+    return 0
+
+task fma_second(n: int) -> int:
+    """The sibling's callee: the same shape, a different count."""
+    with Domain() as dd:
+        h = spawn fma_helper(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        t = a.reshape[r, 5]()
+        return len(t)
+    return 0
+
+task fma_sibling() -> int:
+    """d"""
+    k: int = fma_second(2)
+    return k
+
+task main() -> int:
+    """Spawn the sibling FIRST, then sync-call the callee that faults."""
+    with Domain() as dm:
+        h = spawn fma_sibling() inside dm
+        k: int = fma_first(2)
+        print(k)
+        v: int = await h
+        print(v)
+    return 0
+
+# @case sync_call_async_fault_formatted_message_recarried
+"""m"""
+task fmb_helper(n: int) -> int:
+    """d"""
+    return n
+
+task fmb_inner(n: int) -> int:
+    """The faulting callee, two sync-call edges below main."""
+    with Domain() as dd:
+        h = spawn fmb_helper(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        fmb_t = a.reshape[r, 4]()
+        return len(fmb_t)
+    return 0
+
+task fmb_mid(n: int) -> int:
+    """Adopts the inner fault's formatted message and RE-CARRIES it: its own
+    terminate must take the adopted bytes into its own struct."""
+    with Domain() as dd:
+        h = spawn fmb_helper(n) inside dd
+        r: int = await h
+        k: int = fmb_inner(r)
+        return k
+    return 0
+
+task fmb_other(n: int) -> int:
+    """The sibling's callee. The two EXTRA helper awaits are the schedule:
+    they land this fault right after fmb_inner's, before fmb_mid resumes
+    (measured: with none the sibling's fault comes FIRST and is a different
+    shape -- gitea #407's, pinned by the sibling_fault_* cases below; with
+    one or three the pre-fix build already agreed, so neither pinned
+    anything)."""
+    with Domain() as dd:
+        h = spawn fmb_helper(n) inside dd
+        r: int = await h
+        h0 = spawn fmb_helper(n) inside dd
+        r0: int = await h0
+        h1 = spawn fmb_helper(n) inside dd
+        r1: int = await h1
+        mut a = Array[F32](6)
+        t = a.reshape[r, 5]()
+        return len(t)
+    return 0
+
+task fmb_sibling() -> int:
+    """d"""
+    k: int = fmb_other(2)
+    return k
+
+task main() -> int:
+    """d"""
+    with Domain() as dm:
+        h = spawn fmb_sibling() inside dm
+        k: int = fmb_mid(2)
+        print(k)
+        v: int = await h
+        print(v)
+    return 0
+
+# gitea #407 (RULED 2026-10-12, R1): a SIBLING's fault does NOT cut a sync
+# call in flight. Natively a plain call of a parking callee is an implicit
+# spawn + await (#383), so the first-fault cancel (DEC-FP-3) used to cancel
+# it with the rest of the block's children, and the caller then reported the
+# CALL line ("awaited task failed") instead of the callee's own fault -- while
+# the VM, whose callee is frames of the caller, never cut it. Which one won
+# was decided by scheduler hops (adding a `defer` flipped native's own blame).
+# Now the implicit child is spared by a sibling's fault (and only by that: a
+# Domain deadline and a cancel of the task itself still cut it, #383), and
+# the sibling's fault surfaces at the owner's next await of it or at the
+# block join. The spared-call shapes are timer-free and ordered by helper
+# awaits, as #384's; all but the defers (0, 0) one diverged natively before
+# the fix (measured with tools/parity.sh's fault-line compare), which is kept
+# as the family's base. The digits in a case's docstring are the extra
+# helper awaits in (other, mid) -- the issue's sweep axes.
+
+# @case sibling_fault_spares_sync_call
+"""m"""
+task sfa_hp(n: int) -> int:
+    """d"""
+    return n
+
+task sfa_inner(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfa_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        sfa_t = a.reshape[r, 4]()
+        return len(sfa_t)
+    return 0
+
+task sfa_mid(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfa_hp(n) inside dd
+        r: int = await h
+        k: int = sfa_inner(r)
+        return k
+    return 0
+
+task sfa_other(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfa_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        t = a.reshape[r, 5]()
+        return len(t)
+    return 0
+
+task sfa_sib() -> int:
+    """d"""
+    k: int = sfa_other(2)
+    return k
+
+task main() -> int:
+    """The issue's shape (0, 0): the sibling's fault lands while main is
+    suspended in sfa_mid, before sfa_inner faults."""
+    with Domain() as dm:
+        h = spawn sfa_sib() inside dm
+        k: int = sfa_mid(2)
+        print(k)
+        v: int = await h
+        print(v)
+    return 0
+
+# @case sibling_fault_spares_sync_call_mid_awaits
+"""m"""
+task sfb_hp(n: int) -> int:
+    """d"""
+    return n
+
+task sfb_inner(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfb_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        sfb_t = a.reshape[r, 4]()
+        return len(sfb_t)
+    return 0
+
+task sfb_mid(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfb_hp(n) inside dd
+        r: int = await h
+        x0 = spawn sfb_hp(n) inside dd
+        y0: int = await x0
+        k: int = sfb_inner(r)
+        return k
+    return 0
+
+task sfb_other(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfb_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        t = a.reshape[r, 5]()
+        return len(t)
+    return 0
+
+task sfb_sib() -> int:
+    """d"""
+    k: int = sfb_other(2)
+    return k
+
+task main() -> int:
+    """(0, 1)"""
+    with Domain() as dm:
+        h = spawn sfb_sib() inside dm
+        k: int = sfb_mid(2)
+        print(k)
+        v: int = await h
+        print(v)
+    return 0
+
+# @case sibling_fault_spares_sync_call_both_await
+"""m"""
+task sfe_hp(n: int) -> int:
+    """d"""
+    return n
+
+task sfe_inner(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfe_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        sfe_t = a.reshape[r, 4]()
+        return len(sfe_t)
+    return 0
+
+task sfe_mid(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfe_hp(n) inside dd
+        r: int = await h
+        x0 = spawn sfe_hp(n) inside dd
+        y0: int = await x0
+        x1 = spawn sfe_hp(n) inside dd
+        y1: int = await x1
+        k: int = sfe_inner(r)
+        return k
+    return 0
+
+task sfe_other(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfe_hp(n) inside dd
+        r: int = await h
+        x0 = spawn sfe_hp(n) inside dd
+        y0: int = await x0
+        mut a = Array[F32](6)
+        t = a.reshape[r, 5]()
+        return len(t)
+    return 0
+
+task sfe_sib() -> int:
+    """d"""
+    k: int = sfe_other(2)
+    return k
+
+task main() -> int:
+    """(1, 2)"""
+    with Domain() as dm:
+        h = spawn sfe_sib() inside dm
+        k: int = sfe_mid(2)
+        print(k)
+        v: int = await h
+        print(v)
+    return 0
+
+# @case sibling_fault_spares_sync_call_defers
+"""m"""
+task sfg_hp(n: int) -> int:
+    """d"""
+    return n
+
+task sfg_inner(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        defer:
+            print("sfg inner defer")
+        h = spawn sfg_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        sfg_t = a.reshape[r, 4]()
+        return len(sfg_t)
+    return 0
+
+task sfg_mid(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        defer:
+            print("sfg mid defer")
+        h = spawn sfg_hp(n) inside dd
+        r: int = await h
+        k: int = sfg_inner(r)
+        return k
+    return 0
+
+task sfg_other(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfg_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        t = a.reshape[r, 5]()
+        return len(t)
+    return 0
+
+task sfg_sib() -> int:
+    """d"""
+    k: int = sfg_other(2)
+    return k
+
+task main() -> int:
+    """(0, 0) with a `defer` in each Domain-owning callee, which adds
+    native resume states (and used to flip native's own blame)."""
+    with Domain() as dm:
+        h = spawn sfg_sib() inside dm
+        k: int = sfg_mid(2)
+        print(k)
+        v: int = await h
+        print(v)
+    return 0
+
+# @case sibling_fault_spares_sync_call_defers_mid_awaits
+"""m"""
+task sfh_hp(n: int) -> int:
+    """d"""
+    return n
+
+task sfh_inner(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        defer:
+            print("sfh inner defer")
+        h = spawn sfh_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        sfh_t = a.reshape[r, 4]()
+        return len(sfh_t)
+    return 0
+
+task sfh_mid(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        defer:
+            print("sfh mid defer")
+        h = spawn sfh_hp(n) inside dd
+        r: int = await h
+        x0 = spawn sfh_hp(n) inside dd
+        y0: int = await x0
+        k: int = sfh_inner(r)
+        return k
+    return 0
+
+task sfh_other(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfh_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        t = a.reshape[r, 5]()
+        return len(t)
+    return 0
+
+task sfh_sib() -> int:
+    """d"""
+    k: int = sfh_other(2)
+    return k
+
+task main() -> int:
+    """(0, 1) with defers"""
+    with Domain() as dm:
+        h = spawn sfh_sib() inside dm
+        k: int = sfh_mid(2)
+        print(k)
+        v: int = await h
+        print(v)
+    return 0
+
+# @case sibling_fault_spares_sync_call_defers_both_await
+"""m"""
+task sfi_hp(n: int) -> int:
+    """d"""
+    return n
+
+task sfi_inner(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        defer:
+            print("sfi inner defer")
+        h = spawn sfi_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        sfi_t = a.reshape[r, 4]()
+        return len(sfi_t)
+    return 0
+
+task sfi_mid(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        defer:
+            print("sfi mid defer")
+        h = spawn sfi_hp(n) inside dd
+        r: int = await h
+        x0 = spawn sfi_hp(n) inside dd
+        y0: int = await x0
+        x1 = spawn sfi_hp(n) inside dd
+        y1: int = await x1
+        k: int = sfi_inner(r)
+        return k
+    return 0
+
+task sfi_other(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfi_hp(n) inside dd
+        r: int = await h
+        x0 = spawn sfi_hp(n) inside dd
+        y0: int = await x0
+        mut a = Array[F32](6)
+        t = a.reshape[r, 5]()
+        return len(t)
+    return 0
+
+task sfi_sib() -> int:
+    """d"""
+    k: int = sfi_other(2)
+    return k
+
+task main() -> int:
+    """(1, 2) with defers"""
+    with Domain() as dm:
+        h = spawn sfi_sib() inside dm
+        k: int = sfi_mid(2)
+        print(k)
+        v: int = await h
+        print(v)
+    return 0
+
+# @case sibling_fault_surfaces_at_await
+"""m"""
+task sfj_hp(n: int) -> int:
+    """d"""
+    return n
+
+task sfj_kid(n: int) -> int:
+    """Succeeds, after the sibling's fault has already landed: the three
+    extra helper awaits are the schedule (with one or none the pre-fix
+    build already agreed)."""
+    with Domain() as dd:
+        h = spawn sfj_hp(n) inside dd
+        r: int = await h
+        x0 = spawn sfj_hp(n) inside dd
+        y0: int = await x0
+        x1 = spawn sfj_hp(n) inside dd
+        y1: int = await x1
+        x2 = spawn sfj_hp(n) inside dd
+        y2: int = await x2
+        mut a = Array[F32](6)
+        t = a.reshape[r, 3]()
+        return len(t)
+    return 0
+
+task sfj_other(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfj_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        t = a.reshape[r, 5]()
+        return len(t)
+    return 0
+
+task sfj_sib() -> int:
+    """d"""
+    k: int = sfj_other(2)
+    return k
+
+task main() -> int:
+    """The call SUCCEEDS after the sibling's fault: the fault surfaces at
+    the await of the sibling, not at the call."""
+    with Domain() as dm:
+        h = spawn sfj_sib() inside dm
+        k: int = sfj_kid(2)
+        print(k)
+        sfj_v: int = await h
+        print(sfj_v)
+    return 0
+
+# @case sibling_fault_surfaces_at_join
+"""m"""
+task sfk_hp(n: int) -> int:
+    """d"""
+    return n
+
+task sfk_kid(n: int) -> int:
+    """Succeeds, after the sibling's fault has already landed: the three
+    extra helper awaits are the schedule (with one or none the pre-fix
+    build already agreed)."""
+    with Domain() as dd:
+        h = spawn sfk_hp(n) inside dd
+        r: int = await h
+        x0 = spawn sfk_hp(n) inside dd
+        y0: int = await x0
+        x1 = spawn sfk_hp(n) inside dd
+        y1: int = await x1
+        x2 = spawn sfk_hp(n) inside dd
+        y2: int = await x2
+        mut a = Array[F32](6)
+        t = a.reshape[r, 3]()
+        return len(t)
+    return 0
+
+task sfk_other(n: int) -> int:
+    """d"""
+    with Domain() as dd:
+        h = spawn sfk_hp(n) inside dd
+        r: int = await h
+        mut a = Array[F32](6)
+        t = a.reshape[r, 5]()
+        return len(t)
+    return 0
+
+task sfk_sib() -> int:
+    """d"""
+    k: int = sfk_other(2)
+    return k
+
+task main() -> int:
+    """No await of the sibling: its fault surfaces at the block join."""
+    with Domain() as dm:
+        h = spawn sfk_sib() inside dm
+        k: int = sfk_kid(2)
+        print(k)
+        print("sfk body done")
+    return 0
+
+# @case sibling_fault_deadline_still_cuts_sync_call
+"""m"""
+task sfd_sib(n: int) -> int:
+    """Faults at once, while main is suspended in the sync call below."""
+    d: int = n - n
+    sfd_v: int = 10 // d
+    return sfd_v
+
+task sfd_kid(n: int) -> int:
+    """Parks far past the deadline."""
+    time.sleep(3000)
+    print("kid done")
+    return n
+
+task main() -> int:
+    """R1 does not over-reach: the sibling's fault spares sfd_kid, but
+    the DEADLINE still cuts it (#383) -- blamed at the call line."""
+    with Domain(20ms) as dd:
+        s = spawn sfd_sib(3) inside dd
+        sfd_r: int = sfd_kid(3)
+        print(sfd_r)
+    print("after")
+    return 0
+import time
+# @case sibling_fault_own_cancel_still_cuts_sync_call
+"""m"""
+task sfc_sib(n: int) -> int:
+    """Faults at once, while sfc_worker is suspended in its sync call."""
+    d: int = n - n
+    sfc_v: int = 10 // d
+    return sfc_v
+
+task sfc_kid(n: int) -> int:
+    """Parks far past main's cancel."""
+    time.sleep(3000)
+    print("kid done")
+    return n
+
+task sfc_worker(n: int) -> int:
+    """d"""
+    with Domain() as wd:
+        s = spawn sfc_sib(n) inside wd
+        sfc_r: int = sfc_kid(n)
+        print(sfc_r)
+    return 0
+
+task main() -> int:
+    """R1 does not over-reach: sfc_worker's sibling faults while it is
+    suspended in sfc_kid, which that fault spares -- but cancelling
+    sfc_worker ITSELF still cuts the call: no "kid done", and no 3s wait."""
+    with Domain() as dm:
+        w = spawn sfc_worker(3) inside dm
+        time.sleep(50)
+        dm.cancel()
+    print("after")
+    return 0
+
+# gitea #387: a fault inside a `return` (or `fail`) EXPRESSION is blamed at
+# that `return`/`fail`, on both backends. Natively those two statements are
+# exempt from the statement fault EDGE (they carry the result and are already
+# leaving), so nothing recorded their site: the CALLER's edge latched the
+# caller's statement instead — for a plain sync callee, and through #183's
+# adopt for a sync-called PARKING callee (its failed future carried no site).
+# The VM is the spec. Each needle is the callee's own faulting statement,
+# except where the ruling says otherwise (an explicit await, a deadline).
+import time
+# @case return_expr_fault_parking_callee
+"""m"""
+task rxa_kid(rxa_d: int) -> int:
+    """The issue's shape: a PARKING callee, sync-called, no Domain."""
+    time.sleep(5)
+    return 10 // rxa_d
+
+task main() -> int:
+    """d"""
+    r: int = rxa_kid(0)
+    print(r)
+    return 0
+import time
+# @case return_expr_fault_plain_sync_callee
+"""m"""
+task rxb_f(rxb_d: int) -> int:
+    """A plain (non-parking) sync callee — the README's retired residue."""
+    return 10 // rxb_d
+
+task main() -> int:
+    """d"""
+    time.sleep(1)
+    r: int = rxb_f(0)
+    print(r)
+    return 0
+import time
+# @case return_expr_fault_index
+"""m"""
+task rxc_f(rxc_xs: List[int]) -> int:
+    """An out-of-range index inside the return expression."""
+    return rxc_xs[9] + 1
+
+task main() -> int:
+    """d"""
+    r: int = rxc_f([1, 2])
+    print(r)
+    return 0
+
+# @case return_expr_fault_tryprop_operand
+"""m"""
+error struct RxdBad:
+    """e"""
+    code: int
+
+task rxd_g(x: int) -> int ! RxdBad:
+    """d"""
+    if x > 5:
+        fail RxdBad(1)
+    return 3
+
+task rxd_f(rxd_xs: List[int]) -> int ! RxdBad:
+    """A fault in the OPERAND of a returned `!` (the TRYPROP arm)."""
+    return rxd_g(rxd_xs[9])!
+
+task main() -> int:
+    """d"""
+    match rxd_f([1]):
+        case RxdBad(c):
+            print(c)
+        case v:
+            print(v)
+    return 0
+
+# @case return_expr_fault_nested_call_invariant
+"""m"""
+struct RxeRange:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+    def wreck(mut self) -> int:
+        """Breaks the invariant: the innermost faulting statement."""
+        self.lo = 99
+        return self.lo
+
+task rxe_f(mut r: RxeRange) -> int:
+    """The return expression CALLS something that faults — first-wins keeps
+    the callee's own site, not this return."""
+    return r.wreck() + 1
+
+task main() -> int:
+    """d"""
+    mut r: RxeRange = RxeRange(1, 5)
+    x: int = rxe_f(r)
+    print(x)
+    return 0
+
+# @case return_expr_fault_method
+"""m"""
+struct RxfBox:
+    """b"""
+    d: int
+
+    def get(self) -> int:
+        """A sync METHOD whose return expression faults."""
+        return 10 // self.d
+
+task main() -> int:
+    """d"""
+    b: RxfBox = RxfBox(0)
+    r: int = b.get()
+    print(r)
+    return 0
+
+# @case return_expr_fault_with_defer
+"""m"""
+task rxg_f(rxg_d: int) -> int:
+    """The backlog #40 defer-hoist arm of the return."""
+    defer:
+        print("deferred")
+    return 10 // rxg_d
+
+task main() -> int:
+    """d"""
+    r: int = rxg_f(0)
+    print(r)
+    return 0
+
+# @case return_expr_fault_fallible_callee
+"""m"""
+error struct RxiBad:
+    """e"""
+    code: int
+
+task rxi_f(rxi_d: int) -> int ! RxiBad:
+    """A fallible sync callee: the ok value is WRAPPED into the union."""
+    if rxi_d > 5:
+        fail RxiBad(1)
+    return 10 // rxi_d
+
+task main() -> int:
+    """d"""
+    match rxi_f(0):
+        case RxiBad(c):
+            print(c)
+        case v:
+            print(v)
+    return 0
+
+# @case return_expr_fault_in_fail_value
+"""m"""
+error struct RxjBad:
+    """e"""
+    code: int
+
+task rxj_f(rxj_d: int) -> int ! RxjBad:
+    """A fault while constructing the `fail` value."""
+    fail RxjBad(10 // rxj_d)
+
+task main() -> int:
+    """d"""
+    match rxj_f(0):
+        case RxjBad(c):
+            print(c)
+        case v:
+            print(v)
+    return 0
+
+# @case return_expr_fault_sum_widening
+"""m"""
+struct RxkA:
+    v: int
+
+struct RxkB:
+    w: int
+
+type RxkAB = RxkA | RxkB
+
+task rxk_f(rxk_xs: List[int]) -> RxkAB:
+    """A struct returned AS a sum: the widened temp."""
+    return RxkA(rxk_xs[9])
+
+task main() -> int:
+    """d"""
+    r: RxkAB = rxk_f([1])
+    match r:
+        case RxkA(v):
+            print(v)
+        case RxkB(w):
+            print(w)
+    return 0
+
+# @case return_expr_fault_str_result
+"""m"""
+task rxl_f(s: str, rxl_d: int) -> str:
+    """A str result."""
+    return s + str(10 // rxl_d)
+
+task main() -> int:
+    """d"""
+    r: str = rxl_f("a", 0)
+    print(r)
+    return 0
+
+# @case return_expr_fault_after_generator
+"""m"""
+task rxm_gen(xs: List[int]) -> yields int:
+    """d"""
+    yield 1
+    return
+
+task rxm_f(rxm_xs: List[int]) -> int:
+    """A generator-consuming task's own final return."""
+    t: int = 0
+    for v in rxm_gen(rxm_xs):
+        t += v
+    return t + rxm_xs[9]
+
+task main() -> int:
+    """d"""
+    r: int = rxm_f([1])
+    print(r)
+    return 0
+
+# @case return_expr_fault_parking_fallible_callee
+"""m"""
+error struct RxnBad:
+    """e"""
+    code: int
+
+task rxn_kid(rxn_d: int) -> int ! RxnBad:
+    """A PARKING fallible callee: the wrapped result-slot store."""
+    time.sleep(1)
+    if rxn_d > 5:
+        fail RxnBad(1)
+    return 10 // rxn_d
+
+task main() -> int:
+    """d"""
+    match rxn_kid(0):
+        case RxnBad(c):
+            print(c)
+        case v:
+            print(v)
+    return 0
+import time
+# @case return_expr_fault_parking_fail_value
+"""m"""
+error struct RxoBad:
+    """e"""
+    code: int
+
+task rxo_kid(rxo_d: int) -> int ! RxoBad:
+    """A PARKING callee whose `fail` value faults."""
+    time.sleep(1)
+    fail RxoBad(10 // rxo_d)
+
+task main() -> int:
+    """d"""
+    match rxo_kid(0):
+        case RxoBad(c):
+            print(c)
+        case v:
+            print(v)
+    return 0
+import time
+# @case return_expr_fault_parking_with_defer
+"""m"""
+task rxp_kid(rxp_d: int) -> int:
+    """A PARKING callee's defer-hoist return arm."""
+    defer:
+        print("deferred")
+    time.sleep(1)
+    return 10 // rxp_d
+
+task main() -> int:
+    """d"""
+    r: int = rxp_kid(0)
+    print(r)
+    return 0
+import time
+# @case return_expr_fault_leaving_a_domain
+"""m"""
+task rxq_kid() -> int:
+    """d"""
+    time.sleep(1)
+    return 1
+
+task rxq_f(rxq_xs: List[int]) -> int:
+    """A return that LEAVES a Domain (the async walker's own arm): the
+    block's exit join records the site."""
+    with Domain() as dd:
+        h = spawn rxq_kid() inside dd
+        v: int = await h
+        return v + rxq_xs[9]
+    return 0
+
+task main() -> int:
+    """d"""
+    r: int = rxq_f([1])
+    print(r)
+    return 0
+import time
+# @case return_expr_fault_explicit_await_unchanged
+"""m"""
+task rxr_kid(rxr_d: int) -> int:
+    """d"""
+    time.sleep(1)
+    return 10 // rxr_d
+
+task main() -> int:
+    """An EXPLICIT await keeps its ruling: blamed at the await, with the
+    awaited-child wording — the child's return site is not adopted."""
+    with Domain() as dd:
+        h = spawn rxr_kid(0) inside dd
+        rxr_x: int = await h
+        print(rxr_x)
+    return 0
+import time
+# @case return_expr_fault_under_deadline_unchanged
+"""m"""
+task rxs_kid(rxs_d: int) -> int:
+    """d"""
+    time.sleep(500)
+    return 10 // rxs_d
+
+task main() -> int:
+    """#383: the deadline cancels the callee before its return runs; a
+    cancelled child carries no detail, so the CALL line is blamed."""
+    with Domain(20ms) as dd:
+        rxs_r: int = rxs_kid(0)
+        print(rxs_r)
+    return 0
+import time
+# @case return_expr_fault_generator_fail_step
+"""m"""
+error struct RxtBad:
+    """e"""
+    code: int
+
+task rxt_gen(n: int, rxt_d: int) -> yields int ! RxtBad:
+    """A fallible generator whose `fail` value faults, pulled LAZILY (the
+    step driver's out-parameter arm)."""
+    for i in range(n):
+        if i == 2:
+            fail RxtBad(10 // rxt_d)
+        yield i
+
+task rxt_f(d: int) -> int ! RxtBad:
+    """d"""
+    mut t: int = 0
+    for v in rxt_gen(5, d)!:
+        t += v
+    return t
+
+task main() -> int:
+    """d"""
+    match rxt_f(0):
+        case RxtBad(c):
+            print(c)
+        case v:
+            print(v)
+    return 0
+
+# @case return_expr_fault_generator_fail_eager
+"""m"""
+error struct RxuBad:
+    """e"""
+    code: int
+
+task rxu_gen(n: int, rxu_d: int) -> yields int ! RxuBad:
+    """The same, collected EAGERLY (the eager collector's arm)."""
+    for i in range(n):
+        if i == 2:
+            fail RxuBad(10 // rxu_d)
+        yield i
+
+task rxu_f(d: int) -> int ! RxuBad:
+    """d"""
+    xs: List[int] = rxu_gen(5, d)!
+    return len(xs)
+
+task main() -> int:
+    """d"""
+    match rxu_f(0):
+        case RxuBad(c):
+            print(c)
+        case v:
+            print(v)
+    return 0
+
+# @case return_expr_fault_main_return
+"""m"""
+task main() -> int:
+    """`main`'s OWN return: natively it used to report no position at all."""
+    xs: List[int] = [1]
+    time.sleep(1)
+    return xs[9]
+
+# gitea #406: `return g(...)` in a `-> None` task whose callee is None too.
+# The checker and the gate admit it; the emitter used to write `return <void
+# expr>;` (and `velo__dret = <void>`, `velo__t->velo__result = <void>`), which
+# the C compiler refuses. The call now runs as a STATEMENT, then the bare
+# return. Each arm of the RETURN lowering that could see it has a case.
+import time
+# @case none_return_of_none_call
+"""m"""
+task nr_g(nr_n: int) -> None:
+    """d"""
+    print(nr_n)
+
+task nr_f(nr_n: int) -> None:
+    """A sync None task returning a None call."""
+    return nr_g(nr_n)
+
+task main() -> int:
+    """d"""
+    nr_f(4)
+    return 0
+
+# @case none_return_of_none_call_method
+"""m"""
+task nm_g(nm_n: int) -> None:
+    """d"""
+    print(nm_n)
+
+struct NmBox:
+    """b"""
+    d: int
+
+    def go(self) -> None:
+        """A method returning a None call."""
+        return nm_g(self.d)
+
+task main() -> int:
+    """d"""
+    b: NmBox = NmBox(5)
+    b.go()
+    return 0
+
+# @case none_return_of_none_call_defer
+"""m"""
+task nd_g(nd_n: int) -> None:
+    """d"""
+    print(nd_n)
+
+task nd_f(nd_n: int) -> None:
+    """The defer arm: the call runs, THEN the defer."""
+    defer:
+        print("deferred")
+    return nd_g(nd_n)
+
+task main() -> int:
+    """d"""
+    nd_f(6)
+    return 0
+
+# @case none_return_of_none_call_async
+"""m"""
+task na_g(na_n: int) -> None:
+    """d"""
+    print(na_n)
+
+task na_f(na_n: int) -> None:
+    """A parking None task, spawned: the result-slot arm."""
+    time.sleep(1)
+    defer:
+        print("kd")
+    if na_n > 0:
+        return na_g(na_n)
+    return na_g(0)
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        spawn na_f(7) inside d
+        spawn na_f(0) inside d
+    return 0
+import time
+# @case none_return_of_none_call_domain_escape
+"""m"""
+task ne_g(ne_n: int) -> None:
+    """d"""
+    print(ne_n)
+
+task ne_kid() -> None:
+    """d"""
+    time.sleep(1)
+    print("kid")
+
+task ne_f(ne_n: int) -> None:
+    """A return that LEAVES a Domain (emit_async_branch's own RETURN arm)."""
+    with Domain() as ned:
+        spawn ne_kid() inside ned
+        return ne_g(ne_n)
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        spawn ne_f(3) inside d
+    return 0
+import time
+# @case none_return_literal_none
+"""m"""
+task nl_g(nl_n: int) -> None:
+    """d"""
+    print(nl_n)
+
+task nl_f(nl_n: int) -> None:
+    """`return None` in a None task."""
+    if nl_n > 0:
+        return None
+    return nl_g(nl_n)
+
+task main() -> int:
+    """d"""
+    nl_f(1)
+    nl_f(0)
+    return 0
+
+# @case none_return_of_none_call_fault
+"""m"""
+task nf_g(nf_n: int) -> None:
+    """d"""
+    print(nf_n)
+
+task nf_f(nf_xs: List[int]) -> None:
+    """The argument faults: the return statement is blamed."""
+    return nf_g(nf_xs[9])
+
+task main() -> int:
+    """d"""
+    nf_f([1])
+    return 0
+
+# @case return_expr_fault_fail_leaving_a_domain
+"""m"""
+error struct RxwBad:
+    """e"""
+    code: int
+
+task rxw_kid() -> int:
+    """d"""
+    time.sleep(1)
+    return 1
+
+task rxw_f(rxw_d: int) -> int ! RxwBad:
+    """A `fail` that LEAVES a Domain (the async walker's own FAIL arm)."""
+    with Domain() as dd:
+        h = spawn rxw_kid() inside dd
+        v: int = await h
+        fail RxwBad(v // rxw_d)
+    return 0
+
+task main() -> int:
+    """d"""
+    match rxw_f(0):
+        case RxwBad(c):
+            print(c)
+        case v:
+            print(v)
+    return 0
+
+# gitea #383: a Domain DEADLINE bounds a SYNC-CALLED PARKING callee (RULED,
+# 2026-10-09: the native semantics are the spec). A plain call of a task that
+# parks lowers natively as spawn + await under the block's nursery, so the
+# deadline CANCELS that implicit child, and the caller then faults at the CALL
+# line with "awaited task failed" -- an await of a broken future, exactly as
+# an explicit `await` of a cancelled child raises. The VM used to run the
+# callee as ordinary frames of the caller, where its `sleep` was an "owner's
+# own park" that no deadline bounds: it waited the full sleep and reported
+# the callee's own fault, or none at all. Every callee sleeps FAR past its
+# deadline (3s against tens of ms), so a VM that ignores the deadline is slow
+# AND wrong, never accidentally right. assert_fault_position pins line, column,
+# file and message on both backends.
+import time
+# @case domain_deadline_sync_call_callee_faults
+"""m"""
+task dla_kid(n: int) -> int:
+    """Parks past the deadline, then would fault -- but is cancelled first."""
+    time.sleep(3000)
+    d: int = n - n
+    dla_k: int = 10 // d
+    return dla_k
+
+task main() -> int:
+    """The issue's own shape."""
+    with Domain(20ms) as dd:
+        dla_r: int = dla_kid(3)
+        print(dla_r)
+    print("after")
+    return 0
+import time
+# @case domain_deadline_sync_call_no_fault
+"""m"""
+task dlb_kid(n: int) -> int:
+    """Never faults: the cancellation alone fails the caller's call."""
+    time.sleep(3000)
+    print("kid done")
+    return n
+
+task main() -> int:
+    """DEC-FP-9 makes a cancelled child no FAULT -- but the sync call AWAITS
+    it, and awaiting a cancelled child raises: the caller faults here."""
+    with Domain(20ms) as dd:
+        dlb_r: int = dlb_kid(3)
+        print(dlb_r)
+    print("after")
+    return 0
+import time
+# @case domain_deadline_sync_call_nested_calls
+"""m"""
+task dlc_g(n: int) -> int:
+    """The park is two sync calls deep."""
+    time.sleep(3000)
+    print("g done")
+    return n
+
+task dlc_f(n: int) -> int:
+    """A middle callee that parks only through its own sync call."""
+    v: int = dlc_g(n)
+    print("f done")
+    return v + 1
+
+task main() -> int:
+    """The OUTERMOST cut call is the one blamed: cancelling its child takes
+    the whole subtree under it."""
+    with Domain(20ms) as dd:
+        dlc_r: int = dlc_f(3)
+        print(dlc_r)
+    print("after")
+    return 0
+import time
+# @case domain_deadline_sync_call_callee_domain
+"""m"""
+task dld_slow(n: int) -> int:
+    """d"""
+    time.sleep(3000)
+    return n
+
+task dld_kid(n: int) -> int:
+    """A Domain-OWNING callee awaiting its own child: the OUTER deadline
+    expires inside the callee's await, which used to raise at that await."""
+    with Domain() as inner:
+        h = spawn dld_slow(n) inside inner
+        v: int = await h
+        print("kid got")
+        return v
+    return 0
+
+task main() -> int:
+    """d"""
+    with Domain(20ms) as dd:
+        dld_r: int = dld_kid(3)
+        print(dld_r)
+    print("after")
+    return 0
+import time
+# @case domain_deadline_sync_call_callee_recv
+"""m"""
+task dle_kid(c: Chan[int]) -> int:
+    """An empty-channel recv: the VM's deadline-expired recv FAILS in place,
+    which used to name the callee's recv line and its own message."""
+    v: int = recv(c)
+    print("kid got")
+    return v
+
+task main() -> int:
+    """d"""
+    c: Chan[int] = Chan()
+    with Domain(20ms) as dd:
+        dle_r: int = dle_kid(c)
+        print(dle_r)
+    print("after")
+    return 0
+
+# @case domain_deadline_sync_call_method
+"""m"""
+struct DlfBox:
+    """b"""
+    v: int
+
+    def get(self) -> int:
+        """An async METHOD called synchronously."""
+        time.sleep(3000)
+        print("get done")
+        return self.v
+
+task main() -> int:
+    """d"""
+    b: DlfBox = DlfBox(3)
+    with Domain(20ms) as dd:
+        dlf_r: int = b.get()
+        print(dlf_r)
+    print("after")
+    return 0
+import time
+# @case domain_deadline_sync_call_with_sibling
+"""m"""
+task dlg_sib() -> int:
+    """A spawned sibling, cancelled by the same expiry."""
+    time.sleep(3000)
+    print("sib done")
+    return 1
+
+task dlg_kid(n: int) -> int:
+    """d"""
+    time.sleep(3000)
+    print("kid done")
+    return n
+
+task main() -> int:
+    """d"""
+    with Domain(20ms) as dd:
+        s = spawn dlg_sib() inside dd
+        dlg_r: int = dlg_kid(3)
+        print(dlg_r)
+    print("after")
+    return 0
+import time
+# @case domain_deadline_sync_call_after_expiry
+"""m"""
+task dlh_kid(n: int) -> int:
+    """A SHORT park -- but the call starts after the deadline already ran
+    out (the owner's own sleep is unbounded and outlived it)."""
+    time.sleep(10)
+    print("kid done")
+    return n
+
+task main() -> int:
+    """Natively the implicit spawn's await finds the deadline expired and
+    cancels at once; the VM must cut the callee at its first park."""
+    with Domain(20ms) as dd:
+        time.sleep(60)
+        dlh_r: int = dlh_kid(3)
+        print(dlh_r)
+    print("after")
+    return 0
+import time
+# @case domain_deadline_sync_call_callee_accept
+"""m"""
+task dli_kid() -> int ! IoError:
+    """An fd park (accept on a listener nobody connects to): the IO_WAIT
+    park, the other own-park kind the deadline never bounded on the VM --
+    without the bound this one does not merely wait, it hangs."""
+    match listen(0):
+        case IoError(p, code):
+            return 0
+        case s:
+            c: Socket = accept(s)!
+            print("accepted")
+            return 1
+    return 2
+
+task main() -> int ! IoError:
+    """d"""
+    with Domain(30ms) as dd:
+        dli_r: int = dli_kid() !
+        print(dli_r)
+    print("after")
+    return 0
+
+# @case domain_deadline_sync_call_is_bounded_in_time
+"""m"""
+from debug import uptime_ns
+import time
+task dlt_kid(n: int) -> int:
+    """d"""
+    time.sleep(3000)
+    return n
+
+task dlt_owner() -> int:
+    """The cut call faults THIS child, which the isolated scope below
+    contains, so main survives to read the clock."""
+    with Domain(30ms) as wd:
+        r: int = dlt_kid(3)
+        print(r)
+    return 1
+
+task main() -> int:
+    """THE TIMING PIN: the VM no longer waits out the callee's sleep. A 30ms
+    deadline against a 1500ms threshold (50x headroom for a loaded ladder),
+    and a 3000ms sleep the old VM had to finish (2x past the threshold, which
+    load only widens). Prints a BOOLEAN, never a count; returns an absolute
+    value so agreement alone cannot pass it."""
+    t0: int = uptime_ns()
+    with Domain(isolate=True) as d:
+        w = spawn dlt_owner() inside d
+    elapsed_ms: int = (uptime_ns() - t0) // 1000000
+    bounded: bool = elapsed_ms < 1500
+    print("bounded=" + str(bounded))
+    if bounded:
+        return 7
+    return 0
+
+# @case domain_deadline_sync_call_in_time_unchanged
+"""m"""
+task dlj_kid(n: int) -> int:
+    """Beats its deadline by a wide margin: nothing is cancelled."""
+    time.sleep(5)
+    print("kid done")
+    return n
+
+task dlj_pure(n: int) -> int:
+    """Never parks, so natively it is not even spawned."""
+    mut s: int = 0
+    for i in range(1000):
+        s = s + i % 7
+    return s + n
+
+task main() -> int:
+    """The sync calls a deadline must NOT touch: one that finishes in time,
+    a pure one, and the owner's own sleep, which stays unbounded."""
+    with Domain(2000ms) as dd:
+        print("open")
+        r: int = dlj_kid(3)
+        print(r)
+        print(dlj_pure(1))
+    with Domain(20ms) as de:
+        time.sleep(60)
+        print("owner slept")
+        print(dlj_pure(2))
+    print("after")
+    return 0
+
+# gitea #360/#234: a fault raised INSIDE A GENERATOR BODY is blamed at the
+# faulting statement inside the generator, on both backends — the ORDINARY
+# synchronous-call rule (docs/lang/README.md's "Runtime faults" section: a
+# fault inside a called task is blamed inside the callee), extended to a
+# generator pull. This is the OPPOSITE of fault_position_async_child just
+# above, which pins the parent's `await` line for an AWAITED child's fault —
+# a generator pull is never awaited, so nothing here should land on the
+# consumer's line the way that case's does. Before this ruling both backends
+# did exactly that anyway: a generator pull runs its own sub-VM on the VM
+# side, and its own `_step` state machine or recursive function natively,
+# and neither backend's per-statement position tracking (built for one flat
+# call stack) threaded the position across that boundary, so it fell back to
+# wherever the CONSUMER pulled from. One case per form named in the ruling.
+import time
+# @case fault_position_gen_lazy_yield
+"""m"""
+task gen(n: int) -> yields int:
+    """d"""
+    xs: List[int] = [1, 2]
+    yield xs[99]
+
+task main() -> int:
+    """A LAZY for-in-consumed generator's own `yield` faults — blamed at the
+    yield, not at this for-loop."""
+    mut total: int = 0
+    for v in gen(1):
+        total += v
+    return total
+
+# @case fault_position_gen_eager_yield
+"""m"""
+task gen(n: int) -> yields int:
+    """d"""
+    xs: List[int] = [1, 2]
+    yield xs[99]
+
+task main() -> int:
+    """The same fault, EAGERLY collected (`ys: List[int] = gen(1)`) — a
+    different native code path from the lazy for-in above (inlined, no
+    `_step` call at all), so it is pinned separately rather than assumed to
+    share a fix."""
+    ys: List[int] = gen(1)
+    mut total: int = 0
+    for v in ys:
+        total += v
+    return total
+
+# @case fault_position_gen_resume_faults
+"""m"""
+task gen(n: int) -> yields int:
+    """d"""
+    xs: List[int] = [1, 2]
+    yield 42
+    yield xs[99]
+
+task main() -> int:
+    """A generator that faults on its SECOND yield, after already resuming
+    once — blamed at that second yield, not at the first (successful) one
+    and not at this for-loop."""
+    mut total: int = 0
+    for v in gen(1):
+        total += v
+    return total
+
+# @case fault_position_gen_yield_from_faults
+"""m"""
+task pos_gb(n: int) -> yields int:
+    """The delegate -- faults for real, no depth cap involved."""
+    xs: List[int] = [1, 2]
+    yield xs[99]
+
+task pos_ga(n: int) -> yields int:
+    """Delegates its whole stream to pos_gb."""
+    yield from pos_gb(n)
+
+task main() -> int:
+    """A `yield from` delegate that itself faults is blamed at the
+    delegate's OWN faulting statement (pos_gb's yield), not at pos_ga's
+    `yield from` and not at this for-loop -- the INNERMOST faulting
+    statement wins."""
+    mut total: int = 0
+    for v in pos_ga(1):
+        total += v
+    return total
+
+# @case fault_position_gen_nested_chain_faults
+"""m"""
+task pos_gb(n: int) -> yields int:
+    """The innermost generator -- faults for real."""
+    xs: List[int] = [1, 2]
+    yield xs[99]
+
+task pos_ga(n: int) -> yields int:
+    """Lazily for-in's over pos_gb and re-yields -- NOT a `yield from`
+    delegation, a genuine nested chain of two lazy consumers."""
+    for v in pos_gb(n):
+        yield v
+
+task main() -> int:
+    """A nested chain (pos_ga lazily for-in's over pos_gb, which faults) is
+    blamed at pos_gb's own faulting statement -- the innermost faulting
+    statement wins through TWO levels of lazy consumption, not just one."""
+    mut total: int = 0
+    for v in pos_ga(1):
+        total += v
+    return total
+
+# gitea #360/#234 review round 1 Blocker: a fault in a yield-bearing
+# control-flow construct's own HEAD -- an if/elif condition, a while
+# condition, a for's range bound, a match scrutinee -- is evaluated inline,
+# embedded straight into the C `if`/loop condition that branches on it, so
+# it has no nested statement of its own to blame. Before the fix neither
+# backend recorded a site for it at all (the construct's own fault edge
+# never called velo_cgsite natively; the VM's propagation fix alone does not
+# help a fault that was never positioned inside the generator to begin with
+# for a reason unrelated to the depth cap), so both fell back to whichever
+# statement first observed the latch -- here, always the consumer, since
+# nothing INSIDE the construct ever ran. One case per head kind; a
+# for-INDEXED iterable (as opposed to a for-range bound) is not pinned
+# separately -- the gate (for_indexed_resumable_ok) admits only a bare,
+# non-reassigned NAME there, which is an infallible variable read by
+# construction, and the fix's own convergence point (`velo__gfN_done:`) is
+# the exact same emitted lines for both sub-shapes regardless, so the
+# for-range case below already exercises them.
+
+# @case fault_position_gen_if_head_faults
+"""m"""
+task gen(n: int) -> yields int:
+    """d"""
+    xs: List[int] = [1, 2]
+    yield 1
+    if xs[99] > 0:
+        yield 2
+
+task main() -> int:
+    """A fault in an `if`'s own condition is blamed at the `if`, not at the
+    consumer that pulled this generator."""
+    mut total: int = 0
+    for v in gen(1):
+        total += v
+    return total
+
+# @case fault_position_gen_elif_head_faults
+"""m"""
+task gen(n: int) -> yields int:
+    """d"""
+    xs: List[int] = [1, 2]
+    yield 1
+    if False:
+        yield 2
+    elif xs[99] > 0:
+        yield 3
+
+task main() -> int:
+    """An `elif` is a nested IF recursed into directly rather than through
+    the per-statement loop that ordinarily sets the fault-site cursor, so it
+    needs its OWN site re-derived -- a fault here must be blamed at the
+    `elif`'s own line, not at the outer `if`'s."""
+    mut total: int = 0
+    for v in gen(1):
+        total += v
+    return total
+
+# @case fault_position_gen_while_head_faults
+"""m"""
+task gen(n: int) -> yields int:
+    """d"""
+    xs: List[int] = [1, 2]
+    yield 1
+    while xs[99] > 0:
+        yield 2
+
+task main() -> int:
+    """A fault in a `while`'s own condition is blamed at the `while`, not at
+    the consumer."""
+    mut total: int = 0
+    for v in gen(1):
+        total += v
+    return total
+
+# @case fault_position_gen_for_range_head_faults
+"""m"""
+task gen(n: int) -> yields int:
+    """d"""
+    xs: List[int] = [1, 2]
+    yield 1
+    for i in range(xs[99]):
+        yield i
+
+task main() -> int:
+    """A fault in a `for`'s own range bound is blamed at the `for`, not at
+    the consumer."""
+    mut total: int = 0
+    for v in gen(1):
+        total += v
+    return total
+
+# @case fault_position_gen_match_head_faults
+"""m"""
+task gen(n: int) -> yields int:
+    """d"""
+    xs: List[int] = [1, 2]
+    yield 1
+    match xs[99]:
+        case _:
+            yield 2
+
+task main() -> int:
+    """A fault in a `match`'s own scrutinee is blamed at the `match`, not at
+    the consumer."""
+    mut total: int = 0
+    for v in gen(1):
+        total += v
+    return total
+
+
+# @case nested_tryprop_sync_shapes
+"""gitea #589: a `!` NESTED in a return value / LET init / ASSIGN rhs
+(`=`, `+=`, `-=`) lowers natively -- hoisted ahead of its statement like a
+root one, every other operand a leaf: left and right of the `!`, deep, float,
+a lazy (generator) loop, a defer, an if branch, a match arm, a method, and
+the error edge of each."""
+error struct NtpBad:
+    code: int
+
+task ntp_check(x: int) -> int ! NtpBad:
+    """d"""
+    if x > 100:
+        fail NtpBad(x)
+    return x * 2
+
+task ntp_fcheck(x: float) -> float ! NtpBad:
+    """d"""
+    if x > 100.0:
+        fail NtpBad(1)
+    return x * 0.5
+
+task ntp_gen(n: int) -> yields int:
+    """d"""
+    for i in range(n):
+        yield i
+
+task ntp_sum_all(n: int, base: int) -> int ! NtpBad:
+    """lazy loop + defer"""
+    defer:
+        print("ntp_sum_all done")
+    mut total: int = 0
+    for x in ntp_gen(n):
+        total = total + ntp_check(x + base)!
+        total += 1 + ntp_check(x)!
+        total -= ntp_check(x)! - 1
+    return total
+
+task ntp_lets(a: int) -> int ! NtpBad:
+    """let/return shapes, left and deep"""
+    y: int = ntp_check(a)! * 3
+    mut z: float = 2.0 * (ntp_fcheck(1.0 * 4.0)! - 1.0)
+    if y > 0:
+        w: int = 7 - ntp_check(a + 1)!
+        return w + y
+    return y - 2 * (ntp_check(a)! + a)
+
+struct NtpAcc:
+    n: int
+    def bump(self, k: int) -> int ! NtpBad:
+        """method body"""
+        return ntp_check(k)! * 10 + 1
+
+task ntp_in_match(a: int) -> int ! NtpBad:
+    """match arm"""
+    match a:
+        case 1:
+            return ntp_check(a)! + 1000
+        case _:
+            r: int = 5 + ntp_check(a)!
+            return r
+
+task main() -> int:
+    """Entry."""
+    for args in [(3, 0), (3, 99)]:
+        match ntp_sum_all(args[0], args[1]):
+            case NtpBad(c):
+                print(f"bad {c}")
+            case v:
+                print(v)
+    for a in [1, 2, 120]:
+        match ntp_lets(a):
+            case NtpBad(c):
+                print(f"ntp_lets bad {c}")
+            case v:
+                print(v)
+        match ntp_in_match(a):
+            case NtpBad(c):
+                print(f"m bad {c}")
+            case v:
+                print(v)
+        acc = NtpAcc(a)
+        match acc.bump(a * 50):
+            case NtpBad(c):
+                print(f"acc bad {c}")
+            case v:
+                print(v)
+    return 0
+
+# @case aug_assign_tryprop_root
+"""gitea #655: an augmented assignment whose WHOLE rhs is a `!` (`t += f(x)!`,
+`t -= f(x)!`) lowers natively -- the `!` hoisted ahead of the statement, as
+`v = f(x)!; t += v` always was: a plain statement, a range loop, a lazy
+generator pull with the consumer's defer armed, a float target, a method,
+an async task, and the error edge of each (the target is never written)."""
+error struct AapBad:
+    code: int
+
+task aap_check(v: int) -> int ! AapBad:
+    """d"""
+    if v == 3:
+        fail AapBad(v)
+    return v * 10
+
+task aap_fcheck(v: int) -> float ! AapBad:
+    """d"""
+    if v == 3:
+        fail AapBad(v)
+    return 0.5 * float(v)
+
+task aap_plain(a: int) -> int ! AapBad:
+    """straight-line statements"""
+    mut t: int = 1000
+    t += aap_check(a)!
+    t -= aap_check(a + 1)!
+    print("plain", t)
+    t += aap_check(a + 2)!
+    return t
+
+task aap_gen(n: int) -> yields int:
+    """no defer of its own: what an abandoned generator's defer does is
+    gitea #568's, not this row's"""
+    for i in range(n):
+        yield i
+
+task aap_range(n: int) -> int ! AapBad:
+    """a range loop, a float target"""
+    mut t: int = 0
+    mut f: float = 0.25
+    for v in range(n):
+        t += aap_check(v)!
+        f -= aap_fcheck(v)!
+    print("range", t, f)
+    return t
+
+task aap_lazy(n: int) -> int ! AapBad:
+    """a lazy generator pull (gitea #571), the consumer's defer armed"""
+    defer:
+        print("aap_lazy defer")
+    mut t: int = 0
+    for v in aap_gen(n):
+        print("c", v)
+        t += aap_check(v)!
+    return t
+
+struct AapAcc:
+    n: int
+    def bump(self, k: int) -> int ! AapBad:
+        """method body"""
+        mut r: int = self.n
+        r += aap_check(k)!
+        return r
+
+task aap_async(n: int) -> int ! AapBad:
+    """an async task: a park each iteration"""
+    mut t: int = 7
+    for v in range(n):
+        time.sleep(1)
+        t -= aap_check(v)!
+    return t
+
+task main() -> int:
+    """Entry."""
+    acc = AapAcc(4)
+    match aap_plain(0):
+        case AapBad(c):
+            print("p bad", c)
+        case v:
+            print("p", v)
+    match aap_plain(1):
+        case AapBad(c):
+            print("p bad", c)
+        case v:
+            print("p", v)
+    match aap_range(3):
+        case AapBad(c):
+            print("r bad", c)
+        case v:
+            print("r", v)
+    match aap_range(5):
+        case AapBad(c):
+            print("r bad", c)
+        case v:
+            print("r", v)
+    match aap_lazy(3):
+        case AapBad(c):
+            print("l bad", c)
+        case v:
+            print("l", v)
+    match aap_lazy(5):
+        case AapBad(c):
+            print("l bad", c)
+        case v:
+            print("l", v)
+    match acc.bump(2):
+        case AapBad(c):
+            print("m bad", c)
+        case v:
+            print("m", v)
+    match acc.bump(3):
+        case AapBad(c):
+            print("m bad", c)
+        case v:
+            print("m", v)
+    match aap_async(3):
+        case AapBad(c):
+            print("a bad", c)
+        case v:
+            print("a", v)
+    match aap_async(4):
+        case AapBad(c):
+            print("a bad", c)
+        case v:
+            print("a", v)
+    return 0
+import time
+# @case nested_tryprop_str_concat
+"""gitea #1491: a fallible call propagated with `!` as an operand of a STRING
+`+` (`acc + (c.at(i) !)`, a method or a task call) lowers natively in a
+LET, a plain assignment, a return and a loop, left or right of the `+` and
+beside a third operand, with its error edge: the target keeps its old value."""
+error struct NtsBad:
+    code: int
+
+struct NtsCur:
+    step: int
+
+    def at(self, i: int) -> str ! NtsBad:
+        """a fallible method"""
+        if i == 3:
+            fail NtsBad(i)
+        return str(i * self.step)
+
+task nts_one(i: int) -> str ! NtsBad:
+    """a fallible task"""
+    if i == 3:
+        fail NtsBad(i)
+    return "t" + str(i)
+
+task nts_loop(c: NtsCur, n: int) -> str ! NtsBad:
+    """a loop; a failing pull leaves acc as the last good step wrote it"""
+    mut acc: str = ""
+    defer:
+        print("nts_loop defer", acc)
+    mut i: int = 0
+    while i < n:
+        acc = acc + (c.at(i) !)
+        i += 1
+    return acc
+
+task nts_forms(c: NtsCur, i: int) -> str ! NtsBad:
+    """let, left operand, a third operand, a task call, a return"""
+    pre: str = "p"
+    a: str = pre + (c.at(i) !)
+    b: str = (nts_one(i) !) + pre
+    d: str = pre + (c.at(i) !) + "-" + pre
+    return a + b + d + (nts_one(i) !)
+
+task main() -> int:
+    """d"""
+    c = NtsCur(2)
+    match nts_loop(c, 3):
+        case NtsBad(code):
+            print("bad", code)
+        case v:
+            print(v)
+    match nts_loop(c, 5):
+        case NtsBad(code):
+            print("bad", code)
+        case v:
+            print(v)
+    match nts_forms(c, 1):
+        case NtsBad(code):
+            print("bad", code)
+        case v:
+            print(v)
+    match nts_forms(c, 3):
+        case NtsBad(code):
+            print("bad", code)
+        case v:
+            print(v)
+    return 0
+
+# @case nested_tryprop_async_task
+"""gitea #589: a nested `!` in an ASYNC task (a park before and after,
+plus a defer) and in a fallible `main` -- the error edge stores the result
+and jumps to terminate there."""
+error struct NtqBad:
+    code: int
+
+task ntq_check(x: int) -> int ! NtqBad:
+    """d"""
+    if x > 100:
+        fail NtqBad(x)
+    return x * 2
+
+task ntq_parky(a: int) -> int ! NtqBad:
+    """a park before and after"""
+    defer:
+        print("ntq_parky out")
+    time.sleep(1)
+    v: int = ntq_check(a)! + 1
+    time.sleep(1)
+    return 3 * ntq_check(v)!
+
+task main() -> int ! NtqBad:
+    """Entry."""
+    match ntq_parky(5):
+        case NtqBad(c):
+            print(f"bad {c}")
+        case v:
+            print(v)
+    match ntq_parky(120):
+        case NtqBad(c):
+            print(f"bad {c}")
+        case v:
+            print(v)
+    t: int = ntq_check(4)! + 1
+    t = t - ntq_check(t)!
+    print(t)
+    return 0
+
+# ---- gitea #671: a None-returning call used as a nullable value ----
+import time
+# @case none_call_as_nullable_value
+"""m"""
+struct NcvCircle:
+    r: int
+
+struct NcvSquare:
+    s: int
+
+type NcvShape = NcvCircle | NcvSquare
+
+struct NcvHolder:
+    c: NcvCircle
+
+error struct NcvOops:
+    code: int
+
+task ncv_noop(n: int):
+    """returns None: run for its effect"""
+    print("noop", n)
+
+task ncv_struct(n: int) -> NcvCircle:
+    """the issue's shape: a struct return takes the call's None"""
+    return ncv_noop(n)
+
+task ncv_sum(n: int) -> NcvShape:
+    """a sum return: the None cgproto"""
+    return ncv_noop(n)
+
+task ncv_fallible(n: int) -> NcvCircle ! NcvOops:
+    """the ok half of a fallible return"""
+    if n < 0:
+        fail NcvOops(n)
+    return ncv_noop(n)
+
+task ncv_parks(n: int) -> NcvCircle:
+    """an async task's return (parks first)"""
+    time.sleep(1)
+    return ncv_noop(n)
+
+task ncv_is_none(c: NcvCircle) -> bool:
+    """a struct parameter"""
+    return c == None
+
+task main() -> int:
+    """each nullable slot a None-typed call lands in: a return (struct, sum,
+    fallible ok half, async), a typed local, an argument, a struct field --
+    the call runs once and the slot holds None, on both backends"""
+    print(ncv_struct(1) == None)
+    match ncv_sum(2):
+        case NcvCircle(r):
+            print("circle", r)
+        case _:
+            print("none sum")
+    match ncv_fallible(3):
+        case NcvOops(code):
+            print("oops", code)
+        case c:
+            print(c == None)
+    pk: NcvCircle = ncv_parks(4)
+    print(pk == None)
+    d: NcvCircle = ncv_noop(5)
+    print(d == None, ncv_is_none(ncv_noop(6)))
+    h = NcvHolder(ncv_noop(7))
+    print(h.c == None)
+    return 0
+import time
+# @case none_call_into_store_sites
+"""m"""
+struct NcsCircle:
+    r: int
+
+struct NcsSquare:
+    s: int
+
+type NcsShape = NcsCircle | NcsSquare
+
+struct NcsHolder:
+    c: NcsCircle
+
+struct NcsBag:
+    xs: List[NcsCircle]
+
+    def fill(mut self) -> int:
+        """a method body: a rebind and two container stores"""
+        mut c: NcsCircle = NcsCircle(1)
+        c = ncs_noop(30)
+        self.xs.append(ncs_noop(31))
+        self.xs[0] = ncs_noop(32)
+        return 1 if c == None else 0
+
+task ncs_noop(n: int):
+    """returns None: run for its effect"""
+    print("noop", n)
+
+task ncs_parks(n: int) -> int:
+    """an async task: the rebind and the stores after a park"""
+    time.sleep(1)
+    mut c: NcsCircle = NcsCircle(n)
+    c = ncs_noop(n)
+    mut xs: List[NcsCircle] = [NcsCircle(1)]
+    xs.append(ncs_noop(n + 1))
+    xs[0] = ncs_noop(n + 2)
+    print(c == None, len(xs), xs[0] == None, xs[1] == None)
+    return 0
+
+task ncs_gen() -> yields NcsCircle:
+    """a yield is a list-slot store"""
+    yield ncs_noop(40)
+    yield NcsCircle(41)
+
+task main() -> int:
+    """each store site a None-typed call lands in (gitea #673): a rebind of an
+    annotated struct / sum local, a list append, a list element, a str- and
+    int-keyed dict value, a list element's field, a sum element, a channel
+    send, a yield, in a sync body, an async body, a method and a Domain"""
+    mut c: NcsCircle = NcsCircle(3)
+    print(c.r)
+    c = ncs_noop(1)
+    print(c == None)
+    mut u = NcsCircle(3)
+    u = ncs_noop(70)
+    u = NcsCircle(5)
+    print(u.r)
+    mut s: NcsShape = NcsSquare(2)
+    s = ncs_noop(2)
+    match s:
+        case NcsSquare(n):
+            print("square", n)
+        case _:
+            print("none sum")
+    mut xs: List[NcsCircle] = [NcsCircle(1)]
+    xs.append(ncs_noop(3))
+    xs[0] = ncs_noop(4)
+    print(len(xs), xs[0] == None, xs[1] == None)
+    mut m: Dict[str, NcsCircle] = {"b": NcsCircle(1)}
+    m["a"] = ncs_noop(5)
+    print(len(m), m["a"] == None, m["b"].r)
+    mut mi: Dict[int, NcsCircle] = {1: NcsCircle(1)}
+    mi[2] = ncs_noop(6)
+    print(len(mi), mi[2] == None)
+    mut hs: List[NcsHolder] = [NcsHolder(NcsCircle(1))]
+    hs[0].c = ncs_noop(7)
+    print(hs[0].c == None)
+    mut ss: List[NcsShape] = [NcsCircle(1)]
+    ss.append(ncs_noop(8))
+    ss[0] = ncs_noop(9)
+    print(len(ss))
+    ch: Chan[NcsCircle] = Chan(2)
+    send(ch, ncs_noop(10))
+    got = recv(ch)
+    print(got == None)
+    for g in ncs_gen():
+        print(g == None)
+    mut b = NcsBag([NcsCircle(1)])
+    print(b.fill(), len(b.xs), b.xs[0] == None, b.xs[1] == None)
+    with Domain() as d:
+        xs.append(ncs_noop(60))
+        c = ncs_noop(61)
+        h = spawn ncs_parks(50) inside d
+        r: int = await h
+    print(r, len(xs), xs[2] == None, c == None)
+    return 0
+import time
+# @case cond_expected_type_and_append_lambda
+"""m"""
+struct CexCircle:
+    r: int
+
+struct CexSquare:
+    s: int
+
+type CexShape = CexCircle | CexSquare
+
+struct CexHolder:
+    s: CexShape
+
+protocol CexNamed:
+    def name(self) -> str
+
+struct CexDog:
+    k: int
+
+    def name(self) -> str:
+        """n"""
+        return f"dog{self.k}"
+
+struct CexCat:
+    k: int
+
+    def name(self) -> str:
+        """n"""
+        return f"cat{self.k}"
+
+task cex_noop(n: int):
+    """none"""
+    print("cex_noop", n)
+
+task cex_area(s: CexShape) -> int:
+    """a"""
+    match s:
+        case CexCircle(r):
+            return 3 * r * r
+        case CexSquare(q):
+            return q * q
+        case _:
+            return -1
+
+task cex_parks(n: int) -> CexShape:
+    """async"""
+    time.sleep(1)
+    return CexCircle(n) if n > 2 else CexSquare(n)
+
+task main() -> int:
+    """gitea #672: a conditional's arms typed against the expected sum /
+    protocol / struct (a typed local, a nested and a None arm, a None-typed
+    call arm, a list append and element, a dict value, a struct field and a
+    field store, an async return), and an appended lambda inferring from the
+    list's element type -- each lowered natively"""
+    n = 2
+    a: CexShape = None if n > 1 else CexCircle(1)
+    b: CexShape = CexCircle(1) if n > 5 else (CexSquare(3) if n > 1 else None)
+    c: CexShape = cex_noop(7) if n > 1 else CexSquare(1)
+    print(cex_area(a), cex_area(b), cex_area(c))
+    cc: CexCircle = None if n > 1 else CexCircle(1)
+    print(cc == None)
+    mut ss: List[CexShape] = []
+    ss.append(CexCircle(2) if n > 1 else CexSquare(2))
+    ss.append(CexCircle(2) if n > 3 else CexSquare(2))
+    ss[0] = CexSquare(5) if n > 1 else CexCircle(5)
+    mut m: Dict[str, CexShape] = {}
+    m["k"] = CexCircle(4) if n > 1 else CexSquare(4)
+    print(cex_area(ss[0]), cex_area(ss[1]), cex_area(m["k"]))
+    h = CexHolder(CexCircle(1) if n > 1 else CexSquare(1))
+    mut h2 = CexHolder(CexSquare(1))
+    h2.s = CexCircle(3) if n > 1 else CexSquare(3)
+    print(cex_area(h.s), cex_area(h2.s))
+    pn: CexNamed = CexDog(1) if n > 1 else CexCat(2)
+    print(pn.name())
+    mut fs: List[(int) -> int] = []
+    fs.append((lambda x: x + 1) if n > 1 else (lambda x: x * 2))
+    fs.append(lambda x: x - n)
+    print(fs[0](10), fs[1](10))
+    mut cs: List[CexCircle] = []
+    cs.append(cex_noop(8) if n > 1 else CexCircle(1))
+    print(len(cs), cs[0] == None)
+    with Domain() as d:
+        hh = spawn cex_parks(3) inside d
+        r: CexShape = await hh
+    print(cex_area(r))
+    return 0
+import time
+# @case none_compare_direct_call_results
+"""gitea #674's twin probe: a direct call's struct result compared to None
+-- a dict get, a list pop, a struct-returning task -- printed in place, next
+to later arguments; and a recv result compared after its binding."""
+struct N674C:
+    r: int
+
+task n674_mk(n: int) -> N674C:
+    """p"""
+    if n > 0:
+        return N674C(n)
+    return None
+
+task main() -> int:
+    """p"""
+    ch: Chan[N674C] = Chan(4)
+    send(ch, N674C(1))
+    v = recv(ch)
+    print(v == None, v != None, v.r)
+    d: Dict[str, N674C] = {"k": N674C(3)}
+    print(d.get("k", N674C(0)) == None, d.get("q", N674C(0)) != None, 1.5)
+    mut cs: List[N674C] = [N674C(4), N674C(5)]
+    print(cs.pop() == None, cs.pop() != None, len(cs))
+    print(n674_mk(1) == None, n674_mk(0) == None, n674_mk(2) != None,
+          n674_mk(0) != None)
+    print(n674_mk(3).r, "z")
+    return 0
+
+# @case recv_in_print_arg_hoists
+"""gitea #674: a recv buried in a print() argument parks mid-expression; the
+C backend hoists it to a binding (gitea #310), the VM parks in place."""
+struct N674D:
+    r: int
+
+task main() -> int:
+    """p"""
+    ch: Chan[N674D] = Chan(2)
+    send(ch, N674D(6))
+    print(recv(ch) == None, 2.5)
+    return 6
+
+# @case str_hex_escape_round_trip
+"""gitea #662: `\\xHH` in a str / char literal, exactly the spelling a nested
+control byte and DEL render as, so a printed list reads back as its own
+literal."""
+task main() -> int:
+    """p"""
+    s = "a\x00b\x1B\x7f\x41\x4a\x4A2"
+    print(len(s), s[3] == "\x1b", s[5], s[6], s[7], s[8])
+    c: char = '\x09'
+    print(int(c), int('\x7F'), int('\x00'), ['\x01', 'z'])
+    xs = [s, "q\x01", "t\tn\n"]
+    print(xs)
+    print(xs == ["a\x00b\x1b\x7fAJJ2", "q\x01", "t\tn\n"])
+    t = "\x7b"
+    print(f"{t}\x41{len(t)}\x7d", """tri\x20ple""", "\\x41")
+    return len(s)
+
+# @case str_hex_escape_code_point
+"""gitea #496: `\\xHH` with HH in 80-ff is the CODE POINT U+00HH, encoded as
+its two-byte UTF-8 sequence (a str stays valid UTF-8; a char is U+00HH); a
+bytes literal's `\\xHH` stays a byte."""
+task main() -> int:
+    """p"""
+    s = "\xe9"
+    print(s, len(s), s == "é", "\xe9" + "\x41\xff", len("\x80"))
+    c: char = '\xff'
+    print(int(c), int('\x80'), int('\xe9'), c == 'ÿ', '\xE9' == 'é')
+    mut cps: List[int] = []
+    for ch in "a\xe9\xFF".chars():
+        cps.append(int(ch))
+    print(cps)
+    xs = ["\xe9", "\x01\xff"]
+    print(xs, ['\xe9', '\xff'])
+    print(xs == ["é", "\x01ÿ"], f"{s}\xe9{len(s)}", """t\xe9""")
+    b = b"\xff\x80"
+    print(len(b), b[0], b)
+    return len(s)
+
+# @case str_repr_c1_nbsp_escaped
+"""gitea #681: a nested str repr writes U+0080-U+00A0 (C1 controls, NBSP --
+invisible raw) as `\\xHH` of the code point, like a control byte; U+00A1 and
+up stay raw. The printed text pasted back as a literal compares equal; the
+top-level print is the str's own bytes."""
+task main() -> int:
+    """p"""
+    xs = ["\x80", "\x9f", "\xa0", "\xa1", "é", "\x01", "a\xa0b"]
+    print(xs)
+    ys = ["\x80", "\x9f", "\xa0", "¡", "é", "\x01", "a\xa0b"]
+    print(xs == ys, len(xs[2]), ['\x85', 'x'])
+    print("\xa0|" + "\xa1")
+    return 0
+
+# ---- gitea #639: an f-string with many holes lowers natively ----
+
+# @case fstring_many_holes_native
+"""gitea #639: an f-string desugars to a left-leaning concat chain whose
+sequenced operands each reserve arg temps; the per-statement list was a
+fixed 64-entry array, so 22 call holes declined ("too many sequenced call
+arguments in one statement"). The list now grows (to a 4096 ceiling). Absolute
+stdout on both backends: the old ~22 boundary (21, 22, 23 call holes), 100
+holes, the holes' calls in SOURCE order (the #572 class), and the same
+f-string in an async task that parks around it."""
+task fsm_id(i: int) -> int:
+    """a call hole: the side effect is the order print"""
+    print("c", i)
+    return i
+
+task fsm_quiet(i: int) -> int:
+    """a call hole without a side effect"""
+    return i % 10
+
+task fsm_park(n: int) -> int:
+    """the same chain in a task that parks before and after it"""
+    time.sleep(1)
+    s = f"{fsm_quiet(0)}{fsm_quiet(1)}{fsm_quiet(2)}{fsm_quiet(3)}{fsm_quiet(4)}{fsm_quiet(5)}{fsm_quiet(6)}{fsm_quiet(7)}{fsm_quiet(8)}{fsm_quiet(9)}{fsm_quiet(10)}{fsm_quiet(11)}{fsm_quiet(12)}{fsm_quiet(13)}{fsm_quiet(14)}{fsm_quiet(15)}{fsm_quiet(16)}{fsm_quiet(17)}{fsm_quiet(18)}{fsm_quiet(19)}{fsm_quiet(20)}{fsm_quiet(21)}{fsm_quiet(22)}{fsm_quiet(23)}{fsm_quiet(24)}{fsm_quiet(25)}"
+    time.sleep(1)
+    return len(s) + n
+
+task main() -> int:
+    """Entry."""
+    a = f"{fsm_quiet(0)}{fsm_quiet(1)}{fsm_quiet(2)}{fsm_quiet(3)}{fsm_quiet(4)}{fsm_quiet(5)}{fsm_quiet(6)}{fsm_quiet(7)}{fsm_quiet(8)}{fsm_quiet(9)}{fsm_quiet(10)}{fsm_quiet(11)}{fsm_quiet(12)}{fsm_quiet(13)}{fsm_quiet(14)}{fsm_quiet(15)}{fsm_quiet(16)}{fsm_quiet(17)}{fsm_quiet(18)}{fsm_quiet(19)}{fsm_quiet(20)}{fsm_quiet(21)}{fsm_quiet(22)}{fsm_quiet(23)}{fsm_quiet(24)}{fsm_quiet(25)}"
+    print(len(a), a)
+    b = f"{fsm_id(0)}{fsm_id(1)}{fsm_id(2)}{fsm_id(3)}{fsm_id(4)}{fsm_id(5)}{fsm_id(6)}{fsm_id(7)}{fsm_id(8)}{fsm_id(9)}{fsm_id(10)}{fsm_id(11)}{fsm_id(12)}{fsm_id(13)}{fsm_id(14)}{fsm_id(15)}{fsm_id(16)}{fsm_id(17)}{fsm_id(18)}{fsm_id(19)}{fsm_id(20)}"
+    print(len(b), b)
+    c = f"{fsm_id(0)}{fsm_id(1)}{fsm_id(2)}{fsm_id(3)}{fsm_id(4)}{fsm_id(5)}{fsm_id(6)}{fsm_id(7)}{fsm_id(8)}{fsm_id(9)}{fsm_id(10)}{fsm_id(11)}{fsm_id(12)}{fsm_id(13)}{fsm_id(14)}{fsm_id(15)}{fsm_id(16)}{fsm_id(17)}{fsm_id(18)}{fsm_id(19)}{fsm_id(20)}{fsm_id(21)}"
+    print(len(c), c)
+    d = f"{fsm_id(0)}{fsm_id(1)}{fsm_id(2)}{fsm_id(3)}{fsm_id(4)}{fsm_id(5)}{fsm_id(6)}{fsm_id(7)}{fsm_id(8)}{fsm_id(9)}{fsm_id(10)}{fsm_id(11)}{fsm_id(12)}{fsm_id(13)}{fsm_id(14)}{fsm_id(15)}{fsm_id(16)}{fsm_id(17)}{fsm_id(18)}{fsm_id(19)}{fsm_id(20)}{fsm_id(21)}{fsm_id(22)}"
+    print(len(d), d)
+    e = f"{fsm_quiet(0)}|{fsm_quiet(1)}|{fsm_quiet(2)}|{fsm_quiet(3)}|{fsm_quiet(4)}|{fsm_quiet(5)}|{fsm_quiet(6)}|{fsm_quiet(7)}|{fsm_quiet(8)}|{fsm_quiet(9)}|{fsm_quiet(10)}|{fsm_quiet(11)}|{fsm_quiet(12)}|{fsm_quiet(13)}|{fsm_quiet(14)}|{fsm_quiet(15)}|{fsm_quiet(16)}|{fsm_quiet(17)}|{fsm_quiet(18)}|{fsm_quiet(19)}|{fsm_quiet(20)}|{fsm_quiet(21)}|{fsm_quiet(22)}|{fsm_quiet(23)}|{fsm_quiet(24)}|{fsm_quiet(25)}|{fsm_quiet(26)}|{fsm_quiet(27)}|{fsm_quiet(28)}|{fsm_quiet(29)}|{fsm_quiet(30)}|{fsm_quiet(31)}|{fsm_quiet(32)}|{fsm_quiet(33)}|{fsm_quiet(34)}|{fsm_quiet(35)}|{fsm_quiet(36)}|{fsm_quiet(37)}|{fsm_quiet(38)}|{fsm_quiet(39)}|{fsm_quiet(40)}|{fsm_quiet(41)}|{fsm_quiet(42)}|{fsm_quiet(43)}|{fsm_quiet(44)}|{fsm_quiet(45)}|{fsm_quiet(46)}|{fsm_quiet(47)}|{fsm_quiet(48)}|{fsm_quiet(49)}|{fsm_quiet(50)}|{fsm_quiet(51)}|{fsm_quiet(52)}|{fsm_quiet(53)}|{fsm_quiet(54)}|{fsm_quiet(55)}|{fsm_quiet(56)}|{fsm_quiet(57)}|{fsm_quiet(58)}|{fsm_quiet(59)}|{fsm_quiet(60)}|{fsm_quiet(61)}|{fsm_quiet(62)}|{fsm_quiet(63)}|{fsm_quiet(64)}|{fsm_quiet(65)}|{fsm_quiet(66)}|{fsm_quiet(67)}|{fsm_quiet(68)}|{fsm_quiet(69)}|{fsm_quiet(70)}|{fsm_quiet(71)}|{fsm_quiet(72)}|{fsm_quiet(73)}|{fsm_quiet(74)}|{fsm_quiet(75)}|{fsm_quiet(76)}|{fsm_quiet(77)}|{fsm_quiet(78)}|{fsm_quiet(79)}|{fsm_quiet(80)}|{fsm_quiet(81)}|{fsm_quiet(82)}|{fsm_quiet(83)}|{fsm_quiet(84)}|{fsm_quiet(85)}|{fsm_quiet(86)}|{fsm_quiet(87)}|{fsm_quiet(88)}|{fsm_quiet(89)}|{fsm_quiet(90)}|{fsm_quiet(91)}|{fsm_quiet(92)}|{fsm_quiet(93)}|{fsm_quiet(94)}|{fsm_quiet(95)}|{fsm_quiet(96)}|{fsm_quiet(97)}|{fsm_quiet(98)}|{fsm_quiet(99)}"
+    print(len(e), e)
+    r = fsm_park(1)
+    print(r)
+    return 0
+import time
+# @case loop_fixpoint_three_passes_splice_once
+"""gitea #757 (#743 S2, design risk 3): a loop whose two-hop refinement chain needs THREE checking passes, with a struct-invariant write (an invariant check is spliced after it) and a macro statement in its body. Each re-check pass meets the already-spliced body; the splice and expansion guards are double-run safe, so the re-checks neither crash nor break the emitted program, and both backends agree on the absolute answer."""
+type Pos = int where self > 0
+
+struct Range:
+    lo: int
+    hi: int
+    where self.lo <= self.hi
+
+@macro
+task swap2(a: int, b: int) -> int:
+    """d"""
+    return @quote:
+        tmp = a
+        a = b
+        b = tmp
+
+task mk(n: int) -> Pos:
+    """d"""
+    match n:
+        case Pos as q:
+            return q
+        case _:
+            return mk(1)
+
+task main() -> int:
+    """5 + 3 + 4 - 5 - 5 -> hi 2; four swaps leave x, y as they were."""
+    p = mk(3)
+    q = mk(4)
+    mut r: Range = Range(1, 5)
+    mut x: int = 1
+    mut y: int = 2
+    mut i: int = 0
+    while i < 4:
+        i += 1
+        r.hi = r.hi + p
+        @swap2(x, y)
+        p = q
+        q = -5
+    print(f"{r.hi} {x} {y} {p} {q}")
+    return 0
+
+# @case nested_tryprop_print
+"""gitea #805: a `!` inside a print(...) STATEMENT argument (the others leaves)
+is hoisted ahead of the statement like a LET's nested `!`: sync, method, async
+task and block contexts, each with its error edge (nothing printed)."""
+import time
+error struct E:
+    code: int
+
+task fmain(x: int) -> int ! E:
+    """f"""
+    if x < 0:
+        fail E(x)
+    return x * 2
+
+task fs(x: int) -> str ! E:
+    """fs"""
+    if x < 0:
+        fail E(x)
+    return "s" + str(x)
+
+task g(m: str, x: int) -> int ! E:
+    """g"""
+    print(m, fmain(x) !)
+    print(fmain(x) !, m, 7, "lit")
+    print(fmain(x) ! + 1)
+    print(fs(x) !, 1.5, m)
+    print(m, fmain(x - 3) !)
+    print("after")
+    return 0
+
+struct S:
+    n: int
+
+    def show(self, x: int) -> None ! E:
+        """show"""
+        k: int = self.n
+        print("S", k, fmain(x) !)
+        return None
+
+task park(m: str, x: int) -> int ! E:
+    """parks"""
+    time.sleep(1ms)
+    print(m, fmain(x) !)
+    for i in range(2):
+        if i == 1:
+            print("i", i, fmain(x) !)
+    return 1
+
+task main() -> int:
+    """m"""
+    match g("a", 5):
+        case E(c):
+            print(f"err {c}")
+        case n:
+            print(f"ok {n}")
+    match g("b", -1):
+        case E(c):
+            print(f"err {c}")
+        case n:
+            print(f"ok {n}")
+    s: S = S(4)
+    match s.show(2):
+        case E(c):
+            print(f"serr {c}")
+        case _:
+            print("sok")
+    match s.show(-2):
+        case E(c):
+            print(f"serr {c}")
+        case _:
+            print("sok")
+    match park("p", 6):
+        case E(c):
+            print(f"perr {c}")
+        case n:
+            print(f"pok {n}")
+    match park("p", -6):
+        case E(c):
+            print(f"perr {c}")
+        case n:
+            print(f"pok {n}")
+    return 0
+
+# gitea #672 (2), the rest of it: a METHOD call's argument takes the parameter type
+# as its expected type (not only list.append): a lambda, a capturing lambda, a
+# generic struct's instantiated method, and a conditional of two variants
+# against a sum-typed parameter.
+# @case method_arg_expected_type
+"""m"""
+type MaShape = MaCircle | MaSquare
+
+struct MaCircle:
+    r: int
+
+struct MaSquare:
+    s: int
+
+struct MaBox:
+    k: int
+
+    def run(self, f: (int) -> int) -> int:
+        """Apply f to k."""
+        return f(self.k)
+
+    def area(self, s: MaShape) -> int:
+        """Area of the sum value."""
+        match s:
+            case MaCircle(r):
+                return 3 * r * r
+            case MaSquare(q):
+                return q * q
+            case _:
+                return -1
+
+struct MaHold[T]:
+    v: T
+
+    def mapped(self, f: (T) -> T) -> T:
+        """Apply f to v."""
+        return f(self.v)
+
+task main() -> int:
+    """gitea #672: a method call's argument takes the parameter type as its
+    expected type -- a lambda infers its parameters from it (also with a
+    capture, and on a generic struct's instantiated method), and a conditional
+    of two variants takes a sum-typed parameter."""
+    b: MaBox = MaBox(5)
+    bonus = 7
+    c: bool = len("ab") == 2
+    print(b.run(lambda n: n + 100))
+    print(b.run(lambda n: n * bonus))
+    print(b.area(MaCircle(2) if c else MaSquare(3)))
+    print(b.area(MaCircle(2) if not c else MaSquare(3)))
+    h: MaHold[int] = MaHold(9)
+    print(h.mapped(lambda x: x - 1))
+    return 0
+
+# @case nested_tryprop_print_fstring_self
+"""A `!` inside an f-string hole of a print(...) argument (beside literal text
+and `str(leaf)` holes), and a `self.field` sibling argument: each hoisted
+ahead of the statement, sync, method and async, with the error edge (nothing
+printed)."""
+import time
+error struct E:
+    code: int
+
+task fm(x: int) -> int ! E:
+    """f"""
+    if x < 0:
+        fail E(x)
+    return x * 2
+
+task g(m: str, x: int) -> int ! E:
+    """f-string holes"""
+    print(f"v={fm(x) !}")
+    print(f"{m} a={x} v={fm(x) !} z")
+    print(f"{fm(x)! + 1}", m)
+    print("after")
+    return 0
+
+struct S:
+    n: int
+
+    def show(self, x: int) -> None ! E:
+        """self.field beside the hoisted `!`"""
+        print(self.n, fm(x) !)
+        print(x, self.n, f"w={fm(x) !}")
+        return None
+
+task park(m: str, x: int) -> int ! E:
+    """parks, then an f-string hole"""
+    time.sleep(1ms)
+    print(f"{m}:{fm(x) !}")
+    return 1
+
+task main() -> int:
+    """m"""
+    match g("a", 5):
+        case E(c):
+            print(f"err {c}")
+        case n:
+            print(f"ok {n}")
+    match g("b", -1):
+        case E(c):
+            print(f"err {c}")
+        case n:
+            print(f"ok {n}")
+    s: S = S(4)
+    match s.show(2):
+        case E(c):
+            print(f"serr {c}")
+        case _:
+            print("sok")
+    match s.show(-2):
+        case E(c):
+            print(f"serr {c}")
+        case _:
+            print("sok")
+    match park("p", 6):
+        case E(c):
+            print(f"perr {c}")
+        case n:
+            print(f"pok {n}")
+    match park("p", -6):
+        case E(c):
+            print(f"perr {c}")
+        case n:
+            print(f"pok {n}")
+    return 0
+
+# @case nested_tryprop_print_self_field
+"""A `self.field` sibling beside a `!` whose operand receives a struct (the
+operand could write the field): the native park hoist binds the field read
+first, so both backends read it BEFORE the call writes it."""
+
+error struct E:
+    code: int
+
+struct C:
+    n: int
+
+    def bump(mut self) -> int ! E:
+        """writes the field"""
+        self.n = self.n + 10
+        return self.n
+
+    def run(mut self) -> int ! E:
+        """prints the field, then the bumped value"""
+        print(self.n, self.bump() !)
+        return self.n
+
+task main() -> int:
+    """m"""
+    mut c: C = C(1)
+    match c.run():
+        case E(_):
+            return -1
+        case n:
+            return n
+
+# @case nested_tryprop_print_struct_str
+"""An f-string hole holding a STRUCT beside a `!`: str(struct) runs __str__,
+which the VM runs BEFORE the `!` operand (that bumps the field); the native
+park hoist binds the left hole first, so both backends print C(1) 11."""
+
+error struct E:
+    code: int
+
+struct C:
+    n: int
+
+    def __str__(self) -> str:
+        """s"""
+        return f"C({self.n})"
+
+    def bump(mut self) -> int ! E:
+        """b"""
+        self.n = self.n + 10
+        return self.n
+
+task run() -> int ! E:
+    """r"""
+    mut c: C = C(1)
+    print(f"{c} {c.bump()!}")
+    return 0
+
+task main() -> int:
+    """m"""
+    match run():
+        case E(x):
+            return x
+        case n:
+            return n

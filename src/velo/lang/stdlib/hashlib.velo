@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `hashlib` standard-library module: message digests over `bytes`.
+#
+# SHA-1 is ordinary velo source, embedded into the binary at build time (see
+# cmake/embed_velo.cmake): no bridge, no FFI, no OpenSSL. OpenSSL is an
+# OPTIONAL dependency of velo (src/CMakeLists.txt), so a digest the language
+# itself needs (the WebSocket handshake's SHA-1, RFC 6455 §1.3) cannot come
+# from it. Written in velo, the SAME source runs on the bytecode
+# VM and lowers to native C, and the FIPS 180 vectors pin both backends to
+# the same digest (docs/websocket-design.md, DEC-206-3).
+#
+# BLAKE2b, SHA-256 and SHA-512 are `@native` rows over the vendored
+# libsodium (velo/lang/hashliblang.h, docs/sodium-design.md section 6), the
+# one implementation `sodium.generichash` also answers through. A streaming
+# `Hasher` keeps its state in an Array[U8] minted SENSITIVE (a keyed
+# BLAKE2b state holds its key), zeroed like a `sodium` key when its memory
+# is given back (the loop pass holding it rewinds or its task ends), not
+# the moment it is dropped; `.copy()` would share it, so `Hasher` is `@nocopy`, and a
+# fork of a common prefix is `.deepcopy()`.
+#
+# SHA-1 works on 32-bit words. velo's only integer is a signed 64-bit `int`, so
+# every word below is kept in [0, 2^32) by masking with 0xFFFFFFFF after each
+# addition or shift. A word that is never negative makes velo's arithmetic `>>`
+# a logical shift for free, and a left shift of a 32-bit value by < 32 cannot
+# reach bit 63 — so no `bits.ushr` is needed and nothing wraps.
+#
+# SHA-1 is BROKEN for collision resistance. It is here because a protocol (the
+# WebSocket accept key) names it, not as a general-purpose integrity or
+# password hash: use `sha256` or `blake2b`.
+"""Message digests over bytes: SHA-1 (FIPS 180-4) in pure velo; BLAKE2b,
+SHA-256 and SHA-512, one-shot and streaming, over libsodium.
+
+@author Velo"""
+
+# Builtin-registry `@native` rows over velo/lang/hashliblang.h: the VM calls
+# each row's C function directly and the emitted C calls the same one.
+@native[module="hashlib", name="state"]
+task _state(alg: int) -> Array[U8]
+
+@native[module="hashlib", name="init"]
+task _init(alg: int, mut st: Array[U8], size: int, key: bytes, salt: bytes,
+           person: bytes) -> int
+
+@native[module="hashlib", name="wipe"]
+task _wipe(mut st: Array[U8]) -> int
+
+@native[module="hashlib", name="update"]
+task _update(alg: int, mut st: Array[U8], data: bytes) -> int
+
+@native[module="hashlib", name="digest"]
+task _digest(alg: int, st: Array[U8], size: int) -> bytes
+
+@native[module="hashlib", name="hash"]
+task _hash(alg: int, data: bytes, size: int, key: bytes, salt: bytes,
+           person: bytes) -> bytes
+
+# The rows' algorithms (VELO_HASHLIBLANG_*).
+const _BLAKE2B: int = 0
+const _SHA256: int = 1
+const _SHA512: int = 2
+# BLAKE2b's limits: digest 1..64 bytes, key up to 64, salt and person up to
+# 16 (zero-padded, as Python pads them).
+const _B2_MAX: int = 64
+const _B2_PAD: int = 16
+
+# Every word is masked to 32 bits with this after an add or a shift.
+const _mask32: int = 0xFFFFFFFF
+
+
+task _rotl32(x: int, n: int) -> int:
+    """Rotate the 32-bit word `x` (in [0, 2^32)) left by `n` (1..31)."""
+    return ((x << n) | (x >> (32 - n))) & _mask32
+
+
+task _pad(data: bytes) -> List[int]:
+    """The SHA-1 padded message: `data`, a 0x80 byte, zeros up to 56 mod 64,
+    then the message length in BITS as a 64-bit big-endian integer. The
+    result's length is a multiple of 64 (one block per 64 bytes)."""
+    mut msg: List[int] = []
+    for x in data:
+        msg.append(x)
+    bit_len: int = len(data) * 8
+    msg.append(0x80)
+    while len(msg) % 64 != 56:
+        msg.append(0)
+    mut shift: int = 56
+    while shift >= 0:
+        msg.append((bit_len >> shift) & 0xFF)
+        shift = shift - 8
+    return msg
+
+
+task sha1(data: bytes) -> bytes:
+    """The 20-byte SHA-1 digest of `data` (FIPS 180-4 §6.1). Total: every
+    input, including the empty one, has a digest. `sha1(b"abc").hex()` is
+    `a9993e364706816aba3e25717850c26c9cd0d89d`."""
+    msg: List[int] = _pad(data)
+    mut h0: int = 0x67452301
+    mut h1: int = 0xEFCDAB89
+    mut h2: int = 0x98BADCFE
+    mut h3: int = 0x10325476
+    mut h4: int = 0xC3D2E1F0
+    # The 80-word message schedule, reused for every block.
+    mut w: List[int] = []
+    mut t: int = 0
+    while t < 80:
+        w.append(0)
+        t = t + 1
+    mut base: int = 0
+    while base < len(msg):
+        t = 0
+        while t < 16:
+            i: int = base + t * 4
+            w[t] = (msg[i] << 24) | (msg[i + 1] << 16) | (msg[i + 2] << 8) | msg[i + 3]
+            t = t + 1
+        while t < 80:
+            w[t] = _rotl32(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1)
+            t = t + 1
+        mut a: int = h0
+        mut b: int = h1
+        mut c: int = h2
+        mut d: int = h3
+        mut e: int = h4
+        t = 0
+        while t < 80:
+            mut f: int = 0
+            mut k: int = 0
+            if t < 20:
+                # Ch(b, c, d); `~b` is masked back into 32 bits.
+                f = (b & c) | ((~b & _mask32) & d)
+                k = 0x5A827999
+            elif t < 40:
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1
+            elif t < 60:
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDC
+            else:
+                f = b ^ c ^ d
+                k = 0xCA62C1D6
+            temp: int = (_rotl32(a, 5) + f + e + k + w[t]) & _mask32
+            e = d
+            d = c
+            c = _rotl32(b, 30)
+            b = a
+            a = temp
+            t = t + 1
+        h0 = (h0 + a) & _mask32
+        h1 = (h1 + b) & _mask32
+        h2 = (h2 + c) & _mask32
+        h3 = (h3 + d) & _mask32
+        h4 = (h4 + e) & _mask32
+        base = base + 64
+    mut out: List[int] = []
+    for h in [h0, h1, h2, h3, h4]:
+        out.append((h >> 24) & 0xFF)
+        out.append((h >> 16) & 0xFF)
+        out.append((h >> 8) & 0xFF)
+        out.append(h & 0xFF)
+    return bytes(out)
+
+
+task sha1_hex(data: bytes) -> str:
+    """The SHA-1 digest of `data` as 40 lowercase hex digits — Python's
+    `hashlib.sha1(data).hexdigest()`."""
+    return sha1(data).hex()
+
+
+task _misuse(msg: str):
+    """FAULTS: the program used the module wrongly."""
+    fault(f"hashlib: {msg}")
+
+
+task _b2_check(digest_size: int, key: bytes, salt: bytes, person: bytes):
+    """FAULTS for a BLAKE2b parameter out of range (Python's ValueError)."""
+    if digest_size < 1 or digest_size > _B2_MAX:
+        _misuse(f"digest_size is 1..{_B2_MAX}, got {digest_size}")
+    if len(key) > _B2_MAX:
+        _misuse(f"a key is at most {_B2_MAX} bytes, got {len(key)}")
+    if len(salt) > _B2_PAD:
+        _misuse(f"a salt is at most {_B2_PAD} bytes, got {len(salt)}")
+    if len(person) > _B2_PAD:
+        _misuse(f"a person is at most {_B2_PAD} bytes, got {len(person)}")
+
+
+task _ran(out: bytes, want: int) -> bytes:
+    """`out`, a row's digest of `want` bytes; any other length means the
+    row refused, which FAULTS."""
+    if len(out) != want:
+        _misuse("the digest could not be computed")
+    return out
+
+
+task blake2b(data: bytes, *, digest_size: int = 64, key: bytes = b"",
+             salt: bytes = b"", person: bytes = b"") -> bytes:
+    """The BLAKE2b digest of `data` (RFC 7693), `digest_size` bytes (1..64),
+    keyed by `key` (up to 64 bytes: a MAC), with `salt` and `person` (up to
+    16 bytes each); Python's `hashlib.blake2b(...).digest()`. FAULTS for a
+    parameter out of range."""
+    _b2_check(digest_size, key, salt, person)
+    return _ran(_hash(_BLAKE2B, data, digest_size, key, salt, person),
+                digest_size)
+
+
+task blake2b_hex(data: bytes, *, digest_size: int = 64, key: bytes = b"",
+                 salt: bytes = b"", person: bytes = b"") -> str:
+    """`blake2b(...)` as lowercase hex: Python's `hexdigest()`."""
+    return blake2b(data, digest_size=digest_size, key=key, salt=salt,
+                   person=person).hex()
+
+
+task sha256(data: bytes) -> bytes:
+    """The 32-byte SHA-256 digest of `data` (FIPS 180-4).
+    `sha256(b"abc").hex()` is
+    `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad`."""
+    return _ran(_hash(_SHA256, data, 32, b"", b"", b""), 32)
+
+
+task sha256_hex(data: bytes) -> str:
+    """The SHA-256 digest of `data` as 64 lowercase hex digits."""
+    return sha256(data).hex()
+
+
+task sha512(data: bytes) -> bytes:
+    """The 64-byte SHA-512 digest of `data` (FIPS 180-4)."""
+    return _ran(_hash(_SHA512, data, 64, b"", b"", b""), 64)
+
+
+task sha512_hex(data: bytes) -> str:
+    """The SHA-512 digest of `data` as 128 lowercase hex digits."""
+    return sha512(data).hex()
+
+
+@nocopy
+struct Hasher:
+    """A streaming digest: `update` feeds it, `digest` and `hexdigest`
+    answer the digest of everything fed so far and feeding may go on (a
+    keyed BLAKE2b's key stays in the state, which is zeroed when its memory
+    is given back, as a `sodium` key's is, or now by `wipe()`). `.copy()`
+    is refused; `.deepcopy()` forks a common prefix."""
+    _alg: int
+    _size: int
+    _st: Array[U8]
+    _wiped: bool
+
+    def update(mut self, data: bytes) -> None:
+        """Feed `data`. FAULTS after `wipe()`."""
+        _live(self._wiped)
+        if _update(self._alg, self._st, data) != 0:
+            _misuse("the hasher could not be fed")
+        return None
+
+    def digest(self) -> bytes:
+        """The digest of everything fed so far. FAULTS after `wipe()`."""
+        _live(self._wiped)
+        return _ran(_digest(self._alg, self._st, self._size), self._size)
+
+    def hexdigest(self) -> str:
+        """`digest()` as lowercase hex."""
+        return self.digest().hex()
+
+    def wipe(mut self) -> None:
+        """Zero the state (and a keyed BLAKE2b's key in it) now; any later
+        `update` or `digest` FAULTS. Wiping twice is harmless."""
+        _ = _wipe(self._st)
+        self._wiped = True
+        return None
+
+    def __str__(self) -> str:
+        """`Hasher(<alg>)`: never the state, which may hold a key."""
+        if self._alg == _BLAKE2B:
+            return f"Hasher(blake2b, {self._size})"
+        if self._alg == _SHA256:
+            return "Hasher(sha256)"
+        return "Hasher(sha512)"
+
+
+task _live(wiped: bool) -> None:
+    """FAULTS for a wiped hasher, as a wiped `sodium` key does."""
+    if wiped:
+        _misuse("hasher was wiped")
+    return None
+
+
+task _hasher(alg: int, size: int, key: bytes, salt: bytes,
+             person: bytes) -> Hasher:
+    """A started hasher for `alg`."""
+    mut st: Array[U8] = _state(alg)
+    if _init(alg, st, size, key, salt, person) != 0:
+        _misuse("the hasher could not be started")
+    return Hasher(alg, size, st, False)
+
+
+task blake2b_hasher(*, digest_size: int = 64, key: bytes = b"",
+                    salt: bytes = b"", person: bytes = b"") -> Hasher:
+    """A streaming BLAKE2b with `blake2b`'s parameters. FAULTS for one out
+    of range."""
+    _b2_check(digest_size, key, salt, person)
+    return _hasher(_BLAKE2B, digest_size, key, salt, person)
+
+
+task sha256_hasher() -> Hasher:
+    """A streaming SHA-256."""
+    return _hasher(_SHA256, 32, b"", b"", b"")
+
+
+task sha512_hasher() -> Hasher:
+    """A streaming SHA-512."""
+    return _hasher(_SHA512, 64, b"", b"", b"")

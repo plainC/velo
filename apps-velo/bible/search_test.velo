@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# search_test: the tests of apps-velo/bible/search.velo (gitea #956, B2).
+# `velo --test --both apps-velo/bible/search.velo` runs them (ctest case
+# bible_search_tests). The index is the tiny fixture tests/fixtures/bible
+# ($BIBLE_FIXTURES, else that path under the current directory); goldens.txt
+# there holds the prototype's own top k for each case (written by
+# tools/bible_make_goldens.py from match.search_verses).
+"""search_test: the prototype's top k on the fixture, and the pieces."""
+
+import fs
+import index
+import safetensors
+import sys
+from search import *
+
+
+task fixtures() -> str:
+    """The fixture directory."""
+    mut d: str = sys.getenv("BIBLE_FIXTURES")
+    if d == "":
+        d = "tests/fixtures/bible"
+    return d
+
+
+task fixture_index() -> index.Index:
+    """The tiny index, or a failed test."""
+    match index.load(fixtures()):
+        case safetensors.SafetensorsError(m, _):
+            assert False, m
+            return fixture_index()
+        case IoError(p, _):
+            assert False, p
+            return fixture_index()
+        case index.LoadError(m):
+            assert False, m
+            return fixture_index()
+        case ix:
+            return ix
+
+
+task number(text: str) -> float:
+    """text as a float, or a failed test."""
+    match float(text):
+        case ValueError(t, _):
+            assert False, t
+            return 0.0
+        case v:
+            return v
+
+
+task whole(text: str) -> int:
+    """text as an int, or a failed test."""
+    match int(text):
+        case ValueError(t, _):
+            assert False, t
+            return 0
+        case v:
+            return v
+
+
+task query_of(text: str, opts: str) -> Query:
+    """A Query for `text` with the `key=value;...` options of a golden."""
+    mut q = Query(text)
+    if opts == "":
+        return q
+    for kv in opts.split(";"):
+        (key, _, value) = kv.partition("=")
+        match key:
+            case "k":
+                q.k = whole(value)
+            case "alpha":
+                q.alpha = number(value)
+            case "emotion":
+                q.emotion = value
+            case "emotion_weight":
+                q.emotion_weight = number(value)
+            case "drama":
+                q.drama = number(value)
+            case "no_boring":
+                q.no_boring = value == "True"
+            case "min_emotion":
+                q.min_emotion = number(value)
+            case "negation_boost":
+                q.negation_boost = number(value)
+            case "length_penalty":
+                q.length_penalty = number(value)
+            case "testament":
+                q.testament = value
+            case "book":
+                q.book = value
+            case "min_score":
+                q.min_score = number(value)
+            case _:
+                assert False, f"unknown option {key}"
+    return q
+
+
+task vector_of(text: str, dim: int) -> Array[F32]:
+    """A golden's space-separated query vector."""
+    parts = text.split(" ")
+    assert len(parts) == dim
+    mut v = Array[F32](dim)
+    for k in range(dim):
+        v[k] = number(parts[k])
+    return v
+
+
+task golden_lines() -> List[str]:
+    """goldens.txt as lines, or a failed test."""
+    match fs.read_file(fixtures() + "/goldens.txt"):
+        case IoError(p, _):
+            assert False, p
+            return []
+        case text:
+            return text.splitlines()
+
+
+@test
+task every_golden_case_matches_the_prototype() -> None:
+    """The verses and their order are the prototype's exactly; the scores are
+    within 2e-5 (the prototype scores in float32 throughout)."""
+    ix = fixture_index()
+    lines = golden_lines()
+    mut bad: List[str] = []
+    mut cases = 0
+    mut i = 0
+    while i < len(lines):
+        head = lines[i].split("\t")
+        assert head[0] == "C"
+        mut want: List[Tuple[int, float]] = []
+        mut parts: List[Tuple[float, float]] = []
+        i += 1
+        while i < len(lines) and lines[i].startswith("H\t"):
+            cols = lines[i].split("\t")
+            want.append((whole(cols[1]), number(cols[2])))
+            parts.append((number(cols[3]), number(cols[4])))
+            i += 1
+        got = search(ix, vector_of(head[3], ix.dim), query_of(head[2], head[4]))
+        cases += 1
+        if len(got) != len(want):
+            bad.append(f"{head[1]}: {len(got)} hits, expected {len(want)}")
+            continue
+        for r in range(len(want)):
+            (verse, score) = want[r]
+            (sem, lex) = parts[r]
+            if got[r].verse != verse or abs(got[r].score - score) > 2.0e-5:
+                bad.append(f"{head[1]} rank {r}: verse {got[r].verse} {got[r].score}, expected {verse} {score}")
+            elif abs(got[r].semantic - sem) > 2.0e-5 or abs(got[r].lexical - lex) > 2.0e-5:
+                bad.append(f"{head[1]} rank {r}: parts {got[r].semantic} {got[r].lexical}, expected {sem} {lex}")
+    for b in bad:
+        print(b)
+    assert cases == 26
+    assert len(bad) == 0
+
+
+@test
+task the_lexical_terms_are_the_prototypes() -> None:
+    """Words 3 times, neighbour pairs 4, each 4-gram of a word once."""
+    words = lexical_words("Love, love thee; 2 Kings!")
+    assert words == ["love", "love", "thee", "2", "kings"]
+    t = lexical_terms(["love", "love", "thee"])
+    assert t["love"] == 6
+    assert t["love_love"] == 4
+    assert t["love_thee"] == 4
+    assert t["#love"] == 2
+    assert t["#thee"] == 1
+    assert "#kin" not in t
+
+
+@test
+task an_emotion_is_found_by_alias_in_any_case() -> None:
+    """Aliases and case; a name that is none gives no emotion."""
+    assert canonical_emotion(" Happy ") == "joy"
+    assert canonical_emotion("fear") == "fear"
+    assert canonical_emotion("hunger") == ""
+    assert canonical_emotion("") == ""
+
+
+@test
+task the_top_k_orders_ties_by_index() -> None:
+    """Best first, a tie keeps the lower index, masked verses never appear,
+    and k may exceed what is kept."""
+    mut s = Array[F32](5)
+    s[0] = 0.5
+    s[1] = 0.9
+    s[2] = 0.5
+    s[3] = 0.7
+    s[4] = 0.95
+    mut keep = Array[U8](5)
+    for i in range(5):
+        keep[i] = 1
+    assert top_k(s, keep, 3) == [4, 1, 3]
+    assert top_k(s, keep, 5) == [4, 1, 3, 0, 2]
+    keep[4] = 0
+    assert top_k(s, keep, 9) == [1, 3, 0, 2]
+    assert len(top_k(s, keep, 0)) == 0
+
+
+@test
+task the_index_names_every_verse() -> None:
+    """Citations, the testament split and the shapes of the fixture."""
+    ix = fixture_index()
+    assert ix.n == 20
+    assert ix.dim == 16
+    assert ix.citation(0) == "Genesis 1:1"
+    assert ix.citation(19) == "Matthew 6:34"
+    assert ix.ot_books == 2
+    assert len(ix.vocab) == 151
+
+
+task load_error(sub: str) -> str:
+    """The message of the LoadError loading fixtures/<sub> gives, or the
+    other error's name."""
+    match index.load(fixtures() + "/" + sub):
+        case index.LoadError(m):
+            return m
+        case safetensors.SafetensorsError(_, _):
+            return "SafetensorsError"
+        case IoError(_, _):
+            return "IoError"
+        case _:
+            return "loaded"
+
+
+@test
+task a_malformed_lines_file_is_refused() -> None:
+    """Each bad_* fixture is the tiny index with one edit to its lines file."""
+    assert "does not start with" in load_error("bad_header")
+    assert "out of order" in load_error("bad_order")
+    assert "repeated" in load_error("bad_dup_term")
+    assert load_error("bad_terms") == "SafetensorsError"
+    assert load_error("bad_notrecord") != "loaded"
+
+
+@test
+task a_directory_without_an_index_is_an_io_error() -> None:
+    """Loading is fallible, not a crash."""
+    match index.load(fixtures() + "/nowhere"):
+        case IoError(_, _):
+            assert True
+        case index.LoadError(_):
+            assert False
+        case safetensors.SafetensorsError(_, _):
+            assert False
+        case _:
+            assert False

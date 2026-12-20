@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# HTTP Content-Encoding behind the `http` module, internal to the standard
+# library (a leading `_` on a module): `http.compress_response`,
+# `http.request_body_decoded` and `serve(compress=True)` call it
+# (docs/zlib-design.md section 6).
+"""_httpgzip: gzip a response for a client that accepts it, and decode a
+request body's gzip or deflate coding under the body bound.
+
+@author Velo"""
+
+import zlib
+from http import Header, Request, Response, HttpError
+from http import Text, Bytes, Chunks, ChunksBytes, Pulled, PulledBytes
+from http import Body, ChunkSource, BytesChunkSource, max_body_bytes
+from _httpwire import headers_get
+
+
+task _zero_q(param: str) -> bool:
+    """Is `param` (one `;`-separated parameter) a q-value of zero?"""
+    p: str = param.strip().lower()
+    if not p.startswith("q="):
+        return False
+    return p[2:].replace("0", "").replace(".", "") == ""
+
+
+task accepts_gzip(accept: str) -> bool:
+    """Does an `Accept-Encoding` value admit gzip: `gzip` or `x-gzip` with
+    a q-value above zero, or else `*` with one when neither is listed?"""
+    mut star: bool = False
+    mut listed: bool = False
+    for item in accept.split(","):
+        parts: List[str] = item.split(";")
+        coding: str = parts[0].strip().lower()
+        mut zero: bool = False
+        for i in range(1, len(parts)):
+            if _zero_q(parts[i]):
+                zero = True
+        if coding == "gzip" or coding == "x-gzip":
+            if not zero:
+                return True
+            listed = True
+        if coding == "*":
+            star = not zero
+    return star and not listed
+
+
+task compressible(ctype: str) -> bool:
+    """Is a `Content-Type` one worth compressing: text, JSON, XML,
+    JavaScript, SVG or CSV?"""
+    t: str = ctype.split(";")[0].strip().lower()
+    return (t.startswith("text/") or t.find("json") >= 0
+            or t.endswith("/xml") or t.endswith("+xml")
+            or t.find("javascript") >= 0
+            or t.find("csv") >= 0)
+
+
+struct _TextGzip:
+    """A pulled text body gzipped as it is pulled: each piece is fed and
+    flushed, so it reaches the client when the source answers it."""
+    src: ChunkSource
+    z: zlib.Deflater
+    done: bool
+
+    def next_chunk_bytes(mut self) -> bytes:
+        """The next piece, gzipped and flushed; the member's end after the
+        source's last; b"" after that."""
+        if self.done:
+            return b""
+        piece: str = self.src.next_chunk()
+        if piece == "":
+            self.done = True
+            return self.z.finish()
+        return self.z.feed(piece.encode()) + self.z.flush()
+
+
+struct _BytesGzip:
+    """`_TextGzip` over a `BytesChunkSource`."""
+    src: BytesChunkSource
+    z: zlib.Deflater
+    done: bool
+
+    def next_chunk_bytes(mut self) -> bytes:
+        """As `_TextGzip.next_chunk_bytes`."""
+        if self.done:
+            return b""
+        piece: bytes = self.src.next_chunk_bytes()
+        if len(piece) == 0:
+            self.done = True
+            return self.z.finish()
+        return self.z.feed(piece) + self.z.flush()
+
+
+task _coded_headers(r: Response) -> List[Header]:
+    """`r`'s headers for its gzipped body: `Content-Encoding: gzip` and
+    `Vary: Accept-Encoding` (joined to any Vary it has), no Content-Length;
+    a strong ETag becomes weak, since the gzip bytes are another
+    representation."""
+    mut hs: List[Header] = []
+    mut vary: str = ""
+    for h in r.headers:
+        if h.name == "vary":
+            vary = h.value if vary == "" else vary + ", " + h.value
+        elif h.name == "etag" and h.value.startswith("\""):
+            hs.append(Header("etag", "W/" + h.value))
+        elif h.name != "content-length" and h.name != "content-encoding":
+            # A fresh Header: one shared with the old list keeps the
+            # server's connection loop from rewinding its pass.
+            hs.append(Header(h.name, h.value))
+    hs.append(Header("content-encoding", "gzip"))
+    if vary == "":
+        hs.append(Header("vary", "Accept-Encoding"))
+    elif vary.lower().find("accept-encoding") < 0 and vary.strip() != "*":
+        hs.append(Header("vary", vary + ", Accept-Encoding"))
+    else:
+        hs.append(Header("vary", vary))
+    return hs
+
+
+task _encoded(r: Response, data: bytes, level: int) -> Response:
+    """`r` with `data`, gzipped, as its body (`_coded_headers`)."""
+    return Response(r.status, r.reason, _coded_headers(r),
+                    Bytes(zlib.compress(data, level=level,
+                                        format=zlib.Format.GZIP)))
+
+
+task _stream_deflater(level: int) -> zlib.Deflater:
+    """A GZIP deflater for a streamed body: a 4 KiB window and mem_level 5
+    (about 36 KiB of state, not 260), since every piece is flushed anyway
+    and one is held per open connection."""
+    return zlib.deflater(level=level, format=zlib.Format.GZIP,
+                         window_bits=12, mem_level=5)
+
+
+task _streamed(r: Response, src: ChunkSource, level: int) -> Response:
+    """`r` with its pulled text body gzipped as it is pulled."""
+    return Response(r.status, r.reason, _coded_headers(r),
+                    PulledBytes(_TextGzip(
+                        src, _stream_deflater(level), False)))
+
+
+task _streamed_bytes(r: Response, src: BytesChunkSource,
+                     level: int) -> Response:
+    """`_streamed` over a binary pulled body."""
+    return Response(r.status, r.reason, _coded_headers(r),
+                    PulledBytes(_BytesGzip(src, _stream_deflater(level),
+                                           False)))
+
+
+task copied(r: Response) -> Response:
+    """A new Response with `r`'s status, a copy of its headers and its
+    body."""
+    mut hs: List[Header] = []
+    for h in r.headers:
+        hs.append(Header(h.name, h.value))
+    return Response(r.status, r.reason, hs, r.body)
+
+
+task _body_bytes(b: Body) -> bytes:
+    """A body computed ahead, as bytes (a pulled one: b"")."""
+    match b:
+        case Text(text):
+            return text.encode()
+        case Bytes(data):
+            return data
+        case Chunks(pieces):
+            return "".join(pieces).encode()
+        case ChunksBytes(pieces):
+            mut all: bytes = b""
+            for p in pieces:
+                all = all + p
+            return all
+    return b""
+
+
+task compress_response(req: Request, r: Response, level: int,
+                       min_bytes: int) -> Response:
+    """`http.compress_response`'s body: a new Response (`copied` when it
+    stays as it is). A pulled body stays pulled, gzipped piece by piece
+    whatever its size (`min_bytes` cannot be known ahead)."""
+    if level < -1 or level > 9:
+        fault(f"http.compress_response(): level must be -1..9, got {level}")
+    if (r.status < 200 or r.status == 204 or r.status == 206
+            or r.status == 304
+            or headers_get(r.headers, "content-range") != ""
+            or headers_get(r.headers, "content-encoding") != ""
+            or not accepts_gzip(headers_get(req.headers, "accept-encoding"))
+            or not compressible(headers_get(r.headers, "content-type"))):
+        return copied(r)
+    match r.body:
+        case Pulled(src):
+            return _streamed(r, src, level)
+        case PulledBytes(bsrc):
+            return _streamed_bytes(r, bsrc, level)
+    data: bytes = _body_bytes(r.body)
+    if len(data) < min_bytes:
+        return copied(r)
+    return _encoded(r, data, level)
+
+
+task _decode(body: bytes, format: zlib.Format) -> bytes ! HttpError:
+    """`body` decoded under `max_body_bytes`: 413 past it, 400 when it is
+    not valid."""
+    match zlib.decompress(body, format=format, max_output=max_body_bytes):
+        case zlib.ZlibError(msg, code, off):
+            if code == zlib.err_too_large:
+                fail HttpError("decoded body exceeds max_body_bytes", 413,
+                               max_body_bytes)
+            fail HttpError(f"body coding: {msg}", 400, off)
+        case out:
+            return out
+    return b""
+
+
+task request_body_decoded(req: Request) -> bytes ! HttpError:
+    """`http.request_body_decoded`'s body."""
+    mut codings: List[str] = []
+    for h in req.headers:
+        if h.name == "content-encoding":
+            codings.append(h.value)
+    coding: str = ", ".join(codings).strip().lower()
+    body: bytes = req.body.encode()
+    if coding == "" or coding == "identity":
+        return body
+    if coding == "gzip" or coding == "x-gzip":
+        return _decode(body, zlib.Format.GZIP) !
+    if coding == "deflate":
+        match _decode(body, zlib.Format.ZLIB):
+            case HttpError(msg, status, pos):
+                if status == 413:
+                    fail HttpError(msg, status, pos)
+                # A raw deflate stream, as broken peers send it.
+                return _decode(body, zlib.Format.RAW) !
+            case out:
+                return out
+    fail HttpError(f"unsupported Content-Encoding: {coding}", 415, 0)

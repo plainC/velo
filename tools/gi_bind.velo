@@ -1,0 +1,999 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+"""gi_bind — generate a velo module from a GObject-Introspection typelib.
+
+    tools/gi_bind.sh <Namespace> <version> <header> <lib> [name ...]
+
+(the wrapper adds --quiet --quiet-result — without the latter the CLI
+prints main's return value as a trailing line and corrupts the
+generated module; measured, and the reason the wrapper exists)
+
+Reads the namespace's typelib through libgirepository (the slice-1
+machinery) and PRINTS an ordinary `.velo` module of `@extern`
+declarations to stdout — redirect it into your project and `import` it
+like any module (docs/gi-binder.md records why generation beat a
+compile-time meta form: the compiler stays hermetic, the file is the
+version pin, and the DECL trap is never entered — Vala's vapigen is the
+precedent).
+
+<header> and <lib> are passed through into every declaration:
+gi_bind GLib 2.0 '<glib.h>' glib-2.0. The lib may be an alias or a
+soname path — a soname works everywhere the VM runs, but ONLY AN ALIAS
+yields the native -l and -I flags, i.e. only an alias produces a module
+whose emitted C compiles unaided (GIR5). Prefer the alias.
+
+ADMISSION (slices 2-3, grows per slice; throwers bind since 6b, the
+raw-plus-fallible-wrapper pair): plain namespace FUNCTIONS only — not
+methods — whose arguments are all direction-IN and whose types map
+onto the `@extern` boundary: gboolean as `bool` (T-BOOL — velo bool at
+the boundary IS the int-width C boolean, gboolean's exact ABI),
+the fixed-width int family, gfloat/gdouble, utf8/str for
+ARGUMENTS, utf8 RETURNS only when the caller does not own the result
+(a transfer-full return would leak: the wrapper copies and nothing
+frees the original), enums/flags as i32, and POINTERS to registered
+objects/structs as generated opaque handles — an OWNED (transfer-full)
+OBJECT return binds, releasable through the typed `<stem>_unref`
+emitted beside its handle (the manual-release convention); an owned
+BOXED return stays fenced (no portable releaser in GI), as does any
+handle from a non-GObject fundamental (the GParamSpec class —
+g_object_unref would be the wrong releaser); a NOTHING-transfer
+(borrowed), zero-terminated C ARRAY of utf8 elements
+(GI_ARRAY_TYPE_C + is_zero_terminated) as `List[str]` (gi_strv slice —
+reuses the closed T-CAP b `@extern` capability; a `char **` velo can
+walk to NULL needs no paired length argument), and a NOTHING-transfer,
+LENGTH-carrying C array of `guint8` elements as `List[u8]` PAIRED with
+the `array_len=` attribute (T-CAP c, gitea #35 — reuses the closed
+capability; the length parameter is auto-supplied from the list's own
+count and OMITTED from the velo signature entirely, and is admitted only
+when it sits immediately after the array argument, is itself a plain IN
+integer, and the function does not throw — the fallible wrapper's bodied
+signature cannot spell `u8`). Everything else — callbacks, GInterfaces,
+unions, by-value and non-registered structs, GArray/GPtrArray/
+GByteArray, a fixed-size array (no length parameter at all), a counted
+array of any element OTHER than `guint8` (gint/gdouble siblings are a
+future capability — not proven against a real function on this box, see
+T-CAP c's report), a counted array whose length parameter is not
+adjacent or is itself something other than a plain integer, and a
+TRANSFER-FULL/CONTAINER array argument (g_strfreev's own
+zero-terminated utf8 argument is transfer-full — GLib's own strv
+destructor — and binding it unguarded is a live double-free, gi_strv
+slice review) — is SKIPPED with a printed `# skipped:` comment: the
+decline-don't-misbind posture.
+
+KNOWN GAPS, stated here so the next namespace does not find them the
+hard way: (1) transfer is checked on RETURNS and on the ARRAY argument
+gate only — g_arg_info_get_ownership_transfer is unread for every
+OTHER argument kind, so a transfer-full utf8 IN argument would hand
+the callee velo's buffer to free, and a transfer-full HANDLE IN
+argument would let it consume a reference velo never took (an
+over-release — a different failure than the leak); both classes are
+EMPTY across GLib and Gio today, censused. The ARRAY case is NOT
+empty: g_strfreev's zero-terminated utf8 argument is
+transfer-ownership="full" (GLib's own strv destructor) and, admitted
+unguarded, is a live double-free (gi_strv slice review, reproduced
+under ASan) — so the array gate reads the same accessor before
+binding, and only a NOTHING-transfer array argument (GITransfer
+NOTHING = 0, ABI-frozen) is bound. (2) GI's
+annotations are the TRUST BOUNDARY: an unannotated `gchar *`
+in-parameter can really be a caller-allocated OUT buffer
+(g_date_strftime's `s`), and the binder is faithful to what GI
+records — the generated call then writes into a velo string's bytes.
+(3) A transfer-none handle RETURN is a BORROW whose lifetime velo
+cannot see; holding it past the call's documented validity is a
+use-after-free the binder cannot detect (main_context_default's
+singleton is safe; main_current_source's is not). Type
+identification goes
+through g_type_tag_to_string / g_info_type_to_string, so no GITypeTag
+numeric constants are copied from a header; the two unavoidable
+numerics (GIDirection IN = 0, GITransfer NOTHING = 0) are ABI-frozen
+and noted at their use sites.
+
+With trailing [name ...] arguments only those namespace entries are
+considered (an allowlist — GTK-sized namespaces generate thousands of
+lines otherwise); without, the whole namespace is walked.
+"""
+
+import sys
+
+@extern[header="<girepository.h>", name="GIRepository *"]
+struct GIRepository
+
+@extern[header="<girepository.h>", name="GITypelib *"]
+struct GITypelib
+
+@extern[header="<girepository.h>", name="GIBaseInfo *"]
+struct GIBaseInfo
+
+@extern[header="<girepository.h>", name="GITypeInfo *"]
+struct GITypeInfo
+
+@extern[header="<girepository.h>", name="GIArgInfo *"]
+struct GIArgInfo
+
+@extern[header="<girepository.h>", name="GError **"]
+struct GErrorPP
+
+@extern[header="<girepository.h>", name="g_irepository_get_default",
+        lib="girepository-1.0"]
+task gi_default() -> GIRepository
+
+@extern[header="<girepository.h>", name="g_irepository_require",
+        lib="girepository-1.0"]
+task gi_require(repo: GIRepository, ns: str, version: str, flags: i32,
+                err: GErrorPP) -> GITypelib
+
+@extern[header="<girepository.h>", name="g_irepository_get_n_infos",
+        lib="girepository-1.0"]
+task gi_n_infos(repo: GIRepository, ns: str) -> i32
+
+@extern[header="<girepository.h>", name="g_irepository_get_info",
+        lib="girepository-1.0"]
+task gi_info(repo: GIRepository, ns: str, i: i32) -> GIBaseInfo
+
+@extern[header="<girepository.h>", name="g_base_info_get_name",
+        lib="girepository-1.0"]
+task gi_name(info: GIBaseInfo) -> str
+
+@extern[header="<girepository.h>", name="g_base_info_get_type",
+        lib="girepository-1.0"]
+task gi_info_kind(info: GIBaseInfo) -> i32
+
+@extern[header="<girepository.h>", name="g_info_type_to_string",
+        lib="girepository-1.0"]
+task gi_kind_str(kind: i32) -> str
+
+@extern[header="<girepository.h>", name="g_base_info_unref",
+        lib="girepository-1.0"]
+task gi_unref(info: GIBaseInfo) -> None
+
+# velo handles are NOMINAL: GITypeInfo/GIArgInfo ARE GIBaseInfos in C,
+# but each needs its own unref declaration over the same symbol.
+@extern[header="<girepository.h>", name="g_base_info_unref",
+        lib="girepository-1.0"]
+task gi_unref_type(ty: GITypeInfo) -> None
+
+@extern[header="<girepository.h>", name="g_base_info_unref",
+        lib="girepository-1.0"]
+task gi_unref_arg(arg: GIArgInfo) -> None
+
+# The arg's NAME comes through the same C getter as an info's.
+@extern[header="<girepository.h>", name="g_base_info_get_name",
+        lib="girepository-1.0"]
+task gi_arg_name(arg: GIArgInfo) -> str
+
+@extern[header="<girepository.h>", name="g_function_info_get_symbol",
+        lib="girepository-1.0"]
+task gi_symbol(fn: GIBaseInfo) -> str
+
+@extern[header="<girepository.h>", name="g_callable_info_is_method",
+        lib="girepository-1.0"]
+task gi_is_method(fn: GIBaseInfo) -> i32
+
+@extern[header="<girepository.h>", name="g_callable_info_can_throw_gerror",
+        lib="girepository-1.0"]
+task gi_can_throw(fn: GIBaseInfo) -> i32
+
+@extern[header="<girepository.h>", name="g_callable_info_get_n_args",
+        lib="girepository-1.0"]
+task gi_n_args(fn: GIBaseInfo) -> i32
+
+@extern[header="<girepository.h>", name="g_callable_info_get_arg",
+        lib="girepository-1.0"]
+task gi_arg(fn: GIBaseInfo, i: i32) -> GIArgInfo
+
+@extern[header="<girepository.h>", name="g_callable_info_get_return_type",
+        lib="girepository-1.0"]
+task gi_return_type(fn: GIBaseInfo) -> GITypeInfo
+
+@extern[header="<girepository.h>", name="g_callable_info_get_caller_owns",
+        lib="girepository-1.0"]
+task gi_caller_owns(fn: GIBaseInfo) -> i32
+
+@extern[header="<girepository.h>", name="g_arg_info_get_direction",
+        lib="girepository-1.0"]
+task gi_arg_direction(arg: GIArgInfo) -> i32
+
+# gi_strv slice: GITransfer NOTHING = 0 (ABI-frozen, the same numeric this
+# file already treats as frozen for a RETURN's g_callable_info_get_caller_owns).
+# Read for an ARRAY argument only (KNOWN GAPS (1) above records why every
+# other argument kind still leaves transfer unchecked); a transfer-full
+# g_strfreev call is a live double-free otherwise (review-reproduced).
+@extern[header="<girepository.h>", name="g_arg_info_get_ownership_transfer",
+        lib="girepository-1.0"]
+task gi_arg_transfer(arg: GIArgInfo) -> i32
+
+@extern[header="<girepository.h>", name="g_arg_info_get_type",
+        lib="girepository-1.0"]
+task gi_arg_type(arg: GIArgInfo) -> GITypeInfo
+
+@extern[header="<girepository.h>", name="g_type_info_get_tag",
+        lib="girepository-1.0"]
+task gi_type_tag(ty: GITypeInfo) -> i32
+
+@extern[header="<girepository.h>", name="g_type_tag_to_string",
+        lib="girepository-1.0"]
+task gi_tag_str(tag: i32) -> str
+
+@extern[header="<girepository.h>", name="g_type_info_is_pointer",
+        lib="girepository-1.0"]
+task gi_is_pointer(ty: GITypeInfo) -> i32
+
+# The three accessors an ARRAY-tagged GITypeInfo needs (gi_strv slice):
+# GIArrayType C = 0 (ABI-frozen, like GIDirection IN / GITransfer NOTHING
+# above) picks out a plain C array from GArray/GPtrArray/GByteArray, which
+# carry no such shape and stay fenced; is_zero_terminated is what lets a
+# C array bind WITHOUT a paired length argument; get_param_type(ty, 0) is
+# the element type (an array has exactly one param type).
+@extern[header="<girepository.h>", name="g_type_info_get_array_type",
+        lib="girepository-1.0"]
+task gi_array_type(ty: GITypeInfo) -> i32
+
+@extern[header="<girepository.h>", name="g_type_info_is_zero_terminated",
+        lib="girepository-1.0"]
+task gi_is_zero_terminated(ty: GITypeInfo) -> i32
+
+# T-CAP c (gitea #35): the LENGTH-carrying counted array. Returns the
+# ARGUMENT INDEX (into the function's own arg list, the same space `i`
+# below walks) of the coupled length parameter, or -1 when the array
+# carries none (zero-terminated, or fixed-size — neither reaches this
+# accessor: is_zero_terminated is checked first, and a fixed-size array's
+# count needs g_type_info_get_array_fixed_size instead, unread here).
+@extern[header="<girepository.h>", name="g_type_info_get_array_length",
+        lib="girepository-1.0"]
+task gi_array_length_index(ty: GITypeInfo) -> i32
+
+@extern[header="<girepository.h>", name="g_type_info_get_param_type",
+        lib="girepository-1.0"]
+task gi_param_type(ty: GITypeInfo, n: i32) -> GITypeInfo
+
+@extern[header="<girepository.h>", name="g_irepository_get_version",
+        lib="girepository-1.0"]
+task gi_ns_version(repo: GIRepository, ns: str) -> str
+
+@extern[header="<girepository.h>", name="g_type_info_get_interface",
+        lib="girepository-1.0"]
+task gi_interface(ty: GITypeInfo) -> GIBaseInfo
+
+@extern[header="<girepository.h>", name="g_registered_type_info_get_type_name",
+        lib="girepository-1.0"]
+task gi_c_type_name(info: GIBaseInfo) -> str
+
+@extern[header="<girepository.h>", name="g_registered_type_info_get_type_init",
+        lib="girepository-1.0"]
+task gi_type_init(info: GIBaseInfo) -> str
+
+@extern[header="<girepository.h>", name="g_object_info_get_fundamental",
+        lib="girepository-1.0"]
+task gi_is_fundamental(info: GIBaseInfo) -> i32
+
+task is_velo_keyword(name: str) -> bool:
+    """Is @p name a velo keyword (the lexer's own table, mirrored)?
+
+    A generated identifier that collides produces a module that does
+    not PARSE while the tool exits 0 — a broken module behind a green
+    redirect (review Blocker 2: Gio's `type` argument). `str`-family
+    TYPE names are folded in too: legal as parameter names but they
+    shadow the builtin type, and a skip with a reason beats a subtle
+    shadow.
+    """
+    for kw in ["task", "async", "struct", "protocol", "def", "return",
+               "if", "elif", "else", "for", "in", "while", "break",
+               "continue", "pass", "spawn", "inside", "with", "as",
+               "lambda", "select", "case", "match", "timeout",
+               "import", "true", "false", "and", "or", "not",
+               "await", "try", "except", "finally", "raise", "from",
+               "enum", "type", "const", "yield", "yields", "error",
+               "fail", "defer", "errdefer", "del", "priority", "mut", "recv",
+               "send", "int", "float", "str", "bool", "None", "True",
+               "False", "List", "Dict", "Set", "Tuple", "Out", "Chan",
+               "char", "range"]:
+        if name == kw:
+            return True
+    return False
+
+task interface_to_velo(ty: GITypeInfo, ptr: int) -> str:
+    """Resolve an interface-tagged type (slice 3).
+
+    Returns "i32" for an enum/flags (GI enums are gint-backed — the
+    census's bool row's sibling posture), "H:o:<TypeName>:<stem>" for a
+    POINTER to a true-GObject type (stem = the canonical snake prefix
+    from its type_init symbol, feeding the unref binding),
+    "H:s:<TypeName>" for a plain/boxed struct OR a non-GObject
+    fundamental (an opaque handle — the GTYPE name is
+    BOTH the velo struct name and the emitted C name: GI's short names
+    collide across libraries — 75 names on this box are claimed by 2+
+    distinct C types, GdkWindow and GtkWindow both "Window", so a
+    short-named module does not even PARSE (review Blocker) — while
+    GType names are unique in a linked program by construction; note
+    the GType name equals the C type name by GObject CONVENTION, not
+    guarantee — cairo_t registers as "CairoContext" — so a
+    convention-breaking type compiles on the VM, where a pointer is a
+    pointer, and fails loudly under --emit-c; the authoritative c:type
+    lives in the GIR XML, which the typelib does not carry), or "" for
+    everything not yet mappable (callbacks, GInterfaces, unions,
+    by-value and non-registered structs — a non-registered struct's
+    GType name is NULL, which marshals as "" through the str return,
+    probed). The caller prints the skip reason. The ":" in the encoding
+    is safe: GObject's check_type_name restricts names to
+    [A-Za-z0-9_+-], so no half can contain one.
+    """
+    info: GIBaseInfo = gi_interface(ty)
+    if info == None:
+        return ""
+    kind: str = gi_kind_str(gi_info_kind(info))
+    if kind == "enum" or kind == "flags":
+        gi_unref(info)
+        if ptr != 0:
+            return ""
+        return "i32"
+    if (kind == "object" or kind == "struct") and ptr != 0:
+        cname: str = gi_c_type_name(info)
+        if cname == "" or is_velo_keyword(cname):
+            gi_unref(info)
+            return ""
+        if kind == "object":
+            # GI's "object" kind is NOT "GObject-derived" (review
+            # Blocker: 36 of 1155 object infos on this box are
+            # NON-GOBJECT FUNDAMENTALS — the GParamSpec family, the
+            # GStreamer value types — and g_object_unref on one fails
+            # its G_IS_OBJECT assertion, or corrupts under
+            # G_DISABLE_CHECKS). A fundamental classifies as the "s"
+            # kind: behind the no-portable-releaser fence, exactly the
+            # pre-slice-5 posture. GI even records their releaser
+            # (g_object_info_get_unref_function) — the richer binding
+            # is future work.
+            if gi_is_fundamental(info) != 0:
+                gi_unref(info)
+                return f"H:s:{cname}"
+            # The canonical snake stem comes from the TYPE_INIT symbol
+            # (g_settings_backend_get_type -> g_settings_backend) — GI
+            # records the real prefix where any camel heuristic invents
+            # one (review: 385/1155 disagreed — g_d_bus_connection).
+            # "intern" (24 rows) falls back to the heuristic at emit.
+            tinit: str = gi_type_init(info)
+            gi_unref(info)
+            mut stem: str = ""
+            if tinit != "intern" and ends_with(tinit, "_get_type"):
+                stem = strip_suffix(tinit, "_get_type")
+            else:
+                stem = camel_to_snake(cname)
+            return f"H:o:{cname}:{stem}"
+        gi_unref(info)
+        return f"H:s:{cname}"
+    gi_unref(info)
+    return ""
+
+task tag_to_velo(tag: str) -> str:
+    """The GI tag name -> the velo boundary type, or "" for not-mappable.
+
+    Dispatch is on g_type_tag_to_string's OWN names, so the mapping
+    breaks loudly (functions skip) rather than silently if GI ever
+    renames — and no numeric GITypeTag constant is copied from a header.
+    """
+    if tag == "gboolean":
+        # T-BOOL closed the census gap: velo `bool` at the boundary IS
+        # the int-width C boolean (gboolean's exact ABI), normalized
+        # != 0 on the way back — so a gboolean binds as the bool it is.
+        return "bool"
+    if tag == "gint8":
+        return "i8"
+    if tag == "guint8":
+        return "u8"
+    if tag == "gint16":
+        return "i16"
+    if tag == "guint16":
+        return "u16"
+    if tag == "gint32":
+        return "i32"
+    if tag == "guint32":
+        return "u32"
+    if tag == "gint64":
+        return "i64"
+    if tag == "guint64":
+        return "u64"
+    if tag == "gfloat":
+        return "f32"
+    if tag == "gdouble":
+        return "f64"
+    if tag == "utf8":
+        return "str"
+    return ""
+
+task is_int_width(t: str) -> bool:
+    """Is @p t one of the eight fixed integer-width names tag_to_velo can
+    produce (i8..i64/u8..u64)? T-CAP c's length-PARAMETER shape check:
+    whatever exact width the real C length parameter has, the generated
+    binding passes a `size_t`-wide value at the call site and lets C's
+    ordinary implicit conversion narrow/widen it — so only "is this some
+    kind of plain integer, not a pointer/string/float" needs checking
+    here, never the exact width."""
+    return (t == "i8" or t == "i16" or t == "i32" or t == "i64" or
+            t == "u8" or t == "u16" or t == "u32" or t == "u64")
+
+task array_kind_name(k: int) -> str:
+    """GIArrayType (ABI-frozen: C = 0, ARRAY = 1, PTR_ARRAY = 2,
+    BYTE_ARRAY = 3 — g_type_info_get_array_type has no string accessor
+    the way a GITypeTag does, so this is the one place the numeric is
+    read) -> the GLib container name, for a readable skip reason.
+    Never called with 0 (the caller's C-array branch handles that kind
+    itself); "array" is the defensive catch-all if GI ever adds a fourth."""
+    if k == 1:
+        return "GArray"
+    if k == 2:
+        return "GPtrArray"
+    if k == 3:
+        return "GByteArray"
+    return "array"
+
+task emit_function(fn: GIBaseInfo, name: str, header: str, lib: str,
+                   mut handles: List[str],
+                   mut owned_handles: List[str],
+                   mut gerr_used: List[str]) -> str:
+    """One function's declaration text, or "" after printing a skip.
+
+    Discovered handle types are merged into @p handles ONLY on the
+    success path (review SF1: appending as discovered left a dead
+    struct declaration behind every function a LATER argument skipped —
+    4 of Gio's 8). The caller dedups and emits the struct declarations
+    before the tasks — a READABILITY choice, not a language rule: velo
+    resolves a later-declared struct fine (review SF3 verified it).
+    """
+    if is_velo_keyword(name):
+        # Defensive like is_method below: censused unreachable across a
+        # dozen namespaces (GI function names never collide with the
+        # lowercase keyword table) — it stands for the namespace that
+        # someday does.
+        print(f"# skipped: {name} (the name is a velo keyword)")
+        return ""
+    if gi_is_method(fn) != 0:
+        # Defensive: at NAMESPACE level is_method never fires (zero
+        # hits across GLib/GObject/Gio/Gtk — review-censused), so this
+        # guard cannot be pinned by this walk shape; it stands for the
+        # object-methods arc, where it will matter.
+        print(f"# skipped: {name} (a method — needs the instance arc)")
+        return ""
+    # A throws function gets a raw binding with a trailing
+    # `gerr: Out[GError]` plus a fallible wrapper that reads the view, frees,
+    # and `fail`s. The remaining throws fence is the void return, below.
+    throws: bool = gi_can_throw(fn) != 0
+    rt: GITypeInfo = gi_return_type(fn)
+    rtag: str = gi_tag_str(gi_type_tag(rt))
+    rptr: int = gi_is_pointer(rt)
+    mut ret: str = ""
+    mut ret_owned: bool = False
+    if rtag == "void" and rptr == 0:
+        if throws:
+            # A void throws function derives to a BARE GError result
+            # (no tuple) — a different wrapper shape, not generated
+            # yet. GLib's throws surface is overwhelmingly gboolean.
+            gi_unref_type(rt)
+            print(f"# skipped: {name} (throws with a void return — the bare-out wrapper shape is not generated yet)")
+            return ""
+        ret = "None"
+    elif rtag == "interface":
+        # Slice 3: enums/flags -> i32; pointer-to-registered-type -> an
+        # opaque handle — but only TRANSFER-NONE handle returns until
+        # the refcount arc (a caller-owned ref velo can never release
+        # is a leak per call).
+        ret = interface_to_velo(rt, rptr)
+        if ret == "":
+            gi_unref_type(rt)
+            print(f"# skipped: {name} (return interface type not mappable yet)")
+            return ""
+        if ret != "i32" and gi_caller_owns(fn) != 0:
+            # A true-GObject return is caller-owned but RELEASABLE:
+            # its typed `<stem>_unref` binding is emitted with the
+            # handle declaration, so ownership follows the stdlib's
+            # manual-release convention (sqlite3.close, pq.clear) —
+            # the caller must unref. A boxed/fundamental return has no
+            # portable releaser, so it stays behind the fence.
+            if not is_handle(ret) or not handle_is_object(ret):
+                gi_unref_type(rt)
+                print(f"# skipped: {name} (transfer-full boxed return has no portable releaser)")
+                return ""
+            # An OWNED return is what warrants the unref binding —
+            # record the type (review SF1: emitting an unref for every
+            # MENTIONED handle handed users an over-release invitation
+            # for types the module can only ever borrow — 11 of
+            # Gtk-3.0's 17).
+            owned_handles.append(ret)
+    else:
+        # The tag is only HALF the type (review Blocker 1): gpointer is
+        # tag void + is_pointer, `gint *` is tag gint32 + is_pointer —
+        # reading the tag alone emitted 16 GLib allocators as `-> None`
+        # (allocate-and-lose) and 5 pointer-arg functions by value (a
+        # call as generated SEGFAULTS). utf8 is the one legitimately-
+        # pointer scalar tag.
+        if rptr != 0 and rtag != "utf8":
+            gi_unref_type(rt)
+            print(f"# skipped: {name} (pointer return '{rtag}*' not mappable yet)")
+            return ""
+        ret = tag_to_velo(rtag)
+        if ret == "":
+            gi_unref_type(rt)
+            print(f"# skipped: {name} (return type '{rtag}' not mappable yet)")
+            return ""
+        # GITransfer: NOTHING = 0 (ABI-frozen). A caller-owned (transfer
+        # full) utf8 return is OWNED memory — since T-CAP (a) the binding
+        # declares free="g_free" and both wrappers release it after the
+        # copy. g_free is the GI CONVENTION for a transfer-full utf8
+        # return (and == free on GLib >= 2.46) — GI records NO allocator
+        # annotation, so a namespace documenting its OWN releaser
+        # (libsecret's secret_password_free, which zeroes first) is
+        # bound memory-safely but semantically wrong, and the binder
+        # cannot detect it: a known limitation. Before the axis these
+        # skipped as would-leak.
+        if ret == "str" and gi_caller_owns(fn) != 0:
+            ret_owned = True
+    gi_unref_type(rt)
+    mut local_handles: List[str] = []
+    if is_handle(ret):
+        local_handles.append(ret)
+        ret = handle_name(ret)
+    n: int = gi_n_args(fn)
+    mut params: str = ""
+    mut wparams: str = ""
+    mut argnames: str = ""
+    mut array_len_name: str = ""
+    mut narrays: int = 0
+    mut i: int = 0
+    while i < n:
+        mut i_extra: int = 0
+        arg: GIArgInfo = gi_arg(fn, i)
+        # GIDirection: IN = 0 (ABI-frozen). OUT/INOUT need the Out[T] arc.
+        if gi_arg_direction(arg) != 0:
+            gi_unref_arg(arg)
+            print(f"# skipped: {name} (an out/inout argument)")
+            return ""
+        aty: GITypeInfo = gi_arg_type(arg)
+        atag: str = gi_tag_str(gi_type_tag(aty))
+        aptr: int = gi_is_pointer(aty)
+        aname: str = gi_arg_name(arg)
+        mut avt: str = ""
+        if atag == "interface":
+            avt = interface_to_velo(aty, aptr)
+            gi_unref_type(aty)
+            gi_unref_arg(arg)
+            if avt == "":
+                print(f"# skipped: {name} (argument '{aname}': interface type not mappable yet)")
+                return ""
+            if is_handle(avt):
+                local_handles.append(avt)
+                avt = handle_name(avt)
+        elif atag == "array":
+            # gi_strv slice: bind ONLY a zero-terminated C array of utf8
+            # elements — a `char **` argument velo can walk to NULL without
+            # a paired length — as List[str] (the closed T-CAP b capability;
+            # see docs/gi-binder.md's array-gap row). Every other array
+            # shape stays fenced (decline-don't-misbind): a typed array
+            # coupled to a separate length parameter (or a fixed size) is a
+            # SEPARATE, not-yet-designed @extern capability (would need the
+            # two arguments bound together, or the fixed count threaded
+            # through), not something to approximate here.
+            #
+            # TRANSFER matters here even though it is unchecked for every
+            # OTHER argument kind (see KNOWN GAPS (1) above): g_strfreev's
+            # `str_array` is <parameter transfer-ownership="full"> — GLib's
+            # own strv DESTRUCTOR — so binding it as an ordinary borrowed
+            # List[str] hands the callee a buffer velo still owns; the
+            # callee frees each element and the array block, and velo frees
+            # them again (a live double-free, review-reproduced under
+            # ASan). GITransfer NOTHING = 0 (ABI-frozen, as already used for
+            # RETURNS above) is the only shape safe to bind.
+            xfer: int = gi_arg_transfer(arg)
+            akind: int = gi_array_type(aty)
+            zt: int = gi_is_zero_terminated(aty)
+            if xfer != 0:
+                gi_unref_type(aty)
+                gi_unref_arg(arg)
+                print(f"# skipped: {name} (argument '{aname}': a transfer-full/container array argument would be freed by the callee)")
+                return ""
+            if akind != 0:
+                gi_unref_type(aty)
+                gi_unref_arg(arg)
+                print(f"# skipped: {name} (argument '{aname}': a {array_kind_name(akind)} array is not mappable yet)")
+                return ""
+            if zt == 0:
+                # T-CAP c (gitea #35): a LENGTH-carrying counted array —
+                # `f(const T *data, gsize length)` — binds as `List[T]`
+                # with the length AUTO-SUPPLIED from the list's own count
+                # (the `array_len=` @extern attribute, ruled). v1 admits
+                # exactly ONE proven element width (`guint8`, the fixture
+                # this slice was built against — see T-CAP c's report for
+                # why gint/gdouble siblings stayed unproven) and ONLY when
+                # the length parameter sits IMMEDIATELY AFTER the array
+                # one (the shape the emitted wrapper always builds; every
+                # OTHER position is a capability nothing generates), is
+                # itself a plain IN integer (not itself a pointer/array —
+                # the auto-inserted C argument is a bare scalar), and the
+                # function does not THROW (the fallible wrapper's own
+                # signature is a BODIED task, which cannot spell `u8` —
+                # only an `@extern` declaration may; T-CAP c's
+                # `extern_type_is_u8_list` is gated on `has_extern_attr`
+                # for exactly this reason). Everything else stays fenced
+                # (decline-don't-misbind), same as before this slice.
+                #
+                # ALSO fenced: a SECOND counted-array parameter on the
+                # same function (compute_hmac_for_data's key+data is a
+                # live GLib instance). `array_len=` is one string per
+                # declaration, so a second pairing would silently
+                # OVERWRITE the first array's length name — caught by
+                # the checker's own one-counted-array rule (a compile
+                # error, never a misbind), but a generated module that
+                # fails to type-check is still a worse failure mode than
+                # a printed skip, so this is caught HERE instead.
+                if narrays > 0:
+                    gi_unref_type(aty)
+                    gi_unref_arg(arg)
+                    print(f"# skipped: {name} (argument '{aname}': a second counted array parameter is not supported yet — array_len= binds only one per declaration)")
+                    return ""
+                lidx: int = gi_array_length_index(aty)
+                melem: GITypeInfo = gi_param_type(aty, 0)
+                mut metag: str = ""
+                if melem != None:
+                    metag = gi_tag_str(gi_type_tag(melem))
+                    gi_unref_type(melem)
+                if lidx < 0:
+                    gi_unref_type(aty)
+                    gi_unref_arg(arg)
+                    print(f"# skipped: {name} (argument '{aname}': a non-zero-terminated array with no length parameter (a fixed-size array) needs a length-coupling capability, not generated yet)")
+                    return ""
+                if throws:
+                    gi_unref_type(aty)
+                    gi_unref_arg(arg)
+                    print(f"# skipped: {name} (argument '{aname}': a counted array argument on a throwing function is not generated yet — the fallible wrapper's bodied signature cannot spell 'List[u8]')")
+                    return ""
+                if metag != "guint8":
+                    gi_unref_type(aty)
+                    gi_unref_arg(arg)
+                    print(f"# skipped: {name} (argument '{aname}': a counted array of '{metag}' elements is not mappable yet — only guint8 is proven)")
+                    return ""
+                if lidx != i + 1 or lidx >= n:
+                    gi_unref_type(aty)
+                    gi_unref_arg(arg)
+                    print(f"# skipped: {name} (argument '{aname}': its length parameter is not immediately after the array argument)")
+                    return ""
+                larg: GIArgInfo = gi_arg(fn, lidx)
+                lty: GITypeInfo = gi_arg_type(larg)
+                ltag: str = tag_to_velo(gi_tag_str(gi_type_tag(lty)))
+                mut lname: str = ""
+                # Only the 64-bit length widths the marshallers actually model
+                # (VM builds an ffi_type_uint64 slot; the C wrapper passes
+                # (size_t)). A narrower C length (e.g. `guint n`) is NOT modelled
+                # yet, so admitting it here would emit array_len= for a shape the
+                # marshaller declares at the wrong width — a latent VM/native
+                # divergence on ILP32. Decline it (the "unexpected shape" skip)
+                # rather than misbind; widen when a narrow-length array is bound.
+                if gi_arg_direction(larg) == 0 and gi_is_pointer(lty) == 0 and (ltag == "i64" or ltag == "u64"):
+                    lname = gi_arg_name(larg)
+                gi_unref_type(lty)
+                gi_unref_arg(larg)
+                if lname == "":
+                    gi_unref_type(aty)
+                    gi_unref_arg(arg)
+                    print(f"# skipped: {name} (argument '{aname}': its length parameter has an unexpected shape)")
+                    return ""
+                gi_unref_type(aty)
+                gi_unref_arg(arg)
+                avt = "List[u8]"
+                array_len_name = lname
+                narrays = narrays + 1
+                i_extra = 1
+            else:
+                elem: GITypeInfo = gi_param_type(aty, 0)
+                if elem == None:
+                    gi_unref_type(aty)
+                    gi_unref_arg(arg)
+                    print(f"# skipped: {name} (argument '{aname}': array element type unavailable)")
+                    return ""
+                etag: str = gi_tag_str(gi_type_tag(elem))
+                gi_unref_type(elem)
+                gi_unref_type(aty)
+                gi_unref_arg(arg)
+                if etag != "utf8":
+                    # Deliberately NOT "filename" too, unlike the scalar path
+                    # below (a lone filename ARGUMENT binds as str): an array
+                    # of OS-encoded byte strings is a plausible future
+                    # capability, but nothing admitted it yet, so it stays
+                    # fenced here rather than silently riding utf8's coattails
+                    # (g_spawn_async's argv/envp are the live GLib instance).
+                    print(f"# skipped: {name} (argument '{aname}': zero-terminated array of '{etag}' elements not mappable yet)")
+                    return ""
+                avt = "List[str]"
+        else:
+            gi_unref_type(aty)
+            gi_unref_arg(arg)
+            if atag == "filename":
+                # GI's filename tag is an OS-encoded byte string — on
+                # POSIX exactly the bytes a velo str carries. Arguments
+                # only: a filename RETURN is transfer-full g_free
+                # territory and keeps its skip (the utf8 free= logic
+                # keys on the utf8 tag, deliberately).
+                avt = "str"
+            elif aptr != 0 and atag != "utf8":
+                print(f"# skipped: {name} (argument '{aname}': pointer '{atag}*' not mappable yet)")
+                return ""
+            else:
+                avt = tag_to_velo(atag)
+                if avt == "":
+                    print(f"# skipped: {name} (argument '{aname}': '{atag}' not mappable yet)")
+                    return ""
+        if is_velo_keyword(aname):
+            print(f"# skipped: {name} (argument '{aname}' is a velo keyword)")
+            return ""
+        if throws and aname == "gerr":
+            # The raw binding's own out-param name — defensive, like
+            # is_method: censused unfired, standing for the namespace
+            # that someday collides.
+            print(f"# skipped: {name} (argument 'gerr' collides with the GError out-parameter)")
+            return ""
+        if i > 0:
+            params = params + ", "
+            wparams = wparams + ", "
+            argnames = argnames + ", "
+        params = params + f"{aname}: {avt}"
+        # The wrapper's spelling: a plain (bodied) task cannot name a
+        # fixed-width type, and the boundary widens/narrows at the raw
+        # call anyway.
+        wparams = wparams + f"{aname}: {widen_ret(avt)}"
+        argnames = argnames + aname
+        # `i_extra` (T-CAP c) skips the coupled length argument's own
+        # index entirely — it is never visited as an ordinary parameter,
+        # matching the velo declaration OMITTING it (array_len= names it
+        # instead).
+        i = i + 1 + i_extra
+    sym: str = gi_symbol(fn)
+    for h in local_handles:
+        handles.append(h)
+    mut attrs: str = f"header=\"{header}\", name=\"{sym}\", lib=\"{lib}\""
+    if ret_owned:
+        attrs = attrs + ", free=\"g_free\""
+    if array_len_name != "":
+        attrs = attrs + f", array_len=\"{array_len_name}\""
+    mut out: str = f"@extern[{attrs}]\n"
+    if not throws:
+        out = out + f"task {name}({params}) -> {ret}\n\n"
+        return out
+    # The throws pair: a module-private raw binding whose trailing
+    # `gerr: Out[GError]` receives the callee-allocated error, and the
+    # user-facing fallible wrapper. The wrapper returns the WIDENED
+    # velo type (a plain task cannot name i32), reads the view fields
+    # BEFORE freeing, and `fail`s a GIError carrying them — the
+    # GError-to-fail mapping slice 6 exists for.
+    gerr_used.append("y")
+    mut rawp: str = "gerr: Out[GError]"
+    mut call: str = ""
+    if params != "":
+        rawp = params + ", " + rawp
+        call = argnames
+    out = out + f"task _{name}({rawp}) -> {ret}\n\n"
+    out = out + f"task {name}({wparams}) -> {widen_ret(ret)} ! GIError:\n"
+    out = out + f"    \"\"\"{sym}; a set GError becomes a GIError fail (read, freed here).\"\"\"\n"
+    out = out + f"    r, gerr = _{name}({call})\n"
+    out = out + "    if gerr != None:\n"
+    out = out + "        m: str = gerr.message\n"
+    out = out + "        d: int = gerr.domain\n"
+    out = out + "        c: int = gerr.code\n"
+    out = out + "        _g_error_free(gerr)\n"
+    out = out + "        fail GIError(d, c, m)\n"
+    out = out + "    return r\n\n"
+    return out
+
+task widen_ret(t: str) -> str:
+    """A raw binding's boundary type as the WRAPPER's velo type: the
+    boundary already widens fixed-width scalars to int/float on the way
+    back, and a plain task cannot name i32 — so the wrapper's
+    annotation says what the caller actually holds. Handle TypeNames
+    (CapWords) and str pass through."""
+    if t == "i8" or t == "i16" or t == "i32" or t == "i64":
+        return "int"
+    if t == "u8" or t == "u16" or t == "u32" or t == "u64":
+        return "int"
+    if t == "f32" or t == "f64":
+        return "float"
+    return t
+
+task is_handle(s: str) -> bool:
+    """Is @p s an "H:<kind>:<TypeName>" handle encoding (the ONE
+    spelling)? kind is "o" (a GObject — refcounted, an unref binding is
+    emitted) or "s" (a plain/boxed struct — no portable releaser)."""
+    return len(s) > 4 and s[0] == "H"
+
+task handle_is_object(h: str) -> bool:
+    """The kind half of the encoding."""
+    return h[2] == "o"
+
+task handle_name(h: str) -> str:
+    """The TypeName from "H:<kind>:<TypeName>[:<stem>]" — up to the
+    next ":" (object encodings carry the unref stem as a fourth
+    field; the charset argument for ":"-safety is unchanged)."""
+    mut out: str = ""
+    mut i: int = 4
+    while i < len(h):
+        c: str = h[i]
+        if c == ":":
+            return out
+        out = out + c
+        i = i + 1
+    return out
+
+task handle_stem(h: str) -> str:
+    """The unref stem (fourth field) of an object encoding."""
+    mut out: str = ""
+    mut i: int = 4
+    mut second: bool = False
+    while i < len(h):
+        c: str = h[i]
+        if second:
+            out = out + c
+        elif c == ":":
+            second = True
+        i = i + 1
+    return out
+
+task ends_with(s: str, suffix: str) -> bool:
+    """Plain suffix test."""
+    n: int = len(s)
+    m: int = len(suffix)
+    if m > n:
+        return False
+    mut i: int = 0
+    while i < m:
+        if s[n - m + i] != suffix[i]:
+            return False
+        i = i + 1
+    return True
+
+task strip_suffix(s: str, suffix: str) -> str:
+    """@p s without its @p suffix (caller checked ends_with)."""
+    mut out: str = ""
+    mut i: int = 0
+    n: int = len(s) - len(suffix)
+    while i < n:
+        out = out + s[i]
+        i = i + 1
+    return out
+
+task camel_to_snake(name: str) -> str:
+    """GSettingsBackend -> g_settings_backend (for the unref task name —
+    task names are snake_case, naming.md R2, generated or not)."""
+    mut out: str = ""
+    mut i: int = 0
+    while i < len(name):
+        c: str = name[i]
+        if c >= "A" and c <= "Z":
+            if i > 0:
+                out = out + "_"
+            out = out + chr(ord(c) + 32)
+        else:
+            out = out + c
+        i = i + 1
+    return out
+
+task contains(xs: List[str], x: str) -> bool:
+    """Plain membership — no empty-list special case (unlike wanted)."""
+    for e in xs:
+        if e == x:
+            return True
+    return False
+
+task wanted(name: str, allow: List[str]) -> bool:
+    """Empty allowlist admits everything."""
+    if len(allow) == 0:
+        return True
+    for a in allow:
+        if a == name:
+            return True
+    return False
+
+task main() -> int:
+    """Walk the namespace; print a module of admitted declarations."""
+    argv: List[str] = sys.args()
+    if len(argv) < 4:
+        print("usage: tools/gi_bind.sh <Namespace> <version> <header> <lib> [name ...]")
+        return 2
+    ns: str = argv[0]
+    version: str = argv[1]
+    header: str = argv[2]
+    lib: str = argv[3]
+    mut allow: List[str] = []
+    mut ai: int = 4
+    while ai < len(argv):
+        allow.append(argv[ai])
+        ai = ai + 1
+
+    repo: GIRepository = gi_default()
+    tl: GITypelib = gi_require(repo, ns, version, 0, None)
+    if tl == None:
+        print(f"# gi_bind: cannot load typelib {ns}-{version}")
+        return 1
+
+    resolved: str = gi_ns_version(repo, ns)
+    print(f"\"\"\"{ns} {version} bindings — GENERATED by tools/gi_bind.velo.")
+    print("")
+    print(f"Resolved typelib: {ns}-{resolved}. Widths are the GENERATING")
+    print("box's ABI (GI resolves gulong/gsize when the typelib is")
+    print("compiled) — this file is a version pin AND a platform pin;")
+    print("regenerate per target rather than editing (docs/gi-binder.md).")
+    print("\"\"\"")
+    print("")
+    mut emitted: int = 0
+    mut decls: str = ""
+    mut handles: List[str] = []
+    mut owned_handles: List[str] = []
+    mut gerr_used: List[str] = []
+    n: int = gi_n_infos(repo, ns)
+    mut i: int = 0
+    while i < n:
+        info: GIBaseInfo = gi_info(repo, ns, i)
+        kind: str = gi_kind_str(gi_info_kind(info))
+        name: str = gi_name(info)
+        if kind == "function" and wanted(name, allow):
+            text: str = emit_function(info, name, header, lib, handles,
+                                      owned_handles, gerr_used)
+            if text != "":
+                decls = decls + text
+                emitted = emitted + 1
+        gi_unref(info)
+        i = i + 1
+    # Handle declarations before the tasks (readability — velo resolves
+    # a later-declared struct fine, review SF3), deduped — many
+    # functions share one type. NOT wanted(): its
+    # empty-allowlist-admits-all semantics is exactly wrong for a
+    # seen-set (the first handle would look already-seen).
+    if len(gerr_used) > 0:
+        # The throws prelude, once per module: the GError VIEW (read-
+        # only fields through the pointer — GLib has no getters), its
+        # releaser, and the module's error type. The wrapper reads the
+        # view BEFORE freeing; the raw bindings' `gerr: Out[GError]`
+        # receives the callee-allocated pointer.
+        print(f"@extern[header=\"{header}\", name=\"GError *\"]")
+        print("struct GError:")
+        print("    domain: u32")
+        print("    code: i32")
+        print("    message: str")
+        print("")
+        print(f"@extern[header=\"{header}\", name=\"g_error_free\", lib=\"{lib}\"]")
+        print("task _g_error_free(err: GError) -> None")
+        print("")
+        print("error struct GIError:")
+        print("    domain: int")
+        print("    code: int")
+        print("    message: str")
+        print("")
+    mut seen: List[str] = []
+    for h in handles:
+        if not contains(seen, h):
+            seen.append(h)
+            tn: str = handle_name(h)
+            if len(gerr_used) > 0 and tn == "GError":
+                # The prelude already declared the view; a second
+                # (opaque) declaration of the same name would be a
+                # duplicate-decl error. Censused unfired at namespace
+                # level (GI's GLib names it Error), defensive like
+                # is_method.
+                continue
+            print(f"@extern[header=\"{header}\", name=\"{tn} *\"]")
+            print(f"struct {tn}")
+            print("")
+            if handle_is_object(h) and contains(owned_handles, h):
+                # The manual-release half (gitea #35 slice 5): a typed
+                # unref ONLY for object handles some admitted function
+                # RETURNS transfer-full (review SF1: unrefs for merely-
+                # mentioned types were over-release invitations — a
+                # borrowed argument handle must never be unreffed), all
+                # binding g_object_unref (same-symbol-many-decls; the
+                # VM resolves through the lib's dependency scope, the
+                # emitted C through the linker). Named by the CANONICAL
+                # snake stem GI records (the type_init symbol), not a
+                # camel heuristic. Boxed handles get none.
+                un: str = handle_stem(h)
+                print(f"# {un}_unref releases a handle YOU OWN — a transfer-full")
+                print("# return. Unreffing a borrowed handle (an argument, a")
+                print("# transfer-none return) is an over-release.")
+                print(f"@extern[header=\"{header}\", name=\"g_object_unref\", lib=\"{lib}\"]")
+                print(f"task {un}_unref(self: {tn}) -> None")
+                print("")
+    print(decls)
+    print(f"# gi_bind: {emitted} function(s) emitted from {ns}-{version}")
+    return 0

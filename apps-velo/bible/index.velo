@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+"""The Bible search index: verse vectors, scoring signals and lexical
+postings, exported from the prototype by tools/bible_export_index.py
+(bible_index.safetensors and bible_index.txt, format velo-bible-index-1)."""
+
+import fs
+import safetensors
+from safetensors import FlatF32, FlatI64, SafetensorsError
+
+const EMOTIONS: List[str] = ["joy", "fear", "peace", "grief", "anger", "love", "hope"]
+
+const NEGATIONS: Set[str] = {"not", "no", "never", "none", "neither", "nor", "without", "nothing", "cannot", "nay"}
+
+error struct LoadError:
+    """The lines file is not a velo-bible-index-1 file, or the index's parts
+    contradict each other (a bad ot_books, book number or posting list). A
+    tensor of the wrong shape or type is a SafetensorsError."""
+    msg: str
+
+
+struct Index:
+    """Everything a query reads. Row i of every per-verse array is verse i;
+    `embs` is the [n, dim] verse matrix, row-major, and `emotion_embs` the
+    [7, dim] one, a row per EMOTIONS entry."""
+    n: int
+    dim: int
+    books: List[str]
+    ot_books: int
+    texts: List[str]
+    embs: Array[F32]
+    emotion_embs: Array[F32]
+    drama: Array[F32]
+    intensity: Array[F32]
+    negation: Array[F32]
+    word_lengths: Array[F32]
+    mean_words: float
+    book: Array[I64]
+    chapter: Array[I64]
+    number: Array[I64]
+    vocab: Dict[str, int]
+    idf: Array[F32]
+    post_start: Array[I64]
+    post_verse: Array[I64]
+    post_value: Array[F32]
+
+    def citation(self, v: int) -> str:
+        """`Book chapter:verse` of verse v."""
+        return f"{self.books[self.book[v]]} {self.chapter[v]}:{self.number[v]}"
+
+
+
+task _f32(st: safetensors.Safetensors, name: str, shape: List[int]) -> Array[F32] ! SafetensorsError:
+    """The F32 tensor `name`, which must have exactly `shape` (a -1 entry
+    accepts any extent), as its flat row-major elements: the stored Array,
+    shared with the map, not a copy."""
+    if name not in st.tensors:
+        fail SafetensorsError(f"no tensor named {name}", -1)
+    match st.tensors[name]:
+        case FlatF32(data, got):
+            _same_shape(name, got, shape) !
+            return data
+        case _:
+            fail SafetensorsError(f"{name} is not F32", -1)
+
+
+task _i64(st: safetensors.Safetensors, name: str, shape: List[int]) -> Array[I64] ! SafetensorsError:
+    """`_f32` for an I64 tensor."""
+    if name not in st.tensors:
+        fail SafetensorsError(f"no tensor named {name}", -1)
+    match st.tensors[name]:
+        case FlatI64(data, got):
+            _same_shape(name, got, shape) !
+            return data
+        case _:
+            fail SafetensorsError(f"{name} is not I64", -1)
+
+
+task _same_shape(name: str, got: List[int], want: List[int]) -> None ! SafetensorsError:
+    """Fails unless `got` is `want`, a -1 in `want` matching any extent."""
+    if len(got) != len(want):
+        fail SafetensorsError(f"{name}: rank {len(got)}, expected {len(want)}", -1)
+    for k in range(len(got)):
+        if want[k] >= 0 and got[k] != want[k]:
+            fail SafetensorsError(f"{name}: shape {got}, expected {want}", -1)
+
+
+task _dim_of(st: safetensors.Safetensors) -> int ! SafetensorsError:
+    """The embedding width: the second extent of verse_embs."""
+    if "verse_embs" not in st.tensors:
+        fail SafetensorsError("no tensor named verse_embs", -1)
+    match st.tensors["verse_embs"]:
+        case FlatF32(_, shape):
+            if len(shape) != 2 or shape[1] < 1:
+                fail SafetensorsError(f"verse_embs: shape {shape}, expected [n, dim]", -1)
+            return shape[1]
+        case _:
+            fail SafetensorsError("verse_embs is not F32", -1)
+
+
+task _lines(dir: str) -> Tuple[List[str], List[str], List[str]] ! IoError | LoadError:
+    """bible_index.txt as its books, verse texts and lexical terms (in id
+    order), after checking the header line and the record order."""
+    lines = fs.read_file(dir + "/bible_index.txt") !.splitlines()
+    if len(lines) == 0 or lines[0] != "#velo-bible-index-1":
+        fail LoadError("bible_index.txt does not start with #velo-bible-index-1")
+    mut books: List[str] = []
+    mut texts: List[str] = []
+    mut terms: List[str] = []
+    for i in range(1, len(lines)):
+        line = lines[i]
+        if len(line) < 2 or line[1] != "\t":
+            fail LoadError(f"bible_index.txt line {i + 1}: not a record")
+        kind = line[0]
+        if kind == "B" and len(texts) == 0 and len(terms) == 0:
+            books.append(line[2:])
+        elif kind == "V" and len(terms) == 0:
+            texts.append(line[2:])
+        elif kind == "T":
+            terms.append(line[2:])
+        else:
+            fail LoadError(f"bible_index.txt line {i + 1}: {kind} record out of order")
+    return (books, texts, terms)
+
+
+task _ot_books(text: str) -> int ! LoadError:
+    """The ot_books metadata value: a count of books."""
+    match int(text):
+        case ValueError(_, _):
+            fail LoadError("bible_index.safetensors has no ot_books")
+        case v:
+            return v
+
+
+task load(dir: str) -> Index ! SafetensorsError | IoError | LoadError:
+    """Read bible_index.safetensors and bible_index.txt from `dir`; fails on
+    a file that is not velo-bible-index-1, or whose parts disagree."""
+    st = safetensors.load(dir + "/bible_index.safetensors") !
+    if st.metadata.get("format", "") != "velo-bible-index-1":
+        fail LoadError("bible_index.safetensors is not a velo-bible-index-1 file")
+    ot = _ot_books(st.metadata.get("ot_books", "")) !
+    (books, texts, terms) = _lines(dir) !
+    n = len(texts)
+    t = len(terms)
+    if n == 0 or len(books) == 0 or ot < 0 or ot > len(books):
+        fail LoadError("bible_index.txt has no books or no verses, or ot_books is past the last book")
+    mut vocab: Dict[str, int] = {}
+    for k in range(t):
+        if terms[k] in vocab:
+            fail LoadError(f"bible_index.txt: term {k} repeated")
+        vocab[terms[k]] = k
+    dim = _dim_of(st) !
+    word_lengths = _f32(st, "word_lengths", [n]) !
+    mut total: float = 0.0
+    for i in range(n):
+        if word_lengths[i] <= 0.0:
+            fail LoadError(f"verse {i}: word_lengths is not positive")
+        total += word_lengths[i]
+    book = _i64(st, "book", [n]) !
+    for i in range(n):
+        if book[i] < 0 or book[i] >= len(books):
+            fail LoadError(f"verse {i}: book {book[i]} is not one of the {len(books)} books")
+    post_start = _i64(st, "lex_start", [t + 1]) !
+    if post_start[0] != 0:
+        fail LoadError("lex_start does not start at 0")
+    for k in range(t):
+        if post_start[k + 1] < post_start[k]:
+            fail LoadError(f"lex_start falls at term {k}")
+    nnz = post_start[t]
+    post_verse = _i64(st, "lex_verse", [nnz]) !
+    for p in range(nnz):
+        if post_verse[p] < 0 or post_verse[p] >= n:
+            fail LoadError(f"lex_verse[{p}] is not a verse")
+    return Index(n, dim, books, ot, texts,
+                 _f32(st, "verse_embs", [n, dim]) !, _f32(st, "emotion_embs", [len(EMOTIONS), dim]) !,
+                 _f32(st, "drama", [n]) !, _f32(st, "emotion_intensity", [n]) !, _f32(st, "negation", [n]) !,
+                 word_lengths, total / float(n), book, _i64(st, "chapter", [n]) !, _i64(st, "verse_num", [n]) !,
+                 vocab, _f32(st, "idf", [t]) !, post_start, post_verse, _f32(st, "lex_value", [nnz]) !)

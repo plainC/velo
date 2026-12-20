@@ -1,0 +1,688 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `sqlparse` standard-library module: a syntactic parser over a single
+# SQL `SELECT` statement's SELECT/params surface -- the prerequisite the
+# gitea #39 `query_as` driving example calls out explicitly
+# (docs/macros-design.md, "Driving example" section, point 1 and its closing
+# paragraph: "the Velo SQL parser is its own sub-slice ... a syntactic
+# SELECT/params parser, not a full SQL engine; it only needs to reach 'is
+# this well-formed, and what columns/params does it name'").
+#
+# THIS MODULE IS STANDALONE, ORDINARY VELO -- no `@macro`, no `ast` import,
+# no dependency on the macro system at all. It was built as the first half
+# of a `query_as` dogfood slice; the macro half (reflecting an arbitrary
+# struct's fields from inside a `@macro` body, given only the struct's name
+# as an `ast.Expr` call argument) hit a wall the shipped v1 macro surface
+# cannot cross -- see docs/backlog.md's "Dogfood finding, query_as" entry for
+# the precise gap and the fix it needs. This parser is unaffected by that gap
+# and is exactly the reusable building block `query_as` will call once the
+# macro system can carry a struct's fields into a macro's compile-time code.
+# VERIFIED: `tools/parity.sh examples/sql_parse_demo.velo` (VM == native) and
+# `tools/parity-asan.sh` (leak/UAF-clean) both pass.
+#
+# NAMING (docs/lang/naming.md R24): the MODULE name borrows the PyPI
+# `sqlparse` package's name under the same test R18 (`json`) already
+# passed -- it names the DOMAIN ("SQL parsing"), not a promise to replicate
+# one library's behavior. `parse_select` (R3) deliberately avoids both
+# `json.parse`'s and PyPI `sqlparse`'s own `parse`/`format` names, so there
+# is no borrowed FUNCTION name with changed semantics to rule on the way
+# R18 had to for `loads`/`dumps`.
+#
+# SCOPE (syntactic, not semantic -- deliberately, per the driving example's
+# own framing): recognizes `SELECT <select-list> FROM <table> [WHERE
+# <clause>] [;]`, exactly one statement. The SELECT list handles bare and
+# qualified column references (`t.col`), `*`, and optional `AS`-or-bare
+# aliasing -- NOT a qualified star (`t.*`), a function call/aggregate
+# (`count(*)`), or a `::` cast, each a clean SqlParseError rather than a
+# silent misparse (probed, not merely unclaimed). The table reference is a
+# (possibly schema-qualified) name with an optional alias. The WHERE clause
+# is scanned token-by-token up to `;`/end-of-input/the START of the NEXT
+# clause's own keyword (ORDER BY/GROUP BY/LIMIT/OFFSET/HAVING/UNION/a JOIN
+# family keyword) -- checking paren balance and both placeholder styles,
+# never building an expression tree, so this module answers "does this look
+# like a WHERE clause and how many parameters does it bind", never "what
+# does it mean". A clause past WHERE is left unconsumed for
+# `parse_select`'s own trailing-garbage check to name and reject -- the
+# WHERE scan stopping there rather than swallowing it is what makes that
+# rejection fire even when a WHERE clause is present (review Blocker: an
+# earlier version consumed `ORDER BY`/`LIMIT`/... as if they were ordinary
+# WHERE tokens because IDENT was accepted unconditionally). One consequence
+# worth naming: a WHERE clause using a JOIN-family word as a bare function
+# or column name (`left(a, 1) = 'x'`, `right(...)`, a lone `full`) is
+# rejected the same way a trailing clause is, rather than parsed --
+# quote it (`"left"(a, 1)`) if it names something, not a clause. Comments
+# (`-- line` and `/* block */`, NON-nesting like most SQL dialects, unlike
+# PostgreSQL's own nesting `/* */`) are skipped like whitespace.
+#
+# TWO PLACEHOLDER STYLES, not mixed in one statement: PostgreSQL's numbered
+# `$1`/`$2`/... (`param_count` is the highest N referenced -- a repeated
+# `$1` is legal SQL and does not raise the count) and SQLite/ODBC's
+# positional `?` (`param_count` is how many `?` tokens appear). Mixing both
+# styles in one statement is a compile-time SqlParseError: no real database
+# accepts it either.
+#
+# UNICODE IDENTIFIERS: SQL identifiers here are ASCII letters/digits/`_`
+# PLUS any byte >= 0x80 (any UTF-8 continuation/lead byte) as both a start
+# and continuation character -- so `sähköposti` in the driving example's own
+# `SELECT id, nimi, sähköposti FROM kayttajat` scans as one identifier
+# without decoding UTF-8 at all: a `str` is byte-level here (see
+# docs/lang/README.md's "byte/codepoint two-level rule"), and multi-byte
+# characters are only ever consumed as a run and sliced back out with
+# `text[start:pos]`, never inspected byte-by-byte -- so the slice reproduces
+# the original bytes exactly. A double-quoted identifier (`"weird name"`,
+# with `""` as an escaped quote) is also accepted, and its content is
+# EXEMPT from keyword matching (`"select"` as a column name is not the
+# `SELECT` keyword).
+"""sqlparse: a syntactic parser for a single SQL SELECT statement's
+column list, table, and bound-parameter count -- the query_as prerequisite
+(gitea #39, docs/macros-design.md).
+
+@author Velo"""
+
+
+enum _TokKind:
+    """Every token `_tokenize` ever produces."""
+    IDENT = 0
+    NUMBER = 1
+    STRING = 2
+    PARAM = 3
+    STAR = 4
+    COMMA = 5
+    DOT = 6
+    LPAREN = 7
+    RPAREN = 8
+    SEMI = 9
+    OP = 10
+    EOF = 11
+
+
+error struct SqlParseError:
+    """A syntactically invalid (or currently unsupported) SQL SELECT
+    statement, raised by `parse_select`. `pos` is the 0-based byte offset
+    into the parsed SQL text where the problem was found -- a caller
+    threading this back through `expanded_from`/use-site position stamping
+    can point a diagnostic at the exact spot inside the SQL string
+    literal."""
+    msg: str
+    pos: int
+
+
+struct SqlSelect:
+    """The syntactic shape a `SELECT` statement exposes for compile-time
+    validation: its SELECTed column names in source order (a plain column
+    keeps its own name; an aliased one keeps its alias; a qualified
+    `t.col` keeps `col`; a bare `*` is recorded literally as `"*"`, since it
+    names no single field -- a caller matching column names against a
+    struct's fields must reject or special-case it itself), the table it
+    reads from, and how many bound parameters ($N or ?) it references.
+    Column TYPES are never known here -- matching by NAME only is the #39
+    ruling (docs/macros-design.md: syntactic + field-match validation, no
+    live schema)."""
+    columns: List[str]
+    table: str
+    param_count: int
+
+
+struct _Token:
+    """One lexical token. `text` is the raw source slice for an UNQUOTED
+    IDENT / NUMBER / OP (keyword matching compares an unquoted IDENT's
+    uppercase form); a QUOTED IDENT's `text` is instead its unescaped,
+    quote-stripped CONTENT, same as STRING's -- both go through the same
+    `""`/`''` escape-collapsing scan, just with a different quote
+    character. `num` is the placeholder ordinal for PARAM (`$3` -> 3, a
+    bare `?` -> -1 -- the parser COUNTS `?` occurrences rather than
+    assigning each one an ordinal, since a lone `?` carries none of its
+    own); `quoted` marks a double-quoted identifier, which keyword matching
+    must never treat as a keyword; `pos` is the 0-based byte offset of the
+    token's FIRST character, threaded into every `SqlParseError` raised at
+    or near it."""
+    kind: _TokKind
+    text: str
+    num: int
+    quoted: bool
+    pos: int
+
+
+task _is_ident_start(c: str) -> bool:
+    """An identifier's first character: an ASCII letter, `_`, or any
+    non-ASCII byte (a UTF-8 lead/continuation byte, accepted as a run --
+    see the module docstring's Unicode note)."""
+    return c.isalpha() or c == "_" or ord(c) >= 128
+
+
+task _is_ident_cont(c: str) -> bool:
+    """An identifier's second-and-later character: the start set plus
+    ASCII digits."""
+    return _is_ident_start(c) or c.isdigit()
+
+
+struct _Lexer:
+    """Turns raw SQL text into a flat `List[_Token]`, terminated by exactly
+    one EOF sentinel -- so the parser never needs an explicit
+    end-of-list bounds check, only a kind test. Module-private; `_tokenize`
+    is the only entry point."""
+    text: str
+    n: int
+    pos: int
+
+    def _at_end(self) -> bool:
+        """Whether the cursor has consumed all of `text`."""
+        return self.pos >= self.n
+
+    def _peek(self) -> str:
+        """The byte at the cursor. Callers check `_at_end` first -- this
+        FAULTS (index out of range) past the end, same as indexing a `str`
+        anywhere else."""
+        return self.text[self.pos]
+
+    def _peek_at(self, offset: int) -> str:
+        """The character `offset` bytes past the cursor, or `""` past the
+        end (a lookahead that must never fault, unlike `_peek`)."""
+        i: int = self.pos + offset
+        if i >= self.n:
+            return ""
+        return self.text[i]
+
+    def _advance(mut self) -> str:
+        """The byte at the cursor, then step past it."""
+        c: str = self.text[self.pos]
+        self.pos += 1
+        return c
+
+    def _skip_trivia(mut self) -> bool ! SqlParseError:
+        """Advance past whitespace, `-- line` comments, and `/* block */`
+        comments -- anywhere a token boundary may fall. Returns True
+        (fallible-but-otherwise-void, same shape `_expect_word` uses in
+        `json.velo` -- the C backend does not lower a fallible task whose ok
+        half is `None`); callers discard the result."""
+        while True:
+            if self._at_end():
+                return True
+            c: str = self._peek()
+            if c == " " or c == "\t" or c == "\n" or c == "\r":
+                self._advance()
+            elif c == "-" and self._peek_at(1) == "-":
+                while not self._at_end() and self._peek() != "\n":
+                    self._advance()
+            elif c == "/" and self._peek_at(1) == "*":
+                self._advance()
+                self._advance()
+                while True:
+                    if self._at_end():
+                        fail SqlParseError("unterminated /* */ comment",
+                                            self.pos)
+                    if self._peek() == "*" and self._peek_at(1) == "/":
+                        self._advance()
+                        self._advance()
+                        break
+                    self._advance()
+            else:
+                return True
+        # Unreachable (every path above returns or `fail`s) but required --
+        # the checker does not treat `while True:` as an unconditional loop
+        # for return-coverage (same note as json.velo's _parse_string_text).
+        return True
+
+    def _scan_ident(mut self) -> _Token ! SqlParseError:
+        """An unquoted identifier (letters/digits/`_`/non-ASCII bytes) or a
+        double-quoted one (`"..."`, `""` escapes an embedded quote)."""
+        start: int = self.pos
+        if self._peek() == "\"":
+            self._advance()
+            mut out: str = ""
+            while True:
+                if self._at_end():
+                    fail SqlParseError("unterminated quoted identifier",
+                                        start)
+                c: str = self._advance()
+                if c == "\"":
+                    if not self._at_end() and self._peek() == "\"":
+                        self._advance()
+                        out = out + "\""
+                    else:
+                        break
+                else:
+                    out = out + c
+            if len(out) == 0:
+                fail SqlParseError("empty quoted identifier", start)
+            return _Token(_TokKind.IDENT, out, 0, True, start)
+        while not self._at_end() and _is_ident_cont(self._peek()):
+            self._advance()
+        return _Token(_TokKind.IDENT, self.text[start:self.pos], 0, False,
+                      start)
+
+    def _scan_number(mut self) -> _Token ! SqlParseError:
+        """A plain integer or decimal literal (no exponent -- out of scope,
+        `query_as` only needs to know a NUMBER token occurred, never its
+        value)."""
+        start: int = self.pos
+        while not self._at_end() and self._peek().isdigit():
+            self._advance()
+        if not self._at_end() and self._peek() == ".":
+            self._advance()
+            if self._at_end() or not self._peek().isdigit():
+                fail SqlParseError("expected a digit after '.' in number",
+                                    self.pos)
+            while not self._at_end() and self._peek().isdigit():
+                self._advance()
+        return _Token(_TokKind.NUMBER, self.text[start:self.pos], 0, False,
+                      start)
+
+    def _scan_string(mut self) -> _Token ! SqlParseError:
+        """A single-quoted SQL string literal; `''` is an escaped embedded
+        quote (standard SQL, not backslash escaping)."""
+        start: int = self.pos
+        self._advance()
+        mut out: str = ""
+        while True:
+            if self._at_end():
+                fail SqlParseError("unterminated string literal", start)
+            c: str = self._advance()
+            if c == "'":
+                if not self._at_end() and self._peek() == "'":
+                    self._advance()
+                    out = out + "'"
+                else:
+                    break
+            else:
+                out = out + c
+        return _Token(_TokKind.STRING, out, 0, False, start)
+
+    def _scan_param(mut self) -> _Token ! SqlParseError:
+        """`$N` (PostgreSQL-style, N a positive decimal) or a bare `?`
+        (SQLite/ODBC-style, `num` left at -1 -- the parser assigns its
+        ordinal by position, since a lone `?` carries none of its own)."""
+        start: int = self.pos
+        c: str = self._advance()
+        if c == "?":
+            return _Token(_TokKind.PARAM, "?", -1, False, start)
+        if self._at_end() or not self._peek().isdigit():
+            fail SqlParseError("expected a digit after '$'", self.pos)
+        digits_start: int = self.pos
+        while not self._at_end() and self._peek().isdigit():
+            self._advance()
+        n: int = _parse_uint(self.text[digits_start:self.pos])
+        if n < 0:
+            fail SqlParseError("placeholder number too large", start)
+        if n == 0:
+            fail SqlParseError(
+                "'$0' is not a valid placeholder (numbering starts at $1)",
+                start)
+        return _Token(_TokKind.PARAM, self.text[start:self.pos], n, False,
+                      start)
+
+    def _next_token(mut self) -> _Token ! SqlParseError:
+        """One token at the cursor (after skipping trivia), or an EOF
+        sentinel at the end of input."""
+        # BOUND, then discarded -- not a bare `self._skip_trivia()!`
+        # statement. A fallible call's `!` propagation lowers natively only
+        # as a binding (`v = call(...)!`), never as a standalone expression
+        # statement -- see json.velo's `_literal` for the same idiom and its
+        # fuller comment.
+        skipped: bool = self._skip_trivia()!
+        if self._at_end():
+            return _Token(_TokKind.EOF, "", 0, False, self.pos)
+        c: str = self._peek()
+        if _is_ident_start(c) or c == "\"":
+            return self._scan_ident()!
+        if c.isdigit():
+            return self._scan_number()!
+        if c == "'":
+            return self._scan_string()!
+        if c == "$" or c == "?":
+            return self._scan_param()!
+        if c == "*":
+            self._advance()
+            return _Token(_TokKind.STAR, "*", 0, False, self.pos - 1)
+        if c == ",":
+            self._advance()
+            return _Token(_TokKind.COMMA, ",", 0, False, self.pos - 1)
+        if c == ".":
+            self._advance()
+            return _Token(_TokKind.DOT, ".", 0, False, self.pos - 1)
+        if c == "(":
+            self._advance()
+            return _Token(_TokKind.LPAREN, "(", 0, False, self.pos - 1)
+        if c == ")":
+            self._advance()
+            return _Token(_TokKind.RPAREN, ")", 0, False, self.pos - 1)
+        if c == ";":
+            self._advance()
+            return _Token(_TokKind.SEMI, ";", 0, False, self.pos - 1)
+        if c == "<" or c == ">" or c == "=" or c == "!":
+            start: int = self.pos
+            self._advance()
+            # `_peek_at(0)` returning a non-empty byte already implies the
+            # cursor is not at end, so `two` matching a 2-char operator
+            # below needs no separate `_at_end` check.
+            two: str = c + self._peek_at(0)
+            if two == "<>" or two == "<=" or two == ">=":
+                self._advance()
+                return _Token(_TokKind.OP, two, 0, False, start)
+            if c == "!":
+                if not self._at_end() and self._peek() == "=":
+                    self._advance()
+                    return _Token(_TokKind.OP, "!=", 0, False, start)
+                fail SqlParseError("expected '=' after '!'", start)
+            return _Token(_TokKind.OP, c, 0, False, start)
+        # Arithmetic/bitwise/concat operators -- needed for a WHERE clause
+        # with a negative literal (`balance > -100`, extremely common), any
+        # arithmetic (`a = b / 2`), a bitwise test (`a & 1 = 0`), or string
+        # concatenation (`name || 'x' = $1`), even though this module never
+        # builds an expression tree: a single-char OP token per character is
+        # enough for the WHERE-clause loop to accept the shape and keep
+        # counting placeholders -- `||`/`&&` need no compound token, since
+        # two single-char OPs in a row validate identically. `-`/`/` are
+        # each also a comment starter (`--`, `/* */`), but `_skip_trivia`
+        # already consumes both of those forms before `_next_token` ever
+        # dispatches here, so a bare `-` or `/` reaching this point is
+        # always the operator.
+        if (c == "-" or c == "+" or c == "/" or c == "%" or c == "|" or
+                c == "&" or c == "^" or c == "~"):
+            self._advance()
+            return _Token(_TokKind.OP, c, 0, False, self.pos - 1)
+        fail SqlParseError(f"unexpected character '{c}'", self.pos)
+
+
+task _parse_uint(digits: str) -> int:
+    """`digits` (already validated as all-ASCII-digit, non-empty) as a
+    non-negative int, or -1 when the value does not fit an int (it would
+    wrap, and `$18446744073709551617` would read as `$1`)."""
+    mut v: int = 0
+    mut i: int = 0
+    n: int = len(digits)
+    while i < n:
+        d: int = ord(digits[i]) - 48
+        if v > (9223372036854775807 - d) // 10:
+            return -1
+        v = v * 10 + d
+        i += 1
+    return v
+
+
+task _tokenize(sql: str) -> List[_Token] ! SqlParseError:
+    """The whole statement, lexed eagerly into a flat token list ending in
+    one EOF."""
+    mut lx: _Lexer = _Lexer(sql, len(sql), 0)
+    mut out: List[_Token] = []
+    while True:
+        t: _Token = lx._next_token()!
+        out.append(t)
+        if t.kind == _TokKind.EOF:
+            return out
+    # Unreachable (the loop's only exit is the `return` above) but required
+    # -- see `_skip_trivia`'s note on `while True:` and return-coverage.
+    return out
+
+
+struct _Parser:
+    """A recursive-descent parser over an already-lexed token list,
+    positioned by plain index `i` (never re-lexes). Module-private;
+    `parse_select` is the only entry point."""
+    tokens: List[_Token]
+    n: int
+    i: int
+
+    def _cur(self) -> _Token:
+        """The token at the cursor -- always valid: the token list ends in
+        an EOF sentinel `_advance` refuses to step past."""
+        return self.tokens[self.i]
+
+    def _advance(mut self) -> _Token:
+        """The token at the cursor, then step past it (pinned at the
+        trailing EOF once reached)."""
+        t: _Token = self.tokens[self.i]
+        if self.i + 1 < self.n:
+            self.i += 1
+        return t
+
+    def _is_keyword(self, word: str) -> bool:
+        """Whether the current token is an UNQUOTED identifier spelling
+        `word`, case-insensitively -- a quoted identifier never matches a
+        keyword (`"select"` names a column, not the SELECT keyword)."""
+        t: _Token = self._cur()
+        return (t.kind == _TokKind.IDENT and not t.quoted and
+                t.text.upper() == word)
+
+    def _expect_keyword(mut self, word: str) -> _Token ! SqlParseError:
+        """Consume the current token if it is the unquoted keyword `word`
+        (case-insensitive); else a `SqlParseError` naming what was found."""
+        t: _Token = self._cur()
+        if not self._is_keyword(word):
+            msg: str = f"expected keyword '{word}', found '{_describe(t)}'"
+            fail SqlParseError(msg, t.pos)
+        return self._advance()
+
+    def _expect_ident(mut self, what: str) -> _Token ! SqlParseError:
+        """Consume the current token as a plain name: any IDENT that is
+        EITHER quoted OR not one of `_is_reserved_word`'s keywords -- an
+        unquoted `FROM`/`JOIN`/... is refused here (not merely at the
+        top-level keywords `_expect_keyword` checks for), which is what
+        makes `SELECT a, FROM t` a clean error naming the empty list item
+        instead of silently reading FROM as a column."""
+        t: _Token = self._cur()
+        if t.kind != _TokKind.IDENT or (not t.quoted and
+                                         _is_reserved_word(t.text)):
+            fail SqlParseError(f"expected {what}, found '{_describe(t)}'",
+                                t.pos)
+        return self._advance()
+
+    def _parse_qualified_name(mut self) -> str ! SqlParseError:
+        """`ident ('.' ident)*` -- returns only the LAST segment (the
+        exposed column/table name; the qualifier is discarded, matching
+        what an unaliased result column is named in real SQL)."""
+        last: _Token = self._expect_ident("a name")!
+        mut name: str = last.text
+        while self._cur().kind == _TokKind.DOT:
+            self._advance()
+            seg: _Token = self._expect_ident("a name after '.'")!
+            name = seg.text
+        return name
+
+    def _parse_select_item(mut self) -> str ! SqlParseError:
+        """One SELECT-list entry: `*`, or a (possibly qualified) column
+        reference with an optional `AS alias` or bare alias. Returns the
+        exposed name -- the alias if one was given, else the column's own
+        (unqualified) name, or the literal `"*"` for a star."""
+        if self._cur().kind == _TokKind.STAR:
+            self._advance()
+            return "*"
+        name: str = self._parse_qualified_name()!
+        if self._is_keyword("AS"):
+            self._advance()
+            alias: _Token = self._expect_ident("an alias after AS")!
+            return alias.text
+        # A bare alias (no AS) is legal SQL: `SELECT id uid FROM t`. The
+        # next token is one iff it is a quoted IDENT, or an unquoted one
+        # that is not itself a keyword this parser recognizes -- FROM is
+        # the one that always follows a select-list, but JOIN/WHERE/... must
+        # be refused the same way rather than swallowed as an alias.
+        t: _Token = self._cur()
+        if t.kind == _TokKind.IDENT and (t.quoted or
+                                          not _is_reserved_word(t.text)):
+            self._advance()
+            return t.text
+        return name
+
+    def _parse_select_list(mut self) -> List[str] ! SqlParseError:
+        """One or more comma-separated `_parse_select_item`s."""
+        mut cols: List[str] = []
+        first: str = self._parse_select_item()!
+        cols.append(first)
+        while self._cur().kind == _TokKind.COMMA:
+            self._advance()
+            item: str = self._parse_select_item()!
+            cols.append(item)
+        return cols
+
+    def _parse_table_ref(mut self) -> str ! SqlParseError:
+        """A (possibly schema-qualified) table name with an optional
+        `AS`-or-bare alias, which this discards -- `query_as` only needs
+        the table's own name, never its alias, since the SELECT list's own
+        column names are what get matched against struct fields."""
+        name: str = self._parse_qualified_name()!
+        if self._is_keyword("AS"):
+            self._advance()
+            # BOUND, then discarded -- see `_next_token`'s comment on why a
+            # fallible call's `!` propagation cannot be a bare statement.
+            alias_tok: _Token = self._expect_ident("an alias after AS")!
+            return name
+        t: _Token = self._cur()
+        if t.kind == _TokKind.IDENT and (t.quoted or
+                                          not _is_reserved_word(t.text)):
+            self._advance()
+            return name
+        return name
+
+    def _parse_where(mut self) -> int ! SqlParseError:
+        """Scan the WHERE clause's already-lexed tokens up to `;`/end-of-
+        input/the NEXT clause's own leading keyword (whichever comes
+        first), checking paren balance and counting bound parameters.
+        Never builds an expression tree -- see the module docstring. The
+        token VOCABULARY itself needs no check here: the lexer already
+        rejects anything that isn't one of `_TokKind`'s members, so every
+        token reaching this loop is syntactically valid on its own: this
+        scan only checks properties ACROSS tokens (parens must balance,
+        placeholder styles must not mix, the clause must not be empty) and
+        WHERE to stop (a following clause's keyword, never consumed here --
+        left for `parse_select`'s trailing-garbage check to name it)."""
+        if (self._cur().kind == _TokKind.EOF or
+                self._cur().kind == _TokKind.SEMI):
+            fail SqlParseError("WHERE with no condition", self._cur().pos)
+        mut depth: int = 0
+        mut max_dollar: int = 0
+        mut qmark_count: int = 0
+        mut saw_dollar: bool = False
+        mut saw_qmark: bool = False
+        while True:
+            t: _Token = self._cur()
+            if t.kind == _TokKind.EOF or t.kind == _TokKind.SEMI:
+                break
+            if (t.kind == _TokKind.IDENT and not t.quoted and
+                    _is_where_terminator(t.text)):
+                # A following clause's own keyword (ORDER BY/GROUP BY/
+                # LIMIT/JOIN/...) -- stop here WITHOUT consuming it, so
+                # `parse_select`'s trailing-garbage check reports it by
+                # name instead of this scan silently swallowing it.
+                break
+            if t.kind == _TokKind.LPAREN:
+                depth += 1
+                self._advance()
+            elif t.kind == _TokKind.RPAREN:
+                depth -= 1
+                if depth < 0:
+                    fail SqlParseError("unbalanced ')' in WHERE clause",
+                                        t.pos)
+                self._advance()
+            elif t.kind == _TokKind.PARAM:
+                mix_msg: str = ("mixing '?' and '$N' placeholders in one " +
+                                 "statement is not supported")
+                if t.num == -1:
+                    if saw_dollar:
+                        fail SqlParseError(mix_msg, t.pos)
+                    saw_qmark = True
+                    qmark_count += 1
+                else:
+                    if saw_qmark:
+                        fail SqlParseError(mix_msg, t.pos)
+                    saw_dollar = True
+                    if t.num > max_dollar:
+                        max_dollar = t.num
+                self._advance()
+            else:
+                # Every remaining `_TokKind` (IDENT-non-terminator, NUMBER,
+                # STRING, OP, DOT, COMMA, STAR) is ordinary WHERE-clause
+                # vocabulary the lexer already validated -- nothing left to
+                # reject, just advance past it.
+                self._advance()
+        if depth != 0:
+            fail SqlParseError("unbalanced '(' in WHERE clause",
+                                self._cur().pos)
+        if saw_qmark:
+            return qmark_count
+        return max_dollar
+
+
+task _is_where_terminator(text: str) -> bool:
+    """Whether `text` (an unquoted IDENT) is a keyword that can only START
+    the NEXT clause after a WHERE, never appear inside one -- `_parse_where`
+    stops its scan here instead of consuming it, so `ORDER BY`/`GROUP BY`/
+    `LIMIT`/`HAVING`/`UNION`/a JOIN family keyword after a WHERE clause is
+    left for `parse_select`'s trailing-garbage check to reject BY NAME,
+    rather than silently swallowed as if it were part of the condition. THE
+    ONE COPY of this set -- `_is_reserved_word` below is the same clause-
+    starting set PLUS the words that are also ordinary WHERE vocabulary
+    (`AND`/`OR`/`NOT`/`IN`/`LIKE`/`IS`/`NULL`) and the two keywords that
+    frame a `SELECT`/table reference (`FROM`/`WHERE`/`AS`), built by calling
+    this rather than duplicating the list -- two copies of one keyword set
+    is exactly the drift shape a third word could silently fall out of
+    sync with (CLAUDE.md's named-predicate rule)."""
+    upper: str = text.upper()
+    return (upper == "JOIN" or upper == "INNER" or upper == "LEFT" or
+            upper == "RIGHT" or upper == "FULL" or upper == "OUTER" or
+            upper == "CROSS" or upper == "ON" or upper == "GROUP" or
+            upper == "ORDER" or upper == "BY" or upper == "LIMIT" or
+            upper == "OFFSET" or upper == "UNION" or upper == "HAVING")
+
+
+task _is_reserved_word(text: str) -> bool:
+    """Whether `text` names one of the SQL keywords this module recognizes
+    structurally, case-insensitively -- used everywhere a bare (no-`AS`)
+    alias or a plain name is about to be read, so the next clause's own
+    leading keyword is never swallowed as one (`SELECT a FROM t JOIN u ...`
+    must reject the unsupported JOIN, never read it as t's alias; `SELECT
+    a, FROM t` must reject the empty list item, never read FROM as a
+    column name). Deliberately not exhaustive of all SQL keywords -- only
+    the ones that can appear where this parser might otherwise misparse
+    them, matching the module's own syntactic (not semantic) scope. See
+    `_is_where_terminator` for why this is built from it rather than a
+    second copy of the clause-starting set."""
+    upper: str = text.upper()
+    return (_is_where_terminator(text) or upper == "FROM" or
+            upper == "WHERE" or upper == "AS" or upper == "AND" or
+            upper == "OR" or upper == "NOT" or upper == "IN" or
+            upper == "LIKE" or upper == "IS" or upper == "NULL")
+
+
+task _describe(t: _Token) -> str:
+    """A short human-readable name for a token, for an error message
+    (`"end of input"` for EOF rather than an empty `''`)."""
+    if t.kind == _TokKind.EOF:
+        return "end of input"
+    return t.text
+
+
+task parse_select(sql: str) -> SqlSelect ! SqlParseError:
+    """Parse `sql` as a single `SELECT ... FROM ... [WHERE ...]` statement
+    and return its syntactic shape: SELECTed column names (in order), the
+    table name, and how many bound parameters it references. A mistyped
+    keyword (`SELECTi`), an unbalanced paren, a mixed placeholder style, an
+    unsupported clause (JOIN/ORDER BY/...), or trailing garbage after the
+    statement is a clean `SqlParseError` naming the byte position -- never a
+    fault. This is a SYNTACTIC check only: it never consults a database, and
+    it never validates a column or table name against anything (that is
+    exactly the field-match half `query_as` itself performs, one layer up,
+    against a struct's fields)."""
+    toks: List[_Token] = _tokenize(sql)!
+    mut p: _Parser = _Parser(toks, len(toks), 0)
+    # BOUND, then discarded (twice below) -- see `_next_token`'s comment on
+    # why a fallible call's `!` propagation cannot be a bare statement.
+    select_kw: _Token = p._expect_keyword("SELECT")!
+    columns: List[str] = p._parse_select_list()!
+    from_kw: _Token = p._expect_keyword("FROM")!
+    table: str = p._parse_table_ref()!
+    mut param_count: int = 0
+    if p._is_keyword("WHERE"):
+        p._advance()
+        param_count = p._parse_where()!
+    t: _Token = p._cur()
+    if t.kind == _TokKind.SEMI:
+        p._advance()
+        t = p._cur()
+    if t.kind != _TokKind.EOF:
+        trail_msg: str = (
+            "unsupported SQL (only a single SELECT/FROM/WHERE statement " +
+            f"is understood -- no JOIN/GROUP BY/ORDER BY/LIMIT/etc.): " +
+            f"found '{_describe(t)}'")
+        fail SqlParseError(trail_msg, t.pos)
+    return SqlSelect(columns, table, param_count)

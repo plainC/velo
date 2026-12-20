@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# --cores N (gitea #1064 L3c): A COPY-OUT READS ONE SNAPSHOT, across cores.
+# Each phase races one writer's 64-key bulk commits against placed readers
+# that read the shared collection WHOLE outside any block, and count the
+# copies that held part of a batch:
+#   set    moves a 64-key batch along (`s |= next`, then `s -= last`); readers
+#          take `s.copy()`, `{-1} | s` and `p |= s` into a plain Set: each
+#          holds 64 or 128 of the keys, never a part of a batch;
+#   dict   `d.update(pairs)` stamps a batch's values with the round; readers
+#          take `d.copy()` and `d | {}`: one round's stamp across a batch;
+#   into   readers merge `s` into a shared Set of their own (`w |= s`, the
+#          #1088 source side) and count it;
+#   str    moves a str batch along; readers take `t.copy()` (64 or 128).
+# The torn total is 0. The tsan_cores rung runs this at 8 cores, VM and
+# native.
+"""Snapshot copy-outs of shared collections from placed children."""
+
+task set_writer(s: shared Set[int], rounds: int) -> int:
+    """Moves a 64-key batch along: adds the next, then removes the last, one
+    commit each (the set holds 64 or 128 keys)."""
+    for r in range(1, rounds + 1):
+        nxt = {(r % 16) * 64 + j for j in range(64)}
+        last = {((r - 1) % 16) * 64 + j for j in range(64)}
+        s |= nxt
+        s -= last
+    return 0
+
+task set_reader(s: shared Set[int], rounds: int,
+                tally: shared Dict[int, int]) -> int:
+    """Counts copies that held part of a batch."""
+    mut torn = 0
+    for r in range(rounds):
+        c = s.copy()
+        u = {-1} | s
+        mut p: Set[int] = {-2}
+        p |= s
+        if len(c) % 64 != 0 or (len(u) - 1) % 64 != 0 or (len(p) - 1) % 64 != 0:
+            torn += 1
+    tally[0] += torn
+    return torn
+
+task dict_writer(d: shared Dict[int, int], rounds: int) -> int:
+    """Stamps a batch's 64 values with the round, one commit each."""
+    for r in range(rounds):
+        b = r % 16
+        pairs = [(b * 64 + j, r) for j in range(64)]
+        d.update(pairs)
+    return 0
+
+task dict_reader(d: shared Dict[int, int], rounds: int,
+                 tally: shared Dict[int, int]) -> int:
+    """Counts copies whose batch held two rounds' stamps."""
+    mut torn = 0
+    for r in range(rounds):
+        b = r % 16
+        e = d.copy()
+        m = d | {}
+        if e.get(b * 64, -1) != e.get(b * 64 + 63, -1) or e.get(
+                b * 64, -1) != e.get(b * 64 + 31, -1):
+            torn += 1
+        if m.get(b * 64, -1) != m.get(b * 64 + 63, -1):
+            torn += 1
+    tally[0] += torn
+    return torn
+
+task into_reader(s: shared Set[int], rounds: int,
+                 tally: shared Dict[int, int]) -> int:
+    """Merges the shared Set into one of its own, one snapshot each."""
+    mut torn = 0
+    w: shared Set[int] = {}
+    for r in range(rounds):
+        w |= s
+        if len(w) % 64 != 0:
+            torn += 1
+        w &= set()
+    tally[0] += torn
+    return torn
+
+task str_writer(t: shared Set[str], rounds: int) -> int:
+    """Moves a 64-key str batch along, as set_writer."""
+    for r in range(1, rounds + 1):
+        nxt = {f"k{r % 4}_{j}" for j in range(64)}
+        last = {f"k{(r - 1) % 4}_{j}" for j in range(64)}
+        t |= nxt
+        t -= last
+    return 0
+
+task str_reader(t: shared Set[str], rounds: int,
+                tally: shared Dict[int, int]) -> int:
+    """Counts str copies that held part of a batch."""
+    mut torn = 0
+    for r in range(rounds):
+        c = t.copy()
+        if len(c) % 64 != 0:
+            torn += 1
+    tally[0] += torn
+    return torn
+
+task main() -> None:
+    """Prints the torn copies of every phase and the final sizes."""
+    tally: shared Dict[int, int] = {}
+    tally[0] = 0
+    s: shared Set[int] = {}
+    first = {j for j in range(64)}
+    s |= first
+    with Domain() as g:
+        spawn set_writer(s, 400) inside g
+        for i in range(6):
+            spawn set_reader(s, 400, tally) inside g
+    d: shared Dict[int, int] = {}
+    with Domain() as g2:
+        spawn dict_writer(d, 400) inside g2
+        for i in range(6):
+            spawn dict_reader(d, 400, tally) inside g2
+    with Domain() as g3:
+        spawn set_writer(s, 400) inside g3
+        for i in range(6):
+            spawn into_reader(s, 400, tally) inside g3
+    t: shared Set[str] = {}
+    tfirst = {f"k0_{j}" for j in range(64)}
+    t |= tfirst
+    with Domain() as g4:
+        spawn str_writer(t, 200) inside g4
+        for i in range(6):
+            spawn str_reader(t, 200, tally) inside g4
+    print(tally[0], len(s), len(d), len(t))

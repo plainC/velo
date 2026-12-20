@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# MM v3 W2 (gitea #1185), a CALLED task's long-lived stores into a `mut`
+# PARAMETER (a List append, a Dict store, a Set add, a str field): they go to
+# the call's own region, adopted by the caller's arena at every exit (a
+# return, the fall-off end, `fail`, `!`, a fault, recursion, a nested
+# helper). The caller hands in its own lists, a pass-local list, a list a
+# caller's loop keeps, a spawn argument and a list received on a channel.
+# Every kept value is read back after the call. The `scope_rewind_` prefix
+# runs each under codegen_parity_asan;
+# tests/unit/test_lang_codegen_long_lived.c holds the absolute output and
+# tests/unit/test_lang_escape.c the verdicts.
+
+# @case scope_rewind_ll_param_exits
+"""m"""
+
+error struct Bad:
+    """A row that failed."""
+    msg: str
+
+struct Rec:
+    """A record whose name a helper rewrites."""
+    name: str
+    hits: int
+
+task fill(mut xs: List[str], n: int) -> int:
+    """Appends 1 row in 10 to the caller's list."""
+    for i in range(n):
+        s = f"row{i}"
+        if i % 10 == 3:
+            xs.append(s)
+    return len(xs)
+
+task tally(mut d: Dict[str, str], mut seen: Set[str], n: int):
+    """A Dict store and a Set add, falling off its end."""
+    for i in range(n):
+        k = f"k{i % 7}"
+        d[k] = f"v{i}"
+        seen.add(f"s{i % 4}")
+
+task rename(mut r: Rec, n: int) -> int:
+    """A str field of the caller's struct, rewritten every pass."""
+    for i in range(n):
+        r.name = f"name{i}"
+        r.hits = r.hits + 1
+    return r.hits
+
+task check(mut xs: List[str], n: int) -> int ! Bad:
+    """Fails with a value kept in the caller's list."""
+    for i in range(n):
+        xs.append(f"c{i}")
+    if n > 40:
+        fail Bad(xs[len(xs) - 1])
+    return len(xs)
+
+task relay(mut xs: List[str], n: int) -> int ! Bad:
+    """Propagates the callee's error past its own long-lived stores."""
+    for i in range(n):
+        xs.append(f"r{i}")
+    v: int = check(xs, n) !
+    return v
+
+task rec(mut xs: List[str], depth: int, n: int) -> int:
+    """Each activation keeps into the same list from its own region."""
+    for i in range(n):
+        xs.append(f"d{depth}-{i}")
+    if depth > 0:
+        return rec(xs, depth - 1, n)
+    return len(xs)
+
+task outer(mut xs: List[str], n: int) -> int:
+    """Calls a helper on its parameter inside its loop: the helper's
+    stores are judged by this loop too."""
+    for i in range(n):
+        fill(xs, 14)
+    return len(xs)
+
+task main():
+    """Every exit of a called task with long-lived parameter stores."""
+    mut t = 0
+    mut keep: List[str] = []
+    mut d: Dict[str, str] = {}
+    mut seen: Set[str] = set()
+    mut r = Rec("start", 0)
+    for j in range(30):
+        t = t + fill(keep, 20 + j)
+    for j in range(30):
+        mut tmp: List[str] = []
+        t = t + fill(tmp, 40) + len(tmp[3])
+        match relay(tmp, 10):
+            case Bad(msg):
+                t = t + 1000
+            case v:
+                t = t + v
+        match relay(tmp, 30):
+            case Bad(msg):
+                t = t + len(msg)
+            case v:
+                t = t + v
+    tally(d, seen, 300)
+    t = t + rename(r, 500)
+    mut deep: List[str] = []
+    t = t + rec(deep, 3, 5) + outer(deep, 6)
+    print(t, len(keep), keep[0], keep[len(keep) - 1])
+    print(len(d), d["k3"], len(seen), r.name, r.hits)
+    print(len(deep), deep[0], deep[19], deep[len(deep) - 1])
+
+# @case scope_rewind_ll_param_fault
+"""m"""
+
+task build(mut out: List[str], n: int) -> int:
+    """Keeps long-lived strs, then faults reading past its list."""
+    for i in range(n):
+        out.append(f"f{i}")
+    return len(out[n + 5])
+
+task main():
+    """The fault ends the task from inside the call."""
+    mut xs: List[str] = []
+    mut t = 0
+    for j in range(5):
+        t = t + len(f"x{j}")
+    print(t)
+    print(build(xs, 30))
+
+# @case scope_rewind_ll_param_crossings
+"""m"""
+
+task fill(mut xs: List[str], n: int) -> int:
+    """Appends 1 row in 10."""
+    for i in range(n):
+        s = f"row-{i}-padding-padding-padding"
+        if i % 10 == 0:
+            xs.append(s)
+    return len(xs)
+
+task worker(inbox: Chan[List[str]], outbox: Chan[List[str]]) -> int:
+    """Fills a received list in its own arena and sends it back."""
+    mut xs: List[str] = recv(inbox)
+    n = fill(xs, 200)
+    send(outbox, xs)
+    return n
+
+task main():
+    """A list crossing a channel and a spawn argument into the helper."""
+    a: Chan[List[str]] = Chan()
+    b: Chan[List[str]] = Chan()
+    mut ys: List[str] = ["y"]
+    with Domain() as d:
+        f = spawn worker(a, b) inside d
+        g = spawn fill(ys, 50) inside d
+        send(a, ["x"])
+        got: List[str] = recv(b)
+        r: int = await f
+        q: int = await g
+    print(r, q, len(ys), got[3], got[20])

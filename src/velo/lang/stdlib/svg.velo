@@ -1,0 +1,1564 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `svg` standard-library module: an SVG drawing as a typed value
+# (docs/svg-design.md, DEC-SVG-1..9) and its render through `xml`.
+#
+# SAFE BY CONSTRUCTION: element and attribute names are this module's own
+# constants, every text and attribute value goes through `xml.render`'s
+# escaper, and the walk that builds the xml tree (`to_xml`) re-checks every
+# leaf (ids and class tokens, numbers, opacities, where a node may sit), so
+# a value built as a struct literal is held to the builder's rules. There is
+# no script, event attribute, `style` attribute or URL anywhere in the API.
+#
+# TWO ROUTES OUT: `render` writes standalone SVG through `xml`; `to_html`
+# turns the same `to_xml` tree into an `html.Element` for a page, so html's
+# render (its foreign-content rules) writes it. The xml -> html conversion
+# lives here, not in html, so `import html` never loads xml.
+#
+# DETERMINISTIC: attributes are written in one fixed order per element
+# (docs/svg-design.md section 4.2), never in call order, and every number
+# through `_num` (DEC-SVG-3: fixed decimals rounded half away from zero by
+# integer arithmetic here, never the C library's ties, no exponent, never
+# `-0`), so the VM and a native build write the same bytes.
+"""SVG generation: an `Svg` document of `Node`s (shapes, groups, text) with
+typed paint, transforms and presentation attributes, rendered as escaped,
+deterministic SVG text through `xml`.
+
+@author Velo"""
+import color
+from color import Color
+import css
+import html
+import math
+import xml
+
+
+# The geometry of a node. S4 adds `Custom`: a new member here, with its arms
+# in `_tag`, `_geometry` and `_kind`.
+type Shape = Group | Rect | Circle | Ellipse | Line | Polyline | Polygon | Path | Text | TSpan | Chars | Use
+
+# A fill or stroke.
+type Paint = Color | NoPaint | CurrentColor | Ref
+
+# One segment of path data.
+type Seg = MoveTo | LineTo | CurveTo | QuadTo | ArcTo | Close
+
+# What `Svg.defs` holds: a paint server or a clip path, referred to by id.
+type Def = LinearGradient | RadialGradient | ClipPath
+
+# One transform function, written in list order.
+type Transform = Translate | Scale | Rotate | SkewX | SkewY | Matrix
+
+
+const _NS: str = "http://www.w3.org/2000/svg"
+const _MAX_PRECISION: int = 6
+
+# What a node may hold (`_kind`): a container holds drawing elements, a text
+# holds runs and tspans, a leaf nothing.
+const _LEAF: int = 0
+const _CONTAINER: int = 1
+const _TEXT: int = 2
+
+
+enum Anchor:
+    """`text-anchor`: where the text's position sits along the run."""
+    START = 0
+    MIDDLE = 1
+    END = 2
+
+
+enum Baseline:
+    """`dominant-baseline`: which baseline the text's y names."""
+    AUTO = 0
+    ALPHABETIC = 1
+    MIDDLE = 2
+    CENTRAL = 3
+    HANGING = 4
+    MATHEMATICAL = 5
+    IDEOGRAPHIC = 6
+    TEXT_TOP = 7
+    TEXT_BOTTOM = 8
+
+
+enum LineCap:
+    """`stroke-linecap`."""
+    BUTT = 0
+    ROUND = 1
+    SQUARE = 2
+
+
+enum LineJoin:
+    """`stroke-linejoin`."""
+    MITER = 0
+    ROUND = 1
+    BEVEL = 2
+
+
+enum GradientUnits:
+    """`gradientUnits`: the gradient's coordinates as fractions of the
+    painted shape's box, or in the user space of the referring element."""
+    BOUNDING_BOX = 0
+    USER_SPACE_ON_USE = 1
+
+
+struct ViewBox:
+    """The user-space rectangle the drawing maps onto its size."""
+    x: float
+    y: float
+    width: float
+    height: float
+
+
+struct Point:
+    """A point of a polyline or polygon."""
+    x: float
+    y: float
+
+
+struct Group:
+    """`<g>`: a container whose attributes its children inherit."""
+
+
+struct Rect:
+    """`<rect>`; `rx`/`ry` round the corners (0 writes nothing)."""
+    x: float
+    y: float
+    width: float
+    height: float
+    rx: float = 0.0
+    ry: float = 0.0
+
+
+struct Circle:
+    """`<circle>`."""
+    cx: float
+    cy: float
+    r: float
+
+
+struct Ellipse:
+    """`<ellipse>`."""
+    cx: float
+    cy: float
+    rx: float
+    ry: float
+
+
+struct Line:
+    """`<line>` from (`x1`, `y1`) to (`x2`, `y2`)."""
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+
+struct Polyline:
+    """`<polyline>`: an open run of points."""
+    points: List[Point]
+
+
+struct Polygon:
+    """`<polygon>`: a closed run of points."""
+    points: List[Point]
+
+
+struct MoveTo:
+    """`M x,y` (`m` when `relative`)."""
+    x: float
+    y: float
+    relative: bool = False
+
+
+struct LineTo:
+    """`L x,y` (`l` when `relative`)."""
+    x: float
+    y: float
+    relative: bool = False
+
+
+struct CurveTo:
+    """A cubic Bezier, `C x1,y1 x2,y2 x,y` (`c` when `relative`)."""
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    x: float
+    y: float
+    relative: bool = False
+
+
+struct QuadTo:
+    """A quadratic Bezier, `Q x1,y1 x,y` (`q` when `relative`)."""
+    x1: float
+    y1: float
+    x: float
+    y: float
+    relative: bool = False
+
+
+struct ArcTo:
+    """An elliptical arc, `A rx,ry rotation large,sweep x,y` (`a` when
+    `relative`)."""
+    rx: float
+    ry: float
+    rotation: float
+    large: bool
+    sweep: bool
+    x: float
+    y: float
+    relative: bool = False
+
+
+struct Close:
+    """`Z`: back to the subpath's start."""
+
+
+struct PathData:
+    """A path's segments in order, built by the verbs, which chain. The
+    first segment is a move: a verb that draws FAULTS on an empty path."""
+    segs: List[Seg]
+
+    def move_to(mut self, x: float, y: float) -> PathData:
+        """Start a subpath at (`x`, `y`)."""
+        self.segs.append(MoveTo(x, y, False))
+        return self
+
+    def move_by(mut self, dx: float, dy: float) -> PathData:
+        """Start a subpath (`dx`, `dy`) from the current point."""
+        self.segs.append(MoveTo(dx, dy, True))
+        return self
+
+    def line_to(mut self, x: float, y: float) -> PathData:
+        """A line to (`x`, `y`)."""
+        _check_started(self)
+        self.segs.append(LineTo(x, y, False))
+        return self
+
+    def line_by(mut self, dx: float, dy: float) -> PathData:
+        """A line by (`dx`, `dy`)."""
+        _check_started(self)
+        self.segs.append(LineTo(dx, dy, True))
+        return self
+
+    def curve_to(mut self, x1: float, y1: float, x2: float, y2: float,
+                 x: float, y: float) -> PathData:
+        """A cubic Bezier to (`x`, `y`) with control points (`x1`, `y1`)
+        and (`x2`, `y2`)."""
+        _check_started(self)
+        self.segs.append(CurveTo(x1, y1, x2, y2, x, y, False))
+        return self
+
+    def curve_by(mut self, dx1: float, dy1: float, dx2: float, dy2: float,
+                 dx: float, dy: float) -> PathData:
+        """`curve_to` with every point relative to the current point."""
+        _check_started(self)
+        self.segs.append(CurveTo(dx1, dy1, dx2, dy2, dx, dy, True))
+        return self
+
+    def quad_to(mut self, x1: float, y1: float, x: float,
+                y: float) -> PathData:
+        """A quadratic Bezier to (`x`, `y`) with control point (`x1`,
+        `y1`)."""
+        _check_started(self)
+        self.segs.append(QuadTo(x1, y1, x, y, False))
+        return self
+
+    def quad_by(mut self, dx1: float, dy1: float, dx: float,
+                dy: float) -> PathData:
+        """`quad_to` with every point relative to the current point."""
+        _check_started(self)
+        self.segs.append(QuadTo(dx1, dy1, dx, dy, True))
+        return self
+
+    def arc_to(mut self, rx: float, ry: float, rotation: float, large: bool,
+               sweep: bool, x: float, y: float) -> PathData:
+        """An arc of the ellipse of radii `rx`, `ry` turned `rotation`
+        degrees, to (`x`, `y`); `large` and `sweep` pick one of the four
+        arcs. FAULTS on a negative radius."""
+        _check_started(self)
+        _check_length("rx", rx)
+        _check_length("ry", ry)
+        self.segs.append(ArcTo(rx, ry, rotation, large, sweep, x, y, False))
+        return self
+
+    def arc_by(mut self, rx: float, ry: float, rotation: float, large: bool,
+               sweep: bool, dx: float, dy: float) -> PathData:
+        """`arc_to` with the end point relative to the current point."""
+        _check_started(self)
+        _check_length("rx", rx)
+        _check_length("ry", ry)
+        self.segs.append(ArcTo(rx, ry, rotation, large, sweep, dx, dy, True))
+        return self
+
+    def close(mut self) -> PathData:
+        """Close the subpath."""
+        _check_started(self)
+        self.segs.append(Close())
+        return self
+
+
+struct Path:
+    """`<path>`, drawing `d`."""
+    d: PathData
+
+
+struct Use:
+    """`<use>`: a copy of the element with id `ref` (in this document) at
+    (`x`, `y`) (0 writes nothing)."""
+    ref: str
+    x: float = 0.0
+    y: float = 0.0
+
+
+struct Ref:
+    """The paint `url(#id)`: the gradient with id `id`."""
+    id: str
+
+
+struct Stop:
+    """A gradient stop: `offset` 0..1 and its colour (the alpha written as
+    `stop-opacity`)."""
+    offset: float
+    color: Color
+
+
+struct LinearGradient:
+    """`<linearGradient>` from (`x1`, `y1`) to (`x2`, `y2`)."""
+    id: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    stops: List[Stop]
+    units: GradientUnits = GradientUnits.BOUNDING_BOX
+
+
+struct RadialGradient:
+    """`<radialGradient>`: centre (`cx`, `cy`), radius `r`, focus (`fx`,
+    `fy`)."""
+    id: str
+    cx: float
+    cy: float
+    r: float
+    fx: float
+    fy: float
+    stops: List[Stop]
+    units: GradientUnits = GradientUnits.BOUNDING_BOX
+
+
+struct ClipPath:
+    """`<clipPath>`: the shapes, texts and uses that clip a node whose
+    `clip` names `id`."""
+    id: str
+    children: List[Node]
+
+
+struct Text:
+    """`<text>` at (`x`, `y`); its runs and tspans are the node's
+    children."""
+    x: float
+    y: float
+    anchor: Anchor = Anchor.START
+    baseline: Baseline = Baseline.AUTO
+
+
+struct TSpan:
+    """`<tspan>`, shifted by (`dx`, `dy`) from where the text stands (0
+    writes nothing); only inside a `Text` or `TSpan`."""
+    dx: float = 0.0
+    dy: float = 0.0
+
+
+struct Chars:
+    """A run of text, escaped when rendered; only inside a `Text` or
+    `TSpan`, and carrying no attributes of its own."""
+    s: str
+
+
+struct NoPaint:
+    """The paint `none`."""
+
+
+struct CurrentColor:
+    """The paint `currentColor`: the inherited CSS `color`."""
+
+
+struct Translate:
+    """`translate(x y)`."""
+    x: float
+    y: float = 0.0
+
+
+struct Scale:
+    """`scale(x)`, or `scale(x y)` when `y` is set."""
+    x: float
+    y: float | None = None
+
+
+struct Rotate:
+    """`rotate(angle)` in degrees, about (`cx`, `cy`): the centre is
+    written when either coordinate is not zero."""
+    angle: float
+    cx: float = 0.0
+    cy: float = 0.0
+
+
+struct SkewX:
+    """`skewX(angle)` in degrees."""
+    angle: float
+
+
+struct SkewY:
+    """`skewY(angle)` in degrees."""
+    angle: float
+
+
+struct Matrix:
+    """`matrix(a b c d e f)`."""
+    a: float
+    b: float
+    c: float
+    d: float
+    e: float
+    f: float
+
+
+struct Node:
+    """One element of the drawing: its geometry `shape` and the attributes
+    every element shares. The methods set an attribute, check it and
+    return the node, so calls chain; a field set directly is checked when
+    the document renders."""
+    shape: Shape
+    children: List[Node]
+    classes: List[str]
+    transform: List[Transform]
+    dash: List[float]
+    id: str = ""
+    fill: Paint | None = None
+    stroke: Paint | None = None
+    stroke_width: float | None = None
+    opacity: float | None = None
+    fill_opacity: float | None = None
+    stroke_opacity: float | None = None
+    linecap: LineCap | None = None
+    linejoin: LineJoin | None = None
+    title: str = ""
+    clip: str = ""
+
+    def add(mut self, mut child: Node) -> Node:
+        """Append `child`. FAULTS where SVG does not let it sit: a drawing
+        element only in a group, a run or tspan only in a text or tspan,
+        nothing in a shape."""
+        _check_child(_kind(self.shape), _tag(self.shape), child)
+        self.children.append(child)
+        return self
+
+    def extend(mut self, mut children: List[Node]) -> Node:
+        """Append every node of `children`, in order, as `add` does."""
+        for c in children:
+            _check_child(_kind(self.shape), _tag(self.shape), c)
+            self.children.append(c)
+        return self
+
+    def id(mut self, s: str) -> Node:
+        """Set the `id`. FAULTS unless `s` is `[A-Za-z_][A-Za-z0-9_-]*`."""
+        _check_id(s)
+        self.id = s
+        return self
+
+    def cls(mut self, s: str) -> Node:
+        """Add class `s` (calls join with a space). FAULTS unless `s` is
+        one CSS identifier, `-?[A-Za-z_][A-Za-z0-9_-]*`."""
+        _check_class(s)
+        self.classes.append(s)
+        return self
+
+    def fill(mut self, mut p: Paint) -> Node:
+        """Set the `fill` paint."""
+        _paint_text(p, "")
+        self.fill = p
+        return self
+
+    def stroke(mut self, mut p: Paint) -> Node:
+        """Set the `stroke` paint."""
+        _paint_text(p, "")
+        self.stroke = p
+        return self
+
+    def stroke_width(mut self, w: float) -> Node:
+        """Set `stroke-width`. FAULTS on a negative or non-finite width."""
+        _check_length("stroke-width", w)
+        self.stroke_width = w
+        return self
+
+    def opacity(mut self, a: float) -> Node:
+        """Set `opacity`. FAULTS outside 0..1."""
+        _check_unit("opacity", a)
+        self.opacity = a
+        return self
+
+    def fill_opacity(mut self, a: float) -> Node:
+        """Set `fill-opacity`. FAULTS outside 0..1."""
+        _check_unit("fill-opacity", a)
+        self.fill_opacity = a
+        return self
+
+    def stroke_opacity(mut self, a: float) -> Node:
+        """Set `stroke-opacity`. FAULTS outside 0..1."""
+        _check_unit("stroke-opacity", a)
+        self.stroke_opacity = a
+        return self
+
+    def linecap(mut self, c: LineCap) -> Node:
+        """Set `stroke-linecap`."""
+        self.linecap = c
+        return self
+
+    def linejoin(mut self, j: LineJoin) -> Node:
+        """Set `stroke-linejoin`."""
+        self.linejoin = j
+        return self
+
+    def dash(mut self, mut xs: List[float]) -> Node:
+        """Set `stroke-dasharray` to `xs` (an empty list writes nothing).
+        FAULTS on a negative or non-finite length."""
+        for x in xs:
+            _check_length("stroke-dasharray", x)
+        self.dash = xs
+        return self
+
+    def transform(mut self, mut t: Transform) -> Node:
+        """Append transform `t` (written in the order appended)."""
+        self.transform.append(t)
+        return self
+
+    def clip(mut self, id: str) -> Node:
+        """Clip the node by the clip path with id `id`
+        (`clip-path="url(#id)"`); the document must hold it when rendered.
+        FAULTS unless `id` is an id."""
+        _check_id(id)
+        self.clip = id
+        return self
+
+    def title(mut self, s: str) -> Node:
+        """Set the node's `<title>` child, its tooltip and accessible
+        name (escaped when rendered; "" writes none)."""
+        self.title = s
+        return self
+
+
+struct Svg:
+    """A document: its size (and the viewBox, `0 0 width height` when
+    `view_box` is None), a `<title>` (also the root's `aria-label`) and
+    `<desc>`, a stylesheet for its `<style>`, the drawing and the root's
+    own `id` and classes. `decorative` writes `aria-hidden="true"` in place
+    of `role="img"`; `precision` is the decimals of every number (0..6).
+    `defs` are the gradients and clip paths nodes refer to by id;
+    `id_prefix` is written before every id and reference, so documents
+    inlined side by side in one page keep their ids apart."""
+    width: float
+    height: float
+    children: List[Node]
+    classes: List[str]
+    defs: List[Def]
+    view_box: ViewBox | None = None
+    title: str = ""
+    desc: str = ""
+    style: css.Stylesheet | None = None
+    id: str = ""
+    decorative: bool = False
+    precision: int = 2
+    id_prefix: str = ""
+
+    def add(mut self, mut child: Node) -> Svg:
+        """Append `child` to the drawing. FAULTS on a node SVG does not let
+        sit at the root (a tspan or a text run)."""
+        _check_child(_CONTAINER, "svg", child)
+        self.children.append(child)
+        return self
+
+    def extend(mut self, mut children: List[Node]) -> Svg:
+        """Append every node of `children`, in order, as `add` does."""
+        for c in children:
+            _check_child(_CONTAINER, "svg", c)
+            self.children.append(c)
+        return self
+
+    def id(mut self, s: str) -> Svg:
+        """Set the root's `id`. FAULTS unless `s` is
+        `[A-Za-z_][A-Za-z0-9_-]*`."""
+        _check_id(s)
+        self.id = s
+        return self
+
+    def cls(mut self, s: str) -> Svg:
+        """Add class `s` to the root. FAULTS unless `s` is one CSS
+        identifier."""
+        _check_class(s)
+        self.classes.append(s)
+        return self
+
+
+# ---- Checks: each runs at build time where a value enters, and again in
+# `to_xml`, so a struct literal is held to the same rules ----
+
+
+task _ident_ok(s: str, i: int) -> bool:
+    """Whether `s[i:]` is `[A-Za-z_][A-Za-z0-9_-]*`."""
+    n: int = len(s)
+    if i >= n:
+        return False
+    o: int = ord(s[i])
+    if not ((o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 95):
+        return False
+    mut j: int = i + 1
+    while j < n:
+        c: int = ord(s[j])
+        if not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or
+                (c >= 48 and c <= 57) or c == 95 or c == 45):
+            return False
+        j += 1
+    return True
+
+
+task _check_id(s: str) -> None:
+    """FAULTS unless `s` is an id, `[A-Za-z_][A-Za-z0-9_-]*`: a subset of
+    an XML NCName and a CSS identifier, so `#id` works everywhere."""
+    if not _ident_ok(s, 0):
+        fault(f"svg: invalid id '{s}'")
+
+
+task _check_class(s: str) -> None:
+    """FAULTS unless `s` is one class token, a CSS identifier
+    `-?[A-Za-z_][A-Za-z0-9_-]*` (so a stylesheet can select it)."""
+    mut i: int = 0
+    if len(s) > 0 and ord(s[0]) == 45:
+        i = 1
+    if not _ident_ok(s, i):
+        fault(f"svg: invalid class '{s}'")
+
+
+task _check_finite(what: str, x: float) -> None:
+    """FAULTS naming `what` on a NaN or an infinity."""
+    if x != x or x - x != 0.0:
+        fault(f"svg: {what} {x} is not finite")
+
+
+task _check_length(what: str, x: float) -> None:
+    """FAULTS naming `what` on a negative or non-finite length."""
+    _check_finite(what, x)
+    if x < 0.0:
+        fault(f"svg: {what} {x} is negative")
+
+
+task _check_unit(what: str, a: float) -> None:
+    """FAULTS naming `what` unless `a` is 0..1."""
+    _check_finite(what, a)
+    if a < 0.0 or a > 1.0:
+        fault(f"svg: {what} {a} is outside 0..1")
+
+
+task _tag(s: Shape) -> str:
+    """The element name of shape `s` (a text run has none: `#text`)."""
+    match s:
+        case Group():
+            return "g"
+        case Rect as _v:
+            return "rect"
+        case Circle as _v:
+            return "circle"
+        case Ellipse as _v:
+            return "ellipse"
+        case Line as _v:
+            return "line"
+        case Polyline as _v:
+            return "polyline"
+        case Polygon as _v:
+            return "polygon"
+        case Path as _v:
+            return "path"
+        case Use as _v:
+            return "use"
+        case Text as _v:
+            return "text"
+        case TSpan as _v:
+            return "tspan"
+        case Chars as _v:
+            return "#text"
+        case _:
+            fault("svg: a node's shape is None")
+    return ""
+
+
+task _kind(s: Shape) -> int:
+    """What shape `s` may hold: `_CONTAINER`, `_TEXT` or `_LEAF`."""
+    match s:
+        case Group():
+            return _CONTAINER
+        case Text as _v:
+            return _TEXT
+        case TSpan as _v:
+            return _TEXT
+        case _:
+            return _LEAF
+
+
+task _check_child(kind: int, parent: str, child: Node) -> None:
+    """FAULTS unless `child` may sit in a `parent` element of `kind`: a
+    container holds every element but a tspan, a text or tspan holds
+    tspans and runs, a shape holds nothing; a run carries no attributes
+    and no children."""
+    tag: str = _tag(child.shape)
+    mut ok: bool = False
+    if kind == _CONTAINER:
+        ok = tag != "tspan" and tag != "#text"
+    elif kind == _TEXT:
+        ok = tag == "tspan" or tag == "#text"
+    if not ok:
+        if parent == "#text":
+            fault("svg: a text run holds no children")
+        if tag == "#text":
+            fault(f"svg: a text run cannot sit in <{parent}>, only in " +
+                  "<text> or <tspan>")
+        fault(f"svg: <{tag}> cannot sit in <{parent}>")
+    if tag == "#text" and not _bare(child):
+        fault("svg: a text run carries no attributes or children")
+
+
+task _bare(n: Node) -> bool:
+    """Whether `n` sets no attribute and holds no child."""
+    return (len(n.children) == 0 and len(n.classes) == 0 and
+            len(n.transform) == 0 and len(n.dash) == 0 and n.id == "" and
+            n.fill is None and n.stroke is None and
+            n.stroke_width is None and n.opacity is None and
+            n.fill_opacity is None and n.stroke_opacity is None and
+            n.linecap is None and n.linejoin is None and n.title == "" and
+            n.clip == "")
+
+
+# ---- Numbers (DEC-SVG-3) ----
+
+
+task _num(x: float, precision: int) -> str:
+    """`x` with at most `precision` decimals: `x * 10^precision` rounded
+    half away from zero here (not by the C library, whose ties differ),
+    trailing zeros dropped, a leading `0` kept, never `-0`, never an
+    exponent. FAULTS on a NaN, an infinity and a magnitude of 1e12 or more
+    (css's bound: the scaled value stays far inside an int)."""
+    _check_finite("the number", x)
+    a: float = abs(x)
+    if a >= 1.0e12:
+        fault(f"svg: the number {x} is 1e12 or more in magnitude")
+    mut scale: int = 1
+    mut k: int = 0
+    while k < precision:
+        scale *= 10
+        k += 1
+    n: int = math.floor(a * float(scale) + 0.5)
+    whole: int = n // scale
+    frac: int = n % scale
+    if whole == 0 and frac == 0:
+        return "0"
+    mut s: str = str(whole)
+    if frac != 0:
+        mut f: str = str(frac)
+        while len(f) < precision:
+            f = "0" + f
+        s += "." + f.rstrip("0")
+    if x < 0.0:
+        return "-" + s
+    return s
+
+
+task _check_precision(p: int) -> None:
+    """FAULTS unless `p` is 0..6."""
+    if p < 0 or p > _MAX_PRECISION:
+        fault(f"svg: precision {p} is outside 0..{_MAX_PRECISION}")
+
+
+task _check_started(d: PathData) -> None:
+    """FAULTS when `d` holds no segment: a path starts with a move."""
+    if len(d.segs) == 0:
+        fault("svg: path data must start with a move")
+
+
+# ---- Attribute text ----
+
+
+task _pair(x: float, y: float, p: int) -> str:
+    """A coordinate pair, `x,y`."""
+    return _num(x, p) + "," + _num(y, p)
+
+
+task _path_text(d: PathData, p: int) -> str:
+    """`d` as path text: each segment's letter (lowercase when relative)
+    and its pairs, separated by one space. FAULTS unless the first segment
+    is a move, and on a negative arc radius."""
+    mut parts: List[str] = []
+    mut first: bool = True
+    for seg in d.segs:
+        mut text: str = ""
+        match seg:
+            case MoveTo as m:
+                text = ("m" if m.relative else "M") + _pair(m.x, m.y, p)
+            case LineTo as l:
+                text = ("l" if l.relative else "L") + _pair(l.x, l.y, p)
+            case CurveTo as c:
+                text = (("c" if c.relative else "C") + _pair(c.x1, c.y1, p) +
+                        " " + _pair(c.x2, c.y2, p) + " " +
+                        _pair(c.x, c.y, p))
+            case QuadTo as q:
+                text = (("q" if q.relative else "Q") + _pair(q.x1, q.y1, p) +
+                        " " + _pair(q.x, q.y, p))
+            case ArcTo as a:
+                _check_length("rx", a.rx)
+                _check_length("ry", a.ry)
+                text = (("a" if a.relative else "A") + _pair(a.rx, a.ry, p) +
+                        " " + _num(a.rotation, p) + " " +
+                        ("1" if a.large else "0") + "," +
+                        ("1" if a.sweep else "0") + " " + _pair(a.x, a.y, p))
+            case Close():
+                text = "Z"
+            case _:
+                fault("svg: a path segment is None")
+        if first and not text.startswith("M") and not text.startswith("m"):
+            fault(f"svg: path data starts with '{text[0:1]}', not a move")
+        first = False
+        parts.append(text)
+    return " ".join(parts)
+
+
+task _paint_text(p: Paint, prefix: str) -> str:
+    """`p` as an attribute value: `#rrggbb` (a colour's alpha goes to the
+    matching opacity), `none`, `currentColor` or `url(#<prefix>id)`.
+    FAULTS on a colour channel outside 0..255 and an invalid id."""
+    match p:
+        case Ref as r:
+            _check_id(r.id)
+            return "url(#" + prefix + r.id + ")"
+        case Color as c:
+            full: str = str(c)
+            return full[0:7]
+        case NoPaint():
+            return "none"
+        case CurrentColor():
+            return "currentColor"
+        case _:
+            fault("svg: a paint is None")
+    return ""
+
+
+task _paint_alpha(p: Paint | None) -> float:
+    """The alpha of paint `p` as 0..1 (1 for anything but a colour)."""
+    if p is None:
+        return 1.0
+    match p:
+        case Color as c:
+            return float(c.a) / 255.0
+        case _:
+            return 1.0
+
+
+task _anchor_text(a: Anchor) -> str:
+    """`text-anchor`'s value; "" for START, which is the default."""
+    if a == Anchor.START:
+        return ""
+    if a == Anchor.MIDDLE:
+        return "middle"
+    if a == Anchor.END:
+        return "end"
+    fault("svg: invalid anchor")
+    return ""
+
+
+task _baseline_text(b: Baseline) -> str:
+    """`dominant-baseline`'s value; "" for AUTO, which is the default."""
+    if b == Baseline.AUTO:
+        return ""
+    if b == Baseline.ALPHABETIC:
+        return "alphabetic"
+    if b == Baseline.MIDDLE:
+        return "middle"
+    if b == Baseline.CENTRAL:
+        return "central"
+    if b == Baseline.HANGING:
+        return "hanging"
+    if b == Baseline.MATHEMATICAL:
+        return "mathematical"
+    if b == Baseline.IDEOGRAPHIC:
+        return "ideographic"
+    if b == Baseline.TEXT_TOP:
+        return "text-top"
+    if b == Baseline.TEXT_BOTTOM:
+        return "text-bottom"
+    fault("svg: invalid baseline")
+    return ""
+
+
+task _linecap_text(c: LineCap) -> str:
+    """`stroke-linecap`'s value."""
+    if c == LineCap.BUTT:
+        return "butt"
+    if c == LineCap.ROUND:
+        return "round"
+    if c == LineCap.SQUARE:
+        return "square"
+    fault("svg: invalid linecap")
+    return ""
+
+
+task _linejoin_text(j: LineJoin) -> str:
+    """`stroke-linejoin`'s value."""
+    if j == LineJoin.MITER:
+        return "miter"
+    if j == LineJoin.ROUND:
+        return "round"
+    if j == LineJoin.BEVEL:
+        return "bevel"
+    fault("svg: invalid linejoin")
+    return ""
+
+
+task _transform_text(t: Transform, p: int) -> str:
+    """One transform function, its arguments space-separated."""
+    match t:
+        case Translate as tr:
+            return "translate(" + _num(tr.x, p) + " " + _num(tr.y, p) + ")"
+        case Scale as sc:
+            y = sc.y
+            if y is None:
+                return "scale(" + _num(sc.x, p) + ")"
+            return "scale(" + _num(sc.x, p) + " " + _num(y, p) + ")"
+        case Rotate as r:
+            if r.cx == 0.0 and r.cy == 0.0:
+                return "rotate(" + _num(r.angle, p) + ")"
+            return ("rotate(" + _num(r.angle, p) + " " + _num(r.cx, p) +
+                    " " + _num(r.cy, p) + ")")
+        case SkewX as k:
+            return "skewX(" + _num(k.angle, p) + ")"
+        case SkewY as k:
+            return "skewY(" + _num(k.angle, p) + ")"
+        case Matrix as m:
+            return ("matrix(" + _num(m.a, p) + " " + _num(m.b, p) + " " +
+                    _num(m.c, p) + " " + _num(m.d, p) + " " +
+                    _num(m.e, p) + " " + _num(m.f, p) + ")")
+        case _:
+            fault("svg: a transform is None")
+    return ""
+
+
+task _points_text(pts: List[Point], p: int) -> str:
+    """`points`: each `x,y`, separated by one space."""
+    mut parts: List[str] = []
+    for pt in pts:
+        parts.append(_num(pt.x, p) + "," + _num(pt.y, p))
+    return " ".join(parts)
+
+
+# ---- The walk to xml ----
+
+
+struct _Ctx:
+    """What a render walk reads: the precision, the id prefix, and every
+    id the document defines (all; those of gradients, of clip paths, of
+    drawn nodes, and of the nodes a clip path's `use` may name: shapes and
+    texts), so a reference to an id the document lacks, or to the wrong
+    kind of element, FAULTS."""
+    p: int
+    prefix: str
+    ids: Set[str]
+    grads: Set[str]
+    clips: Set[str]
+    nodes: Set[str]
+    shapes: Set[str]
+
+
+task _define(mut cx: _Ctx, id: str) -> None:
+    """Record id `id`. FAULTS on an invalid id and a duplicate."""
+    _check_id(id)
+    if id in cx.ids:
+        fault(f"svg: duplicate id '{id}'")
+    cx.ids.add(id)
+
+
+task _collect(mut cx: _Ctx, n: Node) -> None:
+    """Record the ids of `n` and everything below it."""
+    if n.id != "":
+        _define(cx, n.id)
+        cx.nodes.add(n.id)
+        tag: str = _tag(n.shape)
+        if (_kind(n.shape) == _LEAF and tag != "use") or tag == "text":
+            cx.shapes.add(n.id)
+    for c in n.children:
+        _collect(cx, c)
+
+
+task _collect_defs(mut cx: _Ctx, defs: List[Def]) -> None:
+    """Record the ids of every def and of the nodes inside clip paths."""
+    for d in defs:
+        match d:
+            case LinearGradient as g:
+                _define(cx, g.id)
+                cx.grads.add(g.id)
+            case RadialGradient as g:
+                _define(cx, g.id)
+                cx.grads.add(g.id)
+            case ClipPath as c:
+                _define(cx, c.id)
+                cx.clips.add(c.id)
+                for n in c.children:
+                    _collect(cx, n)
+            case _:
+                fault("svg: a def is None")
+
+
+task _use_refs(n: Node, mut out: List[str]) -> None:
+    """Append the target of every `use` in `n` and below it."""
+    match n.shape:
+        case Use as u:
+            out.append(u.ref)
+        case _:
+            pass
+    for c in n.children:
+        _use_refs(c, out)
+
+
+task _use_edges(n: Node, mut edges: Dict[str, List[str]]) -> None:
+    """For `n` and every node below it that has an id, the ids its subtree
+    `use`s."""
+    if n.id != "":
+        mut refs: List[str] = []
+        _use_refs(n, refs)
+        edges[n.id] = refs
+    for c in n.children:
+        _use_edges(c, edges)
+
+
+task _use_visit(id: str, edges: Dict[str, List[str]],
+                mut state: Dict[str, int], mut path: List[str]) -> None:
+    """Depth-first over the `use` edges from `id`; `state` is 1 on the
+    path and 2 once done. FAULTS on an edge back onto the path (a node
+    using itself is `_node_xml`'s check)."""
+    if id in state:
+        if state[id] == 1:
+            fault("svg: <use> cycle " + " -> ".join(path) + " -> " + id)
+        return
+    state[id] = 1
+    path.append(id)
+    if id in edges:
+        for r in edges[id]:
+            if r != id:
+                _use_visit(r, edges, state, path)
+    path.pop()
+    state[id] = 2
+
+
+task _check_use_cycles(children: List[Node]) -> None:
+    """FAULTS when `use`s lead round to the node they started from through
+    other nodes (two groups using each other), which a browser draws as
+    nothing."""
+    mut edges: Dict[str, List[str]] = {}
+    for c in children:
+        _use_edges(c, edges)
+    mut state: Dict[str, int] = {}
+    for id in edges:
+        _use_visit(id, edges, state, [])
+
+
+task _check_ref(cx: _Ctx, id: str, pool: Set[str], what: str) -> None:
+    """FAULTS unless the document holds `id` among `pool` (`what` names
+    the kind of element the reference needs)."""
+    _check_id(id)
+    if not id in pool:
+        fault(f"svg: no {what} has id '{id}'")
+
+
+task _set(mut e: xml.Element, name: str, value: str) -> None:
+    """Append attribute `name` (one of this module's constants)."""
+    e.attrs.append(xml.Attr(name, "", value))
+
+
+task _set_num(mut e: xml.Element, name: str, x: float, p: int) -> None:
+    """Append numeric attribute `name`."""
+    e.attrs.append(xml.Attr(name, "", _num(x, p)))
+
+
+task _set_len(mut e: xml.Element, name: str, x: float, p: int) -> None:
+    """Append length attribute `name`, which may not be negative."""
+    _check_length(name, x)
+    e.attrs.append(xml.Attr(name, "", _num(x, p)))
+
+
+task _geometry(mut e: xml.Element, s: Shape, cx: _Ctx) -> None:
+    """The geometry attributes of `s`, in the SVG spec's order."""
+    p: int = cx.p
+    match s:
+        case Rect as r:
+            _set_num(e, "x", r.x, p)
+            _set_num(e, "y", r.y, p)
+            _set_len(e, "width", r.width, p)
+            _set_len(e, "height", r.height, p)
+            _check_length("rx", r.rx)
+            _check_length("ry", r.ry)
+            if r.rx != 0.0:
+                _set_num(e, "rx", r.rx, p)
+            if r.ry != 0.0:
+                _set_num(e, "ry", r.ry, p)
+        case Circle as c:
+            _set_num(e, "cx", c.cx, p)
+            _set_num(e, "cy", c.cy, p)
+            _set_len(e, "r", c.r, p)
+        case Ellipse as el:
+            _set_num(e, "cx", el.cx, p)
+            _set_num(e, "cy", el.cy, p)
+            _set_len(e, "rx", el.rx, p)
+            _set_len(e, "ry", el.ry, p)
+        case Line as ln:
+            _set_num(e, "x1", ln.x1, p)
+            _set_num(e, "y1", ln.y1, p)
+            _set_num(e, "x2", ln.x2, p)
+            _set_num(e, "y2", ln.y2, p)
+        case Polyline as pl:
+            _set(e, "points", _points_text(pl.points, p))
+        case Polygon as pg:
+            _set(e, "points", _points_text(pg.points, p))
+        case Path as pa:
+            _set(e, "d", _path_text(pa.d, p))
+        case Use as u:
+            _check_ref(cx, u.ref, cx.nodes, "drawn element")
+            _set(e, "href", "#" + cx.prefix + u.ref)
+            _check_finite("x", u.x)
+            _check_finite("y", u.y)
+            if u.x != 0.0:
+                _set_num(e, "x", u.x, p)
+            if u.y != 0.0:
+                _set_num(e, "y", u.y, p)
+        case Text as t:
+            _set_num(e, "x", t.x, p)
+            _set_num(e, "y", t.y, p)
+            anchor: str = _anchor_text(t.anchor)
+            if anchor != "":
+                _set(e, "text-anchor", anchor)
+            baseline: str = _baseline_text(t.baseline)
+            if baseline != "":
+                _set(e, "dominant-baseline", baseline)
+        case TSpan as ts:
+            _check_finite("dx", ts.dx)
+            _check_finite("dy", ts.dy)
+            if ts.dx != 0.0:
+                _set_num(e, "dx", ts.dx, p)
+            if ts.dy != 0.0:
+                _set_num(e, "dy", ts.dy, p)
+        case _:
+            pass
+
+
+task _opacity(mut e: xml.Element, name: str, a: float | None,
+              alpha: float, p: int) -> None:
+    """Write opacity `name`: the explicit value times the paint's alpha;
+    nothing when neither is set."""
+    if a is None:
+        if alpha < 1.0:
+            _set_num(e, name, alpha, p)
+        return
+    _check_unit(name, a)
+    _set_num(e, name, a * alpha, p)
+
+
+task _paint(cx: _Ctx, p: Paint) -> str:
+    """Paint `p` as text, a `Ref` checked against the document's
+    gradients."""
+    match p:
+        case Ref as r:
+            _check_ref(cx, r.id, cx.grads, "gradient")
+        case _:
+            pass
+    return _paint_text(p, cx.prefix)
+
+
+task _presentation(mut e: xml.Element, n: Node, cx: _Ctx) -> None:
+    """The presentation attributes of `n`, in section 4.2's order."""
+    p: int = cx.p
+    f = n.fill
+    if f is not None:
+        _set(e, "fill", _paint(cx, f))
+    _opacity(e, "fill-opacity", n.fill_opacity, _paint_alpha(n.fill), p)
+    st = n.stroke
+    if st is not None:
+        _set(e, "stroke", _paint(cx, st))
+    sw = n.stroke_width
+    if sw is not None:
+        _set_len(e, "stroke-width", sw, p)
+    _opacity(e, "stroke-opacity", n.stroke_opacity, _paint_alpha(n.stroke),
+             p)
+    lc = n.linecap
+    if lc is not None:
+        _set(e, "stroke-linecap", _linecap_text(lc))
+    lj = n.linejoin
+    if lj is not None:
+        _set(e, "stroke-linejoin", _linejoin_text(lj))
+    if len(n.dash) > 0:
+        mut ds: List[str] = []
+        for x in n.dash:
+            _check_length("stroke-dasharray", x)
+            ds.append(_num(x, p))
+        _set(e, "stroke-dasharray", " ".join(ds))
+    op = n.opacity
+    if op is not None:
+        _check_unit("opacity", op)
+        _set_num(e, "opacity", op, p)
+    if n.clip != "":
+        _check_ref(cx, n.clip, cx.clips, "clip path")
+        _set(e, "clip-path", "url(#" + cx.prefix + n.clip + ")")
+    if len(n.transform) > 0:
+        mut ts: List[str] = []
+        for t in n.transform:
+            ts.append(_transform_text(t, p))
+        _set(e, "transform", " ".join(ts))
+
+
+task _title_el(s: str) -> xml.Element:
+    """A `<title>` holding `s`."""
+    mut t: xml.Element = xml.Element("title", _NS, [], [])
+    return t.text(s)
+
+
+task _id_class(mut e: xml.Element, id: str, prefix: str,
+              classes: List[str]) -> None:
+    """`id` (after `prefix`) and `class`, each checked."""
+    if id != "":
+        _check_id(id)
+        _set(e, "id", prefix + id)
+    if len(classes) > 0:
+        for c in classes:
+            _check_class(c)
+        _set(e, "class", " ".join(classes))
+
+
+task _node_xml(n: Node, cx: _Ctx, mut within: List[str]) -> xml.Element:
+    """Node `n` as an xml element, every leaf checked, its children placed
+    where SVG lets them sit. `within` holds the ids of the nodes `n` sits
+    in: a `use` of one of them would draw itself (SVG's circular
+    reference), so it FAULTS."""
+    tag: str = _tag(n.shape)
+    match n.shape:
+        case Use as u:
+            if u.ref in within or u.ref == n.id:
+                fault(f"svg: <use> of '{u.ref}' is inside it")
+        case _:
+            pass
+    mut e: xml.Element = xml.Element(tag, _NS, [], [])
+    _id_class(e, n.id, cx.prefix, n.classes)
+    _geometry(e, n.shape, cx)
+    _presentation(e, n, cx)
+    if n.title != "":
+        e.add(_title_el(n.title))
+    kind: int = _kind(n.shape)
+    if n.id != "":
+        within.append(n.id)
+    for c in n.children:
+        _check_child(kind, tag, c)
+        match c.shape:
+            case Chars as ch:
+                e.text(ch.s)
+            case _:
+                e.add(_node_xml(c, cx, within))
+    if n.id != "":
+        within.pop()
+    return e
+
+
+task _stops(mut e: xml.Element, stops: List[Stop], p: int) -> None:
+    """A gradient's `<stop>`s: `offset` 0..1, `stop-color`, and the
+    colour's alpha as `stop-opacity`."""
+    for st in stops:
+        _check_unit("offset", st.offset)
+        mut se: xml.Element = xml.Element("stop", _NS, [], [])
+        _set_num(se, "offset", st.offset, p)
+        full: str = str(st.color)
+        _set(se, "stop-color", full[0:7])
+        if st.color.a != 255:
+            _set_num(se, "stop-opacity", float(st.color.a) / 255.0, p)
+        e.add(se)
+
+
+task _units(mut e: xml.Element, u: GradientUnits) -> None:
+    """`gradientUnits`; nothing for the default, BOUNDING_BOX."""
+    if u == GradientUnits.USER_SPACE_ON_USE:
+        _set(e, "gradientUnits", "userSpaceOnUse")
+    elif u != GradientUnits.BOUNDING_BOX:
+        fault("svg: invalid gradient units")
+
+
+task _clip_child(n: Node, cx: _Ctx) -> None:
+    """FAULTS unless `n` may sit in a clip path: a shape, a text or a use
+    of a shape or text."""
+    tag: str = _tag(n.shape)
+    if tag == "g" or tag == "tspan" or tag == "#text":
+        fault(f"svg: <{tag}> cannot sit in <clipPath>")
+    match n.shape:
+        case Use as u:
+            _check_ref(cx, u.ref, cx.shapes, "shape or text")
+        case _:
+            pass
+
+
+task _defs_xml(defs: List[Def], cx: _Ctx) -> xml.Element:
+    """The `<defs>` element holding every def, in order."""
+    p: int = cx.p
+    mut out: xml.Element = xml.Element("defs", _NS, [], [])
+    for d in defs:
+        match d:
+            case LinearGradient as g:
+                mut le: xml.Element = xml.Element("linearGradient", _NS, [],
+                                                  [])
+                _set(le, "id", cx.prefix + g.id)
+                _set_num(le, "x1", g.x1, p)
+                _set_num(le, "y1", g.y1, p)
+                _set_num(le, "x2", g.x2, p)
+                _set_num(le, "y2", g.y2, p)
+                _units(le, g.units)
+                _stops(le, g.stops, p)
+                out.add(le)
+            case RadialGradient as g:
+                mut re: xml.Element = xml.Element("radialGradient", _NS, [],
+                                                  [])
+                _set(re, "id", cx.prefix + g.id)
+                _set_num(re, "cx", g.cx, p)
+                _set_num(re, "cy", g.cy, p)
+                _set_len(re, "r", g.r, p)
+                _set_num(re, "fx", g.fx, p)
+                _set_num(re, "fy", g.fy, p)
+                _units(re, g.units)
+                _stops(re, g.stops, p)
+                out.add(re)
+            case ClipPath as c:
+                mut ce: xml.Element = xml.Element("clipPath", _NS, [], [])
+                _set(ce, "id", cx.prefix + c.id)
+                for n in c.children:
+                    _clip_child(n, cx)
+                    ce.add(_node_xml(n, cx, []))
+                out.add(ce)
+            case _:
+                fault("svg: a def is None")
+    return out
+
+
+task to_xml(d: Svg) -> xml.Element:
+    """Document `d` as its `<svg>` xml element: `xmlns` first, then `id`,
+    `class`, `viewBox`, `width`, `height` and the accessibility attributes;
+    `<title>`, `<desc>`, `<style>` and `<defs>` before the drawing. Every
+    leaf is checked again here, every id is unique and every reference
+    names an element of the right kind in the document. FAULTS on anything
+    a builder would refuse, a duplicate id and a dangling reference."""
+    p: int = d.precision
+    _check_precision(p)
+    if d.id_prefix != "" and not _ident_ok(d.id_prefix, 0):
+        fault(f"svg: invalid id prefix '{d.id_prefix}'")
+    mut cx: _Ctx = _Ctx(p, d.id_prefix, set(), set(), set(), set(), set())
+    if d.id != "":
+        _define(cx, d.id)
+    _collect_defs(cx, d.defs)
+    for c in d.children:
+        _collect(cx, c)
+    _check_use_cycles(d.children)
+    mut e: xml.Element = xml.Element("svg", _NS, [], [])
+    e.declare("", _NS)
+    _id_class(e, d.id, d.id_prefix, d.classes)
+    vb = d.view_box
+    if vb is None:
+        _set(e, "viewBox", "0 0 " + _num(d.width, p) + " " +
+             _num(d.height, p))
+    else:
+        _check_length("viewBox width", vb.width)
+        _check_length("viewBox height", vb.height)
+        _set(e, "viewBox", _num(vb.x, p) + " " + _num(vb.y, p) + " " +
+             _num(vb.width, p) + " " + _num(vb.height, p))
+    _set_len(e, "width", d.width, p)
+    _set_len(e, "height", d.height, p)
+    if d.decorative:
+        _set(e, "aria-hidden", "true")
+    else:
+        _set(e, "role", "img")
+        if d.title != "":
+            _set(e, "aria-label", d.title)
+    if d.title != "":
+        e.add(_title_el(d.title))
+    if d.desc != "":
+        mut de: xml.Element = xml.Element("desc", _NS, [], [])
+        e.add(de.text(d.desc))
+    sheet = d.style
+    if sheet is not None:
+        mut se: xml.Element = xml.Element("style", _NS, [], [])
+        e.add(se.text(css.render(sheet)))
+    if len(d.defs) > 0:
+        e.add(_defs_xml(d.defs, cx))
+    for c in d.children:
+        _check_child(_CONTAINER, "svg", c)
+        e.add(_node_xml(c, cx, []))
+    return e
+
+
+task render(d: Svg, *, indent: int = 0, declaration: bool = False) -> str:
+    """Document `d` as standalone SVG text: `xml.render` of `to_xml(d)`,
+    so every text and attribute value is escaped and a character XML
+    cannot carry is written as U+FFFD. `indent` and `declaration` are
+    xml's."""
+    return xml.render(to_xml(d), indent=indent, declaration=declaration)
+
+
+task _html_of(e: xml.Element) -> html.Element:
+    """`e` as an html element: its name and attributes as written, each
+    attribute through `html.Element.attr` (so html's URL-scheme guard, its
+    code-attribute refusal and its loads-code table apply), its text as
+    text; comments and processing instructions dropped. FAULTS on a
+    `script` element, and on `style` text holding `<` or `&`: inside an
+    `<svg>` an HTML parser reads a `style`'s text as markup."""
+    if e.name.lower() == "script":
+        fault("svg: <script> is not inlined into a page")
+    mut out: html.Element = html.element(e.name)
+    for a in e.attrs:
+        out.attr(a.name, a.value)
+    style: bool = e.name.lower() == "style"
+    for c in e.children:
+        match c:
+            case xml.Element as el:
+                out.add(_html_of(el))
+            case xml.Text(v, _):
+                if style and ("<" in v or "&" in v):
+                    fault("svg: <style> text holding '<' or '&' is markup " +
+                          "inside an inline <svg>")
+                out.text(v)
+            case _:
+                pass
+    return out
+
+
+task to_html(d: Svg) -> html.Element:
+    """Document `d` as an `html.Element` a page adds as a child (an inline
+    `<svg>`): `to_xml(d)` with every element, attribute and text carried
+    over as written, so `html.render` writes it with html's escaping and
+    foreign-content rules. FAULTS on what `to_xml` refuses and on what
+    `_html_of` refuses (a `script`, `style` text holding `<` or `&`)."""
+    return _html_of(to_xml(d))
+
+
+# ---- Builders ----
+
+
+task _node(mut s: Shape) -> Node:
+    """A node of shape `s` with no attributes and no children."""
+    return Node(s, [], [], [], [])
+
+
+task document(width: float, height: float, *, title: str = "",
+              desc: str = "", view_box: ViewBox | None = None,
+              precision: int = 2) -> Svg:
+    """A document `width` by `height` user units (the viewBox `0 0 width
+    height` unless `view_box` is given), titled `title`, described by
+    `desc`, its numbers written with `precision` decimals. FAULTS on a
+    negative or non-finite size and a precision outside 0..6."""
+    _check_length("width", width)
+    _check_length("height", height)
+    _check_precision(precision)
+    mut d: Svg = Svg(width, height, [], [], [])
+    d.view_box = view_box
+    d.title = title
+    d.desc = desc
+    d.precision = precision
+    return d
+
+
+task group() -> Node:
+    """A `<g>`: add children to it."""
+    return _node(Group())
+
+
+task rect(x: float, y: float, width: float, height: float, *,
+          rx: float = 0.0, ry: float = 0.0) -> Node:
+    """A `<rect>`. FAULTS on a negative size or corner radius."""
+    _check_length("width", width)
+    _check_length("height", height)
+    _check_length("rx", rx)
+    _check_length("ry", ry)
+    return _node(Rect(x, y, width, height, rx, ry))
+
+
+task circle(cx: float, cy: float, r: float) -> Node:
+    """A `<circle>`. FAULTS on a negative radius."""
+    _check_length("r", r)
+    return _node(Circle(cx, cy, r))
+
+
+task ellipse(cx: float, cy: float, rx: float, ry: float) -> Node:
+    """An `<ellipse>`. FAULTS on a negative radius."""
+    _check_length("rx", rx)
+    _check_length("ry", ry)
+    return _node(Ellipse(cx, cy, rx, ry))
+
+
+task line(x1: float, y1: float, x2: float, y2: float) -> Node:
+    """A `<line>`."""
+    return _node(Line(x1, y1, x2, y2))
+
+
+task polyline(mut points: List[Point]) -> Node:
+    """A `<polyline>` through `points`."""
+    return _node(Polyline(points))
+
+
+task polygon(mut points: List[Point]) -> Node:
+    """A `<polygon>` through `points`, closed."""
+    return _node(Polygon(points))
+
+
+task text(x: float, y: float, s: str, *, anchor: Anchor = Anchor.START,
+          baseline: Baseline = Baseline.AUTO) -> Node:
+    """A `<text>` at (`x`, `y`) holding the run `s` (none when ""); add
+    tspans after it."""
+    mut n: Node = _node(Text(x, y, anchor, baseline))
+    if s != "":
+        n.children.append(_node(Chars(s)))
+    return n
+
+
+task tspan(dx: float, dy: float, s: str) -> Node:
+    """A `<tspan>` shifted by (`dx`, `dy`) holding the run `s` (none when
+    ""); add it to a text or tspan."""
+    mut n: Node = _node(TSpan(dx, dy))
+    if s != "":
+        n.children.append(_node(Chars(s)))
+    return n
+
+
+task chars(s: str) -> Node:
+    """The run of text `s` as a node, to add to a text or tspan after a
+    tspan (`text` and `tspan` take their first run themselves); escaped
+    when rendered. Adding it anywhere but a text or tspan FAULTS (and
+    render checks again)."""
+    return _node(Chars(s))
+
+
+task path_data() -> PathData:
+    """Empty path data: start it with `move_to` or `move_by`."""
+    return PathData([])
+
+
+task path(mut d: PathData) -> Node:
+    """A `<path>` drawing `d`. FAULTS unless `d` starts with a move (an
+    empty `d` draws nothing)."""
+    if len(d.segs) > 0:
+        match d.segs[0]:
+            case MoveTo as _m:
+                pass
+            case _:
+                fault("svg: path(d): path data does not start with a move")
+    return _node(Path(d))
+
+
+task use(ref: str, *, x: float = 0.0, y: float = 0.0) -> Node:
+    """A `<use>` of the element with id `ref`, at (`x`, `y`). FAULTS
+    unless `ref` is an id (the document must hold it when rendered)."""
+    _check_id(ref)
+    return _node(Use(ref, x, y))
+

@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The shell's job control built-ins (gitea #337): `jobs`, `fg` and `bg`, and
+# the report of ended jobs a prompt gives. `vsh.velo` imports it; its
+# generated C is part of vsh.gen.c.
+#
+# A job is a list `&` started, or a REPL line Ctrl-Z stopped (POSIX). The
+# tables are shell_scope.c's. A stopped line is held by the REPL frame that
+# ran it, below the prompt that reads now, so only the newest one can come
+# back: `fg` asks that frame to take it, and `bg` lets it go on behind the
+# prompt. docs/shell.md, *Job control*.
+"""The velo shell's job control: `jobs`, `fg`, `bg`."""
+import time
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_next"]
+task _job_next(after: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_state"]
+task _job_state(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_status"]
+task _job_status(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_text"]
+task _job_text(id: int) -> str
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_depth"]
+task _job_depth(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_reported"]
+task _job_reported(id: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_set_reported"]
+task _job_set_reported(id: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_set_stopped"]
+task _job_set_stopped(id: int, on: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_forget"]
+task _job_forget(id: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_job_kill"]
+task _job_kill(id: int, sig: int) -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_line_top"]
+task _line_top() -> int
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_line_background"]
+task _line_background(depth: int, on: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_fg_request"]
+task _fg_request(id: int) -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_continue_stopped"]
+task _continue_stopped() -> None
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_last_job"]
+task _last_job(scope: int) -> int
+
+
+# velo_apps_shell_job_state's answers.
+const _NONE: int = 0
+const _ACTIVE: int = 1
+const _HALTED: int = 2
+const _ENDED: int = 3
+
+# SIGINT: what a Ctrl-C that ends `fg`'s wait stops the job with.
+const _SIGINT: int = 2
+
+
+task _say(text: str) -> None:
+    """A diagnostic, on this stage's stderr."""
+    write(stderr(), text + "\n")
+
+
+task _pad(s: str, width: int) -> str:
+    """`s` with blanks after it to `width`."""
+    mut out: str = s
+    while len(out) < width:
+        out = out + " "
+    return out
+
+
+task _current(scope: int) -> int:
+    """The job `fg` and `bg` take with no word: the newest stopped line, else
+    the last job `&` started; 0 for none."""
+    top: int = _line_top()
+    if top > 0 and _job_state(top) != _ENDED:
+        return top
+    last: int = _last_job(scope)
+    if last > 0 and _job_state(last) != _NONE:
+        return last
+    return 0
+
+
+task _ref(words: List[str], scope: int, name: str) -> int:
+    """The job `words` names after the command (`%n`, `n`, `%%`, `%+`), the
+    current one with none; 0 after a message for none."""
+    if len(words) > 2:
+        _say(f"velo: {name}: one job at most")
+        return 0
+    mut id: int = 0
+    if len(words) == 1 or words[1] == "%%" or words[1] == "%+":
+        id = _current(scope)
+    else:
+        mut digits: str = words[1]
+        if digits.startswith("%"):
+            digits = digits[1:]
+        if digits.isdigit():
+            match int(digits):
+                case ValueError(what, code):
+                    id = 0
+                case n:
+                    id = n
+    if id <= 0 or _job_state(id) == _NONE:
+        mut what: str = "current"
+        if len(words) > 1:
+            what = words[1]
+        _say(f"velo: {name}: {what}: no such job")
+        return 0
+    return id
+
+
+task _state_word(id: int) -> str:
+    """What `jobs` says of a job's state."""
+    state: int = _job_state(id)
+    if state == _HALTED:
+        return "Stopped"
+    if state == _ACTIVE:
+        return "Running"
+    status: int = _job_status(id)
+    if status == 0:
+        return "Done"
+    return f"Exit {status}"
+
+
+task _row(id: int, mark: str) -> str:
+    """A job as `jobs` and a prompt's report show it: `[n]+  State  text`, a
+    job `&` started with its `&`."""
+    amp: str = " &" if _job_depth(id) < 0 else ""
+    return f"[{id}]{mark}  " + _pad(_state_word(id), 10) + f"  {_job_text(id).strip()}{amp}"
+
+
+task jobs(words: List[str], scope: int) -> int:
+    """`jobs`: every job not yet told of, `+` on the current one; an ended
+    job is then told of."""
+    if len(words) > 1:
+        _say("velo: jobs: no options are supported")
+        return 2
+    current: int = _current(scope)
+    mut id: int = _job_next(0)
+    while id > 0:
+        state: int = _job_state(id)
+        if state != _ENDED or _job_reported(id) == 0:
+            print(_row(id, "+" if id == current else " "))
+            if state == _ENDED:
+                _job_set_reported(id)
+        id = _job_next(id)
+    return 0
+
+
+task report_ended() -> None:
+    """Tells of each job that ended since the last prompt, as sh does before
+    one, and forgets a job `&` started once it is told of."""
+    mut id: int = _job_next(0)
+    while id > 0:
+        if _job_state(id) == _ENDED and _job_reported(id) == 0:
+            print(_row(id, " "))
+            _job_set_reported(id)
+            if _job_depth(id) < 0:
+                _job_forget(id)
+        id = _job_next(id)
+
+
+task say_stopped(id: int) -> None:
+    """The line a Ctrl-Z stops a line with."""
+    print("")
+    print(_row(id, "+"))
+
+
+task _wait_job(id: int) -> int:
+    """`fg`'s wait for a job `&` started: its status. A Ctrl-C ends the line
+    this runs in, and the job with it."""
+    mut done: bool = False
+    defer:
+        if not done:
+            stopped: int = _job_kill(id, _SIGINT)
+    while _job_state(id) == _ACTIVE:
+        time.sleep(10ms)
+    done = True
+    _job_set_reported(id)
+    return _job_status(id)
+
+
+task fg(words: List[str], scope: int) -> int:
+    """`fg [job]`: the newest stopped line comes back to the foreground, or
+    a job `&` started is waited for here; the job's text first, as sh
+    prints it."""
+    id: int = _ref(words, scope, "fg")
+    if id == 0:
+        return 1
+    depth: int = _job_depth(id)
+    print(_job_text(id).strip())
+    if depth < 0:
+        st: int = _wait_job(id)
+        return st
+    if id != _line_top():
+        _say(f"velo: fg: %{id}: only the newest stopped line can come back")
+        return 1
+    _job_set_stopped(id, 0)
+    _line_background(depth, 0)
+    _continue_stopped()
+    _fg_request(id)
+    return 0
+
+
+task bg(words: List[str], scope: int) -> int:
+    """`bg [job]`: the newest stopped line goes on behind the prompt."""
+    id: int = _ref(words, scope, "bg")
+    if id == 0:
+        return 1
+    depth: int = _job_depth(id)
+    if depth >= 0 and id != _line_top():
+        _say(f"velo: bg: %{id}: only the newest stopped line can go on")
+        return 1
+    if _job_state(id) == _ENDED:
+        _say(f"velo: bg: job {id} has ended")
+        return 1
+    if _job_state(id) != _HALTED:
+        _say(f"velo: bg: job {id} is already running")
+        return 0
+    _job_set_stopped(id, 0)
+    _line_background(depth, 1)
+    _continue_stopped()
+    print(f"[{id}]+ {_job_text(id).strip()} &")
+    return 0

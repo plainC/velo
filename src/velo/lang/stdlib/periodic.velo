@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `periodic` standard-library module (docs/periodic-tasks-design.md
+# section 4.4). Targets are absolute instants on datetime.monotonic_ns, which
+# virtual time drives; a wait rounds up to the millisecond (never early) and a
+# late tick still yields once (time.sleep(0)), so it cannot starve the tasks
+# beside it.
+"""Periodic work: `for tick in periodic.every(10s):` runs its body once a
+period, the first time at once. `rate=True` keeps a fixed rate (targets
+`start + n * period`), `rate=False` a fixed delay (each target `period`
+after the body returned). A late tick under a fixed rate either collapses
+the targets it missed into one tick (`Missed.COLLAPSE`, counted in
+`tick.missed`) or fires each of them back to back (`Missed.CATCH_UP`).
+
+Any `Schedule` (`Every(period)`, `Daily(hour, minute)`, or a struct of your
+own with `next_after` and `clock`) ticks through `periodic.ticker(s)`: the
+same `rate=` and `missed=` policies, the first tick at the schedule's first
+instant, and the loop ends when the schedule does.
+
+@author Velo"""
+
+import datetime
+from datetime import monotonic_ns, Zone, Fixed
+import time
+
+# The longest period `every` takes, in ms (about 139 years): its targets in
+# microseconds stay far inside an int.
+const _max_period: int = 4398046511104
+
+# The longest single sleep, in ms (time.sleep's bound); a longer wait sleeps
+# in pieces.
+const _max_sleep: int = 4294967295
+
+
+enum Missed:
+    """What a fixed-rate ticker does with the targets a late tick passed."""
+    COLLAPSE
+    CATCH_UP
+
+
+struct Tick:
+    """One tick: `n` the index of its target (from 0), `missed` the targets
+    collapsed into it, `due` its target in microseconds on the clock of the
+    ticker that made it (monotonic for `every`, the schedule's `clock()` for
+    `ticker`)."""
+    n: int
+    missed: int
+    due: int
+
+
+enum Clock:
+    """The clock a schedule's instants are on, in microseconds: WALL is
+    the epoch (datetime's `timestamp_us`; steps with NTP), MONOTONIC is
+    datetime.monotonic_ns() // 1000 (never steps)."""
+    WALL
+    MONOTONIC
+
+
+protocol Schedule:
+    """When a ticker fires next: a pure value, never a clock read."""
+    def next_after(self, t: int, zone: Zone) -> int | None
+    def clock(self) -> Clock
+
+
+struct Every:
+    """Every `period` (a duration; a bare int is milliseconds) on the
+    monotonic clock; `zone` is not read."""
+    period: int
+
+    def next_after(self, t: int, zone: Zone) -> int | None:
+        """`period` after `t`; faults on a period `every` would refuse."""
+        _check_period("periodic.Every", self.period)
+        return t + self.period * 1000
+
+    def clock(self) -> Clock:
+        """MONOTONIC."""
+        return Clock.MONOTONIC
+
+
+struct Daily:
+    """Every day at `hour:minute` on the wall clock in the ticker's zone,
+    by datetime.next_daily (its DST rules); a time outside the day faults
+    at the first tick, in next_daily."""
+    hour: int
+    minute: int
+
+    def next_after(self, t: int, zone: Zone) -> int | None:
+        """The next `hour:minute` in `zone` strictly after `t`."""
+        return datetime.next_daily(t, self.hour, self.minute, zone)
+
+    def clock(self) -> Clock:
+        """WALL."""
+        return Clock.WALL
+
+
+struct Ticker:
+    """An endless iterator of Ticks, built by `every` (and only by it: its
+    fields are its schedule's state)."""
+    _period: int
+    _rate: bool
+    _policy: Missed
+    _start: int
+    _n: int
+    _next: int
+
+    def __next__(mut self) -> Tick:
+        """Sleeps until the next target and returns its Tick."""
+        mut now = monotonic_ns() // 1000
+        if self._n < 0:
+            self._start = now
+            self._n = 0
+            self._next = now
+        elif not self._rate:
+            self._n += 1
+            self._next = now + self._period * 1000
+        else:
+            self._n += 1
+            self._next = self._start + self._n * self._period * 1000
+        mut missed = 0
+        if now >= self._next and self._rate and self._policy == Missed.COLLAPSE:
+            missed = (now - self._next) // (self._period * 1000)
+            self._n += missed
+            self._next = self._start + self._n * self._period * 1000
+        _wait_for(False, self._next)
+        return Tick(self._n, missed, self._next)
+
+
+task every(period: int, rate: bool = True,
+           missed: Missed = Missed.COLLAPSE) -> Ticker:
+    """A Ticker firing every `period` (a duration, `10s`; a bare int is
+    milliseconds), the first tick at once. Faults on a period that is not
+    positive or is longer than 2^42 ms (about 139 years)."""
+    _check_period("periodic.every", period)
+    return Ticker(period, rate, missed, 0, -1, 0)
+
+
+task _check_period(who: str, period: int) -> None:
+    """Faults unless `period` is 1 to 2^42 ms, naming `who`."""
+    if period <= 0 or period > _max_period:
+        fault(f"{who}: the period must be 1 to {_max_period} ms, "
+              + f"got {period}")
+
+
+task _after(s: Schedule, t: int, zone: Zone) -> int | None:
+    """`s.next_after(t, zone)`, faulting on an answer not strictly after
+    `t`: a ticker on it would never park."""
+    match s.next_after(t, zone):
+        case None:
+            return None
+        case at:
+            if at <= t:
+                fault("periodic.ticker: next_after answered an instant not "
+                      + "after the one it was given")
+            return at
+
+
+task _now_us(wall: bool) -> int:
+    """Now on the wall clock (epoch microseconds) or the monotonic one."""
+    if wall:
+        return datetime.now().timestamp_us()
+    return monotonic_ns() // 1000
+
+
+task _wait_for(wall: bool, target: int) -> None:
+    """Parks until `target` on its clock; a late target still yields once."""
+    if wall:
+        if _now_us(True) >= target:
+            time.sleep(0)
+        else:
+            datetime.wait_until(target)
+        return
+    mut now = monotonic_ns() // 1000
+    if now >= target:
+        time.sleep(0)
+        return
+    while now < target:
+        time.sleep(min((target - now + 999) // 1000, _max_sleep))
+        now = monotonic_ns() // 1000
+
+
+struct ScheduleTicker:
+    """An iterator of Ticks over a Schedule, built by `ticker`; it ends
+    when the schedule does. `due` is on the schedule's clock."""
+    _s: Schedule
+    _zone: Zone
+    _rate: bool
+    _policy: Missed
+    _wall: bool
+    _n: int
+    _next: int
+
+    def __next__(mut self) -> Tick | None:
+        """Waits for the next instant of the schedule and returns its Tick,
+        or None once the schedule has none."""
+        now = _now_us(self._wall)
+        # The first tick, and every fixed-delay tick, is the schedule's next
+        # instant after now (DEC-PT-28); a fixed-rate one follows the last.
+        mut from_t = now
+        if self._n >= 0 and self._rate:
+            from_t = self._next
+        match _after(self._s, from_t, self._zone):
+            case None:
+                return None
+            case at:
+                self._next = at
+        self._n += 1
+        mut missed = 0
+        if self._rate and self._policy == Missed.COLLAPSE:
+            # One next_after per missed instant; a long walk yields now and
+            # then so it never holds its scheduler thread.
+            mut more = True
+            while more and self._next < now:
+                match _after(self._s, self._next, self._zone):
+                    case None:
+                        more = False
+                    case later:
+                        if later <= now:
+                            self._next = later
+                            self._n += 1
+                            missed += 1
+                            if missed % 4096 == 0:
+                                time.sleep(0)
+                        else:
+                            more = False
+        _wait_for(self._wall, self._next)
+        return Tick(self._n, missed, self._next)
+
+
+task ticker(s: Schedule, zone: Zone = Fixed(0), rate: bool = True,
+            missed: Missed = Missed.COLLAPSE) -> ScheduleTicker:
+    """A ScheduleTicker over `s`: the first tick at `s`'s first instant
+    after now, then by `rate` and `missed` as `every`'s (with `rate=False`
+    the next instant after the body returned). `zone` (UTC by default) is
+    the zone a wall schedule reads its times in, resolved beforehand
+    (datetime.zone_named)."""
+    wall = s.clock() == Clock.WALL
+    return ScheduleTicker(s, zone, rate, missed, wall, -1, 0)

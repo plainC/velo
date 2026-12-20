@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# What the shell's `top` shows (gitea #225): a snapshot's rows sorted, as
+# text and drawn on a `tui.Buffer`. vsh_top.velo takes the snapshot and runs
+# the loop; this half parks on nothing, so it runs alone (`velo
+# modules/shell/vsh_top_view.velo` draws a fixed sample: the golden) and lowers
+# natively there too.
+"""The velo shell's `top`, the view: rows sorted, as text and on a screen."""
+
+import term
+import tui
+from debug import tasks_capacity, tasks_timeout_ms, unanswered_shown, TaskState
+
+
+struct Row:
+    """One task as `top` shows it."""
+    sid: int
+    tid: int
+    kind: int
+    state: TaskState
+    prio: int
+    cpu_ns: int
+    overruns: int
+    mem_bytes: int
+
+
+struct Snapshot:
+    """What the schedulers reported at one moment: the uptime, the live
+    schedulers, every task most CPU first, the rows the reports could not
+    hold, and the schedulers that did not answer."""
+    up_ns: int
+    live: int
+    rows: List[Row]
+    truncated: int
+    unanswered: List[int]
+
+
+
+task _state_letter(state: TaskState) -> str:
+    """A report state as `ps` shows it."""
+    letters: List[str] = ["R", "S", "D", "W", "T"]
+    return letters[int(state)]
+
+
+task _prio_name(band: int) -> str:
+    """A priority band as `ps` shows it."""
+    names: List[str] = ["cr", "ur", "hi", "ut", "no", "lo", "bg", "df"]
+    if band >= -4 and band <= 3:
+        return names[band + 4]
+    return "?"
+
+
+task _type_letter(t: int) -> str:
+    """A task's type byte, `?` when it does not print."""
+    if t >= 32 and t < 127:
+        return str(chr(t))
+    return "?"
+
+
+task _before(a: Row, b: Row) -> bool:
+    """`a` goes first: more CPU, then the lower id."""
+    if a.cpu_ns != b.cpu_ns:
+        return a.cpu_ns > b.cpu_ns
+    return a.tid < b.tid
+
+
+task sorted_rows(rows: List[Row]) -> List[Row]:
+    """`rows` most CPU first, the lower id first between equals (an
+    insertion sort: a report holds at most 64 tasks a scheduler)."""
+    mut out: List[Row] = []
+    for r in rows:
+        out.append(r)
+        mut at: int = len(out) - 1
+        while at > 0 and _before(out[at], out[at - 1]):
+            moved: Row = out[at - 1]
+            out[at - 1] = out[at]
+            out[at] = moved
+            at = at - 1
+    return out
+
+
+task _plural(n: int, word: str) -> str:
+    """`n word`, with an `s` past one."""
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+task summary(snap: Snapshot) -> str:
+    """The frame's first line."""
+    return f"top: up {snap.up_ns // 1000000} ms, " + _plural(snap.live, "scheduler") + ", " + _plural(len(snap.rows), "task")
+
+
+task _percent(cpu_ns: int, up_ns: int) -> str:
+    """`cpu_ns` as a percentage of `up_ns`, one decimal."""
+    if up_ns <= 0:
+        return "0.0"
+    tenths: int = (cpu_ns * 1000 + up_ns // 2) // up_ns
+    return f"{tenths // 10}.{tenths % 10}"
+
+
+task cells(r: Row, up_ns: int) -> List[str]:
+    """A row's columns: SID TID TYPE STAT PRIO CPU(ms) %UP OVR MEM(KB)."""
+    return [str(r.sid), str(r.tid), _type_letter(r.kind),
+            _state_letter(r.state), _prio_name(r.prio),
+            str(r.cpu_ns // 1000000), _percent(r.cpu_ns, up_ns),
+            str(r.overruns), str(r.mem_bytes // 1024)]
+
+
+const _HEADER: str = " SID   TID TYPE STAT PRIO    CPU(ms)    %UP   OVR  MEM(KB)"
+
+
+task _right(s: str, width: int) -> str:
+    """`s` with blanks before it to `width`."""
+    mut out: str = s
+    while len(out) < width:
+        out = " " + out
+    return out
+
+
+task _left(s: str, width: int) -> str:
+    """`s` with blanks after it to `width`."""
+    mut out: str = s
+    while len(out) < width:
+        out = out + " "
+    return out
+
+
+task text_row(c: List[str]) -> str:
+    """A row as text, in `_HEADER`'s columns."""
+    return _right(c[0], 4) + " " + _right(c[1], 5) + " " + _left(c[2], 4) + " " + _left(c[3], 4) + " " + _left(c[4], 4) + " " + _right(c[5], 10) + " " + _right(c[6], 6) + " " + _right(c[7], 5) + " " + _right(c[8], 8)
+
+
+task tail_lines(snap: Snapshot, limit: int) -> List[str]:
+    """What follows the rows: the rows past the limit, the rows no report
+    held, the schedulers that did not answer."""
+    mut out: List[str] = []
+    if len(snap.rows) > limit:
+        out.append(f"... and {len(snap.rows) - limit} more (raise the row limit: top <N>)")
+    if snap.truncated > 0:
+        out.append(f"... and {snap.truncated} more not reported (report capacity {tasks_capacity()} per scheduler)")
+    if len(snap.unanswered) > 0:
+        mut line: str = "no answer from scheduler"
+        shown: int = min(len(snap.unanswered), unanswered_shown())
+        for i in range(shown):
+            line = line + ("," if i > 0 else "") + f" {snap.unanswered[i]}"
+        if len(snap.unanswered) > shown:
+            line = line + f" and {len(snap.unanswered) - shown} more"
+        out.append(line + f" (within {tasks_timeout_ms()} ms)")
+    return out
+
+
+task text_frame(snap: Snapshot, limit: int) -> List[str]:
+    """A frame as text lines, for a stream that is no terminal."""
+    mut out: List[str] = [summary(snap), _HEADER]
+    shown: int = min(len(snap.rows), limit)
+    for i in range(shown):
+        out.append(text_row(cells(snap.rows[i], snap.up_ns)))
+    for l in tail_lines(snap, limit):
+        out.append(l)
+    return out
+
+
+task draw(snap: Snapshot, limit: int, mut f: tui.Buffer) -> None:
+    """A frame on a screen: the summary, the table with its header in reverse,
+    the lines after it, and the keys at the bottom."""
+    area: tui.Rect = f.area()
+    if area.height < 3:
+        return
+    bold: term.Style = term.style(mods=term.Modifier.BOLD)
+    n1: int = f.put_str(0, 0, tui.truncate(summary(snap), area.width), bold)
+    tail: List[str] = tail_lines(snap, limit)
+    body: int = max(area.height - 2 - len(tail), 1)
+    mut rows: List[tui.Row] = []
+    shown: int = min(min(len(snap.rows), limit), body - 1)
+    for i in range(shown):
+        rows.append(tui.row(cells(snap.rows[i], snap.up_ns)))
+    header: tui.Row = tui.row(["SID", "TID", "TYPE", "STAT", "PRIO", "CPU(ms)", "%UP", "OVR", "MEM(KB)"])
+    right: tui.Align = tui.Align.RIGHT
+    left: tui.Align = tui.Align.LEFT
+    columns: List[tui.Column] = [tui.column(tui.Length(4), right), tui.column(tui.Length(5), right),
+                                 tui.column(tui.Length(4), left), tui.column(tui.Length(4), left),
+                                 tui.column(tui.Length(4), left), tui.column(tui.Length(10), right),
+                                 tui.column(tui.Length(6), right), tui.column(tui.Length(5), right),
+                                 tui.column(tui.Length(8), right)]
+    t: tui.Table = tui.table(rows, columns, header=[header],
+                             header_style=term.style(mods=term.Modifier.REVERSE))
+    t.render(tui.Rect(0, 1, area.width, body), f)
+    mut y: int = 1 + body
+    for l in tail:
+        if y < area.height - 1:
+            n2: int = f.put_str(0, y, tui.truncate(l, area.width), term.style())
+        y = y + 1
+    n3: int = f.put_str(0, area.height - 1, tui.truncate("any key quits", area.width),
+                        term.style(mods=term.Modifier.DIM))
+
+
+task _sample() -> Snapshot:
+    """A fixed snapshot, for the golden: out of order, two tasks with the same
+    CPU, a type byte that does not print, one row past the limit."""
+    rows: List[Row] = [Row(0, 1, 85, TaskState.MAILBOX, 1, 12000000, 0, 0),
+                       Row(1, 9, 1, TaskState.IO, 3, 873000000, 0, 0),
+                       Row(0, 3, 86, TaskState.READY, 0, 1520000000, 2,
+                           5242880),
+                       Row(0, 2, 85, TaskState.MAILBOX, 0, 2000000, 0, 0),
+                       Row(1, 7, 118, TaskState.TIMER, -2, 873000000, 0,
+                           1048576)]
+    return Snapshot(10000000000, 2, sorted_rows(rows), 0, [])
+
+
+task main() -> int:
+    """One frame of the fixed sample on a 60x9 screen, then the same as
+    text: what `top` draws and prints, as a golden."""
+    mut f: tui.Buffer = tui.buffer(60, 9)
+    draw(_sample(), 4, f)
+    for l in f.lines():
+        print(f"|{l}|")
+    for l in text_frame(_sample(), 4):
+        print(l)
+    return 0

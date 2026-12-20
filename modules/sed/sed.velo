@@ -1,0 +1,653 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# `@abi[prefix="sedcmd"]`: every checked-in unit that imports a non-native
+# stdlib module carries its own prefix (see grep.velo's header).
+@abi[prefix="sedcmd"]
+"""The shell's `sed`: edit the lines of a stream."""
+
+from path import is_dir, make
+from regex import RegexError, StepBudget, bre_to_ere, compile, group_count, search, search_span_from, step_budget
+
+
+const _VERSION: str = "0.1.0"
+const _USAGE: str = "usage: sed [-nE] [-e script] [-f file] [script] [file...]"
+
+
+struct Span:
+    """Text read from a script up to a delimiter; `end` is the index after the
+    delimiter, -1 when the script ended first."""
+    text: str
+    end: int
+
+
+struct Addr:
+    """One address: `kind` 0 none, 1 a line number `n`, 2 the last line, 3 a
+    regular expression `re`, -1 an error whose message is `re`. `end` is the
+    index after it."""
+    kind: int
+    n: int
+    re: str
+    end: int
+
+
+struct Cmd:
+    """One command of the script: `op` is `s`, `p`, `d` or `q`, `a1`/`a2`
+    prefixed fields its addresses, `re`/`rep`/`every`/`show` an `s`'s pattern
+    (extended), replacement and the flags `g` and `p`, `code` a `q`'s status,
+    `neg` a `!` after the addresses."""
+    op: str
+    a1k: int
+    a1n: int
+    a1re: str
+    a2k: int
+    a2n: int
+    a2re: str
+    re: str
+    rep: str
+    every: bool
+    show: bool
+    code: int
+    neg: bool
+
+
+struct Subbed:
+    """What `s` made of a line: the text and whether it matched."""
+    text: str
+    hit: bool
+
+
+task _valid(pat: str) -> bool:
+    """Whether `pat` is a pattern this sed reads: non-empty, no back-reference,
+    and one the engine compiles."""
+    if pat == "" or _has_backref(pat):
+        return False
+    match compile(pat):
+        case RegexError(msg, at):
+            return False
+        case _:
+            return True
+
+
+task _num(digits: str) -> int:
+    """The number `digits` spells (they are digits, so it reads)."""
+    match int(digits):
+        case ValueError(what, code):
+            return 0
+        case value:
+            return value
+    return 0
+
+
+task _has_backref(pat: str) -> bool:
+    """Whether the extended expression `pat` holds a back-reference
+    `\\1`..`\\9`, which the engine does not have."""
+    mut i: int = 0
+    while i + 1 < len(pat):
+        if pat[i] == "\\":
+            if pat[i + 1] in "123456789":
+                return True
+            i += 2
+        else:
+            i += 1
+    return False
+
+
+task _max_ref(rep: str) -> int:
+    """The highest group a replacement names with `\\1`..`\\9`."""
+    mut top: int = 0
+    mut i: int = 0
+    while i + 1 < len(rep):
+        if rep[i] == "\\":
+            if rep[i + 1].isdigit() and _num(rep[i + 1]) > top:
+                top = _num(rep[i + 1])
+            i += 2
+        else:
+            i += 1
+    return top
+
+
+task _bad(raw: str) -> str:
+    """The message for a pattern `_valid` refused."""
+    return f"{raw}: not a pattern this sed reads"
+
+
+task _skip(src: str, i: int) -> int:
+    """The index of the first character at or after `i` that is not a blank."""
+    mut k: int = i
+    while k < len(src) and src[k] in " \t":
+        k += 1
+    return k
+
+
+task _delimited(src: str, i: int, delim: str) -> Span:
+    """The text from `i` to the next unescaped `delim`; `\\delim` is the
+    delimiter itself and any other escape stays as written."""
+    mut out: str = ""
+    mut k: int = i
+    while k < len(src):
+        c: str = src[k]
+        if c == "\\" and k + 1 < len(src):
+            n: str = src[k + 1]
+            if n == delim:
+                out += delim
+            else:
+                out += c + n
+            k += 2
+        elif c == delim:
+            return Span(out, k + 1)
+        else:
+            out += c
+            k += 1
+    return Span(out, -1)
+
+
+task _addr(src: str, i: int) -> Addr:
+    """The address at `i`, kind 0 when there is none."""
+    if i >= len(src):
+        return Addr(0, 0, "", i)
+    c: str = src[i]
+    if c == "$":
+        return Addr(2, 0, "", i + 1)
+    if c.isdigit():
+        mut k: int = i
+        while k < len(src) and src[k].isdigit():
+            k += 1
+        if _num(src[i:k]) == 0:
+            return Addr(-1, 0, "invalid usage of line address 0", i)
+        return Addr(1, _num(src[i:k]), "", k)
+    if c == "/":
+        sp: Span = _delimited(src, i + 1, "/")
+        if sp.end < 0:
+            return Addr(-1, 0, "unterminated address regex", i)
+        return Addr(3, 0, sp.text, sp.end)
+    if c == "\\" and i + 1 < len(src) and not (src[i + 1] in "\n\\"):
+        sp2: Span = _delimited(src, i + 2, src[i + 1])
+        if sp2.end < 0:
+            return Addr(-1, 0, "unterminated address regex", i)
+        return Addr(3, 0, sp2.text, sp2.end)
+    return Addr(0, 0, "", i)
+
+
+task _re_of(c: Cmd, field: int) -> str:
+    """Pattern `field` of `c`: 0 the first address's, 1 the second's, 2 the
+    `s` command's."""
+    if field == 0:
+        return c.a1re
+    if field == 1:
+        return c.a2re
+    return c.re
+
+
+task _use(cmds: List[Cmd], i: int, field: int, mut st: List[int]) -> str:
+    """The pattern to run: pattern `field` of command `i`, or the last one run
+    when that is empty. `st[4]` names the last one as `i * 3 + field` (-1 for
+    none), so a line's pass stores no string. The parse refused a script whose
+    first pattern is empty; one that has not run yet sets error 1 in
+    `st[5]`."""
+    pat: str = _re_of(cmds[i], field)
+    if pat == "":
+        if st[4] < 0:
+            st[5] = 1
+            return ""
+        return _re_of(cmds[st[4] // 3], st[4] % 3)
+    st[4] = i * 3 + field
+    return pat
+
+
+task _pattern(raw: str, bre: bool) -> str:
+    """`raw` as the engine's extended expression; the caller checks it with
+    `_valid`."""
+    if bre:
+        return bre_to_ere(raw)
+    return raw
+
+
+task _parse(src: str, bre: bool, mut cmds: List[Cmd]) -> str:
+    """Appends the commands of `src`; "" when it parses, else the message."""
+    mut i: int = 0
+    mut seen: bool = False
+    while i < len(src):
+        c: str = src[i]
+        if c in " \t\n;":
+            i += 1
+            continue
+        if c == "#":
+            while i < len(src) and src[i] != "\n":
+                i += 1
+            continue
+        a1: Addr = _addr(src, i)
+        if a1.kind < 0:
+            return a1.re
+        i = a1.end
+        mut a2: Addr = Addr(0, 0, "", i)
+        if a1.kind != 0 and i < len(src) and src[i] == ",":
+            a2 = _addr(src, i + 1)
+            if a2.kind < 0:
+                return a2.re
+            if a2.kind == 0:
+                return "expected a second address"
+            i = a2.end
+        i = _skip(src, i)
+        mut neg: bool = False
+        while i < len(src) and src[i] == "!":
+            neg = True
+            i = _skip(src, i + 1)
+        if i >= len(src):
+            return "missing command"
+        op: str = src[i]
+        i += 1
+        mut pat: str = ""
+        mut rep: str = ""
+        mut every: bool = False
+        mut show: bool = False
+        mut code: int = 0
+        mut a1re: str = ""
+        mut a2re: str = ""
+        if a1.kind == 3:
+            a1re = _pattern(a1.re, bre)
+            if a1re == "" and not seen:
+                return "no previous regular expression"
+            if a1re != "" and not _valid(a1re):
+                return _bad(a1.re)
+            seen = True
+        if a2.kind == 3:
+            a2re = _pattern(a2.re, bre)
+            if a2re == "" and not seen:
+                return "no previous regular expression"
+            if a2re != "" and not _valid(a2re):
+                return _bad(a2.re)
+            seen = True
+        if op == "s":
+            if i >= len(src):
+                return "unterminated `s' command"
+            d: str = src[i]
+            if d in "\\\n ":
+                return "bad delimiter for `s'"
+            first: Span = _delimited(src, i + 1, d)
+            if first.end < 0:
+                return "unterminated `s' command"
+            second: Span = _delimited(src, first.end, d)
+            if second.end < 0:
+                return "unterminated `s' command"
+            i = second.end
+            while i < len(src) and not (src[i] in " \t\n;"):
+                f: str = src[i]
+                if f == "g":
+                    every = True
+                elif f == "p":
+                    show = True
+                else:
+                    return "unknown option to `s'"
+                i += 1
+            pat = _pattern(first.text, bre)
+            if pat == "" and not seen:
+                return "no previous regular expression"
+            if pat != "" and not _valid(pat):
+                return _bad(first.text)
+            seen = True
+            rep = second.text
+            if pat != "":
+                match group_count(pat):
+                    case RegexError(m, at):
+                        return _bad(first.text)
+                    case groups:
+                        if _max_ref(rep) > groups:
+                            return f"invalid reference \\{_max_ref(rep)} on `s' RHS"
+        elif op == "p" or op == "d":
+            code = 0
+        elif op == "q":
+            if a2.kind != 0:
+                return "command only uses one address"
+            mut k: int = i
+            while k < len(src) and src[k].isdigit():
+                k += 1
+            if k > i:
+                code = _num(src[i:k])
+            i = k
+        else:
+            return f"unknown command: `{op}'"
+        i = _skip(src, i)
+        if i < len(src) and not (src[i] in "\n;#"):
+            return "extra characters after command"
+        cmds.append(Cmd(op, a1.kind, a1.n, a1re, a2.kind, a2.n, a2re, pat, rep,
+                        every, show, code, neg))
+    return ""
+
+
+task _group(pat: str, text: str, pos: int, n: int, mut bud: StepBudget) -> str ! RegexError:
+    """Group `n` of the leftmost match of `pat` in `text` at or after `pos`;
+    "" when it did not take part. The search is charged to `bud`, the one
+    step budget of the line."""
+    lo, hi = search_span_from(pat, text, pos, n, budget=bud)!
+    if lo < 0:
+        return ""
+    return text[lo:hi]
+
+
+task _expand(rep: str, pat: str, text: str, pos: int, mut bud: StepBudget) -> str ! RegexError:
+    """The replacement `rep` with `&` and `\\0`..`\\9` read from the match of
+    `pat` in `text` at or after `pos`, and `\\n` a newline; any other escaped
+    character is itself."""
+    mut parts: List[str] = []
+    mut i: int = 0
+    while i < len(rep):
+        c: str = rep[i]
+        if c == "\\" and i + 1 < len(rep):
+            n: str = rep[i + 1]
+            i += 2
+            if n.isdigit():
+                parts.append(_group(pat, text, pos, _num(n), bud)!)
+            elif n == "n":
+                parts.append("\n")
+            else:
+                parts.append(n)
+        elif c == "&":
+            parts.append(_group(pat, text, pos, 0, bud)!)
+            i += 1
+        else:
+            parts.append(c)
+            i += 1
+    return "".join(parts)
+
+
+task _subst(cmds: List[Cmd], i: int, text: str, mut st: List[int]) -> Subbed ! RegexError:
+    """`s` over `text`: the first match, or every one with `g`. Each search
+    starts at the end of the last match inside the whole line, so `^` and `\\b`
+    keep their meaning."""
+    c: Cmd = cmds[i]
+    re: str = _use(cmds, i, 2, st)
+    if c.re == "" and st[5] == 0 and _max_ref(c.rep) > group_count(re)!:
+        st[5] = 2
+        st[6] = i
+    if st[5] != 0:
+        return Subbed(text, False)
+    mut parts: List[str] = []
+    mut pos: int = 0
+    mut last: int = -1
+    mut hit: bool = False
+    mut bud: StepBudget = step_budget(text)
+    while pos <= len(text):
+        s, e = search_span_from(re, text, pos, 0, budget=bud)!
+        if s < 0:
+            break
+        if e == s and s == last:
+            if s >= len(text):
+                break
+            parts.append(text[s])
+            pos = s + 1
+            continue
+        parts.append(text[pos:s])
+        parts.append(_expand(c.rep, re, text, pos, bud)!)
+        hit = True
+        last = e
+        if not c.every:
+            pos = e
+            break
+        if e == s:
+            if s < len(text):
+                parts.append(text[s])
+            pos = s + 1
+        else:
+            pos = e
+    if pos <= len(text):
+        parts.append(text[pos:])
+    return Subbed("".join(parts), hit)
+
+
+task _addr_hit(kind: int, n: int, cmds: List[Cmd], i: int, field: int,
+               text: str, ln: int, last: bool, mut st: List[int]) -> bool ! RegexError:
+    """Whether line `ln` (`text`) is the one address `kind` names; a regex
+    address is pattern `field` of command `i`."""
+    if kind == 1:
+        return ln == n
+    if kind == 2:
+        return last
+    return search(_use(cmds, i, field, st), text)!
+
+
+task _selected(cmds: List[Cmd], i: int, text: str, ln: int, last: bool,
+               mut on: List[bool], mut st: List[int]) -> bool ! RegexError:
+    """Whether command `i` applies to line `ln`; `on[i]` is whether its range
+    is open."""
+    c: Cmd = cmds[i]
+    if c.a1k == 0:
+        return True
+    if c.a2k == 0:
+        return _addr_hit(c.a1k, c.a1n, cmds, i, 0, text, ln, last, st)!
+    if on[i]:
+        if c.a2k == 1 and ln >= c.a2n:
+            on[i] = False
+        elif c.a2k == 2 and last:
+            on[i] = False
+        elif c.a2k == 3 and search(_use(cmds, i, 1, st), text)!:
+            on[i] = False
+        return True
+    if not _addr_hit(c.a1k, c.a1n, cmds, i, 0, text, ln, last, st)!:
+        return False
+    if c.a2k == 1 and c.a2n <= ln:
+        return True
+    if c.a2k == 2 and last:
+        return True
+    on[i] = True
+    return True
+
+
+task _die(mut st: List[int]) -> int:
+    """Ends the run with status 1 on the error a pattern use left in `st[5]`;
+    `main` reports it (`_error_text`) once the input has stopped, but for 3, a
+    match that failed (its RegexError is written where it failed)."""
+    st[0] = 1
+    st[1] = 1
+    return 0
+
+
+task _error_text(cmds: List[Cmd], st: List[int]) -> str:
+    """The message for error `st[5]`: 1 no previous pattern, 2 a reference
+    past the groups of the pattern command `st[6]`'s `s` reused."""
+    if st[5] == 1:
+        return "no previous regular expression"
+    n: int = _max_ref(cmds[st[6]].rep)
+    return f"invalid reference \\{n} on `s' command's RHS"
+
+
+task _cycle(cmds: List[Cmd], line: str, ln: int, last: bool, quiet: bool,
+            mut on: List[bool], mut st: List[int]) -> int:
+    """Runs the script over one line; `st[0]` becomes 1 on `q`, with its status
+    in `st[1]`."""
+    mut ps: str = line
+    mut gone: bool = False
+    mut i: int = 0
+    while i < len(cmds):
+        c: Cmd = cmds[i]
+        mut sel: bool = False
+        match _selected(cmds, i, ps, ln, last, on, st):
+            case RegexError(m, at):
+                write(stderr(), f"sed: {m}\n")
+                st[5] = 3
+            case got:
+                sel = got != c.neg
+        if st[5] != 0:
+            return _die(st)
+        i += 1
+        if not sel:
+            continue
+        if c.op == "s":
+            mut r: Subbed = Subbed(ps, False)
+            match _subst(cmds, i - 1, ps, st):
+                case RegexError(m, at):
+                    write(stderr(), f"sed: {m}\n")
+                    st[5] = 3
+                case got:
+                    r = got
+            if st[5] != 0:
+                return _die(st)
+            if r.hit:
+                ps = r.text
+                if c.show:
+                    print(ps)
+        elif c.op == "p":
+            print(ps)
+        elif c.op == "d":
+            gone = True
+            break
+        else:
+            st[0] = 1
+            st[1] = c.code
+            break
+    if not gone and not quiet:
+        print(ps)
+    return 0
+
+
+task _feed(cmds: List[Cmd], f: File, need_last: bool, quiet: bool,
+           mut on: List[bool], mut st: List[int],
+           mut pend: List[str]) -> int:
+    """Feeds the lines of `f`; with `need_last` a line waits for its successor
+    so that `$` knows. `st` holds quit, status, the line count, whether a
+    line waits in `pend`, the last pattern run and the error (`_use`). Without
+    `need_last` a line's pass keeps nothing it made, so each line's garbage
+    goes when the line is done (`velo --why-not-rewind`). With it the held
+    line is the one value a pass hands to the next: `prev` is carried across
+    each line's reclaim, and `pend` gets it once the file is done."""
+    if need_last:
+        mut prev: str = pend[0]
+        mut have: bool = st[3] == 1
+        for held in f:
+            if st[0] != 0:
+                break
+            st[2] += 1
+            if have:
+                _cycle(cmds, prev, st[2] - 1, False, quiet, on, st)
+                if st[0] != 0:
+                    break
+            prev = held
+            have = True
+        pend[0] = prev
+        if have:
+            st[3] = 1
+        return 0
+    for line in f:
+        if st[0] != 0:
+            break
+        st[2] += 1
+        _cycle(cmds, line, st[2], False, quiet, on, st)
+    return 0
+
+
+task _read_script(path: str, mut out: List[str]) -> bool:
+    """Appends the text of the script file `path`; False when it cannot open."""
+    mut text: List[str] = []
+    match open(path):
+        case IoError(p, code):
+            write(stderr(), f"sed: couldn't open file {path}\n")
+            return False
+        case f:
+            for line in f:
+                text.append(line)
+    out.append("\n".join(text))
+    return True
+
+
+task main(args: List[str]) -> int:
+    """sed [-nE] [-e script] [-f file] [script] [file...]: the commands `s`
+    (flags `g`, `p`), `p`, `d` and `q [status]`, with the addresses `N`, `$`,
+    `/re/`, a range of two and `!`. The status is 0, 1 for a script it cannot
+    read, 2 for an input it cannot open."""
+    mut quiet: bool = False
+    mut ere: bool = False
+    mut scripts: List[str] = []
+    mut words: List[str] = []
+    mut ai: int = 0
+    while ai < len(args):
+        a: str = args[ai]
+        ai += 1
+        if a == "--":
+            while ai < len(args):
+                words.append(args[ai])
+                ai += 1
+        elif a == "--version":
+            print(f"sed {_VERSION}")
+            return 0
+        elif a == "--help":
+            print(_USAGE)
+            return 0
+        elif a.startswith("-") and len(a) > 1:
+            if a.startswith("--"):
+                write(stderr(), f"sed: unknown option {a}\n{_USAGE}\n")
+                return 1
+            mut k: int = 1
+            while k < len(a):
+                f: str = a[k]
+                k += 1
+                if f == "n":
+                    quiet = True
+                elif f in "Er":
+                    ere = True
+                elif f == "e" or f == "f":
+                    mut val: str = ""
+                    if k < len(a):
+                        val = a[k:]
+                        k = len(a)
+                    elif ai < len(args):
+                        val = args[ai]
+                        ai += 1
+                    else:
+                        write(stderr(),
+                              f"sed: option requires an argument -- '{f}'\n")
+                        return 1
+                    if f == "e":
+                        scripts.append(val)
+                    elif not _read_script(val, scripts):
+                        return 1
+                else:
+                    write(stderr(), f"sed: invalid option -- '{f}'\n{_USAGE}\n")
+                    return 1
+        else:
+            words.append(a)
+    if len(scripts) == 0:
+        if len(words) == 0:
+            write(stderr(), _USAGE + "\n")
+            return 1
+        scripts.append(words[0])
+        words = words[1:]
+    mut cmds: List[Cmd] = []
+    msg: str = _parse("\n".join(scripts), not ere, cmds)
+    if msg != "":
+        write(stderr(), f"sed: {msg}\n")
+        return 1
+    mut need_last: bool = False
+    mut on: List[bool] = []
+    for c in cmds:
+        on.append(False)
+        if c.a1k == 2 or c.a2k == 2:
+            need_last = True
+    mut st: List[int] = [0, 0, 0, 0, -1, 0, 0]
+    mut pend: List[str] = [""]
+    mut failed: bool = False
+    if len(words) == 0:
+        words.append("-")
+    for name in words:
+        if st[0] != 0:
+            break
+        if name == "-":
+            _feed(cmds, stdin(), need_last, quiet, on, st, pend)
+            continue
+        if is_dir(make(name)):
+            write(stderr(), f"sed: {name}: is a directory\n")
+            failed = True
+            continue
+        match open(name):
+            case IoError(ep, code):
+                write(stderr(), f"sed: can't read {name}\n")
+                failed = True
+            case f:
+                _feed(cmds, f, need_last, quiet, on, st, pend)
+    if st[3] == 1 and st[0] == 0:
+        _cycle(cmds, pend[0], st[2], True, quiet, on, st)
+    if st[5] == 1 or st[5] == 2:
+        write(stderr(), f"sed: {_error_text(cmds, st)}\n")
+    if failed:
+        return 2
+    if st[0] == 1:
+        return st[1]
+    return 0

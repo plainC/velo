@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The shell's `top` (gitea #225): the busiest live tasks, most CPU first,
+# read through the `debug` module as `ps` reads them, and drawn again every
+# interval with `tui` until a key or the input's end. `vsh.velo` imports it
+# and runs it in the line's own task, since it parks (a module stage may not);
+# its generated C is part of vsh.gen.c.
+#
+# At a terminal it runs full screen. Elsewhere (a pipe, a file, a script) it
+# prints frames as text, one by default: SID TID TYPE STAT PRIO CPU(ms) %UP OVR MEM(KB).
+#
+# What a frame shows is vsh_top_view.velo's.
+"""The velo shell's `top`: the busiest tasks, drawn again until a key."""
+
+import term
+import tui
+from vsh_top_view import Row, Snapshot, sorted_rows, draw, text_frame
+from debug import scheduler_ready_count, tasks_request, tasks_truncated
+from debug import tasks_id, tasks_state, tasks_type, tasks_priority
+from debug import tasks_cpu_ns, tasks_overruns, tasks_memory_bytes, uptime_ns
+import time
+
+@extern[header="velo/apps/shell_host.h", name="velo_apps_shell_num_schedulers"]
+task _num_schedulers() -> int
+
+
+# The rows a frame shows by default, and the most it takes.
+const _ROWS: int = 20
+const _ROWS_MAX: int = 1000
+# The interval between frames by default, and the shortest, in ms.
+const _EVERY_MS: int = 1000
+const _EVERY_MIN_MS: int = 50
+
+
+struct Options:
+    """`top [-d SECS] [-n FRAMES] [N]`: the rows, the interval in ms, the
+    frames (0: until a key), or `ok` False for a usage line."""
+    rows: int
+    every_ms: int
+    frames: int
+    ok: bool
+
+
+task snapshot() -> Snapshot:
+    """Asks each live scheduler for its tasks, as `ps` does."""
+    mut rows: List[Row] = []
+    mut truncated: int = 0
+    mut unanswered: List[int] = []
+    mut live: int = 0
+    total: int = _num_schedulers()
+    for sid in range(total):
+        if scheduler_ready_count(sid) >= 0:
+            live = live + 1
+            n: int = tasks_request(sid)
+            if n < 0:
+                unanswered.append(sid)
+            else:
+                truncated = truncated + tasks_truncated()
+                for r in range(n):
+                    rows.append(Row(sid, tasks_id(r), tasks_type(r),
+                                    tasks_state(r), tasks_priority(r),
+                                    tasks_cpu_ns(r), tasks_overruns(r),
+                                    tasks_memory_bytes(r)))
+    return Snapshot(uptime_ns(), live, sorted_rows(rows), truncated, unanswered)
+
+
+task _seconds_ms(w: str) -> int:
+    """`w`, seconds as procps's `top -d` takes them (`2`, `0.5`), in ms;
+    -1 for a word that is no such number. Past the third decimal is dropped."""
+    parts: List[str] = w.split(".")
+    if len(parts) > 2 or len(parts[0]) == 0 or not parts[0].isdigit():
+        return -1
+    mut ms: int = 0
+    match int(parts[0]):
+        case ValueError(what, code):
+            return -1
+        case v:
+            ms = v * 1000
+    if len(parts) == 2:
+        frac: str = (parts[1] + "000")[0:3]
+        if len(parts[1]) == 0 or not parts[1].isdigit():
+            return -1
+        match int(frac):
+            case ValueError(what, code):
+                return -1
+            case f:
+                ms = ms + f
+    return ms
+
+
+task parse(words: List[str]) -> Options:
+    """`top [-d SECS] [-n FRAMES] [N]`."""
+    mut o: Options = Options(_ROWS, _EVERY_MS, 0, True)
+    mut i: int = 1
+    while i < len(words) and o.ok:
+        w: str = words[i]
+        if w == "-d" and i + 1 < len(words):
+            ms: int = _seconds_ms(words[i + 1])
+            o.ok = ms >= 0
+            o.every_ms = max(ms, _EVERY_MIN_MS)
+            i = i + 2
+        elif w == "-n" and i + 1 < len(words) and words[i + 1].isdigit():
+            match int(words[i + 1]):
+                case ValueError(what, code):
+                    o.ok = False
+                case v:
+                    o.frames = v
+                    o.ok = v > 0
+            i = i + 2
+        elif w.isdigit() and i == len(words) - 1:
+            match int(w):
+                case ValueError(what, code):
+                    o.ok = False
+                case v:
+                    o.rows = v
+                    o.ok = v >= 1 and v <= _ROWS_MAX
+            i = i + 1
+        else:
+            o.ok = False
+    return o
+
+
+task _batch(o: Options) -> int:
+    """Frames as text: `-n` of them, one by default, a blank line between."""
+    mut left: int = o.frames if o.frames > 0 else 1
+    while left > 0:
+        for l in text_frame(snapshot(), o.rows):
+            print(l)
+        left = left - 1
+        if left > 0:
+            print("")
+            time.sleep(o.every_ms)
+    return 0
+
+
+task _frame_size() -> tui.Rect:
+    """The terminal's size as a frame's area; 80x24 when it reports none."""
+    sz: term.Size = term.size()
+    return tui.Rect(0, 0, sz.cols if sz.cols > 0 else 80,
+                    sz.rows if sz.rows > 0 else 24)
+
+
+task _live(o: Options) -> int:
+    """Full screen: a frame each interval until a key, the input's end, or
+    `-n` frames. Each frame is the diff from the last (`tui.diff`), written
+    here with `term.put`."""
+    level: term.ColorLevel = term.color_level()
+    ch: Chan[term.Event] = Chan()
+    mut shown: int = 0
+    mut size: tui.Rect = _frame_size()
+    mut prev: tui.Buffer = tui.buffer(size.width, size.height)
+    mut closed: bool = False
+    with Domain() as d:
+        spawn term.events(ch) inside d
+        spawn tui.ticker(ch, o.every_ms) inside d
+        mut more: bool = True
+        while more:
+            mut f: tui.Buffer = tui.buffer(size.width, size.height)
+            draw(snapshot(), o.rows, f)
+            if shown == 0:
+                term.put(tui.redraw(f, level))
+            else:
+                term.put(tui.diff(prev, f, level))
+            prev = f
+            shown = shown + 1
+            if o.frames > 0 and shown >= o.frames:
+                more = False
+            else:
+                ev: term.Event = recv(ch)
+                match ev:
+                    case term.Key(code, mods):
+                        more = False
+                    case term.Closed(reason):
+                        more = False
+                        closed = True
+                    case term.Resize(cols, rows):
+                        size = tui.Rect(0, 0, cols, rows)
+                    case _:
+                        pass
+        if o.frames > 0 and not closed:
+            # The last of `-n` frames stays an interval, as the others did.
+            time.sleep(o.every_ms)
+        if not closed:
+            term.stop_events()
+        # The reader's end, before the next reader of the terminal starts.
+        mut waiting: bool = not closed
+        while waiting:
+            last: term.Event = recv(ch)
+            match last:
+                case term.Closed(reason):
+                    waiting = False
+                case _:
+                    pass
+        d.cancel()
+    return 0
+
+
+task top(words: List[str]) -> int:
+    """`top [-d SECS] [-n FRAMES] [N]`: the busiest tasks, N of them (20
+    by default), drawn again every SECS seconds (1) until a key at a terminal
+    or for FRAMES frames; elsewhere FRAMES frames as text, one by default."""
+    o: Options = parse(words)
+    if not o.ok:
+        write(stderr(), f"top: usage: top [-d SECS] [-n FRAMES] [N], N 1..{_ROWS_MAX}\n")
+        return 2
+    if not (term.is_tty(term.Slot.STDIN) and term.is_tty(term.Slot.STDOUT) and term.is_vt(term.Slot.STDOUT)):
+        st: int = _batch(o)
+        return st
+    if not term.enter(term.Mode.FULL_SCREEN):
+        st2: int = _batch(o)
+        return st2
+    defer:
+        term.leave(term.Mode.FULL_SCREEN)
+    st3: int = _live(o)
+    return st3

@@ -1,0 +1,1520 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `httpclient` standard-library module: an HTTP/1.1 CLIENT over plain TCP
+# and TLS (gitea #160). The server side lives in `http`; this module reuses
+# its `Header` struct (name lowercased, value as sent) and nothing else, so a
+# program that only fetches pays for none of the server.
+#
+# THE SURFACE
+#   get(url, io_timeout, ca, total_timeout, *, decompress)
+#                                                     -> ClientResponse ! ClientError
+#   request(method, url, headers, body, io_timeout, ca, total_timeout, *,
+#           decompress, compress_body)                -> ClientResponse ! ClientError
+#   request_bytes(method, url, headers, body: bytes, io_timeout, ca,
+#                 total_timeout, *, decompress, compress_body)
+#                                                     -> ClientResponse ! ClientError
+#   response_header(r, name)                          -> str   ("" if absent)
+#   response_body_bytes(r)                            -> bytes
+#
+#   client_session(calls, replies, max_idle, idle_ms) -> int
+#       the keep-alive pool, AS A TASK: spawn it, then talk to it with
+#   client_get(calls, replies, url, io_timeout, ca,       the free functions'
+#              total_timeout, *, decompress)              arguments, on the
+#   client_request(calls, replies, method, url, headers,  session
+#                  body, io_timeout, ca, total_timeout, *,
+#                  decompress, compress_body)
+#   client_request_bytes(...)       client_request with a `bytes` body
+#   client_stop(calls)              closes the pool; the session returns
+#   (calls: Chan[ClientCall], replies: Chan[ClientReply])
+#
+#   struct ClientResponse { status: int, reason: str, headers: List[Header],
+#                           body: str, reused: bool }
+#   error struct ClientError { msg: str, code: int }      (codes: err_* below)
+#
+# The body is a `str` -- length-counted and binary-tolerant, the same call the
+# server makes (DEC-HTTP-2); `response_body_bytes(r)` hands it over as `bytes`
+# (the same octets), and `request_bytes`/`client_request_bytes` send a `bytes`
+# body (gitea #363, docs/http-server-design.md section 10, DEC-363-6). The
+# request WIRE is `bytes` internally, so a `str` body is `encode()`d into the
+# one write path both forms share. A failure is a VALUE (`T ! E`), never a fault: a
+# refused connection, a timeout and a malformed reply are ordinary events for a
+# client. Nothing is boxed: both backends lower every task here natively.
+#
+# TLS POSTURE (the same one tls.velo's client side takes; nothing is relaxed)
+#   * `https://` ALWAYS verifies the peer: the certificate chain against a
+#     trust file (a PEM file or bundle), AND the certificate's name against
+#     the URL's host (also sent as SNI). There is no "verify nothing" switch
+#     and none is planned.
+#   * The trust anchors are, in order (`_tls_ctx` is the ONE copy of this
+#     policy): `ca` when given (a PEM file or bundle); else the file
+#     `$SSL_CERT_FILE` names when that variable is SET (it REPLACES the
+#     defaults, as in OpenSSL; set but unreadable is `err_tls`, not a
+#     fall-through); else the OPERATING SYSTEM's root store where the platform
+#     has one -- on Windows every certificate of the `ROOT` system store
+#     (gitea #129 S4; `tls.system_roots_context`; an empty or unreadable store
+#     falls through to the PEM probe below, which finds nothing on Windows); else the first
+#     readable of /etc/ssl/certs/ca-certificates.crt (Debian, Ubuntu),
+#     /etc/pki/tls/certs/ca-bundle.crt (Fedora, RHEL), /etc/ssl/ca-bundle.pem
+#     (openSUSE), /etc/ssl/cert.pem (Alpine, macOS, OpenBSD) and
+#     /usr/local/share/certs/ca-root-nss.crt (FreeBSD). Finding none is an
+#     `err_tls` ClientError saying so -- never a silent downgrade to an
+#     unverified session and never to http.
+#   * A program that reaches this module binds `tls`, so `velo --link-libs`
+#     reports `-lssl -lcrypto` for it even when it only fetches http:// URLs.
+#
+# DEADLINES: `total_timeout` (default 300 s; ms or None, 0 or a negative
+# one faulting like `io_timeout`'s) bounds the whole request, connect to the
+# reply's last byte, so a server that drips its reply inside every per-step
+# bound still ends (`err_timeout`). Through a `client_session` it runs from
+# when the session takes the call, so time queued behind earlier calls is
+# not counted. `io_timeout` (ms, or None for no deadline; 0 or a negative
+# one faults in the call, DEC-TIMEOUT-5: a polled connect would fail every
+# request) bounds every individual read and write (the idle
+# bound `http.read_request` uses -- a stalled peer cannot pin the call) and
+# the TLS HANDSHAKE as a whole (a stalled TLS server is `err_timeout`, not a
+# hang), NOT the whole transfer. It bounds the `connect()` too, name lookup
+# included (`err_timeout`), and neither that nor anything else here blocks the
+# scheduler thread.
+#
+# CONNECTIONS. The free `get`/`request` are ONE-SHOT: `Connection: close`,
+# one request per connection. A `client_session` keeps a small pool of
+# IDLE connections (at most `max_idle` in all, each dropped after `idle_ms`
+# unused) and sends `Connection: keep-alive`: a later request to the same
+# scheme/host/port (and `ca`) reuses one (`ClientResponse.reused`). A connection goes back to the pool
+# only when the reply was framed (chunked or Content-Length, HTTP/1.1, no
+# `Connection: close`, no extra bytes); an until-close body, an HTTP/1.0
+# reply or a `Connection: close` reply closes it. A reused connection the
+# server had already dropped is detected on first use (nothing came back) and
+# the request is RETRIED once per stale connection on a fresh one, but only
+# for the idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE, TRACE); a POST
+# is not replayed and surfaces `err_io`/`err_protocol`. A session serves ONE
+# call at a time: give each concurrent caller its own. WHY A TASK and not a
+# `Client` struct with methods: the pool is a List the session grows and
+# shrinks across parking calls, and a struct's List field mutated across a
+# parking call does not lower natively yet (gitea #454 lets a struct holding
+# sockets cross one when it is only read or its scalar/str fields are
+# written), and a method cannot take default arguments; the pool is
+# owned by the one task that uses it and everything that parks takes only
+# handles and values. Cancellation is safe: the connection a call holds is
+# closed by a `defer` on every exit (a cancel included), and the idle pool is
+# drained by a `defer` of the session itself.
+#
+# FRAMING. Bodies are framed by chunked Transfer-Encoding (trailers skipped;
+# it wins over Content-Length, RFC 9112 6.3, and only exactly `chunked` is
+# accepted), else Content-Length, else end-of-stream; HEAD, 204, 304 and 1xx
+# carry no body. Interim 1xx responses are skipped. Redirects are NOT followed
+# (a 3xx is returned as is). The reply is capped at `max_response_bytes`
+# (err_too_large); a chunked reply also at twice that on the wire and at
+# `_max_chunks` data chunks. The body is gathered in a list of pieces and joined ONCE, so
+# reading is linear in the body size (the head, capped at 64 KiB, is the only
+# part appended byte-wise).
+#
+# CONTENT-ENCODING (docs/zlib-design.md section 6, DEC-ZLIB-12). Every
+# request sends `Accept-Encoding: gzip` and a reply coded `gzip`, `x-gzip` or
+# `deflate` (zlib, else raw, as browsers read a broken server's) arrives
+# DECODED, its decoded size under `max_response_bytes` too (a bomb is
+# `err_too_large` after at most that many bytes; a coding that does not
+# decode is `err_protocol`), without its `Content-Encoding` and
+# `Content-Length` headers. Nothing is asked or decoded for a HEAD, a request
+# whose `headers` carry their own `Accept-Encoding` (the caller reads the
+# coding) or a `Range` (a gzip of a range is no range), or with
+# `decompress=False`; an empty body, `identity`, a coding list and a coding
+# never asked for arrive as sent. `compress_body=True` gzips a non-empty
+# request body and sends `Content-Encoding: gzip` (servers often refuse it;
+# a caller's own `Content-Encoding` with it is `err_bad_request`).
+#
+# TLS PEER CLOSE. Over TLS a connection that ends WITHOUT a `close_notify`
+# (a TCP close or reset) is indistinguishable from a truncated reply. It is
+# accepted as the end of the body ONLY for an until-close body (the framing
+# that has no other end marker, and the one `Connection: close` servers that
+# skip `close_notify` produce); anywhere else (mid Content-Length, mid chunk,
+# before the head) it is an error (`err_io`; plain TCP's early close is
+# `err_protocol`).
+"""httpclient: HTTP/1.1 and HTTPS requests that return a response value.
+
+@author Velo"""
+
+from datetime import monotonic_ns
+from http import Header
+from secrets import randbits
+from sys import getenv
+from tls import TlsContext, TlsConn, TlsError
+from tls import client_context, system_roots_context, close_context, connect_tls, handshake_tls
+from tls import read_tls, write_tls_bytes, close_conn, error_string
+from tls import last_error_is_timeout, last_error_is_peer_close
+import zlib
+
+
+# A decoded body's bytes as a raw str (velo/lang/zliblang.h), as a read off
+# the wire answers one: the body is binary-tolerant (DEC-HTTP-2).
+@native[module="httpclient", name="raw_text"]
+task _raw_text(data: bytes) -> str
+
+
+# The per-read / per-write idle bound used when the caller names none.
+const default_timeout_ms: int = 30000
+
+# The bound on one whole request, connect to the reply's last byte, used when
+# the caller names none (DEC-DOS-10): a server that drips its reply inside
+# every `io_timeout` still ends here.
+const default_total_timeout_ms: int = 300000
+
+# The ceiling on a whole reply (head + body, decoded or not): a reply over it
+# is an `err_too_large` error, never an unbounded accumulation.
+const max_response_bytes: int = 16777216
+
+# The ceiling on the status line + header block of a reply.
+const _max_head_bytes: int = 65536
+
+# The most interim (1xx, not 101) replies skipped before the final one; one
+# more is `err_protocol`. A server needs one `100 Continue`; an endless
+# stream of them must not hold the client (DEC-DOS-10, docs/dos-census.md
+# row C2).
+const _max_interim_replies: int = 16
+
+# The most data chunks in one chunked reply (`_max_chunks * 64 ==
+# max_response_bytes`: change both together); one
+# more is `err_too_large`. The wire cap bounds bytes, not chunks: 1-byte
+# chunks cost 6 wire bytes each, so without it a reply could make the decoder
+# take millions of steps (docs/dos-census.md row C4).
+const _max_chunks: int = 262144
+
+const _read_chunk: int = 65536
+
+# A `client_session`'s default for how many idle connections it keeps.
+const default_max_idle: int = 8
+
+# A `client_session`'s default for how long (ms) an idle connection may sit
+# unused before it is closed.
+const default_idle_ms: int = 15000
+
+# --- ClientError codes (the `code` field) -----------------------------------
+# The URL does not parse, or is not http:// / https://.
+const err_bad_url: int = 1
+# connect() failed: refused, unreachable, or a name that does not resolve.
+const err_connect: int = 2
+# IoError.code of a connect past its deadline (VELO_ERROR_SOCKET_CONNECT_TIMEOUT).
+const _connect_timeout: int = 1508
+# IoError.code of a name lookup refused because the resolver queue is full
+# (VELO_ERROR_SOCKET_RESOLVER_BUSY): local overload, not the peer.
+const _resolver_busy: int = 1510
+# TLS: no/unreadable trust file, a rejected certificate, a failed handshake.
+const err_tls: int = 3
+# A read or write idle deadline, or the TLS handshake deadline, passed.
+const err_timeout: int = 4
+# The peer sent something that is not an HTTP/1.x response, or hung up early.
+const err_protocol: int = 5
+# A socket / session read or write failed for another reason.
+const err_io: int = 6
+# The reply exceeds `max_response_bytes`, its wire bound or its chunk count.
+const err_too_large: int = 7
+# The request itself is not sendable (bad method, header injection).
+const err_bad_request: int = 8
+
+# Private: a REUSED connection that yielded nothing (stale pool entry). Never
+# reaches a caller -- `client_session` retries or maps it to err_protocol / err_io.
+const _stale_eof: int = 100
+const _stale_io: int = 101
+
+
+struct ClientResponse:
+    """A parsed reply: `status`, `reason` (as sent), `headers` in wire order
+    (`http.Header`, name lowercased), the decoded `body` (`""` when the reply
+    has none) and `reused` (True when the request rode a pooled keep-alive
+    connection)."""
+    status: int
+    reason: str
+    headers: List[Header]
+    body: str
+    reused: bool
+
+
+error struct ClientError:
+    """A failed request. `msg` names the operation; `code` is one of the
+    `err_*` constants."""
+    msg: str
+    code: int
+
+
+struct _Conn:
+    """One open connection: its pool `key`, whether it is `tls`, the socket,
+    and (TLS only; None otherwise) the context and session. `stamp` is the
+    monotonic time it went idle; `fresh` says it was opened for this request
+    (its TLS handshake, if any, has not run yet) rather than taken from the
+    pool. Lives only inside one task, in the pool `client_session` owns (see
+    the module comment)."""
+    key: str
+    tls: bool
+    sock: Socket
+    ctx: TlsContext
+    sess: TlsConn
+    stamp: int
+    fresh: bool
+
+
+struct _Url:
+    """A parsed absolute URL: `tls` (https), `host` (brackets stripped from an
+    IPv6 literal, for connect and certificate verification), `hostport` (the
+    `Host` header value, brackets kept, `:port` only when not the scheme
+    default), `port` and the request-target (`/path?query`)."""
+    tls: bool
+    host: str
+    hostport: str
+    port: int
+    target: str
+
+
+struct _Head:
+    """The resumable parse state of one reply head, owned by the read loop:
+    `base` is where the (next) status line starts in the accumulated buffer,
+    `parsed` says the final head has been read, `http11` that it said
+    HTTP/1.1, `mode` the framing (0 until-close, 1 Content-Length, 2 chunked,
+    3 no body), `length` the declared size and `interim` the 1xx replies
+    skipped so far."""
+    base: int
+    parsed: bool
+    http11: bool
+    status: int
+    reason: str
+    headers: List[Header]
+    body_start: int
+    mode: int
+    length: int
+    interim: int
+
+
+struct _Chunker:
+    """The chunked-body decoder's state, fed one read at a time: `state` is
+    0 size line, 1 chunk data (`remaining` bytes left), 2 the CRLF after data,
+    3 the trailer's start, 5 inside a trailer (`trailer` bytes skipped), 4
+    done; `pieces` the decoded data so far, `total` their byte count,
+    `chunks` the data chunks seen, `carry` an incomplete structure waiting
+    for more bytes and `extra` the bytes that arrived after the final
+    CRLF."""
+    state: int
+    remaining: int
+    pieces: List[str]
+    total: int
+    chunks: int
+    trailer: int
+    carry: str
+    extra: int
+
+
+struct _Got:
+    """A fully read reply and whether its connection may be reused."""
+    resp: ClientResponse
+    reusable: bool
+
+
+struct _Prep:
+    """A request ready to send: the parsed `u`, the pool `key`
+    (scheme|host|port|ca), the `wire` bytes, whether the reply is bodiless
+    (`head_only`), whether the method may be replayed (`idempotent`) and
+    whether the request asked for gzip, so the reply's coding is undone
+    (`decode`)."""
+    u: _Url
+    key: str
+    wire: bytes
+    head_only: bool
+    idempotent: bool
+    decode: bool
+
+
+struct ClientCall:
+    """One request sent to a `client_session`, built by `client_request` (its
+    `prep` is the parsed URL and the request's wire bytes, ready to send) or,
+    with `stop` set, the sentinel `client_stop` sends. `id` is the caller's tag, echoed in the reply so a reply
+    left behind by a cancelled caller is recognised and dropped."""
+    prep: _Prep
+    io_timeout: int | None
+    ca: str
+    stop: bool
+    id: int
+    total_timeout: int | None
+
+
+struct ClientReply:
+    """A `client_session`'s answer to one `ClientCall`: `code` 0 and `resp`,
+    or a nonzero `err_*` `code` with `msg`."""
+    resp: ClientResponse
+    code: int
+    msg: str
+    id: int
+
+
+task response_header(r: ClientResponse, name: str) -> str:
+    """The value of `r`'s first header named `name` (case-insensitive), or
+    `""` when absent."""
+    key: str = name.lower()
+    for h in r.headers:
+        if h.name == key:
+            return h.value
+    return ""
+
+
+task response_body_bytes(r: ClientResponse) -> bytes:
+    """`r.body` as `bytes` (gitea #363, DEC-363-6): the SAME octets, never a
+    failure -- the body is gathered byte-exactly off the wire and `encode()`
+    is the identity. The spelling for a binary download."""
+    return r.body.encode()
+
+
+task _digits(s: str) -> int:
+    """`s` as a non-negative decimal, or -1 when it is empty, longer than 12
+    digits, or not all digits (so accumulation cannot wrap)."""
+    if len(s) == 0 or len(s) > 12:
+        return -1
+    mut v: int = 0
+    for c in s:
+        if not c.isdigit():
+            return -1
+        v = v * 10 + (ord(c) - 48)
+    return v
+
+
+task _hex(s: str) -> int:
+    """`s` as a non-negative hexadecimal, or -1 when empty, over 12 digits or
+    not all hex digits."""
+    if len(s) == 0 or len(s) > 12:
+        return -1
+    mut v: int = 0
+    for c in s:
+        o: int = ord(c)
+        mut d: int = -1
+        if o >= 48 and o <= 57:
+            d = o - 48
+        elif o >= 97 and o <= 102:
+            d = o - 87
+        elif o >= 65 and o <= 70:
+            d = o - 55
+        if d < 0:
+            return -1
+        v = v * 16 + d
+    return v
+
+
+task _has_ctl(s: str) -> bool:
+    """True when `s` holds CR, LF or NUL -- the bytes that would let a caller
+    string forge a header line or a second request."""
+    for c in s:
+        o: int = ord(c)
+        if o == 13 or o == 10 or o == 0:
+            return True
+    return False
+
+
+task _parse_url(url: str) -> _Url ! ClientError:
+    """Split `http[s]://host[:port][/path][?query]` (an IPv6 literal in
+    brackets; a `#fragment` dropped). Userinfo, an empty host and a bad port
+    are `err_bad_url`."""
+    if _has_ctl(url) or url.find(" ") >= 0:
+        fail ClientError("bad url: control or space character", err_bad_url)
+    mut is_tls: bool = False
+    mut rest: str = ""
+    mut port: int = 80
+    if url[0:7].lower() == "http://":
+        rest = url[7:]
+    elif url[0:8].lower() == "https://":
+        is_tls = True
+        port = 443
+        rest = url[8:]
+    else:
+        fail ClientError("bad url: scheme must be http:// or https://", err_bad_url)
+    hash_at: int = rest.find("#")
+    if hash_at >= 0:
+        rest = rest[0:hash_at]
+    mut auth: str = rest
+    mut target: str = "/"
+    slash: int = rest.find("/")
+    q: int = rest.find("?")
+    if slash >= 0 and (q < 0 or slash < q):
+        auth = rest[0:slash]
+        target = rest[slash:]
+    elif q >= 0:
+        auth = rest[0:q]
+        target = "/" + rest[q:]
+    if auth.find("@") >= 0:
+        fail ClientError("bad url: userinfo is not supported", err_bad_url)
+    mut host: str = auth
+    mut port_text: str = ""
+    if auth.startswith("["):
+        close_at: int = auth.find("]")
+        if close_at < 0:
+            fail ClientError("bad url: unterminated [ in host", err_bad_url)
+        host = auth[1:close_at]
+        after: str = auth[close_at + 1:]
+        if len(after) > 0:
+            if not after.startswith(":"):
+                fail ClientError("bad url: junk after ]", err_bad_url)
+            port_text = after[1:]
+    else:
+        colon: int = auth.find(":")
+        if colon >= 0:
+            host = auth[0:colon]
+            port_text = auth[colon + 1:]
+    if len(host) == 0:
+        fail ClientError("bad url: empty host", err_bad_url)
+    mut explicit: bool = False
+    if len(port_text) > 0 or auth.endswith(":"):
+        p: int = _digits(port_text)
+        if p < 1 or p > 65535:
+            fail ClientError("bad url: bad port", err_bad_url)
+        port = p
+        explicit = True
+    mut hostport: str = auth
+    if explicit:
+        default_port: int = 80
+        if is_tls:
+            default_port = 443
+        if port == default_port:
+            hostport = auth[0:len(auth) - len(port_text) - 1]
+    return _Url(is_tls, host, hostport, port, target)
+
+
+task _is_token(s: str) -> bool:
+    """True when `s` is a non-empty HTTP token (RFC 9110 tchar): a method or a
+    header name."""
+    if len(s) == 0:
+        return False
+    for c in s:
+        o: int = ord(c)
+        ok: bool = (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122)
+        if not ok and "!#$%&'*+-.^_`|~".find(c) < 0:
+            return False
+    return True
+
+
+task _build_request(method: str, u: _Url, headers: List[Header],
+                    body: bytes, keep: bool, accept_gzip: bool,
+                    gzipped: bool) -> bytes ! ClientError:
+    """The request's wire bytes. Adds `Host`, `User-Agent`, `Connection`
+    (`keep-alive` when `keep`, else `close`), `Accept-Encoding: gzip` when
+    `accept_gzip`, `Content-Encoding: gzip` when the body is `gzipped` and
+    (when there is a body or the
+    method is POST/PUT/PATCH) `Content-Length`. `Host` and `User-Agent` are
+    defaults the caller may override; a caller's `content-length`,
+    `transfer-encoding` and `connection` are DROPPED (the framing is this
+    module's, always). A caller header with a bad name or a CR/LF/NUL in its
+    name or value is `err_bad_request`."""
+    if not _is_token(method):
+        fail ClientError("bad request: method is not a token", err_bad_request)
+    mut out: List[str] = [method, " ", u.target, " HTTP/1.1\r\n"]
+    mut have_host: bool = False
+    mut have_agent: bool = False
+    for h in headers:
+        if not _is_token(h.name) or _has_ctl(h.value):
+            fail ClientError("bad request: unsafe header " + h.name, err_bad_request)
+        key: str = h.name.lower()
+        if key == "content-length" or key == "transfer-encoding" or key == "connection":
+            continue
+        if key == "host":
+            have_host = True
+        if key == "user-agent":
+            have_agent = True
+        out.append(h.name)
+        out.append(": ")
+        out.append(h.value)
+        out.append("\r\n")
+    if not have_host:
+        out.append("Host: " + u.hostport + "\r\n")
+    if not have_agent:
+        out.append("User-Agent: velo-httpclient\r\n")
+    if keep:
+        out.append("Connection: keep-alive\r\n")
+    else:
+        out.append("Connection: close\r\n")
+    if accept_gzip:
+        out.append("Accept-Encoding: gzip\r\n")
+    if gzipped:
+        out.append("Content-Encoding: gzip\r\n")
+    if len(body) > 0 or method == "POST" or method == "PUT" or method == "PATCH":
+        out.append("Content-Length: " + str(len(body)) + "\r\n")
+    out.append("\r\n")
+    return "".join(out).encode() + body
+
+
+task _chunk_feed(mut ck: _Chunker, data: str) -> bool ! ClientError:
+    """Feed `data` (the next bytes off the wire) to the chunked decoder: hex
+    size line (an `;ext` ignored), data, CRLF, repeated to the zero chunk,
+    then the trailer section skipped through its blank line. True once the
+    final CRLF has been seen; malformed framing is `err_protocol`. Linear in
+    the bytes fed: the unconsumed tail (`carry`) is only ever a partial size
+    line, a partial CRLF or a trailer's last 3 bytes."""
+    buf: str = ck.carry + data
+    n: int = len(buf)
+    mut pos: int = 0
+    while ck.state != 4:
+        if ck.state == 0:
+            line: str = buf[pos:pos + 80]
+            line_end: int = line.find("\r\n")
+            if line_end < 0:
+                if len(line) >= 80:
+                    fail ClientError("malformed chunk size line", err_protocol)
+                break
+            mut size_text: str = line[0:line_end]
+            semi: int = size_text.find(";")
+            if semi >= 0:
+                size_text = size_text[0:semi]
+            size: int = _hex(size_text.strip())
+            if size < 0:
+                fail ClientError("malformed chunk size", err_protocol)
+            pos = pos + line_end + 2
+            if size == 0:
+                ck.state = 3
+            else:
+                ck.total = ck.total + size
+                if ck.total > max_response_bytes:
+                    fail ClientError("reply exceeds max_response_bytes", err_too_large)
+                ck.chunks = ck.chunks + 1
+                if ck.chunks > _max_chunks:
+                    fail ClientError("chunked reply has too many chunks", err_too_large)
+                ck.remaining = size
+                ck.state = 1
+        elif ck.state == 1:
+            avail: int = n - pos
+            if avail == 0:
+                break
+            take: int = min(avail, ck.remaining)
+            ck.pieces.append(buf[pos:pos + take])
+            pos = pos + take
+            ck.remaining = ck.remaining - take
+            if ck.remaining == 0:
+                ck.state = 2
+        elif ck.state == 2:
+            if n - pos < 2:
+                break
+            if buf[pos:pos + 2] != "\r\n":
+                fail ClientError("malformed chunk terminator", err_protocol)
+            pos = pos + 2
+            ck.state = 0
+        elif ck.state == 3:
+            if n - pos < 2:
+                break
+            if buf[pos:pos + 2] == "\r\n":
+                pos = pos + 2
+                ck.state = 4
+            else:
+                ck.state = 5
+        else:
+            term: int = buf.find("\r\n\r\n", pos)
+            # Keep only the last 3 bytes, enough for a terminator split
+            # across reads, so a dripped trailer costs each byte once.
+            upto: int = term if term >= 0 else max(pos, n - 3)
+            ck.trailer = ck.trailer + (upto - pos)
+            if ck.trailer > _max_head_bytes:
+                fail ClientError("chunk trailer too large", err_protocol)
+            if term < 0:
+                pos = upto
+                break
+            pos = term + 4
+            ck.state = 4
+    if ck.state == 4:
+        ck.carry = ""
+        ck.extra = n - pos
+        return True
+    ck.carry = buf[pos:]
+    return False
+
+
+task _parse_head(buf: str, mut hd: _Head, head_only: bool) -> bool ! ClientError:
+    """Try to read the status line and headers that start at `hd.base`.
+    False when the blank line has not arrived. A 1xx (not 101) interim reply
+    is skipped (`hd.base` moves past it and the next head is tried at once);
+    more than `_max_interim_replies` of them is `err_protocol`. True once `hd`
+    holds the final head and its framing."""
+    while True:
+        rest: str = buf[hd.base:]
+        end: int = rest.find("\r\n\r\n")
+        if end < 0:
+            if len(rest) > _max_head_bytes:
+                fail ClientError("reply head too large", err_protocol)
+            return False
+        if end > _max_head_bytes:
+            fail ClientError("reply head too large", err_protocol)
+        lines: List[str] = rest[0:end].split("\r\n")
+        status_line: str = lines[0]
+        if not status_line.startswith("HTTP/1."):
+            fail ClientError("not an HTTP/1.x reply", err_protocol)
+        sp: int = status_line.find(" ")
+        if sp < 0 or len(status_line) < sp + 4:
+            fail ClientError("malformed status line", err_protocol)
+        status: int = _digits(status_line[sp + 1:sp + 4])
+        if status < 100:
+            fail ClientError("malformed status code", err_protocol)
+        mut reason: str = ""
+        if len(status_line) > sp + 4:
+            if status_line[sp + 4:sp + 5] != " ":
+                fail ClientError("malformed status line", err_protocol)
+            reason = status_line[sp + 5:]
+        mut headers: List[Header] = []
+        mut i: int = 1
+        while i < len(lines):
+            line: str = lines[i]
+            i += 1
+            if line.startswith(" ") or line.startswith("\t"):
+                fail ClientError("folded header line", err_protocol)
+            colon: int = line.find(":")
+            if colon < 1:
+                fail ClientError("malformed header line", err_protocol)
+            headers.append(Header(line[0:colon].strip().lower(),
+                                  line[colon + 1:].strip()))
+        after: int = hd.base + end + 4
+        if status >= 100 and status < 200 and status != 101:
+            hd.interim += 1
+            if hd.interim > _max_interim_replies:
+                fail ClientError("more than " + str(_max_interim_replies)
+                                 + " interim replies", err_protocol)
+            hd.base = after
+            continue
+        mut te: str = ""
+        mut cl: str = ""
+        mut cl_seen: int = 0
+        for h in headers:
+            if h.name == "transfer-encoding":
+                te = h.value.lower()
+            if h.name == "content-length":
+                if cl_seen > 0 and h.value != cl:
+                    fail ClientError("conflicting Content-Length", err_protocol)
+                cl = h.value
+                cl_seen += 1
+        mut mode: int = 0
+        mut length: int = 0
+        if head_only or status == 204 or status == 304 or status == 101:
+            mode = 3
+        elif te != "":
+            if te.strip() != "chunked":
+                fail ClientError("unsupported Transfer-Encoding", err_protocol)
+            mode = 2
+        elif cl_seen > 0:
+            length = _digits(cl)
+            if length < 0:
+                fail ClientError("malformed Content-Length", err_protocol)
+            if length > max_response_bytes:
+                fail ClientError("reply exceeds max_response_bytes", err_too_large)
+            mode = 1
+        hd.parsed = True
+        hd.http11 = status_line.startswith("HTTP/1.1")
+        hd.status = status
+        hd.reason = reason
+        hd.headers = headers
+        hd.body_start = after
+        hd.mode = mode
+        hd.length = length
+        return True
+    return False
+
+
+task _wants_close(headers: List[Header]) -> bool:
+    """True when a `Connection` header of `headers` lists the `close` token."""
+    for h in headers:
+        if h.name == "connection":
+            for tok in h.value.lower().split(","):
+                if tok.strip() == "close":
+                    return True
+    return False
+
+
+task _close_conn(c: _Conn) -> None:
+    """Close `c`: the TLS session first, then the socket, then the context.
+    Synchronous (legal in a `defer`)."""
+    if c.tls:
+        close_conn(c.sess)
+    close(c.sock)
+    if c.tls:
+        close_context(c.ctx)
+
+
+task _read_some(sock: Socket, sess: TlsConn, tls: bool, io_timeout: int | None,
+                due: int, eof_on_peer_close: bool) -> str ! ClientError:
+    """Up to `_read_chunk` bytes from the connection (`sess` is None when not
+    `tls`), parking with the idle bound `io_timeout` cut to what is left of
+    the request's `due` (`_wait`); `""` is the end of the
+    stream. Over TLS a peer close with no `close_notify` is the end of the
+    stream too when `eof_on_peer_close` (the until-close body, see the module
+    comment), else an error."""
+    if tls:
+        tchunk = read_tls(sess, _read_chunk, timeout=_wait(io_timeout, due)!)
+        match tchunk:
+            case TlsError(rmsg, rdetail):
+                if last_error_is_timeout():
+                    fail ClientError("read timed out", err_timeout)
+                if eof_on_peer_close and last_error_is_peer_close():
+                    return ""
+                fail ClientError("tls read: " + rdetail, err_io)
+            case tdata:
+                return tdata
+    chunk = sock_read(sock, _read_chunk, timeout=_wait(io_timeout, due)!)
+    match chunk:
+        case IoError(rpath, rcode):
+            if rcode == 1504:
+                fail ClientError("read timed out", err_timeout)
+            fail ClientError("socket read failed", err_io)
+        case data:
+            return data
+    return ""
+
+
+task _write_all(sock: Socket, sess: TlsConn, tls: bool, wire: bytes,
+                io_timeout: int | None, due: int,
+                reused: bool) -> bool ! ClientError:
+    """Send `wire`. A failure on a REUSED connection (the server may have
+    dropped it while idle) is reported as the private stale code so the
+    caller can retry on a fresh one; a timeout never is."""
+    mut code: int = err_io
+    if reused:
+        code = _stale_io
+    if tls:
+        mut sent: int = 0
+        while sent < len(wire):
+            put = write_tls_bytes(sess, wire[sent:],
+                                  timeout=_wait(io_timeout, due)!)
+            match put:
+                case TlsError(wmsg, wdetail):
+                    if last_error_is_timeout():
+                        fail ClientError("write timed out", err_timeout)
+                    fail ClientError("tls write: " + wdetail, code)
+                case n:
+                    sent = sent + n
+        return True
+    w = sock_write_bytes(sock, wire, timeout=_wait(io_timeout, due)!)
+    match w:
+        case IoError(wpath, wcode):
+            if wcode == 1505:
+                fail ClientError("write timed out", err_timeout)
+            fail ClientError("socket write failed", code)
+        case n2:
+            pass
+    return True
+
+
+task _read_response(sock: Socket, sess: TlsConn, tls: bool, head_only: bool,
+                    io_timeout: int | None, due: int,
+                    reused: bool) -> _Got ! ClientError:
+    """Read one complete reply. The head's reads are held as pieces and
+    joined only when a blank line may have arrived (or the pieces outgrow a
+    head), and a skipped interim reply is dropped from the buffer, so a head
+    sent a byte at a time costs linear time; the body is gathered as a list
+    of pieces and joined once.
+    `reusable` is True only for a framed HTTP/1.1 reply without
+    `Connection: close` and without bytes past its end."""
+    mut head: str = ""
+    mut hd: _Head = _Head(0, False, False, 0, "", [], 0, 0, 0, 0)
+    mut got_any: bool = False
+    mut pending: List[str] = []
+    mut pending_len: int = 0
+    mut tail: str = ""
+    mut seen: int = 0
+    while not hd.parsed:
+        r = _read_some(sock, sess, tls, io_timeout, due, False)
+        mut data: str = ""
+        match r:
+            case ClientError(m, code):
+                if code == err_io and reused and not got_any:
+                    fail ClientError(m, _stale_io)
+                fail ClientError(m, code)
+            case d0:
+                data = d0
+        if data == "":
+            if reused and not got_any:
+                fail ClientError("connection closed before the reply head", _stale_eof)
+            fail ClientError("connection closed before the reply head", err_protocol)
+        got_any = True
+        seen = seen + len(data)
+        if seen > max_response_bytes + _max_head_bytes:
+            fail ClientError("reply exceeds max_response_bytes", err_too_large)
+        pending.append(data)
+        pending_len = pending_len + len(data)
+        # `tail` keeps the last 3 bytes, so a blank line split across reads
+        # is still seen.
+        probe: str = tail + data
+        if probe.find("\r\n\r\n") < 0 and len(head) + pending_len <= _max_head_bytes:
+            tail = probe[max(0, len(probe) - 3):]
+            continue
+        head = head + "".join(pending)
+        pending = []
+        pending_len = 0
+        _parse_head(head, hd, head_only)!
+        if not hd.parsed and hd.base > 0:
+            head = head[hd.base:]
+            hd.base = 0
+        tail = head[max(0, len(head) - 3):]
+    rest: str = head[hd.body_start:]
+    mut body: str = ""
+    mut extra: int = 0
+    if hd.mode == 1:
+        mut pieces: List[str] = []
+        mut have: int = len(rest)
+        if have > 0:
+            pieces.append(rest)
+        while have < hd.length:
+            r1 = _read_some(sock, sess, tls, io_timeout, due, False)
+            match r1:
+                case ClientError(m1, code1):
+                    fail ClientError(m1, code1)
+                case d1:
+                    if d1 == "":
+                        fail ClientError("connection closed mid-body", err_protocol)
+                    pieces.append(d1)
+                    have = have + len(d1)
+        body = "".join(pieces)
+        if have > hd.length:
+            extra = have - hd.length
+            body = body[0:hd.length]
+    elif hd.mode == 2:
+        mut ck: _Chunker = _Chunker(0, 0, [], 0, 0, 0, "", 0)
+        mut done: bool = _chunk_feed(ck, rest)!
+        # The WIRE bytes too, not only the decoded body: chunk-size lines,
+        # extensions and trailers cost reads but decode to nothing.
+        mut wire_n: int = len(rest)
+        while not done:
+            r2 = _read_some(sock, sess, tls, io_timeout, due, False)
+            match r2:
+                case ClientError(m2, code2):
+                    fail ClientError(m2, code2)
+                case d2:
+                    if d2 == "":
+                        fail ClientError("connection closed mid-chunked-body", err_protocol)
+                    wire_n = wire_n + len(d2)
+                    if wire_n > 2 * max_response_bytes:
+                        fail ClientError("chunked reply exceeds twice max_response_bytes on the wire", err_too_large)
+                    done = _chunk_feed(ck, d2)!
+        body = "".join(ck.pieces)
+        extra = ck.extra
+    elif hd.mode == 0:
+        mut upieces: List[str] = []
+        mut utotal: int = len(rest)
+        if utotal > 0:
+            upieces.append(rest)
+        mut at_end: bool = False
+        while not at_end:
+            r3 = _read_some(sock, sess, tls, io_timeout, due, True)
+            match r3:
+                case ClientError(m3, code3):
+                    fail ClientError(m3, code3)
+                case d3:
+                    if d3 == "":
+                        at_end = True
+                    else:
+                        utotal = utotal + len(d3)
+                        if utotal > max_response_bytes:
+                            fail ClientError("reply exceeds max_response_bytes", err_too_large)
+                        upieces.append(d3)
+        body = "".join(upieces)
+    else:
+        extra = len(rest)
+    reusable: bool = hd.mode != 0 and hd.status != 101 and hd.http11 and extra == 0 and not _wants_close(hd.headers)
+    return _Got(ClientResponse(hd.status, hd.reason, hd.headers, body, reused), reusable)
+
+
+task _readable(path: str) -> bool:
+    """True when `path` opens for reading."""
+    match open(path):
+        case IoError(opath, ocode):
+            return False
+        case f:
+            close(f)
+            return True
+    return False
+
+
+task _system_bundle() -> str:
+    """The first readable of the well-known distribution PEM bundle paths (see
+    the module comment); `""` when there is none. Only `_tls_ctx` calls it,
+    after `$SSL_CERT_FILE` and the system store."""
+    paths: List[str] = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+        "/usr/local/share/certs/ca-root-nss.crt"
+    ]
+    for p in paths:
+        if _readable(p):
+            return p
+    return ""
+
+
+task _handshake(c: TlsConn, io_timeout: int | None, due: int,
+               wanted: bool) -> bool ! ClientError:
+    """The TLS handshake of `c` when `wanted` (else nothing: a plain or a
+    reused connection), bounded by `io_timeout` as a whole through the
+    handshake's own `timeout=` (gitea #481). The caller keeps ownership of
+    `c` and closes it on the error exits."""
+    if not wanted:
+        return True
+    r = handshake_tls(c, timeout=_wait(io_timeout, due)!)
+    match r:
+        case TlsError(hmsg, hdetail):
+            if last_error_is_timeout():
+                fail ClientError("tls handshake timed out", err_timeout)
+            fail ClientError("tls handshake: " + hdetail, err_tls)
+        case ok:
+            return True
+    return True
+
+
+task _dial(host: str, port: int, io_timeout: int | None,
+          due: int) -> Socket ! ClientError:
+    """connect() to `host`:`port`, parked and bounded by `io_timeout` (see
+    DEADLINES)."""
+    match connect(host, port, timeout=_wait(io_timeout, due)!):
+        case IoError(cpath, ccode):
+            if ccode == _connect_timeout:
+                fail ClientError("connect to " + host + ":" + str(port) + " timed out", err_timeout)
+            if ccode == _resolver_busy:
+                fail ClientError("connect to " + host + ":" + str(port) + ": name lookup queue full (local overload, retry)", err_connect)
+            fail ClientError("connect to " + host + ":" + str(port) + " failed", err_connect)
+        case s:
+            return s
+    fail ClientError("unreachable", err_io)
+
+
+task _tls_ctx(ca: str) -> TlsContext ! ClientError:
+    """The client TLS context for an `https://` request: THE trust policy,
+    in one place. In order: the explicit trust file `ca`; else
+    `$SSL_CERT_FILE` when SET (it REPLACES the defaults, as in OpenSSL; set
+    but unreadable is `err_tls`, not a fall-through); else the OPERATING
+    SYSTEM's root store when the platform has one (`system_roots_context`:
+    the Windows ROOT store; None on POSIX); else the first readable PEM bundle
+    of the distribution paths; else `err_tls` -- never an unverified session."""
+    mut bundle: str = ca
+    mut storewhy: str = ""
+    if bundle == "":
+        bundle = getenv("SSL_CERT_FILE")
+        if bundle != "" and not _readable(bundle):
+            fail ClientError("SSL_CERT_FILE names an unreadable file: " + bundle, err_tls)
+    if bundle == "":
+        sctx: TlsContext = system_roots_context()
+        if sctx != None:
+            return sctx
+        storewhy = error_string()
+        bundle = _system_bundle()
+        if bundle == "":
+            fail ClientError("https needs a trust file: none found on this system (" + storewhy + "), pass ca=<PEM path>", err_tls)
+    ctx: TlsContext = client_context(bundle)
+    if ctx == None:
+        fail ClientError("tls trust file: " + error_string(), err_tls)
+    return ctx
+
+
+task _open_session(ctx: TlsContext, s: Socket, host: str) -> TlsConn ! ClientError:
+    """Begin a client TLS session over the connected `s`, verified against the
+    trust file of `ctx` and `host` (the handshake itself runs later, in
+    `_run`). A failure is `err_tls`; the caller keeps `s` and `ctx`."""
+    r = connect_tls(ctx, s, host)
+    match r:
+        case TlsError(smsg, sdetail):
+            fail ClientError("tls session: " + sdetail, err_tls)
+        case t:
+            return t
+    fail ClientError("unreachable", err_io)
+
+
+task _run(sock: Socket, sess: TlsConn, tls: bool, fresh: bool, wire: bytes,
+          head_only: bool, io_timeout: int | None,
+          due: int) -> _Got ! ClientError:
+    """The parking half of one request on an open connection: the TLS
+    handshake when it is `fresh`, the write, the read. Takes only handles and
+    values; closing the connection is the caller's."""
+    _handshake(sess, io_timeout, due, tls and fresh)!
+    _write_all(sock, sess, tls, wire, io_timeout, due, not fresh)!
+    return _read_response(sock, sess, tls, head_only, io_timeout, due,
+                          not fresh)!
+
+
+task _named(headers: List[Header], name: str) -> bool:
+    """True when a header of `headers` is named `name` (lowercase),
+    case-insensitively."""
+    for h in headers:
+        if h.name.lower() == name:
+            return True
+    return False
+
+
+task _prep(method: str, url: str, headers: List[Header], body: bytes, ca: str,
+           keep: bool, decompress: bool,
+           compress_body: bool) -> _Prep ! ClientError:
+    """Parse `url` and build the request: everything `request` and a
+    `client_session` do before touching the network. Gzip is asked for
+    under the module comment's CONTENT-ENCODING rules."""
+    u: _Url = _parse_url(url)!
+    gz: bool = compress_body and len(body) > 0
+    if gz and _named(headers, "content-encoding"):
+        fail ClientError("bad request: compress_body with a Content-Encoding header",
+                         err_bad_request)
+    asked: bool = (decompress and method != "HEAD"
+                   and not _named(headers, "accept-encoding")
+                   and not _named(headers, "range"))
+    mut sent: bytes = body
+    if gz:
+        sent = zlib.compress(body, format=zlib.Format.GZIP)
+    wire: bytes = _build_request(method, u, headers, sent, keep, asked, gz)!
+    mut scheme: str = "http"
+    if u.tls:
+        scheme = "https"
+    key: str = scheme + "|" + u.host + "|" + str(u.port) + "|" + ca
+    idem: bool = (method == "GET" or method == "HEAD" or method == "OPTIONS"
+                  or method == "PUT" or method == "DELETE" or method == "TRACE")
+    return _Prep(u, key, wire, method == "HEAD", idem, asked)
+
+
+task _inflate(body: bytes, format: zlib.Format) -> bytes ! zlib.ZlibError:
+    """`body` decoded under `max_response_bytes` (`err_too_large` past it)."""
+    return zlib.decompress(body, format=format, max_output=max_response_bytes) !
+
+
+task _reply_coding(headers: List[Header]) -> str:
+    """The reply's Content-Encoding lines as one lowercase list (several
+    lines are one list, as a proxy reads them; an empty element is
+    dropped, RFC 9110 5.6.1), or `""`."""
+    mut codings: List[str] = []
+    for h in headers:
+        if h.name == "content-encoding":
+            for c in h.value.split(","):
+                t: str = c.strip().lower()
+                if t != "":
+                    codings.append(t)
+    return ", ".join(codings)
+
+
+task _decodes(coding: str) -> bool:
+    """Is `coding` one the module undoes: gzip, x-gzip or deflate?"""
+    return coding == "gzip" or coding == "x-gzip" or coding == "deflate"
+
+
+task _decoded_body(body: str, coding: str) -> str ! ClientError:
+    """`body` with `coding` (`_decodes`) undone; deflate is read as zlib,
+    else, on a bad zlib header, raw, as browsers read a broken server's."""
+    mut fmt: zlib.Format = zlib.Format.GZIP
+    if coding == "deflate":
+        fmt = zlib.Format.ZLIB
+    mut res = _inflate(body.encode(), fmt)
+    if coding == "deflate":
+        match res:
+            case zlib.ZlibError(hm, hcode, hoff):
+                if hcode == zlib.err_header:
+                    res = _inflate(body.encode(), zlib.Format.RAW)
+            case _:
+                pass
+    match res:
+        case zlib.ZlibError(msg, code, off):
+            if code == zlib.err_too_large:
+                fail ClientError("decoded reply exceeds max_response_bytes",
+                                 err_too_large)
+            fail ClientError(f"reply body coding: {msg}", err_protocol)
+        case out:
+            return _raw_text(out)
+    return ""
+
+
+task _decoded(r: ClientResponse) -> ClientResponse ! ClientError:
+    """`r` with its gzip, x-gzip or deflate coding undone (`_decoded_body`)
+    and its `content-encoding` and `content-length` headers dropped, a new
+    value; an empty body, no coding or any other (`identity`, a list)
+    leaves `r` as it is. Never mutates `r`: a store into a received reply
+    keeps the caller's loop from rewinding."""
+    if r.body == "":
+        return r
+    coding: str = _reply_coding(r.headers)
+    if not _decodes(coding):
+        return r
+    body: str = _decoded_body(r.body, coding)!
+    mut hs: List[Header] = []
+    for h in r.headers:
+        if h.name != "content-encoding" and h.name != "content-length":
+            hs.append(Header(h.name, h.value))
+    return ClientResponse(r.status, r.reason, hs, body, r.reused)
+
+
+task _pool_sweep(mut idle: List[_Conn], idle_ms: int) -> None:
+    """Close and drop every idle connection older than `idle_ms`. In place:
+    a `mut` container parameter is mutated, never rebound."""
+    now: int = monotonic_ns()
+    limit: int = idle_ms * 1000000
+    mut i: int = 0
+    while i < len(idle):
+        if now - idle[i].stamp > limit:
+            _close_conn(_pool_take(idle, i))
+        else:
+            i += 1
+
+
+task _pool_find(idle: List[_Conn], key: str) -> int:
+    """The index of the most recently parked connection for `key`, or -1."""
+    mut i: int = len(idle) - 1
+    while i >= 0:
+        if idle[i].key == key:
+            return i
+        i -= 1
+    return -1
+
+
+task _pool_take(mut idle: List[_Conn], i: int) -> _Conn:
+    """Remove idle connection `i` and return it."""
+    c: _Conn = idle[i]
+    last: int = len(idle) - 1
+    idle[i] = idle[last]
+    idle.pop()
+    return c
+
+
+task _pool_park(mut idle: List[_Conn], c: _Conn, max_idle: int) -> None:
+    """Return `c` to the pool, closing the oldest idle connection when the
+    pool is full (and `c` itself when `max_idle` is 0)."""
+    if max_idle <= 0:
+        _close_conn(c)
+        return
+    while len(idle) >= max_idle:
+        mut oldest: int = 0
+        mut i: int = 1
+        while i < len(idle):
+            if idle[i].stamp < idle[oldest].stamp:
+                oldest = i
+            i += 1
+        _close_conn(_pool_take(idle, oldest))
+    idle.append(_Conn(c.key, c.tls, c.sock, c.ctx, c.sess, monotonic_ns(), False))
+
+
+task _pool_drain(mut idle: List[_Conn]) -> None:
+    """Close every idle connection and empty the pool (in place)."""
+    while len(idle) > 0:
+        _close_conn(_pool_take(idle, len(idle) - 1))
+
+
+task _reply_err(msg: str, code: int) -> ClientReply:
+    """A failed `ClientReply` (its `id` is set by the session when it sends)."""
+    return ClientReply(ClientResponse(0, "", [], "", False), code, msg, 0)
+
+
+task client_session(calls: Chan[ClientCall], replies: Chan[ClientReply],
+                    max_idle: int = default_max_idle,
+                    idle_ms: int = default_idle_ms) -> int:
+    """The keep-alive connection pool, as a task: spawn it in a Domain, send it
+    `ClientCall`s on `calls` and read one `ClientReply` per call from `replies`
+    (`client_request`/`client_get` do both), and stop it with `client_stop`.
+    It owns up to `max_idle` idle connections (0 = never keep one), each
+    closed after `idle_ms` unused, and serves one call at a time. Returns how
+    many requests rode a pooled connection. The pool and the connection a
+    call holds are released by `defer`s on every exit, a cancel included.
+
+    WHY A TASK and not a `Client` struct: the pool is a List grown and
+    shrunk across parking calls, which a struct field cannot be natively yet
+    (gitea #454), so the pool lives in the one task that uses it, and
+    everything that parks takes only handles and values."""
+    mut idle: List[_Conn] = []
+    defer:
+        _pool_drain(idle)
+    mut reused_count: int = 0
+    mut running: bool = True
+    while running:
+        call: ClientCall = recv(calls)
+        if call.stop:
+            running = False
+        else:
+            p: _Prep = call.prep
+            due: int = _due_after(call.total_timeout)
+            mut rep: ClientReply = _reply_err("unreachable", err_io)
+            mut tries: int = len(idle) + 1
+            mut again: bool = True
+            while again:
+                again = False
+                _pool_sweep(idle, idle_ms)
+                mut j: int = _pool_find(idle, p.key)
+                mut failed: bool = False
+                if j < 0:
+                    match _dial(p.u.host, p.u.port, call.io_timeout, due):
+                        case ClientError(dm, dc):
+                            rep = _reply_err(dm, dc)
+                            failed = True
+                        case s:
+                            if not p.u.tls:
+                                idle.append(_Conn(p.key, False, s, None, None, 0, True))
+                            else:
+                                match _tls_ctx(call.ca):
+                                    case ClientError(xm, xc):
+                                        close(s)
+                                        rep = _reply_err(xm, xc)
+                                        failed = True
+                                    case ctx:
+                                        match _open_session(ctx, s, p.u.host):
+                                            case ClientError(smsg, scode):
+                                                close_context(ctx)
+                                                close(s)
+                                                rep = _reply_err(smsg, scode)
+                                                failed = True
+                                            case tc:
+                                                idle.append(_Conn(p.key, True, s, ctx, tc, 0, True))
+                    j = _pool_find(idle, p.key)
+                if not failed:
+                    c: _Conn = _pool_take(idle, j)
+                    mut parked: bool = False
+                    defer:
+                        if not parked:
+                            _close_conn(c)
+                    r = _run(c.sock, c.sess, c.tls, c.fresh, p.wire, p.head_only,
+                             call.io_timeout, due)
+                    match r:
+                        case ClientError(m, code):
+                            tries = tries - 1
+                            if (code == _stale_eof or code == _stale_io) and tries > 0 and p.idempotent:
+                                again = True
+                            elif code == _stale_eof:
+                                rep = _reply_err(m, err_protocol)
+                            elif code == _stale_io:
+                                rep = _reply_err(m, err_io)
+                            else:
+                                rep = _reply_err(m, code)
+                        case g:
+                            if g.reusable:
+                                parked = True
+                                _pool_park(idle, c, max_idle)
+                            if not c.fresh:
+                                reused_count = reused_count + 1
+                            rep = ClientReply(g.resp, 0, "", 0)
+            send(replies, ClientReply(rep.resp, rep.code, rep.msg, call.id))
+    return reused_count
+
+
+task _call_id() -> int:
+    """A tag for one call: 62 random bits, never a clock reading (two calls
+    at one instant, as under virtual time or a coarse tick, would share it).
+    It cannot be a counter: the callers of one session share only its
+    channels, so there is no state of theirs to bump."""
+    return randbits(62)
+
+
+task _await_reply(replies: Chan[ClientReply], id: int) -> ClientResponse ! ClientError:
+    """The session's reply to the call tagged `id` (an older reply left by a
+    cancelled caller is dropped), as the response or its `ClientError`."""
+    mut rep: ClientReply = recv(replies)
+    while rep.id != id:
+        rep = recv(replies)
+    if rep.code != 0:
+        fail ClientError(rep.msg, rep.code)
+    return rep.resp
+
+
+task _check_timeout(io_timeout: int | None, name: str) -> None:
+    """Fault on an `io_timeout` the calls refuse: 0 (a poll would fail every
+    connect, DEC-TIMEOUT-5) or a negative one. None is no deadline."""
+    if io_timeout is not None and io_timeout <= 0:
+        fault("httpclient." + name + "(): io_timeout must be positive or None")
+
+
+task _check_total(total_timeout: int | None, name: str) -> None:
+    """Fault on a `total_timeout` of 0 or less, `io_timeout`'s rule
+    (DEC-TIMEOUT-5); None is no total bound."""
+    if total_timeout is not None and total_timeout <= 0:
+        fault("httpclient." + name + "(): total_timeout must be positive or None")
+
+
+task _due_after(total_timeout: int | None) -> int:
+    """The request's deadline, `monotonic_ns()` plus `total_timeout`, or
+    0 (none) for None."""
+    if total_timeout is None:
+        return 0
+    return monotonic_ns() + min(max(total_timeout, 0), 4294967295) * 1000000
+
+
+task _wait(io_timeout: int | None, due: int) -> int | None ! ClientError:
+    """One step's bound: `io_timeout` cut to what is left before the
+    request's `due` (0 = none), rounded up; `err_timeout` once it passed."""
+    if due == 0:
+        return io_timeout
+    rem: int = due - monotonic_ns()
+    if rem <= 0:
+        fail ClientError("request timed out (total_timeout)", err_timeout)
+    left: int = (rem + 999999) // 1000000
+    if io_timeout is None:
+        return left
+    return min(io_timeout, left)
+
+
+@positive[io_timeout, total_timeout]
+task client_request(calls: Chan[ClientCall], replies: Chan[ClientReply],
+                    method: str, url: str, headers: List[Header] = [],
+                    body: str = "", io_timeout: int | None = default_timeout_ms,
+                    ca: str = "",
+                    total_timeout: int | None = default_total_timeout_ms, *,
+                    decompress: bool = True,
+                    compress_body: bool = False) -> ClientResponse ! ClientError:
+    """`request`, but through a running `client_session`: the connection is
+    reused when the session holds an idle one for the same scheme/host/port/
+    `ca`, and parked back afterwards when the reply allows (see the module
+    comment's CONNECTIONS). One call at a time per session. A caller cancelled
+    between its send and its receive leaves a reply behind; the next call
+    drops it (replies carry the call's id). `total_timeout` runs from when
+    the session takes the call, not from this send."""
+    _check_timeout(io_timeout, "client_request")
+    _check_total(total_timeout, "client_request")
+    p: _Prep = _prep(method, url, headers, body.encode(), ca, True,
+                     decompress, compress_body)!
+    id: int = _call_id()
+    send(calls, ClientCall(p, io_timeout, ca, False, id, total_timeout))
+    r: ClientResponse = _await_reply(replies, id)!
+    if p.decode:
+        return _decoded(r)!
+    return r
+
+
+@positive[io_timeout, total_timeout]
+task client_request_bytes(calls: Chan[ClientCall], replies: Chan[ClientReply],
+                          method: str, url: str, headers: List[Header] = [],
+                          body: bytes = b"", io_timeout: int | None = default_timeout_ms,
+                          ca: str = "",
+                          total_timeout: int | None = default_total_timeout_ms, *,
+                          decompress: bool = True,
+                          compress_body: bool = False) -> ClientResponse ! ClientError:
+    """`client_request` with a `bytes` body (gitea #363, DEC-363-6), sent
+    verbatim under its `Content-Length`; everything else is
+    `client_request`'s. The two are siblings over `_prep` + `_await_reply`.
+    (They were kept apart because forwarding the `List` parameter into a
+    parking task used to decline natively; gitea #467 lifted that, so either
+    shape lowers now.)"""
+    _check_timeout(io_timeout, "client_request_bytes")
+    _check_total(total_timeout, "client_request_bytes")
+    p: _Prep = _prep(method, url, headers, body, ca, True, decompress,
+                     compress_body)!
+    id: int = _call_id()
+    send(calls, ClientCall(p, io_timeout, ca, False, id, total_timeout))
+    r: ClientResponse = _await_reply(replies, id)!
+    if p.decode:
+        return _decoded(r)!
+    return r
+
+
+@positive[io_timeout, total_timeout]
+task client_get(calls: Chan[ClientCall], replies: Chan[ClientReply],
+                url: str, io_timeout: int | None = default_timeout_ms,
+                ca: str = "",
+                total_timeout: int | None = default_total_timeout_ms, *,
+                decompress: bool = True) -> ClientResponse ! ClientError:
+    """`client_request(calls, replies, "GET", url, [], "", io_timeout, ca,
+    total_timeout, decompress=decompress)`."""
+    return client_request(calls, replies, "GET", url, [], "", io_timeout, ca,
+                          total_timeout, decompress=decompress)!
+
+
+task client_stop(calls: Chan[ClientCall]) -> None:
+    """Tell a `client_session` to close its pool and return."""
+    stop_prep: _Prep = _Prep(_Url(False, "", "", 0, ""), "", b"", False, False,
+                             False)
+    send(calls, ClientCall(stop_prep, 0, "", True, 0, None))
+
+
+task _fetch_plain(host: str, port: int, wire: bytes, head_only: bool,
+                  io_timeout: int | None, due: int,
+                  decode: bool) -> ClientResponse ! ClientError:
+    """connect, exchange, close -- on every path, a cancellation included (the
+    close is a `defer`); the reply's coding undone when `decode`
+    (`_decoded`)."""
+    s: Socket = _dial(host, port, io_timeout, due)!
+    defer:
+        close(s)
+    no_sess: TlsConn = None
+    g: _Got = _run(s, no_sess, False, True, wire, head_only, io_timeout,
+                       due)!
+    if decode:
+        return _decoded(g.resp)!
+    return g.resp
+
+
+task _fetch_tls(host: str, port: int, wire: bytes, head_only: bool,
+                io_timeout: int | None, due: int, ca: str,
+                decode: bool) -> ClientResponse ! ClientError:
+    """connect, TLS-verify against `ca` (else the platform bundle) and the
+    URL's host, exchange, close the session, socket and context -- on every
+    path, a cancellation included (each close is a `defer`, run LIFO: session,
+    then socket, then context; without them a cancelled handshake would leak
+    the SSL handle for the life of the process, tls.velo's note); the
+    reply's coding undone when `decode` (`_decoded`)."""
+    ctx: TlsContext = _tls_ctx(ca)!
+    defer:
+        close_context(ctx)
+    s: Socket = _dial(host, port, io_timeout, due)!
+    defer:
+        close(s)
+    tc: TlsConn = _open_session(ctx, s, host)!
+    defer:
+        close_conn(tc)
+    g: _Got = _run(s, tc, True, True, wire, head_only, io_timeout, due)!
+    if decode:
+        return _decoded(g.resp)!
+    return g.resp
+
+
+@positive[io_timeout, total_timeout]
+task request(method: str, url: str, headers: List[Header] = [],
+             body: str = "", io_timeout: int | None = default_timeout_ms,
+             ca: str = "",
+             total_timeout: int | None = default_total_timeout_ms, *,
+             decompress: bool = True,
+             compress_body: bool = False) -> ClientResponse ! ClientError:
+    """Send one HTTP/1.1 request on a fresh connection (`Connection: close`)
+    and return the complete reply. `url` is absolute (`http://` or `https://`,
+    scheme case-insensitive); `headers` are added to the request (see
+    `_build_request` for what is added/dropped); `body` is sent with a
+    `Content-Length`. `io_timeout` is the per-read/per-write idle bound and
+    the TLS handshake bound; `ca` the PEM trust file an `https://` URL is
+    verified against (the platform's trust anchors when empty; see the module
+    comment's TLS POSTURE); `total_timeout` bounds the whole request (see the
+    module comment's DEADLINES). A gzip or deflate reply arrives decoded
+    unless `decompress=False`, and `compress_body=True` sends the body
+    gzipped (see the module comment's CONTENT-ENCODING). Every failure is a
+    `ClientError` value. For connection reuse use a `client_session`."""
+    _check_timeout(io_timeout, "request")
+    _check_total(total_timeout, "request")
+    r: ClientResponse = request_bytes(method, url, headers, body.encode(),
+                                      io_timeout, ca, total_timeout,
+                                      decompress=decompress,
+                                      compress_body=compress_body)!
+    return r
+
+
+@positive[io_timeout, total_timeout]
+task request_bytes(method: str, url: str, headers: List[Header] = [],
+                   body: bytes = b"", io_timeout: int | None = default_timeout_ms,
+                   ca: str = "",
+                   total_timeout: int | None = default_total_timeout_ms, *,
+                   decompress: bool = True,
+                   compress_body: bool = False) -> ClientResponse ! ClientError:
+    """`request` with a `bytes` body (gitea #363, DEC-363-6): `body` is sent
+    verbatim under its `Content-Length` (a NUL or `\\xff` included);
+    everything else -- URL, headers, deadlines, TLS posture, the reply -- is
+    `request`'s, which is this task with `body.encode()`. Read a binary
+    reply with `response_body_bytes`."""
+    _check_timeout(io_timeout, "request_bytes")
+    _check_total(total_timeout, "request_bytes")
+    due: int = _due_after(total_timeout)
+    p: _Prep = _prep(method, url, headers, body, ca, False, decompress,
+                     compress_body)!
+    mut out: ClientResponse = ClientResponse(0, "", [], "", False)
+    if p.u.tls:
+        tr = _fetch_tls(p.u.host, p.u.port, p.wire, p.head_only, io_timeout,
+                        due, ca, p.decode)
+        match tr:
+            case ClientError(tm, tc):
+                fail ClientError(tm, tc)
+            case tgood:
+                out = tgood
+    else:
+        pr = _fetch_plain(p.u.host, p.u.port, p.wire, p.head_only, io_timeout,
+                          due, p.decode)
+        match pr:
+            case ClientError(pm, pc):
+                fail ClientError(pm, pc)
+            case pgood:
+                out = pgood
+    return out
+
+
+@positive[io_timeout, total_timeout]
+task get(url: str, io_timeout: int | None = default_timeout_ms,
+         ca: str = "",
+         total_timeout: int | None = default_total_timeout_ms, *,
+         decompress: bool = True) -> ClientResponse ! ClientError:
+    """`request("GET", url, [], "", io_timeout, ca, total_timeout,
+    decompress=decompress)`."""
+    return request("GET", url, [], "", io_timeout, ca, total_timeout,
+                   decompress=decompress)!

@@ -1,0 +1,905 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_chan_elem.c. This file: a channel as a
+# channel element, Chan[Chan[T]] (gitea #1451): shared by a counted
+# reference, so it outlives a sender that ends; an enum and a char element,
+# by value (gitea #1333).
+
+# @case chan_of_chan_reply
+"""The reply-channel pattern: each client mints its own reply channel and
+sends it to a server through a Chan[Chan[int]]; the server answers on it"""
+
+task server(reqs: Chan[Chan[int]], n: int) -> int:
+    """answers n requests, each on the channel it was sent"""
+    mut i = 0
+    while i < n:
+        r = recv(reqs)
+        send(r, i * 10 + 1)
+        i += 1
+    return n
+
+task client(reqs: Chan[Chan[int]], k: int) -> int:
+    """asks once, waits for its own answer"""
+    mine: Chan[int] = Chan()
+    send(reqs, mine)
+    v = recv(mine)
+    return v + k * 1000
+
+task main() -> None:
+    """m"""
+    reqs: Chan[Chan[int]] = Chan()
+    mut total = 0
+    with Domain() as dom:
+        s = spawn server(reqs, 3) inside dom
+        a = spawn client(reqs, 1) inside dom
+        b = spawn client(reqs, 2) inside dom
+        c = spawn client(reqs, 3) inside dom
+        total = await a + await b + await c
+        n = await s
+    print(n, total)
+
+# @case chan_of_chan_minter_ends
+"""A child mints a channel, sends it up through a channel and ENDS (its own
+pool is freed); the parent keeps using the channel it received: it drains
+what the child queued, then sends and receives on it again"""
+
+task minter(up: Chan[Chan[str]]) -> int:
+    """mints, queues two values, hands the channel up, ends"""
+    c: Chan[str] = Chan()
+    send(c, "one")
+    send(c, "two")
+    send(up, c)
+    return 1
+
+task main() -> None:
+    """m"""
+    up: Chan[Chan[str]] = Chan()
+    mut r = 0
+    with Domain() as dom:
+        f = spawn minter(up) inside dom
+        r = await f
+    got = recv(up)
+    a = recv(got)
+    b = recv(got)
+    send(got, "three")
+    c = recv(got)
+    print(r, a, b, c)
+
+# @case chan_of_chan_undelivered
+"""Channels sent and never received: the outer channel's teardown releases
+each queued inner channel, whose own undelivered values go with it"""
+
+task mk(up: Chan[Chan[str]], k: int) -> None:
+    """mints a channel with an undelivered value and sends it up"""
+    c: Chan[str] = Chan()
+    send(c, f"left {k}")
+    send(up, c)
+
+task main() -> None:
+    """m"""
+    up: Chan[Chan[str]] = Chan()
+    with Domain() as dom:
+        spawn mk(up, 1) inside dom
+        spawn mk(up, 2) inside dom
+    first = recv(up)
+    print(recv(first))
+
+# @case chan_of_chan_proxy
+"""A proxy forwards data to whichever destination it was last told about on
+a control channel (a new destination passed through a channel)"""
+
+task proxy(ctl: Chan[Chan[int]], data: Chan[int], n: int) -> None:
+    """forwards n values; a destination arrives before every second one"""
+    mut dest = recv(ctl)
+    mut i = 0
+    while i < n:
+        if i % 2 == 1:
+            dest = recv(ctl)
+        v = recv(data)
+        send(dest, v)
+        i += 1
+
+task main() -> None:
+    """m"""
+    ctl: Chan[Chan[int]] = Chan()
+    data: Chan[int] = Chan()
+    a: Chan[int] = Chan()
+    b: Chan[int] = Chan()
+    with Domain() as dom:
+        spawn proxy(ctl, data, 4) inside dom
+        send(ctl, a)
+        send(ctl, b)
+        send(ctl, a)
+        for v in range(4):
+            send(data, v + 1)
+    print(recv(a), recv(b), recv(b), recv(a))
+
+# @case chan_of_chan_contexts
+"""A channel element in a for over a channel, a match subject, a struct
+method, a Domain body and a select arm; send on a closed outer channel
+faults and drops nothing it should not"""
+
+struct Hub:
+    """hands out channels"""
+    out: Chan[Chan[int]]
+
+    def give(self, c: Chan[int]) -> None:
+        """sends a channel from a method"""
+        send(self.out, c)
+
+task idle() -> int:
+    """i"""
+    return 3
+
+task drain(src: Chan[Chan[int]]) -> int:
+    """sums the first value of each channel it is sent"""
+    mut s = 0
+    for c in src:
+        s = s + recv(c)
+    return s
+
+task main() -> None:
+    """m"""
+    src: Chan[Chan[int]] = Chan()
+    h = Hub(src)
+    mut total = 0
+    with Domain() as dom:
+        f = spawn drain(src) inside dom
+        for i in range(3):
+            c: Chan[int] = Chan()
+            send(c, i + 1)
+            h.give(c)
+        close(src)
+        total = await f
+    print(total)
+    other: Chan[Chan[int]] = Chan()
+    x: Chan[int] = Chan()
+    send(x, 7)
+    send(other, x)
+    match recv(recv(other)):
+        case 7:
+            print("seven")
+        case _:
+            print("no")
+    with Domain() as d2:
+        g = spawn idle() inside d2
+        select:
+            case v = await g:
+                y: Chan[int] = Chan()
+                send(y, v)
+                send(other, y)
+                z = recv(other)
+                print("sel", recv(z))
+    close(other)
+    send(other, x)
+    print("unreached")
+
+# @case chan_of_chan_past_join
+"""A channel received before a Domain block is used after its join: the
+received reference belongs to the owner's pool, which the join must not
+free under it"""
+
+task fill(up: Chan[Chan[int]]) -> None:
+    """mints, sends up"""
+    c: Chan[int] = Chan()
+    send(c, 5)
+    send(up, c)
+
+task idle() -> int:
+    """i"""
+    return 2
+
+task main() -> None:
+    """m"""
+    up: Chan[Chan[int]] = Chan()
+    with Domain() as d0:
+        spawn fill(up) inside d0
+    got = recv(up)
+    mut r = 0
+    with Domain() as d1:
+        f = spawn idle() inside d1
+        r = await f
+    send(got, r)
+    print(recv(got), recv(got))
+
+# @case chan_of_chan_owner_join
+"""A task that mints a channel it uses only before a Domain receives one, opens a Domain and uses the
+received channel after the join: the join must keep the adopted reference"""
+
+task fill(up: Chan[Chan[int]]) -> None:
+    """mints, sends up, ends"""
+    c: Chan[int] = Chan()
+    send(c, 5)
+    send(up, c)
+
+task idle() -> int:
+    """i"""
+    return 2
+
+task owner(up: Chan[Chan[int]]) -> int:
+    """receives, joins, uses"""
+    got = recv(up)
+    tmp: Chan[int] = Chan()
+    send(tmp, 1)
+    mut r = recv(tmp)
+    with Domain() as d1:
+        f = spawn idle() inside d1
+        r = await f
+    send(got, r)
+    return recv(got) * 10 + recv(got)
+
+task main() -> None:
+    """m"""
+    up: Chan[Chan[int]] = Chan()
+    with Domain() as d0:
+        spawn fill(up) inside d0
+    mut v = 0
+    with Domain() as d2:
+        g = spawn owner(up) inside d2
+        v = await g
+    print(v)
+
+# @case chan_of_chan_gen
+"""A generator sends a channel it minted; the consumer receives it after the
+generator has finished"""
+
+task gen(up: Chan[Chan[int]], n: int) -> yields int:
+    """yields n values, handing a channel up at each"""
+    for i in range(n):
+        c: Chan[int] = Chan()
+        send(c, i * 3)
+        send(up, c)
+        yield i
+
+task main() -> None:
+    """m"""
+    up: Chan[Chan[int]] = Chan()
+    mut s = 0
+    for v in gen(up, 3):
+        s = s + v
+    a = recv(up)
+    b = recv(up)
+    c = recv(up)
+    print(s, recv(a), recv(b), recv(c))
+
+# @case chan_of_chan_for_join
+"""A for over a Chan[Chan[int]] whose body joins a Domain, then uses the
+received channel"""
+
+task fill(up: Chan[Chan[int]]) -> None:
+    """mints two, sends up, ends"""
+    for i in range(2):
+        c: Chan[int] = Chan()
+        send(c, i + 5)
+        send(up, c)
+    close(up)
+
+task idle() -> int:
+    """i"""
+    return 2
+
+task owner(up: Chan[Chan[int]]) -> int:
+    """receives in a for, joins, uses"""
+    mut s = 0
+    for got in up:
+        mut r = 0
+        with Domain() as d1:
+            f = spawn idle() inside d1
+            r = await f
+        s = s + recv(got) + r
+    return s
+
+task main() -> None:
+    """m"""
+    up: Chan[Chan[int]] = Chan()
+    with Domain() as d0:
+        spawn fill(up) inside d0
+    mut v = 0
+    with Domain() as d2:
+        g = spawn owner(up) inside d2
+        v = await g
+    print(v)
+
+# --- A channel NESTED in a struct / tuple element (gitea #1451 slice 3):
+# shared, the envelope counting a reference to each one.
+
+# @case chan_member_reply
+"""The request-with-reply pattern: a request struct carries its reply
+channel to a server over a Chan[Req]; the server answers on it"""
+
+struct Req:
+    """a request with its reply channel"""
+    n: int
+    reply: Chan[int]
+
+task server(reqs: Chan[Req], k: int) -> int:
+    """answers k requests on each one's reply channel"""
+    mut i = 0
+    while i < k:
+        r = recv(reqs)
+        send(r.reply, r.n * 10)
+        i += 1
+    return k
+
+task client(reqs: Chan[Req], n: int) -> int:
+    """asks once"""
+    mine: Chan[int] = Chan()
+    send(reqs, Req(n, mine))
+    return recv(mine)
+
+task main() -> None:
+    """m"""
+    reqs: Chan[Req] = Chan()
+    mut total = 0
+    with Domain() as dom:
+        s = spawn server(reqs, 3) inside dom
+        a = spawn client(reqs, 1) inside dom
+        b = spawn client(reqs, 2) inside dom
+        c = spawn client(reqs, 3) inside dom
+        total = await a + await b + await c
+        n = await s
+    print(n, total)
+
+# @case chan_member_tuple
+"""A reply channel in a tuple element, Chan[Tuple[int, Chan[int]]]"""
+
+task server(reqs: Chan[Tuple[int, Chan[int]]], k: int) -> None:
+    """answers k requests"""
+    mut i = 0
+    while i < k:
+        t = recv(reqs)
+        send(t[1], t[0] + 100)
+        i += 1
+
+task main() -> None:
+    """m"""
+    reqs: Chan[Tuple[int, Chan[int]]] = Chan()
+    mine: Chan[int] = Chan()
+    with Domain() as dom:
+        spawn server(reqs, 2) inside dom
+        send(reqs, (1, mine))
+        send(reqs, (2, mine))
+    print(recv(mine), recv(mine))
+
+# @case chan_member_minter_ends
+"""A child mints a channel, sends it up inside a struct and ENDS (its pool
+is freed); the parent drains it, then sends and receives on it again"""
+
+struct Box:
+    """a channel and a label"""
+    label: str
+    c: Chan[str]
+
+task minter(up: Chan[Box]) -> int:
+    """mints a channel, queues values, sends it up in a struct, ends"""
+    c: Chan[str] = Chan()
+    send(c, "one")
+    send(c, "two")
+    send(up, Box("b", c))
+    return 1
+
+task main() -> None:
+    """m"""
+    up: Chan[Box] = Chan()
+    mut r = 0
+    with Domain() as dom:
+        f = spawn minter(up) inside dom
+        r = await f
+    got = recv(up)
+    a = recv(got.c)
+    b = recv(got.c)
+    send(got.c, "three")
+    print(r, got.label, a, b, recv(got.c))
+
+# @case chan_member_undelivered
+"""Structs holding channels sent and never received: the outer channel's
+teardown releases each envelope's counted channel, whose own undelivered
+value goes with it"""
+
+struct Box:
+    """a channel"""
+    k: int
+    c: Chan[str]
+
+task mk(up: Chan[Box], k: int) -> None:
+    """mints a channel with an undelivered value and sends it up in a struct"""
+    c: Chan[str] = Chan()
+    send(c, f"left {k}")
+    send(up, Box(k, c))
+
+task main() -> None:
+    """m"""
+    up: Chan[Box] = Chan()
+    with Domain() as dom:
+        spawn mk(up, 1) inside dom
+        spawn mk(up, 2) inside dom
+    first = recv(up)
+    print(first.k, recv(first.c))
+
+# @case chan_member_contexts
+"""A channel member in a for over a channel, a struct method, a match on a
+received sum, a tuple in a select arm; a send on a closed channel faults"""
+
+struct Job:
+    """a value and where its answer goes"""
+    n: int
+    reply: Chan[int]
+
+struct Hub:
+    """hands out jobs"""
+    out: Chan[Job]
+
+    def give(self, n: int, c: Chan[int]) -> None:
+        """sends a job from a method"""
+        send(self.out, Job(n, c))
+
+struct Ping:
+    """a ping variant"""
+    back: Chan[str]
+
+struct Stop:
+    """a stop variant"""
+    code: int
+
+type Msg = Ping | Stop
+
+task idle() -> int:
+    """i"""
+    return 3
+
+task worker(src: Chan[Job]) -> int:
+    """answers every job it is sent, in a for over the channel"""
+    mut k = 0
+    for j in src:
+        send(j.reply, j.n * 2)
+        k += 1
+    return k
+
+task serve(inbox: Chan[Msg]) -> int:
+    """answers pings by a match on the received sum, until a stop"""
+    mut code = 0
+    mut going = True
+    while going:
+        m = recv(inbox)
+        match m:
+            case Ping(b):
+                send(b, "pong")
+            case Stop(c):
+                code = c
+                going = False
+    return code
+
+task main() -> None:
+    """m"""
+    src: Chan[Job] = Chan()
+    h = Hub(src)
+    answers: Chan[int] = Chan()
+    mut k = 0
+    with Domain() as dom:
+        f = spawn worker(src) inside dom
+        for i in range(3):
+            h.give(i + 1, answers)
+        close(src)
+        k = await f
+    print(k, recv(answers) + recv(answers) + recv(answers))
+    inbox: Chan[Msg] = Chan()
+    back: Chan[str] = Chan()
+    mut code = 0
+    with Domain() as d1:
+        s = spawn serve(inbox) inside d1
+        send(inbox, Ping(back))
+        send(inbox, Ping(back))
+        send(inbox, Stop(9))
+        code = await s
+    print(recv(back), recv(back), code)
+    other: Chan[Tuple[str, Chan[int]]] = Chan()
+    with Domain() as d2:
+        g = spawn idle() inside d2
+        select:
+            case v = await g:
+                y: Chan[int] = Chan()
+                send(y, v)
+                send(other, ("sel", y))
+                t = recv(other)
+                print(t[0], recv(t[1]))
+    close(src)
+    send(src, Job(1, answers))
+    print("unreached")
+
+# @case chan_member_nested
+"""Channels in a struct inside a struct, and in a List of structs (one of
+them twice): every one is counted"""
+
+struct Inner:
+    """holds a channel"""
+    c: Chan[int]
+
+struct Outer:
+    """holds a struct that holds a channel, and a list of them"""
+    tag: str
+    inner: Inner
+    more: List[Inner]
+
+task mk(up: Chan[Outer]) -> None:
+    """mints three channels, sends them up nested, ends"""
+    a: Chan[int] = Chan()
+    b: Chan[int] = Chan()
+    c: Chan[int] = Chan()
+    send(a, 1)
+    send(b, 20)
+    send(c, 300)
+    send(up, Outer("o", Inner(a), [Inner(b), Inner(c), Inner(b)]))
+
+task main() -> None:
+    """m"""
+    up: Chan[Outer] = Chan()
+    with Domain() as dom:
+        spawn mk(up) inside dom
+    o = recv(up)
+    send(o.more[2].c, 4000)
+    a = recv(o.inner.c) + recv(o.more[0].c)
+    print(o.tag, a + recv(o.more[1].c) + recv(o.more[2].c))
+
+# @case chan_member_gen
+"""A generator sends channels it minted inside structs; they outlive it"""
+
+struct Box:
+    """a channel"""
+    c: Chan[int]
+
+task gen(up: Chan[Box], n: int) -> yields int:
+    """yields n values, handing a boxed channel up at each"""
+    for i in range(n):
+        c: Chan[int] = Chan()
+        send(c, i * 3)
+        send(up, Box(c))
+        yield i
+
+task main() -> None:
+    """m"""
+    up: Chan[Box] = Chan()
+    mut s = 0
+    for v in gen(up, 3):
+        s = s + v
+    a = recv(up)
+    b = recv(up)
+    c = recv(up)
+    print(s, recv(a.c), recv(b.c), recv(c.c))
+
+# @case chan_member_list
+"""Channels in a List element: each slot is shared by a counted reference
+in the envelope, so they outlive a minter that has ended"""
+
+task mk(up: Chan[List[Chan[int]]]) -> None:
+    """sends a list of channels it minted, ends"""
+    a: Chan[int] = Chan()
+    b: Chan[int] = Chan()
+    send(a, 1)
+    send(b, 2)
+    send(up, [a, b])
+
+task main() -> None:
+    """m"""
+    up: Chan[List[Chan[int]]] = Chan()
+    with Domain() as dom:
+        spawn mk(up) inside dom
+    xs = recv(up)
+    print(recv(xs[0]) + recv(xs[1]))
+
+# @case chan_member_containers
+"""A Dict value, a nested List, a List of tuples and a struct's List and
+Dict fields hold channels inside a channel element; a list sent and never
+received is released with the channel; a nested list crosses a spawn"""
+
+struct Hub:
+    """a hub keeping channels in a list and a dict"""
+    all: List[Chan[int]]
+    by: Dict[str, Chan[int]]
+
+task mkd(up: Chan[Dict[str, Chan[int]]]) -> None:
+    """sends a dict of channels"""
+    a: Chan[int] = Chan()
+    send(a, 40)
+    d: Dict[str, Chan[int]] = {"x": a}
+    send(up, d)
+
+task mkn(up: Chan[List[List[Chan[int]]]]) -> None:
+    """nested lists"""
+    a: Chan[int] = Chan()
+    send(a, 50)
+    send(up, [[a], [a, a]])
+
+task mkt(up: Chan[List[Tuple[int, Chan[int]]]]) -> None:
+    """list of tuples"""
+    a: Chan[int] = Chan()
+    send(a, 60)
+    send(up, [(1, a)])
+
+task mkh(up: Chan[Hub]) -> None:
+    """a struct with containers of channels"""
+    a: Chan[int] = Chan()
+    send(a, 70)
+    send(up, Hub([a], {"h": a}))
+
+task lonely(up: Chan[List[Chan[int]]]) -> None:
+    """sent, never received"""
+    a: Chan[int] = Chan()
+    send(a, 99)
+    send(up, [a, a])
+
+task use(xs: List[List[Chan[int]]]) -> int:
+    """a nested list of channels as a spawn argument"""
+    return recv(xs[0][0])
+
+task main() -> None:
+    """m"""
+    upd: Chan[Dict[str, Chan[int]]] = Chan()
+    upn: Chan[List[List[Chan[int]]]] = Chan()
+    upt: Chan[List[Tuple[int, Chan[int]]]] = Chan()
+    uph: Chan[Hub] = Chan()
+    lone: Chan[List[Chan[int]]] = Chan()
+    with Domain() as dom:
+        spawn mkd(upd) inside dom
+        spawn mkn(upn) inside dom
+        spawn mkt(upt) inside dom
+        spawn mkh(uph) inside dom
+        spawn lonely(lone) inside dom
+    d = recv(upd)
+    mut s = recv(d["x"])
+    n = recv(upn)
+    send(n[1][1], 5)
+    s += recv(n[1][0])
+    t = recv(upt)
+    s += recv(t[0][1])
+    h = recv(uph)
+    s += recv(h.all[0])
+    send(h.by["h"], 1)
+    s += recv(h.by["h"])
+    print(s)
+    c: Chan[int] = Chan()
+    send(c, 8)
+    with Domain() as dom:
+        f = spawn use([[c]]) inside dom
+        print(await f)
+
+# @case chan_member_spawn_arg
+"""Containers of channels are shared, not counted, into a child: a struct
+with a List and a Dict of channels as a spawn argument, and a protocol
+receiver whose satisfier holds a List of channels and parks on it"""
+
+protocol Source:
+    def get(self) -> int
+
+struct Feed:
+    """a feed over channels in a list"""
+    cs: List[Chan[int]]
+
+    def get(self) -> int:
+        """parks on the first channel"""
+        return recv(self.cs[0])
+
+task pull(s: Source) -> int:
+    """calls the parking method on the received protocol value"""
+    return s.get()
+
+task use(h: Hub) -> int:
+    """a struct with container fields as a spawn argument"""
+    return recv(h.all[0]) + recv(h.by["h"])
+
+struct Hub:
+    """a hub keeping channels in a list and a dict"""
+    all: List[Chan[int]]
+    by: Dict[str, Chan[int]]
+
+task main() -> None:
+    """m"""
+    c: Chan[int] = Chan()
+    send(c, 5)
+    send(c, 6)
+    send(c, 7)
+    with Domain() as dom:
+        f = spawn pull(Feed([c])) inside dom
+        print(await f)
+        g = spawn use(Hub([c], {"h": c})) inside dom
+        print(await g)
+
+# @case chan_member_tuple_field
+"""A reply channel in a TUPLE field of a struct element: answered, handed
+up by a minter that ends, and sent and never received"""
+
+struct Req:
+    """a request with its reply channel inside a tuple field"""
+    t: Tuple[int, Chan[int]]
+    name: str
+
+task server(reqs: Chan[Req], k: int) -> None:
+    """answers k requests"""
+    mut i = 0
+    while i < k:
+        r = recv(reqs)
+        send(r.t[1], r.t[0] + 100)
+        i += 1
+
+task minter(up: Chan[Req]) -> int:
+    """mints, queues, sends up in a struct's tuple field, ends"""
+    a: Chan[int] = Chan()
+    send(a, 5)
+    send(a, 6)
+    send(up, Req((1, a), "m"))
+    return 1
+
+task take(r: Req) -> int:
+    """reads a request handed as a spawn argument"""
+    send(r.t[1], 77)
+    return r.t[0]
+
+task main() -> None:
+    """m"""
+    reqs: Chan[Req] = Chan()
+    mine: Chan[int] = Chan()
+    with Domain() as dom:
+        spawn server(reqs, 2) inside dom
+        send(reqs, Req((1, mine), "a"))
+        send(reqs, Req((2, mine), "b"))
+    print(recv(mine), recv(mine))
+    up: Chan[Req] = Chan()
+    mut r = 0
+    with Domain() as dom:
+        f = spawn minter(up) inside dom
+        r = await f
+    got = recv(up)
+    a = recv(got.t[1])
+    b = recv(got.t[1])
+    send(got.t[1], 7)
+    print(r, got.name, got.t[0], a, b, recv(got.t[1]))
+    lone: Chan[Req] = Chan()
+    c: Chan[int] = Chan()
+    send(c, 9)
+    send(lone, Req((4, c), "lone"))
+    c2: Chan[int] = Chan()
+    with Domain() as dom:
+        g = spawn take(Req((3, c2), "arg")) inside dom
+        print(await g)
+    print(recv(c2))
+
+# @case chan_member_tuple_minter_ends
+"""A child mints a channel, sends it up in a tuple position and ENDS; the
+parent drains it, then sends and receives on it again"""
+
+task minter(up: Chan[Tuple[int, Chan[int]]]) -> int:
+    """mints, queues two values, sends the channel up in a tuple, ends"""
+    a: Chan[int] = Chan()
+    send(a, 5)
+    send(a, 6)
+    send(up, (1, a))
+    return 1
+
+task main() -> None:
+    """m"""
+    up: Chan[Tuple[int, Chan[int]]] = Chan()
+    mut r = 0
+    with Domain() as dom:
+        f = spawn minter(up) inside dom
+        r = await f
+    t = recv(up)
+    a = recv(t[1])
+    b = recv(t[1])
+    send(t[1], 7)
+    print(r, t[0], a, b, recv(t[1]))
+
+# @case chan_enum_char_elem
+"""An enum and a char as channel elements (gitea #1333): sent and received
+by value in a for over a channel, a struct method, a match subject, a
+request channel's request and reply, an optional, a tuple position, a select
+arm, a bounded channel, and a recv inside a call argument and a list"""
+enum Color:
+    RED
+    GREEN
+    BLUE
+
+struct Box:
+    """holds a channel"""
+    out: Chan[Color]
+
+    def put(self, c: Color) -> None:
+        """sends from a method"""
+        send(self.out, c)
+
+task names(src: Chan[char]) -> str:
+    """for over a char channel"""
+    mut s = ""
+    for ch in src:
+        s = s + str(ch)
+    return s
+
+task server(inbox: Chan[Color, char], n: int) -> None:
+    """answers a color with its initial"""
+    for _ in range(n):
+        c = recv(inbox)
+        match c:
+            case Color.RED:
+                reply(inbox, 'r')
+            case Color.GREEN:
+                reply(inbox, 'g')
+            case _:
+                reply(inbox, 'b')
+
+task opt(c: Chan[Color | None], d: Chan[char | None]) -> int:
+    """optionals"""
+    send(c, Color.BLUE)
+    send(c, None)
+    send(d, 'z')
+    send(d, None)
+    return 4
+
+task tag(c: Color, k: int) -> int:
+    """an enum argument"""
+    return int(c) + k
+
+task tup(c: Chan[Tuple[Color, char]]) -> int:
+    """tuple position"""
+    send(c, (Color.RED, 'q'))
+    return 5
+
+task main() -> None:
+    """m"""
+    cs: Chan[Color] = Chan()
+    b = Box(cs)
+    src: Chan[char] = Chan()
+    with Domain() as dom:
+        f = spawn names(src) inside dom
+        for ch in ['a', 'b', 'c']:
+            send(src, ch)
+        close(src)
+        print(await f)
+    b.put(Color.GREEN)
+    match recv(cs):
+        case Color.GREEN:
+            print("green")
+        case _:
+            print("other")
+    inbox: Chan[Color, char] = Chan()
+    with Domain() as d2:
+        s = spawn server(inbox, 2) inside d2
+        r1: char = ask(inbox, Color.RED)
+        r2: char = ask(inbox, Color.BLUE)
+        print(r1, r2)
+    oc: Chan[Color | None] = Chan()
+    od: Chan[char | None] = Chan()
+    tc: Chan[Tuple[Color, char]] = Chan()
+    with Domain() as d3:
+        g = spawn opt(oc, od) inside d3
+        h = spawn tup(tc) inside d3
+        o1 = recv(oc)
+        o2 = recv(oc)
+        p1 = recv(od)
+        p2 = recv(od)
+        print(o1, o2, p1, p2)
+        t = recv(tc)
+        rg = await g
+        rh = await h
+        print(t[0], t[1], rg, rh)
+    with Domain() as d4:
+        k = spawn tup(tc) inside d4
+        select:
+            case v = await k:
+                w = recv(tc)
+                cc: Chan[Color] = Chan(cap=1)
+                send(cc, w[0])
+                print("sel", v, recv(cc))
+    c2: Chan[Color] = Chan(cap=2)
+    send(c2, Color.RED)
+    send(c2, Color.BLUE)
+    x = recv(c2)
+    y = recv(c2)
+    print(x == Color.RED, y, int(y))
+    c3: Chan[Color] = Chan(cap=2)
+    send(c3, Color.GREEN)
+    send(c3, Color.RED)
+    xs = [recv(c3), recv(c3)]
+    send(c3, Color.BLUE)
+    print(xs, tag(recv(c3), 1))

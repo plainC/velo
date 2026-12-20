@@ -1,0 +1,1213 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `websocket` standard-library module: RFC 6455 WebSockets over a plain
+# TCP `Socket` (gitea #206 S1; docs/websocket-design.md, DEC-206-1..13).
+#
+# Ordinary velo over `bytes`, embedded into the binary at build time (see
+# cmake/embed_velo.cmake). The frame codec is PURE (`_frame_needed`,
+# `_decode_frame`, `_encode_frame` take and return `bytes`, no I/O), so it is
+# unit-testable without a socket; the `ws_*` tasks are the I/O around it.
+#
+# THE SHAPE IS DICTATED BY THREE MEASURED CODEGEN FENCES (design §7), not by
+# taste, because new surface must lower natively (no VM-only feature):
+#   1. a struct HOLDING a `Socket` does not cross a parking call, so there is
+#      no `WebSocket` object with `recv`/`send` methods (S4 adds one as sugar
+#      over these functions) -- the API is FREE FUNCTIONS over a BORROWED
+#      `Socket`, R11's `sock_` precedent with a `ws_` prefix;
+#   2. a SUM ok-half does not cross the await, so a received message is ONE
+#      struct, `WsMessage`, with an int `kind` (TEXT / BINARY / CLOSE);
+#   3. a `!`-propagated parking call only lowers at a task's top level, so
+#      `ws_recv` is ONE inline read loop around the pure codec (the shape
+#      `http._handle_conn` takes for the same reason) and every parking result
+#      is bound, then `match`ed.
+# (A `Socket` RESULT does cross a parking call since gitea #238, which is
+# what lets `ws_connect` dial, handshake and hand back the socket.)
+#
+# STATELESS ACROSS CALLS: `ws_recv` asks `sock_read_bytes` for exactly the
+# bytes the frame at hand still needs, and a read never returns more than it
+# was asked for, so nothing read ahead is ever left over between calls. The
+# handler therefore holds no codec state -- a borrowed socket is all a session
+# needs (design §4.2).
+#
+# ROLES: a server never masks what it sends and requires masked frames; a
+# client always masks and requires unmasked ones (RFC 6455 §5.1). The defaults
+# (`mask=False`, `expect_masked=True`) are the server's; a client passes the
+# other value (DEC-206-9). A client's mask keys and handshake nonce come from
+# `secrets` (OS entropy), as §10.3 requires.
+#
+# WHAT `ws_recv` AUTOMATES (DEC-206-7): it answers every ping with a pong,
+# swallows unsolicited pongs, assembles fragmented messages, echoes a Close,
+# and on a protocol violation SENDS the matching Close itself before failing
+# -- one place for "fail the WebSocket connection" (RFC 6455 §7.1.7).
+"""RFC 6455 WebSockets over a borrowed TCP Socket: a pure frame codec plus
+ws_recv / ws_send_text / ws_send_binary / ws_ping / ws_close / ws_connect,
+and their wss (TLS) twins ws_recv_tls ... ws_connect_tls.
+
+@author Velo"""
+
+from datetime import monotonic_ns
+from secrets import randbits
+from http import accept_key
+from base64 import b64encode
+from tls import TlsContext, TlsConn, TlsError, connect_tls, handshake_tls
+from tls import read_tls_bytes, write_tls_bytes, last_error_is_timeout
+from tls import close_conn as tls_close_conn
+
+# The message kinds a `WsMessage` carries are the RFC 6455 opcodes of the
+# three messages a caller ever sees (ALL_CAPS: they ARE the opcode table,
+# naming.md R83).
+# A text message: `WsMessage.text` holds it (valid UTF-8).
+const TEXT: int = 1
+# A binary message: `WsMessage.data` holds it.
+const BINARY: int = 2
+# The peer's Close (already echoed): `close_code` / `close_reason`.
+const CLOSE: int = 8
+
+# The two frame opcodes `ws_recv` consumes itself, and the continuation.
+const _CONT: int = 0
+const _PING: int = 9
+const _PONG: int = 10
+
+# The cap on one message's payload (a single frame AND the running total of
+# a fragmented one), in bytes -- `http.max_body_bytes`'s 1 MiB. Over it is a
+# 1009 decided from the frame HEADER, before any payload byte is read.
+const default_max_message_bytes: int = 1048576
+
+# Every `io_timeout` here is ms or None (no deadline), and 0 POLLS, the
+# socket calls' rule (`ws_recv`: only a message already there; a send: what
+# fits now); `ws_connect` / `ws_connect_tls` alone fault on 0, since a polled
+# connect fails (DEC-TIMEOUT-5). A negative one faults.
+#
+# How long `ws_recv` waits for the NEXT frame to start, in ms. Browsers do
+# not ping on their own, so a session that wants liveness pings on a timeout
+# (the recipe in `ws_recv`'s docstring).
+const default_recv_timeout_ms: int = 30000
+
+# The per-write bound of every send, in ms (`http.default_write_timeout_ms`).
+const default_send_timeout_ms: int = 30000
+
+# `ws_recv`'s whole-message bound, in ms, from the first byte of a message's
+# first frame to its FIN (pings in between do not re-arm it); past it the
+# connection fails with 1008. Per-read timeouts alone let a peer drip one
+# byte per read for ever (DEC-DOS-8, docs/dos-census.md row W5).
+const default_message_timeout_ms: int = 60000
+
+# The most control frames (pings and pongs) one `ws_recv` call takes before
+# it fails the connection with 1008; 0 is no cap (DEC-DOS-8, row W4).
+const default_max_control_frames: int = 64
+
+# How long `ws_recv(closing=True)` waits in all for the peer's Close, in ms
+# (DEC-DOS-8, row W5).
+const default_close_timeout_ms: int = 5000
+
+# The largest deadline in ms (the socket timeouts' uint32 range), so a
+# deadline in ns cannot overflow.
+const _max_timeout_ms: int = 4294967295
+
+# The longest control-frame payload RFC 6455 §5.5 allows.
+const _max_control_bytes: int = 125
+
+# The largest response head `ws_connect` reads (`http.max_header_bytes`).
+const _max_handshake_bytes: int = 8192
+# After a failing Close: what `_linger` drops at most, in bytes and in reads,
+# and how long each of its reads waits (at most the caller's own timeout).
+const _linger_max_bytes: int = 65536
+const _linger_max_reads: int = 8
+const _linger_read_ms: int = 2000
+
+# The most frames one message may arrive in (its first frame and its
+# continuations); one more fails the connection with 1009. Without it a
+# peer sending EMPTY continuations keeps `ws_recv` busy for ever, every
+# frame costing memory and none of it counted against the byte cap
+# (DEC-DOS-8, docs/dos-census.md row W3).
+const _max_message_frames: int = 1024
+
+# The longest frame HEAD: 2 bytes, an 8-byte length, a 4-byte mask key.
+const _max_frame_head: int = 14
+
+
+error struct WsError:
+    """A failed WebSocket operation. `close_code` is the RFC 6455 status
+    the library already SENT for it (1002 protocol error, 1007 invalid
+    UTF-8, 1009 message too big) or 0 when no Close applies; `io_code` is
+    the socket error (1504 read timeout, 1505 write timeout, another
+    IoError code, or 0). `close_code == 0 and io_code == 1504` is the one
+    NON-fatal case: `ws_recv` timed out between messages and the stream is
+    still usable. `close_code == 0 and io_code == 0` from `ws_recv` is a
+    peer that closed TCP without a Close frame (RFC 6455's 1006)."""
+    msg: str
+    close_code: int
+    io_code: int
+
+
+struct WsMessage:
+    """One complete message. `kind` is TEXT, BINARY or CLOSE; `text` is
+    set for TEXT, `data` for BINARY, `close_code` / `close_reason` for
+    CLOSE (1005 and "" when the peer's Close carried no code)."""
+    kind: int
+    text: str
+    data: bytes
+    close_code: int
+    close_reason: str
+
+
+struct _Frame:
+    """One decoded frame: the FIN bit, the opcode, the UNMASKED payload."""
+    fin: bool
+    opcode: int
+    payload: bytes
+
+
+task _is_control(opcode: int) -> bool:
+    """Close, ping and pong -- the opcodes with bit 3 set."""
+    return opcode >= 8
+
+
+task _frame_needed(buf: bytes, n: int, cap: int, expect_masked: bool) -> int ! WsError:
+    """How many MORE bytes complete the frame whose first `n` bytes are in
+    hand (0: it is complete), `buf` holding at least the first
+    `_max_frame_head` of them (all of them when fewer), deciding everything
+    a header can decide BEFORE a payload byte is asked for. With fewer than
+    the header's own bytes in hand it answers the bytes that finish the
+    header. Fails (close_code 1002) on
+    RSV bits (no extension is negotiated), an unknown opcode, a fragmented
+    or over-125-byte control frame, a mask bit that does not match the role
+    (`expect_masked`), or a 64-bit length with its top bit set; fails 1009
+    when a DATA frame's declared length is over `cap` -- an attacker's
+    2^63 length costs 10 bytes, not a read."""
+    if n < 2:
+        return 2 - n
+    b0: int = buf[0]
+    b1: int = buf[1]
+    if (b0 & 0x70) != 0:
+        fail WsError("RSV bits set without an extension", 1002, 0)
+    op: int = b0 & 0x0F
+    if not (op == _CONT or op == TEXT or op == BINARY or op == CLOSE or op == _PING or op == _PONG):
+        fail WsError("unknown opcode " + str(op), 1002, 0)
+    masked: bool = (b1 & 0x80) != 0
+    if masked != expect_masked:
+        if expect_masked:
+            fail WsError("an unmasked frame from a client", 1002, 0)
+        fail WsError("a masked frame from a server", 1002, 0)
+    len7: int = b1 & 0x7F
+    if _is_control(op):
+        if (b0 & 0x80) == 0:
+            fail WsError("a fragmented control frame", 1002, 0)
+        if len7 > _max_control_bytes:
+            fail WsError("a control frame over 125 bytes", 1002, 0)
+    mut head: int = 2
+    mut plen: int = len7
+    if len7 == 126:
+        head = 4
+        if n < head:
+            return head - n
+        plen = (buf[2] << 8) | buf[3]
+    elif len7 == 127:
+        head = 10
+        if n < head:
+            return head - n
+        if (buf[2] & 0x80) != 0:
+            fail WsError("a 64-bit length with its top bit set", 1002, 0)
+        plen = 0
+        mut i: int = 2
+        while i < 10:
+            plen = (plen << 8) | buf[i]
+            i = i + 1
+    if not _is_control(op) and plen > cap:
+        fail WsError("a message over " + str(cap) + " bytes", 1009, 0)
+    if masked:
+        head = head + 4
+    total: int = head + plen
+    if n >= total:
+        return 0
+    return total - n
+
+
+task _push_piece(mut pieces: List[bytes], data: bytes) -> None:
+    """Append `data`, then merge the last two pieces while the last is at
+    least half as long as the one before it. Each piece is then under half
+    the one before, so the list holds at most about log2(total) pieces; a
+    byte already held is copied only when its piece grows by half again, and
+    a new read at most once per piece it merges past: a frame read a byte at
+    a time, or in shrinking reads, costs O(n log n) time and O(n) memory,
+    never the O(n^2) of appending to the whole."""
+    pieces.append(data)
+    while len(pieces) >= 2 and 2 * len(pieces[len(pieces) - 1]) >= len(pieces[len(pieces) - 2]):
+        last: bytes = pieces.pop()
+        prev: bytes = pieces.pop()
+        pieces.append(prev + last)
+    return None
+
+
+task _join_bytes(parts: List[bytes]) -> bytes:
+    """`parts` concatenated, folded from the back: linear for a list
+    `_push_piece` built (each piece is under half the one before, so every
+    suffix is under twice its own first piece)."""
+    if len(parts) == 0:
+        return b""
+    mut out: bytes = parts[len(parts) - 1]
+    mut i: int = len(parts) - 2
+    while i >= 0:
+        out = parts[i] + out
+        i = i - 1
+    return out
+
+
+task _decode_frame(buf: bytes) -> _Frame:
+    """The frame `buf` holds, payload UNMASKED. `buf` is exactly one
+    complete frame that `_frame_needed` already accepted (it answered 0)."""
+    b0: int = buf[0]
+    b1: int = buf[1]
+    len7: int = b1 & 0x7F
+    mut pos: int = 2
+    mut plen: int = len7
+    if len7 == 126:
+        plen = (buf[2] << 8) | buf[3]
+        pos = 4
+    elif len7 == 127:
+        plen = 0
+        mut i: int = 2
+        while i < 10:
+            plen = (plen << 8) | buf[i]
+            i = i + 1
+        pos = 10
+    mut payload: bytes = b""
+    if (b1 & 0x80) != 0:
+        k0: int = buf[pos]
+        k1: int = buf[pos + 1]
+        k2: int = buf[pos + 2]
+        k3: int = buf[pos + 3]
+        pos = pos + 4
+        mut out: List[int] = []
+        mut j: int = 0
+        while j < plen:
+            m: int = j & 3
+            mut k: int = k0
+            if m == 1:
+                k = k1
+            elif m == 2:
+                k = k2
+            elif m == 3:
+                k = k3
+            out.append(buf[pos + j] ^ k)
+            j = j + 1
+        payload = bytes(out)
+    else:
+        payload = buf[pos:pos + plen]
+    return _Frame((b0 & 0x80) != 0, b0 & 0x0F, payload)
+
+
+task _encode_frame(fin: bool, opcode: int, payload: bytes, masked: bool,
+                   key: int) -> bytes:
+    """One frame on the wire: FIN + `opcode`, the shortest length form
+    (7-bit, 16-bit or 64-bit), and -- when `masked` -- the 4-byte mask key
+    `key` (its low 32 bits, big-endian) followed by the payload XORed with
+    it. RSV bits are always 0."""
+    n: int = len(payload)
+    mut out: List[int] = []
+    mut b0: int = opcode & 0x0F
+    if fin:
+        b0 = b0 | 0x80
+    out.append(b0)
+    mut mbit: int = 0
+    if masked:
+        mbit = 0x80
+    if n <= 125:
+        out.append(mbit | n)
+    elif n <= 65535:
+        out.append(mbit | 126)
+        out.append((n >> 8) & 0xFF)
+        out.append(n & 0xFF)
+    else:
+        out.append(mbit | 127)
+        mut sh: int = 56
+        while sh >= 0:
+            out.append((n >> sh) & 0xFF)
+            sh = sh - 8
+    if not masked:
+        return bytes(out) + payload
+    k0: int = (key >> 24) & 0xFF
+    k1: int = (key >> 16) & 0xFF
+    k2: int = (key >> 8) & 0xFF
+    k3: int = key & 0xFF
+    out.append(k0)
+    out.append(k1)
+    out.append(k2)
+    out.append(k3)
+    mut j: int = 0
+    while j < n:
+        m: int = j & 3
+        mut k: int = k0
+        if m == 1:
+            k = k1
+        elif m == 2:
+            k = k2
+        elif m == 3:
+            k = k3
+        out.append(payload[j] ^ k)
+        j = j + 1
+    return bytes(out)
+
+
+task _mask_key(masked: bool) -> int:
+    """A fresh 32-bit mask key from OS entropy when `masked` (a client; RFC
+    6455 §5.3 wants it unpredictable), else 0 (a server never masks)."""
+    if masked:
+        return randbits(32)
+    return 0
+
+
+task _close_payload(code: int, reason: str) -> bytes:
+    """A Close frame's payload: the 2-byte big-endian `code` then the UTF-8
+    `reason`, or nothing at all for code 1005 ("no status", never sent)."""
+    if code == 1005:
+        return b""
+    return bytes([(code >> 8) & 0xFF, code & 0xFF]) + reason.encode()
+
+
+task _close_code_ok(code: int) -> bool:
+    """Whether a RECEIVED Close may carry `code` (RFC 6455 §7.4): the
+    defined 1000-1003 and 1007-1014 (IANA registry), and the 3000-4999
+    library/application range. 1004/1005/1006/1015 are reserved and never
+    sent on the wire."""
+    if code >= 1000 and code <= 1003:
+        return True
+    if code >= 1007 and code <= 1014:
+        return True
+    return code >= 3000 and code <= 4999
+
+
+struct _Rx:
+    """`ws_recv`'s state between frames plus what the frame just decoded
+    asks for. `kind` is the fragmented message in progress (0: none), `have`
+    its bytes and `frames` its frames so far (the reader keeps the payloads
+    themselves); `reply` is a frame to send now (`b""`: nothing);
+    `verdict` is 0 (read on), 1 (return the `out_*` message) or 2 (fail with
+    `err` / `err_code`, after sending `reply`, the matching Close)."""
+    kind: int
+    have: int
+    frames: int
+    reply: bytes
+    verdict: int
+    out_kind: int
+    out_text: str
+    out_data: bytes
+    out_code: int
+    out_reason: str
+    err: str
+    err_code: int
+
+
+task _rx_new() -> _Rx:
+    """The state before the first frame of a `ws_recv` call."""
+    return _Rx(0, 0, 0, b"", 0, 0, "", b"", 0, "", "", 0)
+
+
+task _rx_on(kind: int, have: int, frames: int, reply: bytes) -> _Rx:
+    """Read on, with this message state and (maybe) a frame to send."""
+    return _Rx(kind, have, frames, reply, 0, 0, "", b"", 0, "", "", 0)
+
+
+task _rx_done(reply: bytes, kind: int, text: str, data: bytes, code: int,
+              reason: str) -> _Rx:
+    """Return this message (after sending `reply`, if any)."""
+    return _Rx(0, 0, 0, reply, 1, kind, text, data, code, reason, "", 0)
+
+
+task _close_frame(code: int, we_mask: bool) -> bytes:
+    """A Close frame carrying `code` (no reason), masked when `we_mask`."""
+    return _encode_frame(True, CLOSE, _close_payload(code, ""), we_mask,
+                         _mask_key(we_mask))
+
+
+task _rx_fail(err: str, code: int, we_mask: bool) -> _Rx:
+    """Fail with `code`, sending the matching Close first."""
+    return _Rx(0, 0, 0, _close_frame(code, we_mask), 2, 0, "", b"", 0, "",
+               err, code)
+
+
+task _step(rx: _Rx, f: _Frame, whole: bytes, we_mask: bool,
+         closing: bool) -> _Rx:
+    """What ONE decoded frame `f` does to the receive state `rx` -- the
+    whole of RFC 6455's per-frame receive rules, with no I/O, so the plain
+    and the TLS reader (`ws_recv`, `ws_recv_tls`) share one copy: a ping is
+    answered with a pong carrying its payload; a pong is swallowed; a Close
+    is checked (a 1-byte payload or a reserved code is 1002, a non-UTF-8
+    reason 1007), echoed unless `closing`, and returned; a data frame
+    extends or starts the message (a continuation with none in progress, or
+    a new data frame inside one, is 1002; a message in more than
+    `_max_message_frames` frames is 1009) and a FIN returns it, or drops it
+    when `closing`: `whole` is then the message's payload, every frame's
+    joined by the reader (a TEXT message that is not UTF-8 is 1007)."""
+    if f.opcode == _PING:
+        return _rx_on(rx.kind, rx.have, rx.frames,
+                      _encode_frame(True, _PONG, f.payload, we_mask,
+                                    _mask_key(we_mask)))
+    if f.opcode == _PONG:
+        return _rx_on(rx.kind, rx.have, rx.frames, b"")
+    if f.opcode == CLOSE:
+        mut code: int = 1005
+        mut reason: str = ""
+        pl: int = len(f.payload)
+        if pl == 1:
+            return _rx_fail("an invalid Close frame", 1002, we_mask)
+        if pl >= 2:
+            code = (f.payload[0] << 8) | f.payload[1]
+            if not _close_code_ok(code):
+                return _rx_fail("an invalid Close frame", 1002, we_mask)
+            match f.payload[2:pl].decode():
+                case ValueError(rt, rc):
+                    return _rx_fail("an invalid Close frame", 1007, we_mask)
+                case rtext:
+                    reason = rtext
+        mut echo: bytes = b""
+        if not closing:
+            echo = _close_frame(code, we_mask)
+        return _rx_done(echo, CLOSE, "", b"", code, reason)
+    if f.opcode == _CONT and rx.kind == 0:
+        return _rx_fail("a continuation frame with no message in progress",
+                        1002, we_mask)
+    if f.opcode != _CONT and rx.kind != 0:
+        return _rx_fail("a new data frame inside a fragmented message", 1002,
+                        we_mask)
+    mut kind: int = rx.kind
+    if f.opcode != _CONT:
+        kind = f.opcode
+    frames: int = rx.frames + 1
+    if frames > _max_message_frames:
+        return _rx_fail("a message in over " + str(_max_message_frames)
+                        + " frames", 1009, we_mask)
+    if not f.fin:
+        return _rx_on(kind, rx.have + len(f.payload), frames, b"")
+    if kind == TEXT:
+        match whole.decode():
+            case ValueError(tt, tc):
+                return _rx_fail("a TEXT message that is not UTF-8", 1007,
+                                we_mask)
+            case text:
+                if not closing:
+                    return _rx_done(b"", TEXT, text, b"", 0, "")
+    elif not closing:
+        return _rx_done(b"", BINARY, "", whole, 0, "")
+    # After our own Close a data message is checked and dropped, so only the
+    # peer's Close (or `close_timeout`) ends the call (DEC-DOS-8, row W5).
+    return _rx_new()
+
+
+task _rx_cap(rx: _Rx, max_message_bytes: int) -> int:
+    """The most bytes the next DATA frame may declare: the whole budget, or
+    what a fragmented message in progress has left of it."""
+    if rx.kind != 0:
+        return max_message_bytes - rx.have
+    return max_message_bytes
+
+
+task _head_of(head: bytes, data: bytes) -> bytes:
+    """`head` extended by the start of `data` up to `_max_frame_head` bytes."""
+    room: int = _max_frame_head - len(head)
+    if room <= 0:
+        return head
+    if len(data) <= room:
+        return head + data
+    return head + data[0:room]
+
+
+task _collect_payload(mut parts: List[bytes], f: _Frame) -> bytes:
+    """Collect a data frame's payload into `parts`; at its message's FIN the
+    whole payload (and `parts` emptied), else `b""`. A control frame leaves
+    `parts` alone."""
+    if _is_control(f.opcode):
+        return b""
+    _push_piece(parts, f.payload)
+    if not f.fin:
+        return b""
+    whole: bytes = _join_bytes(parts)
+    parts.clear()
+    return whole
+
+
+task _linger(s: Socket, io_timeout: int | None) -> None:
+    """Half-close `s` after the Close that fails the connection, then drop what
+    the peer still sends until it closes, a read times out, or
+    `_linger_max_bytes` or `_linger_max_reads` are reached. Bytes left unread make the caller's
+    `close(s)` a reset, and a reset can discard the Close before the peer
+    reads it (Windows always does)."""
+    sock_shutdown_write(s)
+    mut wait_ms: int = _linger_read_ms
+    if io_timeout is not None and io_timeout < wait_ms:
+        wait_ms = io_timeout
+    mut drained: int = 0
+    mut reads: int = 0
+    mut more: bool = True
+    while more and drained < _linger_max_bytes and reads < _linger_max_reads:
+        reads = reads + 1
+        got = sock_read_bytes(s, _linger_max_bytes - drained, timeout=wait_ms)
+        match got:
+            case IoError(gpath, gcode):
+                more = False
+            case data:
+                if len(data) == 0:
+                    more = False
+                drained = drained + len(data)
+    return None
+
+
+task _due_after(ms: int | None) -> int:
+    """`monotonic_ns()` plus `ms` (at most `_max_timeout_ms`), or 0 (no
+    deadline) for None."""
+    if ms is None:
+        return 0
+    return monotonic_ns() + min(max(ms, 0), _max_timeout_ms) * 1000000
+
+
+task _passed(due: int) -> bool:
+    """Whether `due` (`_due_after`'s, 0 = none) has passed."""
+    return due != 0 and monotonic_ns() >= due
+
+
+task _cut(wait: int | None, due: int) -> int | None:
+    """`wait` (ms, None = no bound) cut to the ms left before `due` (0 = none),
+    rounded up, so it is 0 only once `due` has passed."""
+    if due == 0:
+        return wait
+    rem: int = due - monotonic_ns()
+    mut left: int = 0
+    if rem > 0:
+        left = (rem + 999999) // 1000000
+    if wait is None:
+        return left
+    return min(wait, left)
+
+
+task _check_recv_knobs(message_timeout: int | None, max_control_frames: int,
+                       close_timeout: int | None, name: str) -> None:
+    """Fault on a `message_timeout` of 0 or less (every message would be
+    late), a negative `max_control_frames` or a negative `close_timeout`
+    (0 polls for a Close already there)."""
+    if message_timeout is not None and message_timeout <= 0:
+        fault("websocket." + name + "(): message_timeout must be positive or None")
+    if max_control_frames < 0:
+        fault("websocket." + name + "(): max_control_frames must be >= 0")
+    if close_timeout is not None and close_timeout < 0:
+        fault("websocket." + name + "(): close_timeout must be >= 0 or None")
+
+
+task _too_many_controls(f: _Frame, count: int, cap: int) -> bool:
+    """Whether `f`, a ping or pong that makes `count` control frames in one
+    `ws_recv` call, goes past `cap` (0 = no cap). The Close is not counted:
+    it ends the call."""
+    if f.opcode != _PING and f.opcode != _PONG:
+        return False
+    return cap > 0 and count > cap
+
+
+@positive[message_timeout]
+task ws_recv(s: Socket, io_timeout: int | None = default_recv_timeout_ms,
+             max_message_bytes: int = default_max_message_bytes,
+             expect_masked: bool = True,
+             closing: bool = False,
+             message_timeout: int | None = default_message_timeout_ms,
+             max_control_frames: int = default_max_control_frames,
+             close_timeout: int | None = default_close_timeout_ms) -> WsMessage ! WsError:
+    """Read ONE COMPLETE MESSAGE off `s`. Assembles fragmented messages,
+    answers each ping with a pong (same payload), swallows pongs, and
+    returns TEXT / BINARY, or CLOSE after ECHOING the peer's Close (RFC 6455
+    §5.5.1; the caller then simply returns and the connection is closed).
+
+    A protocol violation SENDS the matching Close, shuts down this side's
+    writes and reads what the peer still sends until it closes (bounded),
+    then fails with its code:
+    1002 (see `_frame_needed`, plus a continuation with no message in
+    progress, a new data frame inside one, a Close payload of 1 byte or
+    with a reserved code), 1007 (a TEXT message or Close reason that is not
+    UTF-8), 1008 (more than `max_control_frames` pings and pongs in this
+    call, 0 = no cap; or a message not complete within `message_timeout`,
+    `io_code` 1504), 1009 (over `max_message_bytes`, a frame or the
+    assembled total, or a message in more than 1024 frames).
+
+    `io_timeout` bounds each read. Timing out before the next message has
+    sent a single byte is NOT fatal: `WsError(_, 0, 1504)`, nothing is sent,
+    and the stream is still aligned -- ping and read again, or give up.
+    Timing out mid-message is fatal (1002 sent, `io_code` 1504), so a
+    `io_timeout=0` poll that finds part of a message ends the session. A peer
+    that closes TCP without a Close fails `WsError(_, 0, 0)`.
+    `message_timeout` (ms, or None for no bound; 0 or less faults) bounds a
+    whole message from its first byte to its FIN. `max_control_frames` counts
+    per call, keep-alive pings included, so a long untimed wait for the next
+    message may end in 1008 on a pinging client: read with a finite
+    `io_timeout` and call again.
+
+    Liveness recipe (design §6.1):
+        match ws_recv(s, io_timeout=30000):
+            case WsError(m, cc, io):
+                if io == 1504 and cc == 0 and not pinged: ws_ping(s) ...
+            case msg: ...
+    `expect_masked` is the role: True (default) on a server, False on a
+    client (which passes `mask=True` to every send). `closing=True` says
+    this side already SENT its Close (`ws_close`) and is now reading for
+    the peer's answer: the peer's Close is returned but NOT echoed (RFC 6455
+    §5.5.1 asks for a reply only from an endpoint that has not sent one),
+    data messages are read and DROPPED, and the whole call is bounded by
+    `close_timeout` (ms, None = no bound): past it, the first read that
+    finds nothing or the first frame that is not the Close fails
+    `WsError(_, 0, 1504)`, so 0 polls for a Close that is the next frame."""
+    _check_recv_knobs(message_timeout, max_control_frames, close_timeout,
+                      "ws_recv")
+    # Our own frames are masked exactly when the peer's must not be.
+    we_mask: bool = not expect_masked
+    # The frame being read arrives in `pieces` (`have` bytes, the first
+    # `_max_frame_head` of them also in `head`); the message's payloads so
+    # far are `parts`. Each is joined once, when complete.
+    mut head: bytes = b""
+    mut pieces: List[bytes] = []
+    mut have: int = 0
+    mut parts: List[bytes] = []
+    mut rx: _Rx = _rx_new()
+    # `due` is the message's deadline (0: no message under way), armed by its
+    # first byte; `close_due` the whole call's when `closing`.
+    mut due: int = 0
+    mut close_due: int = 0
+    if closing:
+        close_due = _due_after(close_timeout)
+    mut controls: int = 0
+    while True:
+        need = _frame_needed(head, have, _rx_cap(rx, max_message_bytes),
+                             expect_masked)
+        match need:
+            case WsError(nm, ncode, nio):
+                refused = sock_write_bytes(s, _close_frame(ncode, we_mask), timeout=io_timeout)
+                _linger(s, io_timeout)
+                fail WsError(nm, ncode, 0)
+            case more:
+                if more > 0:
+                    if _passed(due):
+                        late = sock_write_bytes(s, _close_frame(1008, we_mask), timeout=io_timeout)
+                        _linger(s, io_timeout)
+                        fail WsError("a message took over message_timeout", 1008, 1504)
+                    got = sock_read_bytes(s, more, timeout=_cut(_cut(io_timeout, due), close_due))
+                    match got:
+                        case IoError(gpath, gcode):
+                            # The close wait is judged only here and at a
+                            # frame's end, so `close_timeout=0` still reads
+                            # what is already there.
+                            if gcode == 1504 and _passed(close_due):
+                                fail WsError("timed out waiting for the peer's Close", 0, 1504)
+                            # A cut read that timed out at `due` is failed by
+                            # the check above, on the next turn.
+                            if gcode != 1504 or not _passed(due):
+                                if gcode == 1504 and have == 0 and rx.kind == 0:
+                                    fail WsError("timed out waiting for a message", 0, 1504)
+                                if gcode == 1504:
+                                    stuck = sock_write_bytes(s, _close_frame(1002, we_mask), timeout=io_timeout)
+                                    _linger(s, io_timeout)
+                                    fail WsError("timed out inside a frame", 1002, 1504)
+                                fail WsError("read failed", 0, gcode)
+                        case data:
+                            if len(data) == 0:
+                                fail WsError("the peer closed the connection without a Close", 0, 0)
+                            if due == 0:
+                                due = _due_after(message_timeout)
+                            _push_piece(pieces, data)
+                            have = have + len(data)
+                            head = _head_of(head, data)
+                else:
+                    f: _Frame = _decode_frame(_join_bytes(pieces))
+                    head = b""
+                    pieces = []
+                    have = 0
+                    if _is_control(f.opcode):
+                        controls = controls + 1
+                    if _too_many_controls(f, controls, max_control_frames):
+                        flood = sock_write_bytes(s, _close_frame(1008, we_mask), timeout=io_timeout)
+                        _linger(s, io_timeout)
+                        fail WsError("over " + str(max_control_frames) + " control frames in one call", 1008, 0)
+                    rx = _step(rx, f, _collect_payload(parts, f), we_mask,
+                               closing)
+                    if rx.kind == 0:
+                        due = 0
+                    if len(rx.reply) > 0:
+                        sent = sock_write_bytes(s, rx.reply, timeout=io_timeout)
+                    if rx.verdict == 1:
+                        return WsMessage(rx.out_kind, rx.out_text, rx.out_data, rx.out_code, rx.out_reason)
+                    if rx.verdict == 2:
+                        _linger(s, io_timeout)
+                        fail WsError(rx.err, rx.err_code, 0)
+                    if _passed(close_due):
+                        fail WsError("timed out waiting for the peer's Close", 0, 1504)
+    return WsMessage(0, "", b"", 0, "")
+
+
+task ws_send_text(s: Socket, text: str, io_timeout: int | None = default_send_timeout_ms,
+                  mask: bool = False) -> int ! WsError:
+    """Send `text` as ONE TEXT frame (no outgoing fragmentation). Returns the
+    bytes written; a write failure or timeout fails `WsError(_, 0, code)`
+    (1505 for the timeout). `mask` is the role: False on a server (RFC 6455
+    §5.1 forbids it), True on a client (required)."""
+    w = sock_write_bytes(s, _encode_frame(True, TEXT, text.encode(), mask, _mask_key(mask)), timeout=io_timeout)
+    match w:
+        case IoError(wpath, wcode):
+            fail WsError("send failed", 0, wcode)
+        case n:
+            return n
+
+
+task ws_send_binary(s: Socket, data: bytes, io_timeout: int | None = default_send_timeout_ms,
+                    mask: bool = False) -> int ! WsError:
+    """Send `data` as ONE BINARY frame; otherwise `ws_send_text`."""
+    w = sock_write_bytes(s, _encode_frame(True, BINARY, data, mask, _mask_key(mask)), timeout=io_timeout)
+    match w:
+        case IoError(wpath, wcode):
+            fail WsError("send failed", 0, wcode)
+        case n:
+            return n
+
+
+task ws_ping(s: Socket, data: bytes = b"", io_timeout: int | None = default_send_timeout_ms,
+             mask: bool = False) -> int ! WsError:
+    """Send a ping carrying `data` (at most 125 bytes, RFC 6455 §5.5; more
+    fails `WsError(_, 0, 0)` and sends nothing). The peer's pong is
+    swallowed by the next `ws_recv`."""
+    if len(data) > _max_control_bytes:
+        fail WsError("a ping payload over 125 bytes", 0, 0)
+    w = sock_write_bytes(s, _encode_frame(True, _PING, data, mask, _mask_key(mask)), timeout=io_timeout)
+    match w:
+        case IoError(wpath, wcode):
+            fail WsError("send failed", 0, wcode)
+        case n:
+            return n
+
+
+task ws_close(s: Socket, code: int = 1000, reason: str = "",
+              io_timeout: int | None = default_send_timeout_ms,
+              mask: bool = False) -> int ! WsError:
+    """Send a Close carrying `code` and `reason` and RETURN -- this does not
+    wait for the peer's echo. A session that wants it reads it with ONE
+    `ws_recv(s, closing=True)`, which drops data still in flight, does not
+    answer the echo with a second Close and waits at most its
+    `close_timeout`; one that simply returns lets the server
+    close TCP, the posture RFC 6455 §7.1.1 asks of a server. `code` must be
+    sendable (1000-1003, 1007-1014, 3000-4999) and `reason` at most 123
+    bytes of UTF-8; otherwise this fails `WsError(_, 0, 0)` and sends
+    nothing."""
+    if not _close_code_ok(code):
+        fail WsError("close code " + str(code) + " may not be sent", 0, 0)
+    payload: bytes = _close_payload(code, reason)
+    if len(payload) > _max_control_bytes:
+        fail WsError("a close reason over 123 bytes", 0, 0)
+    w = sock_write_bytes(s, _encode_frame(True, CLOSE, payload, mask, _mask_key(mask)), timeout=io_timeout)
+    match w:
+        case IoError(wpath, wcode):
+            fail WsError("send failed", 0, wcode)
+        case n:
+            return n
+
+
+task _nonce() -> str:
+    """A fresh `Sec-WebSocket-Key`: 16 bytes of OS entropy, base64 (RFC 6455
+    §4.1 -- 24 characters)."""
+    mut raw: List[int] = []
+    mut i: int = 0
+    while i < 16:
+        raw.append(randbits(8))
+        i = i + 1
+    return b64encode(bytes(raw))
+
+
+task _handshake_status(head: str) -> int:
+    """The status code of the response head `head` (`HTTP/1.1 101 ...`), or
+    0 when the status line is not one."""
+    eol: int = head.find("\r\n")
+    if eol < 0:
+        return 0
+    parts: List[str] = head[0:eol].split(" ")
+    if len(parts) < 2 or parts[0] != "HTTP/1.1":
+        return 0
+    match int(parts[1]):
+        case ValueError(t, c):
+            return 0
+        case v:
+            return v
+
+
+task _head_header(head: str, name: str) -> str:
+    """The value of header `name` (lowercase) in the response head `head`,
+    whitespace-trimmed, or "" when it is absent."""
+    for line in head.split("\r\n"):
+        colon: int = line.find(":")
+        if colon > 0 and line[0:colon].strip().lower() == name:
+            return line[colon + 1:len(line)].strip()
+    return ""
+
+
+task _upgrade_request(host: str, path: str, key: str) -> str:
+    """The client's opening-handshake request (RFC 6455 §4.1)."""
+    return ("GET " + path + " HTTP/1.1\r\nHost: " + host
+            + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            + "Sec-WebSocket-Key: " + key
+            + "\r\nSec-WebSocket-Version: 13\r\n\r\n")
+
+
+task _check_switch(head: str, key: str) -> int ! WsError:
+    """101 when the response head `head` switches to a WebSocket for `key`
+    (status 101, `Upgrade: websocket`, `Connection` listing `upgrade`, the
+    matching `Sec-WebSocket-Accept`); otherwise fails `WsError(<status line
+    or reason>, 0, 0)`. Pure: the plain and the TLS client share it."""
+    status: int = _handshake_status(head)
+    if status != 101:
+        fail WsError(head[0:head.find("\r\n")], 0, 0)
+    if _head_header(head, "upgrade").lower() != "websocket":
+        fail WsError("the 101 lacks Upgrade: websocket", 0, 0)
+    mut conn_upgrade: bool = False
+    for tok in _head_header(head, "connection").split(","):
+        if tok.strip().lower() == "upgrade":
+            conn_upgrade = True
+    if not conn_upgrade:
+        fail WsError("the 101 lacks Connection: Upgrade", 0, 0)
+    if _head_header(head, "sec-websocket-accept") != accept_key(key):
+        fail WsError("Sec-WebSocket-Accept does not match the key", 0, 0)
+    return status
+
+
+task _dial(host: str, port: int, io_timeout: int | None) -> Socket ! WsError:
+    """`connect` to `host`:`port` within `io_timeout`, its IoError as a WsError
+    (`io_code` the IoError code)."""
+    match connect(host, port, timeout=io_timeout):
+        case IoError(cpath, ccode):
+            fail WsError("connect to " + host + ":" + str(port) + " failed", 0, ccode)
+        case c:
+            return c
+
+
+task _client_handshake(s: Socket, host: str, path: str,
+                       io_timeout: int | None) -> int ! WsError:
+    """The CLIENT opening handshake (RFC 6455 §4.1) over the connected `s`:
+    sends `GET path` with a fresh `Sec-WebSocket-Key` and `Host: host`,
+    reads the response head, and returns 101 when the server switched
+    protocols with `Upgrade: websocket`, `Connection: Upgrade` and the
+    matching `Sec-WebSocket-Accept`. Anything else fails `WsError(<status
+    line or reason>, 0, io)`; `ws_connect` then closes `s`."""
+    key: str = _nonce()
+    w = sock_write(s, _upgrade_request(host, path, key), timeout=io_timeout)
+    match w:
+        case IoError(wpath, wcode):
+            fail WsError("handshake write failed", 0, wcode)
+        case wn:
+            pass
+    # One byte at a time: the server may send its first frame right behind
+    # the head, and those bytes belong to the first `ws_recv`, not to us.
+    # `io_timeout` bounds the whole head too (DEC-DOS-8, row W5): else a
+    # server dripping a byte per read holds us for 8 KiB reads.
+    due: int = _due_after(io_timeout)
+    mut head: str = ""
+    while not head.endswith("\r\n\r\n"):
+        if len(head) >= _max_handshake_bytes:
+            fail WsError("handshake response head too large", 0, 0)
+        if _passed(due):
+            fail WsError("handshake response head timed out", 0, 1504)
+        r = sock_read(s, 1, timeout=_cut(io_timeout, due))
+        match r:
+            case IoError(rpath, rcode):
+                fail WsError("handshake read failed", 0, rcode)
+            case one:
+                if one == "":
+                    fail WsError("the server closed during the handshake", 0, 0)
+                head = head + one
+    return _check_switch(head, key)!
+
+
+task _check_connect_timeout(io_timeout: int | None, name: str) -> None:
+    """Fault on a connect's `io_timeout` of 0 or less; None is no deadline."""
+    if io_timeout is not None and io_timeout <= 0:
+        fault("websocket." + name + "(): io_timeout must be positive or None")
+
+
+@positive[io_timeout]
+task ws_connect(host: str, port: int, path: str = "/", host_header: str = "",
+                io_timeout: int | None = default_send_timeout_ms) -> Socket ! WsError:
+    """A CLIENT WebSocket: `connect` to `host`:`port`, perform the opening
+    handshake for `path` (RFC 6455 §4.1), and return the open socket. The
+    `Host` header is `host_header`, or `host:port` when it is empty. A
+    refused connect, an answer other than a valid `101` (the status line is
+    the `msg`), or an I/O failure fails `WsError(_, 0, io)` with the socket
+    already closed. Use the result with `ws_recv(s, expect_masked=False)` and
+    the `ws_send_*` tasks with `mask=True` (a client masks, RFC 6455 §5.1),
+    and `close(s)` it when done. `io_timeout` bounds the connect, the
+    request's write and the whole response head; it is ms, or None for no
+    deadline; 0 or a negative one faults (DEC-TIMEOUT-5: a polled connect
+    would fail)."""
+    _check_connect_timeout(io_timeout, "ws_connect")
+    s: Socket = _dial(host, port, io_timeout)!
+    mut hh: str = host_header
+    if hh == "":
+        hh = host + ":" + str(port)
+    h = _client_handshake(s, hh, path, io_timeout)
+    match h:
+        case WsError(hm, hc, hio):
+            close(s)
+            fail WsError(hm, hc, hio)
+        case st:
+            pass
+    return s
+
+
+# --- wss: the TLS twins (gitea #206 S2, design §5) --------------------------
+# The same protocol over an established `tls.TlsConn` instead of a plain
+# `Socket` -- R44/R45's `_tls` suffix. Only the I/O differs: the per-frame
+# rules are `_step`'s, the framing `_frame_needed` / `_decode_frame` /
+# `_encode_frame`'s, shared with the plain functions above. Two TLS facts
+# shape them: a write over one TLS record (16 KiB) comes back SHORT, so every
+# send loops on the remainder (`_write_all_tls`); and a TLS timeout is a
+# `TlsError` told apart by `tls.last_error_is_timeout()`, mapped here to the
+# same 1504 (read) / 1505 (write) `io_code` the plain functions report. Any
+# other TLS failure is `io_code` 0 with the TLS detail in `msg`.
+
+
+task _write_all_tls(c: TlsConn, data: bytes, io_timeout: int | None) -> int ! WsError:
+    """Every byte of `data` over `c`, looping on TLS's short writes; the
+    count written. `io_timeout` bounds EACH `write_tls_bytes` call (one per
+    TLS record), not the whole send. A timeout fails `WsError(_, 0, 1505)`,
+    another TLS failure `WsError(<detail>, 0, 0)`."""
+    n: int = len(data)
+    mut off: int = 0
+    while off < n:
+        w = write_tls_bytes(c, data[off:n], timeout=io_timeout)
+        match w:
+            case TlsError(wm, wd):
+                if last_error_is_timeout():
+                    fail WsError("send timed out", 0, 1505)
+                fail WsError("send failed: " + wd, 0, 0)
+            case k:
+                off = off + k
+    return off
+
+
+@positive[message_timeout]
+task ws_recv_tls(c: TlsConn, io_timeout: int | None = default_recv_timeout_ms,
+                 max_message_bytes: int = default_max_message_bytes,
+                 expect_masked: bool = True,
+                 closing: bool = False,
+                 message_timeout: int | None = default_message_timeout_ms,
+                 max_control_frames: int = default_max_control_frames,
+                 close_timeout: int | None = default_close_timeout_ms) -> WsMessage ! WsError:
+    """`ws_recv` over an established TLS session `c` (a `wss://`
+    connection): the same message, the same automation (pong, Close echo
+    unless `closing`, fragments), the same bounds (`message_timeout`,
+    `max_control_frames`, `close_timeout`) and the same failures, with the
+    same `io_code`s (1504 for a read timeout, non-fatal between messages).
+    A broken TLS session fails `WsError(<detail>, 0, 0)`, like a peer that
+    closed without a Close."""
+    _check_recv_knobs(message_timeout, max_control_frames, close_timeout,
+                      "ws_recv_tls")
+    we_mask: bool = not expect_masked
+    # The frame being read arrives in `pieces` (`have` bytes, the first
+    # `_max_frame_head` of them also in `head`); the message's payloads so
+    # far are `parts`. Each is joined once, when complete. `due` and
+    # `close_due` are `ws_recv`'s two deadlines.
+    mut head: bytes = b""
+    mut pieces: List[bytes] = []
+    mut have: int = 0
+    mut parts: List[bytes] = []
+    mut rx: _Rx = _rx_new()
+    mut due: int = 0
+    mut close_due: int = 0
+    if closing:
+        close_due = _due_after(close_timeout)
+    mut controls: int = 0
+    while True:
+        need = _frame_needed(head, have, _rx_cap(rx, max_message_bytes),
+                             expect_masked)
+        match need:
+            case WsError(nm, ncode, nio):
+                refused = _write_all_tls(c, _close_frame(ncode, we_mask), io_timeout)
+                fail WsError(nm, ncode, 0)
+            case more:
+                if more > 0:
+                    if _passed(due):
+                        late = _write_all_tls(c, _close_frame(1008, we_mask), io_timeout)
+                        fail WsError("a message took over message_timeout", 1008, 1504)
+                    got = read_tls_bytes(c, more, timeout=_cut(_cut(io_timeout, due), close_due))
+                    match got:
+                        case TlsError(gm, gd):
+                            timed_out: bool = last_error_is_timeout()
+                            # As in `ws_recv`: the close wait is judged here
+                            # and at a frame's end, a cut read at `due` above.
+                            if timed_out and _passed(close_due):
+                                fail WsError("timed out waiting for the peer's Close", 0, 1504)
+                            if not timed_out or not _passed(due):
+                                if timed_out and have == 0 and rx.kind == 0:
+                                    fail WsError("timed out waiting for a message", 0, 1504)
+                                if timed_out:
+                                    stuck = _write_all_tls(c, _close_frame(1002, we_mask), io_timeout)
+                                    fail WsError("timed out inside a frame", 1002, 1504)
+                                fail WsError("read failed: " + gd, 0, 0)
+                        case data:
+                            if len(data) == 0:
+                                fail WsError("the peer closed the session without a Close", 0, 0)
+                            if due == 0:
+                                due = _due_after(message_timeout)
+                            _push_piece(pieces, data)
+                            have = have + len(data)
+                            head = _head_of(head, data)
+                else:
+                    f: _Frame = _decode_frame(_join_bytes(pieces))
+                    head = b""
+                    pieces = []
+                    have = 0
+                    if _is_control(f.opcode):
+                        controls = controls + 1
+                    if _too_many_controls(f, controls, max_control_frames):
+                        flood = _write_all_tls(c, _close_frame(1008, we_mask), io_timeout)
+                        fail WsError("over " + str(max_control_frames) + " control frames in one call", 1008, 0)
+                    rx = _step(rx, f, _collect_payload(parts, f), we_mask,
+                               closing)
+                    if rx.kind == 0:
+                        due = 0
+                    if len(rx.reply) > 0:
+                        sent = _write_all_tls(c, rx.reply, io_timeout)
+                    if rx.verdict == 1:
+                        return WsMessage(rx.out_kind, rx.out_text, rx.out_data, rx.out_code, rx.out_reason)
+                    if rx.verdict == 2:
+                        fail WsError(rx.err, rx.err_code, 0)
+                    if _passed(close_due):
+                        fail WsError("timed out waiting for the peer's Close", 0, 1504)
+    return WsMessage(0, "", b"", 0, "")
+
+
+task ws_send_text_tls(c: TlsConn, text: str,
+                      io_timeout: int | None = default_send_timeout_ms,
+                      mask: bool = False) -> int ! WsError:
+    """`ws_send_text` over the TLS session `c`."""
+    n: int = _write_all_tls(c, _encode_frame(True, TEXT, text.encode(), mask, _mask_key(mask)), io_timeout)!
+    return n
+
+
+task ws_send_binary_tls(c: TlsConn, data: bytes,
+                        io_timeout: int | None = default_send_timeout_ms,
+                        mask: bool = False) -> int ! WsError:
+    """`ws_send_binary` over the TLS session `c`."""
+    n: int = _write_all_tls(c, _encode_frame(True, BINARY, data, mask, _mask_key(mask)), io_timeout)!
+    return n
+
+
+task ws_ping_tls(c: TlsConn, data: bytes = b"",
+                 io_timeout: int | None = default_send_timeout_ms,
+                 mask: bool = False) -> int ! WsError:
+    """`ws_ping` over the TLS session `c` (at most 125 bytes of `data`)."""
+    if len(data) > _max_control_bytes:
+        fail WsError("a ping payload over 125 bytes", 0, 0)
+    n: int = _write_all_tls(c, _encode_frame(True, _PING, data, mask, _mask_key(mask)), io_timeout)!
+    return n
+
+
+task ws_close_tls(c: TlsConn, code: int = 1000, reason: str = "",
+                  io_timeout: int | None = default_send_timeout_ms,
+                  mask: bool = False) -> int ! WsError:
+    """`ws_close` over the TLS session `c`: send the Close and return; read
+    the peer's answer with `ws_recv_tls(c, closing=True)`."""
+    if not _close_code_ok(code):
+        fail WsError("close code " + str(code) + " may not be sent", 0, 0)
+    payload: bytes = _close_payload(code, reason)
+    if len(payload) > _max_control_bytes:
+        fail WsError("a close reason over 123 bytes", 0, 0)
+    n: int = _write_all_tls(c, _encode_frame(True, CLOSE, payload, mask, _mask_key(mask)), io_timeout)!
+    return n
+
+
+@positive[io_timeout]
+task ws_connect_tls(ctx: TlsContext, s: Socket, host: str, path: str = "/",
+                    host_header: str = "",
+                    io_timeout: int | None = default_send_timeout_ms) -> TlsConn ! WsError:
+    """A CLIENT `wss://` WebSocket over `s`, a TCP socket the caller has
+    `connect`ed to `host`: begins TLS (`connect_tls(ctx, s, host)`, which
+    verifies the certificate against `ctx`'s trust and `host`), runs the
+    TLS handshake and then the WebSocket opening handshake for `path`, and
+    returns the established session. `Host` is `host_header`, or `host`
+    when it is empty. Any failure fails `WsError(_, 0, io)` with the session
+    already closed (the socket stays the caller's). Then use
+    `ws_recv_tls(c, expect_masked=False)` and the `_tls` sends with
+    `mask=True`, and close the session (`tls.close_conn`) BEFORE the socket.
+
+    `io_timeout` bounds the TLS handshake as a whole (a server that accepts
+    TCP and then says nothing fails `WsError(_, 0, 1504)`), the request's
+    write, and the whole response head; it is ms, or None for no deadline,
+    and 0 or a negative one faults (DEC-TIMEOUT-5). A cancel or a Domain
+    deadline still closes the session (the `errdefer` below).
+
+    Why the caller dials (unlike `ws_connect`): the session borrows the
+    socket's descriptor, so the socket must outlive it, and the caller
+    closes the one it opened."""
+    _check_connect_timeout(io_timeout, "ws_connect_tls")
+    begun = connect_tls(ctx, s, host)
+    mut c: TlsConn = None
+    match begun:
+        case TlsError(bm, bd):
+            fail WsError("TLS connect failed: " + bd, 0, 0)
+        case t:
+            c = t
+    # Armed BEFORE the first park: a failure below, AND a cancel or a Domain
+    # deadline while parked in it, close the session (tls.velo's cancel
+    # contract) -- the caller has no `c` to close until this returns.
+    errdefer:
+        tls_close_conn(c)
+    shook = handshake_tls(c, timeout=io_timeout)
+    match shook:
+        case TlsError(hm, hd):
+            mut hio: int = 0
+            if last_error_is_timeout():
+                hio = 1504
+            fail WsError("TLS handshake failed: " + hd, 0, hio)
+        case ok:
+            pass
+    mut hh: str = host_header
+    if hh == "":
+        hh = host
+    key: str = _nonce()
+    w = _write_all_tls(c, _upgrade_request(hh, path, key).encode(), io_timeout)
+    match w:
+        case WsError(wm, wc, wio):
+            fail WsError("handshake write failed: " + wm, 0, wio)
+        case wn:
+            pass
+    # One byte at a time, as `_client_handshake` reads: nothing past the
+    # head belongs to the handshake, and `io_timeout` bounds the whole head.
+    due: int = _due_after(io_timeout)
+    mut raw: bytes = b""
+    mut failed: str = ""
+    mut failed_io: int = 0
+    mut done: bool = False
+    while failed == "" and not done:
+        if len(raw) >= _max_handshake_bytes:
+            failed = "handshake response head too large"
+        elif _passed(due):
+            failed = "handshake response head timed out"
+            failed_io = 1504
+        else:
+            r = read_tls_bytes(c, 1, timeout=_cut(io_timeout, due))
+            match r:
+                case TlsError(rm, rd):
+                    failed = "handshake read failed: " + rd
+                    if last_error_is_timeout():
+                        failed_io = 1504
+                case one:
+                    if len(one) == 0:
+                        failed = "the server closed during the handshake"
+                    else:
+                        raw = raw + one
+                        k: int = len(raw)
+                        done = k >= 4 and raw[k - 4:k] == b"\r\n\r\n"
+    mut head: str = ""
+    if failed == "":
+        match raw.decode():
+            case ValueError(ht, hc):
+                failed = "the handshake response is not text"
+            case htext:
+                head = htext
+    if failed != "":
+        fail WsError(failed, 0, failed_io)
+    checked = _check_switch(head, key)
+    match checked:
+        case WsError(cm, cc, cio):
+            fail WsError(cm, cc, cio)
+        case st:
+            pass
+    return c

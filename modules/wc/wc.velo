@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# `@abi[prefix="wccmd"]` -- see head.velo's own header for the full story:
+# `wc.velo` also imports from `argparse`, so it needs its own distinct
+# prefix to avoid colliding with `cat.velo` (the sole default-prefix
+# importer) and `head.velo`/`tail.velo`'s own prefixes at link time.
+@abi[prefix="wccmd"]
+"""The shell's `wc`: count newlines, words, characters and bytes."""
+
+from argparse import ArgError, Args, Parser, flag, format_help, parse, parser
+from path import is_dir, make
+
+
+const _VERSION: str = "0.1.0"
+
+struct Counts:
+    """One input's four counts."""
+    lines: int
+    words: int
+    chars: int
+    bytes: int
+
+
+task _count(file: File) -> Counts:
+    """Count `file` in fixed chunks (`read(file, n)`), so memory stays flat
+    however large a piped stdin is. `bytes` sums the chunk lengths (a `str`'s
+    `len()` is BYTES, as GNU `wc -c` counts), `lines` counts the '\\n' bytes,
+    `chars` the bytes that are no UTF-8 continuation (0x80 to 0xBF), and
+    `words` runs the whitespace-run state machine, whose `state` lives outside
+    the chunk loop so a word split between two reads is still one word."""
+    mut nbytes: int = 0
+    mut newlines: int = 0
+    mut words: int = 0
+    mut nchars: int = 0
+    mut state: int = 0
+    while True:
+        chunk: str = read(file, 65536)
+        clen: int = len(chunk)
+        if clen == 0:
+            break
+        nbytes += clen
+        for i in range(clen):
+            cp: int = ord(chunk[i:i + 1])
+            if cp < 128 or cp > 191:
+                nchars += 1
+            if chunk[i] == "\n":
+                newlines += 1
+            match state:
+                case 0:
+                    if not chunk[i].isspace():
+                        words += 1
+                        state = 1
+                case 1:
+                    if chunk[i].isspace():
+                        state = 0
+    return Counts(newlines, words, nchars, nbytes)
+
+
+task _digits(n: int) -> int:
+    """The decimal digits of `n`."""
+    mut d: int = 1
+    mut v: int = n
+    while v >= 10:
+        v = v // 10
+        d += 1
+    return d
+
+
+task _field(n: int, width: int) -> str:
+    """`n` right-aligned in `width` columns."""
+    s: str = str(n)
+    return " " * (width - len(s)) + s
+
+
+task _line(c: Counts, cols: List[bool], width: int, name: str) -> str:
+    """The columns the flags select (lines, words, chars, bytes), `width` wide
+    and one space apart, then the name when there is one."""
+    mut out: str = ""
+    mut first: bool = True
+    vals: List[int] = [c.lines, c.words, c.chars, c.bytes]
+    for k in range(4):
+        if cols[k]:
+            if not first:
+                out += " "
+            out += _field(vals[k], width)
+            first = False
+    if name != "":
+        out += " " + name
+    return out
+
+
+task _all_flags(letters: str) -> bool:
+    """True when every letter of `letters` is one of wc's flags, so `-lwc` is
+    `-l -w -c`."""
+    for ch in letters:
+        if ch not in "lwmcbvV":
+            return False
+    return True
+
+
+task main(args: List[str]) -> int:
+    """Print number of newlines, words and bytes per file (gitea #286).
+
+    The counts are right-aligned as GNU `wc` does: no padding for a single
+    count of a single input, 7 columns when stdin is one of the inputs, else
+    as wide as the digits of the inputs' total byte count. Several inputs end
+    with a `total` line. A bad path prints a `wc: <path>: <message>`
+    diagnostic, the other inputs are still counted and the status is 1.
+    """
+    p: Parser = parser("Print number of newlines, words and bytes.",
+        "Print number of newlines, words and bytes.", [
+        flag("lines", "print the number of newlines", "l"),
+        flag("words", "print the word count", "w"),
+        flag("bytes", "print the byte count", "b"),
+        flag("octets", "print the byte count (POSIX -c)", "c"),
+        flag("chars", "print the character count (UTF-8 code points)", "m"),
+        flag("verbose", "always print filename", "v"),
+        flag("version", "version", "V"),
+    ])
+    mut spread: List[str] = []
+    mut options: bool = True
+    for a in args:
+        if a == "--":
+            options = False
+        if options and len(a) > 2 and a.startswith("-") and not a.startswith("--") and _all_flags(a[1:]):
+            for ch in a[1:]:
+                spread.append("-" + ch)
+        else:
+            spread.append(a)
+    match parse(p, spread):
+        case ArgError(m):
+            print(f"wc: {m}")
+            return 1
+        case r:
+            if r.has_help():
+                print(format_help(p))
+                return 0
+            if r.get_flag("version"):
+                print(f"wc {_VERSION}")
+                return 0
+            mut fl: bool = r.get_flag("lines")
+            mut fw: bool = r.get_flag("words")
+            fm: bool = r.get_flag("chars")
+            mut fb: bool = r.get_flag("bytes") or r.get_flag("octets")
+            if not fl and not fw and not fb and not fm:
+                fl = True
+                fw = True
+                fb = True
+            cols: List[bool] = [fl, fw, fm, fb]
+            mut ncols: int = 0
+            for on in cols:
+                if on:
+                    ncols += 1
+            mut names: List[str] = []
+            for filename in r.rest():
+                names.append(filename)
+            if len(names) == 0:
+                names.append("")
+            mut counts: List[Counts] = []
+            mut shown: List[str] = []
+            mut status: int = 0
+            mut total: Counts = Counts(0, 0, 0, 0)
+            mut has_stdin: bool = False
+            for name in names:
+                if name == "" or name == "-":
+                    has_stdin = True
+                    c: Counts = _count(stdin())
+                    counts.append(c)
+                    shown.append("" if len(r.rest()) == 0 else name)
+                    total = Counts(total.lines + c.lines, total.words + c.words, total.chars + c.chars, total.bytes + c.bytes)
+                elif is_dir(make(name)):
+                    write(stderr(), f"wc: {name}: is a directory\n")
+                    status = 2
+                else:
+                    match open(name):
+                        case IoError(ep, code):
+                            print(f"wc: {name}: unable to open file")
+                            status = 1
+                        case f:
+                            c2: Counts = _count(f)
+                            counts.append(c2)
+                            shown.append(name)
+                            total = Counts(total.lines + c2.lines, total.words + c2.words, total.chars + c2.chars, total.bytes + c2.bytes)
+            mut width: int = _digits(total.bytes)
+            if has_stdin:
+                width = 7
+            if ncols == 1 and len(r.rest()) <= 1:
+                width = 1
+            for k in range(len(counts)):
+                print(_line(counts[k], cols, width, shown[k]))
+            if len(r.rest()) > 1:
+                print(_line(total, cols, width, "total"))
+            return status
+    return 0

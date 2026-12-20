@@ -1,0 +1,2252 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `csv` standard-library module: read and write delimited text
+# (docs/csv-design.md).
+#
+# Ordinary velo over `str`, `bytes` and `List`, as json, xml and toml are: it
+# lowers natively and runs the same on both backends. This file is the
+# REFERENCE engine: a faster scanner is held to its rows.
+#
+# THE READER is one pull cursor, `CsvReader`, over a whole text, a `File`
+# read in 64 KiB pieces, or chunks its caller feeds. It keeps one `str`
+# buffer, byte offsets and counters, never a row or a field, so a caller's
+# loop over `next` gives each row's memory back. A record is built once its
+# end is in the buffer: while it is not, `_find_end` scans on from where it
+# stopped (a long record costs linear time) and bounds the record at
+# `max_record_bytes`.
+#
+# POSITIONS: `line` is the physical line (1-based; CRLF, LF and a lone CR each
+# end one), `col` the 1-based byte column, `record` the 1-based record number
+# with the header (a skipped comment line or `sep=` line is not a record).
+"""Read and write CSV: a pull reader of `List[str]` rows over a text, a
+`File` or fed chunks, a `Dialect` naming the format, positioned `CsvError`s,
+and a writer that quotes as the dialect says."""
+
+
+import fs
+
+
+enum Quoting:
+    """How the writer quotes a field: MINIMAL only where it must, ALL every
+    field, NONE never (it escapes with `escape_char` instead)."""
+    MINIMAL = 0
+    ALL = 1
+    NONE = 2
+
+
+enum Encoding:
+    """The encoding a reader decodes its input from: UTF8, LATIN1 (ISO
+    8859-1), CP1252 (Windows-1252) or UTF16 (the byte order its BOM says,
+    little-endian without one)."""
+    UTF8 = 0
+    LATIN1 = 1
+    CP1252 = 2
+    UTF16 = 3
+
+
+enum Errors:
+    """What a reader does with input its encoding cannot decode: STRICT a
+    `CsvError` at its place, REPLACE a U+FFFD, BYTES nothing (UTF-8 only:
+    the bytes reach the rows unchecked)."""
+    STRICT = 0
+    REPLACE = 1
+    BYTES = 2
+
+
+struct Dialect:
+    """A CSV format: Python's `csv` vocabulary in snake_case. Each character
+    is a one-byte `str`; "" turns that character off."""
+    delimiter: str = ","
+    quote_char: str = "\""
+    escape_char: str = ""
+    double_quote: bool = True
+    quoting: Quoting = Quoting.MINIMAL
+    line_terminator: str = "\r\n"
+    skip_initial_space: bool = False
+    strict: bool = True
+    comment_char: str = ""
+    decimal_char: str = "."
+
+
+task excel() -> Dialect:
+    """Excel's CSV (the defaults): comma, double quote doubled, CRLF."""
+    return Dialect()
+
+
+task excel_tab() -> Dialect:
+    """Excel's tab-separated export."""
+    return Dialect(delimiter="\t")
+
+
+task unix() -> Dialect:
+    """Unix tools' CSV: LF line ends, every field quoted."""
+    return Dialect(line_terminator="\n", quoting=Quoting.ALL)
+
+
+task tsv() -> Dialect:
+    """Tab separated, no quoting; a backslash and the byte after it stand
+    for that byte."""
+    return Dialect(delimiter="\t", quote_char="", escape_char="\\",
+                   double_quote=False, quoting=Quoting.NONE,
+                   line_terminator="\n")
+
+
+error struct CsvError:
+    """Where a text is not CSV as the dialect reads it: `file` (may be ""),
+    a 1-based `line` and byte `col` (0 without a position), the 1-based
+    `record` (the header included; 0 for none) and the `column_name` (the
+    header's name, `#3` without one; "" for a syntax error)."""
+    msg: str
+    file: str
+    line: int
+    col: int
+    record: int
+    column_name: str
+
+    def __str__(self) -> str:
+        """`file:line:col: record N, column X: msg`, the parts that are
+        known."""
+        mut out: str = ""
+        if self.file != "":
+            out = self.file + ":"
+        if self.line > 0:
+            out = out + f"{self.line}:"
+            if self.col > 0:
+                out = out + f"{self.col}:"
+        if out != "":
+            out = out + " "
+        if self.record > 0:
+            out = out + f"record {self.record}"
+            if self.column_name != "":
+                out = out + f", column {self.column_name}"
+            out = out + ": "
+        elif self.column_name != "":
+            out = out + f"column {self.column_name}: "
+        return out + self.msg
+
+
+# The longest record a reader takes by default (16 MiB): `max_record_bytes`.
+const default_max_record_bytes: int = 16777216
+# The most fields a record may have by default: `max_fields`.
+const default_max_fields: int = 65536
+
+# A File reader's read size; a record longer than the buffer reads more.
+const _CHUNK: int = 65536
+
+# A UTF-8 byte order mark's bytes, and Excel's `sep=` line's start.
+const _BOM: List[int] = [239, 187, 191]
+const _SEP: List[int] = [115, 101, 112, 61]
+
+# Source kinds.
+const _TEXT: int = 0
+const _FILE: int = 1
+const _FEED: int = 2
+
+# `_find_end`'s states.
+const _S_START: int = 0
+const _S_UNQ: int = 1
+const _S_QUOTED: int = 2
+const _S_QSEEN: int = 3
+const _S_QESC: int = 4
+const _S_UESC: int = 5
+const _S_COMMENT: int = 6
+
+# Which engine scans: False the C scanner (csvscan.c), True the velo loops
+# of `_scan` and `_find_end`, the reference the C one is held to. The
+# differential gate imports a copy of this module with it set True.
+const _REFERENCE: bool = False
+
+# `_scan_record`'s answer: its status word and a failure's kind
+# (velo/lang/csvscan.h).
+const _SC_RECORD: int = 0
+const _SC_MORE: int = 1
+const _SC_DONE: int = 2
+const _SC_TOO_LONG: int = 0
+const _SC_FIELDS: int = 1
+const _SC_UNTERMINATED: int = 2
+const _SC_ESCAPE_END: int = 3
+
+# One record from `pos` scanned in C, as `CsvReader._scan` reads it (the
+# words of csvscan.h's velo_csvscan_record, 8 bytes each little-endian,
+# then the bytes of fields that are no span of `buf`). `n` is where the
+# scan stops, `ls` the cursor's line start relative to `buf`, `bits` the
+# dialect and the input's end (`CsvReader._bits`).
+@native[module="csv", name="scan_record"]
+task _scan_record(buf: str, n: int, pos: int, line: int, ls: int, bits: int,
+                  max_record: int, max_fields: int) -> str
+
+# `CsvReader._find_end`'s scan in C: `at << 4 | state << 1 | found`.
+@native[module="csv", name="find_end"]
+task _find_end_at(buf: str, n: int, first: int, at: int, state: int,
+                  bits: int) -> int
+
+
+task _misuse(msg: str):
+    """FAULTS: the program used the module wrongly."""
+    fault(f"csv: {msg}")
+
+
+task _byte(c: str) -> int:
+    """The byte of a one-byte character, or -1 for ""."""
+    if c == "":
+        return -1
+    return ord(c)
+
+
+task _dialect_problem(d: Dialect) -> str:
+    """Why `d` cannot read or write CSV, or ""."""
+    if len(d.delimiter) != 1:
+        return "the delimiter must be one byte"
+    for c in [d.quote_char, d.escape_char, d.comment_char]:
+        if len(c) > 1:
+            return f"'{c}' is longer than one byte"
+    if len(d.decimal_char) != 1:
+        return "the decimal_char must be one byte"
+    for c in [d.delimiter, d.quote_char, d.escape_char, d.comment_char]:
+        if c == "\r" or c == "\n":
+            return "CR and LF cannot be dialect characters"
+    chars: List[str] = [d.delimiter, d.quote_char, d.escape_char,
+                        d.comment_char]
+    mut i: int = 0
+    while i < len(chars):
+        mut j: int = i + 1
+        while j < len(chars):
+            if chars[i] != "" and chars[i] == chars[j]:
+                return f"'{chars[i]}' is used for two roles"
+            j += 1
+        i += 1
+    if (d.decimal_char == d.quote_char or d.decimal_char == d.escape_char or
+            d.decimal_char == d.comment_char):
+        return f"the decimal_char '{d.decimal_char}' has another role"
+    if d.quote_char == "" and d.quoting != Quoting.NONE:
+        return "quoting needs a quote_char (or quoting=NONE)"
+    if d.line_terminator == "":
+        return "the line_terminator is empty"
+    return ""
+
+
+task check_dialect(d: Dialect) -> None ! CsvError:
+    """Whether `d` is usable (a reader or writer given one that is not
+    FAULTS): one-byte characters, no character in two roles, no CR or LF
+    among them, a quote_char for quoting=ALL."""
+    why: str = _dialect_problem(d)
+    if why != "":
+        fail CsvError(why, "", 0, 0, 0, "")
+    return None
+
+
+task _whole(s: str, n: int) -> int:
+    """How much of `s[0:n]` ends on a whole UTF-8 character: `n`, or the
+    offset of a last character the bytes cut short."""
+    b: bytes = s.encode()
+    mut k: int = 1
+    while k <= 3 and k <= n:
+        o: int = b[n - k]
+        if o < 128:
+            return n
+        if o >= 192:
+            mut want: int = 4
+            if o < 224:
+                want = 2
+            elif o < 240:
+                want = 3
+            if want > k:
+                return n - k
+            return n
+        k += 1
+    return n
+
+
+# CP1252's 0x80-0x9F as code points; 0 where it has none (Python's table).
+const _CP1252: List[int] = [8364, 0, 8218, 402, 8222, 8230, 8224, 8225, 710,
+                            8240, 352, 8249, 338, 0, 381, 0, 0, 8216, 8217,
+                            8220, 8221, 8226, 8211, 8212, 732, 8482, 353,
+                            8250, 339, 0, 382, 376]
+# U+FFFD, what REPLACE puts for input it cannot decode.
+const _REPLACEMENT: int = 65533
+
+
+struct _Decoded:
+    """A piece of raw input decoded to UTF-8: `text`; `used`, the raw bytes
+    it took (the rest, a character the piece cuts short, waits for more);
+    the UTF-16 byte order (`order`: 0 not yet known, 1 little-, 2
+    big-endian); and under STRICT `bad`, the offset in `text` where input
+    it could not decode starts (-1 for none), with `msg`."""
+    text: str
+    used: int
+    order: int
+    bad: int
+    msg: str
+
+
+task _hex_byte(c: int) -> str:
+    """`c` (0-255) as `0xHH`."""
+    digits: str = "0123456789ABCDEF"
+    return "0x" + digits[c >> 4:(c >> 4) + 1] + digits[c & 15:(c & 15) + 1]
+
+
+task _stopped(out: List[str], used: int, order: int, msg: str) -> _Decoded:
+    """A STRICT decode stopped at raw offset `used`: the text before it,
+    with the error at its end."""
+    text: str = "".join(out)
+    return _Decoded(text, used, order, len(text), msg)
+
+
+task _utf8_seq(b: bytes, i: int, n: int) -> int:
+    """The UTF-8 sequence at `b[i]`, of the first `n` bytes: its length when
+    it is valid, 0 when `n` cuts a sequence valid so far short, else minus
+    the length of its maximal valid start (one U+FFFD stands for it, as in
+    Python and the Unicode standard)."""
+    c: int = b[i]
+    if c < 128:
+        return 1
+    mut need: int = 0
+    mut lo: int = 128
+    mut hi: int = 191
+    if c >= 194 and c <= 223:
+        need = 1
+    elif c == 224:
+        need = 2
+        lo = 160
+    elif c == 237:
+        need = 2
+        hi = 159
+    elif c >= 225 and c <= 239:
+        need = 2
+    elif c == 240:
+        need = 3
+        lo = 144
+    elif c == 244:
+        need = 3
+        hi = 143
+    elif c >= 241 and c <= 243:
+        need = 3
+    else:
+        return -1
+    mut k: int = 1
+    while k <= need:
+        if i + k >= n:
+            return 0
+        d: int = b[i + k]
+        if d < lo or d > hi:
+            return -k
+        lo = 128
+        hi = 191
+        k += 1
+    return need + 1
+
+
+task _decode_utf8(raw: str, final: bool) -> _Decoded:
+    """`raw` as UTF-8 with each invalid sequence a U+FFFD (REPLACE)."""
+    b: bytes = raw.encode()
+    n: int = len(b)
+    mut out: List[str] = []
+    mut run: int = 0
+    mut i: int = 0
+    while i < n:
+        mut k: int = _utf8_seq(b, i, n)
+        if k == 0:
+            if not final:
+                break
+            k = i - n
+        if k > 0:
+            i += k
+        else:
+            if run < i:
+                out.append(raw[run:i])
+            out.append(str(char(_REPLACEMENT)))
+            i -= k
+            run = i
+    if run == 0 and i == n:
+        return _Decoded(raw, n, 0, -1, "")
+    if run < i:
+        out.append(raw[run:i])
+    return _Decoded("".join(out), i, 0, -1, "")
+
+
+task _decode_8bit(raw: str, enc: Encoding, errs: Errors) -> _Decoded:
+    """`raw` as LATIN1 or CP1252, one byte a character: ASCII runs are
+    kept as they are."""
+    b: bytes = raw.encode()
+    n: int = len(b)
+    mut out: List[str] = []
+    mut run: int = 0
+    mut i: int = 0
+    while i < n:
+        c: int = b[i]
+        if c >= 128:
+            mut cp: int = c
+            if enc == Encoding.CP1252 and c < 160:
+                cp = _CP1252[c - 128]
+            if run < i:
+                out.append(raw[run:i])
+            if cp == 0:
+                if errs == Errors.STRICT:
+                    return _stopped(out, i, 0,
+                                    f"byte {_hex_byte(c)} is not CP1252")
+                cp = _REPLACEMENT
+            out.append(str(char(cp)))
+            run = i + 1
+        i += 1
+    if run == 0:
+        return _Decoded(raw, n, 0, -1, "")
+    if run < n:
+        out.append(raw[run:n])
+    return _Decoded("".join(out), n, 0, -1, "")
+
+
+task _decode_utf16(raw: str, errs: Errors, order: int,
+                   final: bool) -> _Decoded:
+    """`raw` as UTF-16 in byte `order`, found from a BOM when 0 (which
+    decodes to U+FEFF for the reader to skip as UTF-8's); a pair a piece
+    cuts short waits for more."""
+    b: bytes = raw.encode()
+    n: int = len(b)
+    mut bo: int = order
+    if bo == 0:
+        if n < 2 and not final:
+            return _Decoded("", 0, 0, -1, "")
+        bo = 1
+        if n >= 2 and b[0] == 254 and b[1] == 255:
+            bo = 2
+    mut out: List[str] = []
+    mut i: int = 0
+    while i + 1 < n:
+        mut u: int = b[i] | (b[i + 1] << 8)
+        if bo == 2:
+            u = (b[i] << 8) | b[i + 1]
+        mut cp: int = u
+        mut step: int = 2
+        mut why: str = ""
+        if u >= 55296 and u <= 56319:
+            if i + 3 >= n:
+                if not final:
+                    break
+                why = "invalid UTF-16: a high surrogate ends the input"
+                # With an odd byte after it: one character, as Python.
+                step = n - i
+            else:
+                mut v: int = b[i + 2] | (b[i + 3] << 8)
+                if bo == 2:
+                    v = (b[i + 2] << 8) | b[i + 3]
+                if v >= 56320 and v <= 57343:
+                    cp = 65536 + ((u - 55296) << 10) + (v - 56320)
+                    step = 4
+                else:
+                    why = "invalid UTF-16: a high surrogate without its low"
+        elif u >= 56320 and u <= 57343:
+            why = "invalid UTF-16: a low surrogate without its high"
+        if why != "":
+            if errs == Errors.STRICT:
+                return _stopped(out, i, bo, why)
+            cp = _REPLACEMENT
+        out.append(str(char(cp)))
+        i += step
+    if i < n and i + 1 >= n and final:
+        if errs == Errors.STRICT:
+            return _stopped(out, i, bo,
+                            "invalid UTF-16: an odd byte ends the input")
+        out.append(str(char(_REPLACEMENT)))
+        i = n
+    return _Decoded("".join(out), i, bo, -1, "")
+
+
+task _decode(raw: str, enc: Encoding, errs: Errors, order: int,
+             final: bool) -> _Decoded:
+    """`raw` decoded from `enc` under `errs` (not UTF-8 under STRICT or
+    BYTES, which the reader takes as it is); `final` when no more input
+    follows it."""
+    if enc == Encoding.UTF8:
+        return _decode_utf8(raw, final)
+    if enc == Encoding.UTF16:
+        return _decode_utf16(raw, errs, order, final)
+    return _decode_8bit(raw, enc, errs)
+
+
+# `_ends_record`'s answer for a line end that may end the record (and its
+# seed when `_find_end` stopped on a CR at the buffer's end, which the next
+# byte ends), and the seed when `_find_end` did not scan to the buffer's end
+# (any line end may).
+const _ENDS: int = -1
+const _UNSURE: int = -2
+
+
+task _ends_record(piece: str, seed: int, delim: int, quote: int, esc: int,
+                  comment: int, dq: bool, skip: bool) -> int:
+    """`_ENDS` when `piece` holds a line end that may end the record, else
+    the state to carry into the next piece. A state is `_find_end`'s
+    `st * 2 + first` (first: the next byte is the record's first), and its
+    steps are `_find_end`'s, so a line end it skips `_find_end` skips too;
+    `_UNSURE` stops at any line end."""
+    if seed == _ENDS:
+        return _ENDS
+    mut st: int = seed // 2
+    mut first: bool = seed % 2 == 1
+    for c in piece.encode():
+        if seed == _UNSURE:
+            if c == 10 or c == 13:
+                return _ENDS
+            continue
+        at_first: bool = first
+        first = False
+        if st == _S_QUOTED:
+            if c == quote:
+                st = _S_QSEEN
+            elif c == esc:
+                st = _S_QESC
+            continue
+        if st == _S_QESC:
+            st = _S_QUOTED
+            continue
+        if st == _S_UESC:
+            st = _S_UNQ
+            continue
+        if st == _S_QSEEN:
+            if c == quote and dq:
+                st = _S_QUOTED
+                continue
+            st = _S_UNQ
+        if st == _S_COMMENT:
+            if c != 10 and c != 13:
+                continue
+        elif st == _S_START:
+            if at_first and c == comment:
+                st = _S_COMMENT
+                continue
+            if c == 32 and skip:
+                continue
+            if c == quote:
+                st = _S_QUOTED
+                continue
+        if c == 10 or c == 13:
+            return _ENDS
+        if st != _S_COMMENT:
+            if c == delim:
+                st = _S_START
+            elif c == esc:
+                st = _S_UESC
+            else:
+                st = _S_UNQ
+    if seed == _UNSURE:
+        return _UNSURE
+    return st * 2 + (1 if first else 0)
+
+
+task _sock_piece(s: Socket, want: int, whole: bool, seed: int, delim: int,
+                 quote: int, esc: int, comment: int, dq: bool,
+                 skip: bool) -> str ! IoError:
+    """The next bytes of a Socket reader, "" at its end: whatever one read
+    answers, or with `whole` (a record longer than the buffer) `want` bytes,
+    all up to the end, or up to a piece holding a line end that may end the
+    record (a peer may wait for its answer; `_ends_record` from `seed`), so
+    a long field's buffer grows geometrically, line breaks inside quotes
+    included."""
+    if not whole:
+        return sock_read(s, want) !
+    mut parts: List[str] = []
+    mut got: int = 0
+    mut st: int = seed
+    while got < want:
+        piece: str = sock_read(s, want - got) !
+        if piece == "":
+            break
+        parts.append(piece)
+        got += len(piece)
+        st = _ends_record(piece, st, delim, quote, esc, comment, dq, skip)
+        if st == _ENDS:
+            break
+    return "".join(parts)
+
+
+struct CsvReader:
+    """A cursor over CSV input: `next` answers one row at a time."""
+    # `_buf` holds the input from absolute offset `_base`, `_pos` the cursor
+    # in it; `_line`/`_line_start` (absolute) are the cursor's physical line;
+    # `_checked` how far UTF-8 was checked and `_bad_at` an invalid byte (-1);
+    # `_fe_*` the state of `_find_end` for the record at `_fe_start` (-1 when
+    # none); `_err` a final error's message ("" when none) with its place;
+    # `_rec_at`/`_rec_ls` (absolute) where the last record and its first
+    # line start, for a typed cell's error (-1 before any record);
+    # `_bad_msg` what `_bad_at` holds. A decoding reader (`_decodes`) puts
+    # its input through `_decode` into `_buf`: `_raw` holds the raw bytes a
+    # piece cut short, `_order` UTF-16's byte order, and offsets count the
+    # decoded bytes. `_hungry` whether `_step` stopped for a read.
+    _d: Dialect
+    _delim: int
+    _quote: int
+    _esc: int
+    _comment: int
+    _dq: bool
+    _skip_space: bool
+    _strict: bool
+    _honor_sep: bool
+    _src: int
+    _f: File
+    _file: str
+    _buf: str
+    _base: int
+    _pos: int
+    _line: int
+    _line_start: int
+    _rec: int
+    _rec_line: int
+    _started: bool
+    _eof: bool
+    _done: bool
+    _max_bytes: int
+    _max_fields: int
+    _checked: int
+    _bad_at: int
+    _fe_start: int
+    _fe_at: int
+    _fe_state: int
+    _err: str
+    _err_line: int
+    _err_col: int
+    _err_rec: int
+    _rec_at: int
+    _rec_ls: int
+    _bad_msg: str
+    _enc: Encoding
+    _errs: Errors
+    _decodes: bool
+    _raw: str
+    _order: int
+    _hungry: bool
+
+    def is_done(self) -> bool:
+        """Whether the input ended and every row was answered (`next`
+        answered None for the end, not for a fed reader's wait)."""
+        return self._done
+
+    def line(self) -> int:
+        """The physical line where the last row started."""
+        return self._rec_line
+
+    def record(self) -> int:
+        """How many records were read, the header included."""
+        return self._rec
+
+    def feed(mut self, chunk: str) -> None:
+        """Append input to a fed reader. FAULTS on another reader and after
+        `finish`."""
+        if self._src != _FEED:
+            _misuse("feed on a reader that is not fed (use feed_reader)")
+        if self._eof:
+            _misuse("feed after finish")
+        if self._decodes:
+            self._take(chunk, False)
+            return None
+        self._buf = self._buf[self._pos:] + chunk
+        self._base += self._pos
+        self._pos = 0
+        return None
+
+    def finish(mut self) -> None:
+        """Tell a fed reader no more input comes. FAULTS on another
+        reader."""
+        if self._src != _FEED:
+            _misuse("finish on a reader that is not fed (use feed_reader)")
+        if self._decodes and self._raw != "":
+            self._take("", True)
+        self._eof = True
+        return None
+
+    def _take(mut self, piece: str, final: bool) -> None:
+        """Append raw input to the buffer, decoded (`final` when no more
+        follows). Input past a STRICT error is dropped: the error is
+        final."""
+        if self._bad_at >= 0:
+            return None
+        raw: str = piece if self._raw == "" else self._raw + piece
+        d: _Decoded = _decode(raw, self._enc, self._errs, self._order, final)
+        self._order = d.order
+        self._raw = raw[d.used:]
+        self._buf = self._buf[self._pos:] + d.text
+        self._base += self._pos
+        self._pos = 0
+        end: int = self._base + len(self._buf)
+        if d.bad >= 0:
+            self._bad_at = end - len(d.text) + d.bad
+            self._bad_msg = d.msg
+            self._raw = ""
+        self._checked = end
+        return None
+
+    def _fail(mut self, msg: str, line: int, col: int) -> CsvError:
+        """Record a final error at `line`:`col` and answer it."""
+        self._err = msg
+        self._err_line = line
+        self._err_col = col
+        self._err_rec = self._rec + 1
+        return CsvError(msg, self._file, line, col, self._rec + 1, "")
+
+    def _fail_at(mut self, msg: str, at: int) -> CsvError:
+        """A final error at absolute offset `at`, at or past the cursor."""
+        b: bytes = self._buf.encode()
+        hi: int = at - self._base
+        mut line: int = self._line
+        mut ls: int = self._line_start
+        mut k: int = self._pos
+        # Before `_start` ran, a BOM is not a column either.
+        if (not self._started and self._base + k == 0 and hi >= 3 and
+                b[0] == _BOM[0] and b[1] == _BOM[1] and b[2] == _BOM[2]):
+            ls = 3
+            k = 3
+        while k < hi:
+            if b[k] == 10 or (b[k] == 13 and not (k + 1 < len(b) and
+                                                   b[k + 1] == 10)):
+                line += 1
+                ls = self._base + k + 1
+            k += 1
+        return self._fail(msg, line, at - ls + 1)
+
+    def _cell_at(self, k: int) -> List[int]:
+        """The line and byte column where field `k` (0-based) of the last
+        record starts; the column is 0 when the record has no such field or
+        the buffer no longer holds it (a fed reader fed since)."""
+        at: int = self._rec_at - self._base
+        if self._rec_at < 0 or at < 0 or at > len(self._buf):
+            return [self._rec_line, 0]
+        b: bytes = self._buf.encode()
+        n: int = len(b)
+        mut line: int = self._rec_line
+        mut ls: int = self._rec_ls
+        mut i: int = at
+        mut f: int = 0
+        while True:
+            mut f0: int = i
+            if self._skip_space:
+                while f0 < n and b[f0] == 32:
+                    f0 += 1
+            if f == k:
+                return [line, self._base + f0 - ls + 1]
+            mut quoted: bool = f0 < n and b[f0] == self._quote
+            mut j: int = f0 + 1 if quoted else f0
+            while j < n:
+                c: int = b[j]
+                if c == self._esc:
+                    if j + 1 < n and (b[j + 1] == 10 or
+                                      (b[j + 1] == 13 and
+                                       not (j + 2 < n and b[j + 2] == 10))):
+                        line += 1
+                        ls = self._base + j + 2
+                    j += 2
+                elif quoted:
+                    if c == self._quote:
+                        if self._dq and j + 1 < n and b[j + 1] == self._quote:
+                            j += 2
+                        else:
+                            quoted = False
+                            j += 1
+                    else:
+                        if c == 10 or (c == 13 and
+                                       not (j + 1 < n and b[j + 1] == 10)):
+                            line += 1
+                            ls = self._base + j + 1
+                        j += 1
+                elif c == self._delim or c == 10 or c == 13:
+                    break
+                else:
+                    j += 1
+            if j >= n or b[j] != self._delim:
+                return [self._rec_line, 0]
+            i = j + 1
+            f += 1
+
+    def _check(mut self) -> None:
+        """Check the buffer's new bytes for UTF-8 (not under BYTES, and a
+        decoding reader's are checked as decoded); the first invalid one
+        waits in `_bad_at` (a character the buffer cuts short waits for
+        the next piece)."""
+        n: int = len(self._buf)
+        if (self._bad_at >= 0 or self._checked >= self._base + n or
+                self._errs == Errors.BYTES):
+            return None
+        mut lo: int = self._checked - self._base
+        if lo < 0:
+            lo = 0
+        mut hi: int = n
+        if not self._eof:
+            hi = _whole(self._buf, n)
+        if hi <= lo:
+            return None
+        piece: str = self._buf if lo == 0 and hi == n else self._buf[lo:hi]
+        match piece.encode().decode():
+            case ValueError(_, code):
+                self._bad_at = self._base + lo + code
+                return None
+            case _:
+                pass
+        self._checked = self._base + hi
+        return None
+
+    def _bad_in_buffer(self) -> bool:
+        """Whether input that cannot be decoded is in the buffer or ends it
+        (a decoder stops at it)."""
+        return (self._bad_at >= 0 and
+                self._bad_at <= self._base + len(self._buf))
+
+    def _more(mut self) -> bool ! IoError:
+        """Read the next piece of a File reader into the buffer: False when
+        no more input can come now (a fed reader waits for its caller)."""
+        if self._src != _FILE or self._eof:
+            return False
+        return self._append(read(self._f, self._want()))
+
+    def _long(self) -> bool:
+        """Whether the unread tail is longer than one piece."""
+        return len(self._buf) - self._pos > _CHUNK
+
+    def _tail_state(self) -> int:
+        """`_ends_record`'s seed: `_find_end`'s state at the buffer's end
+        when it scanned that far over bytes read as they are, else
+        `_UNSURE` (a UTF-16 reader's raw bytes are not its buffer's), or
+        `_ENDS` when it stopped on a CR at the end: any byte ends it."""
+        end: int = self._base + len(self._buf)
+        if self._fe_start >= 0 and self._fe_at + 1 == end:
+            return _ENDS
+        if (self._fe_start < 0 or self._enc == Encoding.UTF16
+                or self._fe_at != end):
+            return _UNSURE
+        if self._fe_at == self._fe_start:
+            return self._fe_state * 2 + 1
+        return self._fe_state * 2
+
+    def _want(self) -> int:
+        """How many bytes the next read asks for: one piece, or as many as
+        the unread tail holds (a long record), within the record bound."""
+        tail: int = len(self._buf) - self._pos
+        mut want: int = _CHUNK
+        if tail > _CHUNK:
+            want = tail
+            room: int = self._max_bytes + 1 - tail
+            if room < want:
+                want = room
+            if want < _CHUNK:
+                want = _CHUNK
+        return want
+
+    def _append(mut self, piece: str) -> bool:
+        """Add a piece read to the buffer, decoded; "" is the end of the
+        input."""
+        if piece == "":
+            if self._decodes and self._raw != "":
+                self._take("", True)
+            self._eof = True
+            return True
+        if self._decodes:
+            self._take(piece, False)
+            return True
+        self._buf = self._buf[self._pos:] + piece
+        self._base += self._pos
+        self._pos = 0
+        return True
+
+    def next(mut self) -> List[str] | None ! CsvError | IoError:
+        """The next row, or None: at the end of the input (`is_done()`), or
+        on a fed reader when its input ends inside a record (feed more and
+        call again). A blank line is the row `[]`. An error is final: a
+        later call answers it again. It never parks: a Socket's rows are a
+        SocketReader's."""
+        while True:
+            row: List[str] | None = self._step() !
+            if row is not None or not self._hungry:
+                return row
+            more: bool = self._more() !
+            if not more:
+                return None
+
+    def _step(mut self) -> List[str] | None ! CsvError:
+        """`next` up to its next read: the row, or None with `_hungry` set
+        when the buffer needs another piece first (unset at the end of the
+        input)."""
+        self._hungry = False
+        if self._err != "":
+            fail CsvError(self._err, self._file, self._err_line,
+                          self._err_col, self._err_rec, "")
+        if self._done:
+            return None
+        mut found: bool = False
+        while True:
+            self._check()
+            if self._fe_start != self._base + self._pos or found:
+                row: List[str] | None = self._scan() !
+                if row is not None:
+                    self._fe_start = -1
+                    return row
+                if self._done:
+                    return None
+                if self._bad_in_buffer():
+                    fail self._fail_at(self._bad_msg, self._bad_at)
+                if found:
+                    # The record after skipped comment lines is cut too.
+                    self._hungry = True
+                    return None
+                self._fe_start = self._base + self._pos
+                self._fe_at = self._fe_start
+                self._fe_state = _S_START
+            found = self._find_end() !
+            if not found:
+                if self._bad_in_buffer():
+                    fail self._fail_at(self._bad_msg, self._bad_at)
+                self._hungry = True
+                return None
+
+    def _find_end(mut self) -> bool ! CsvError:
+        """Scan on from where the last call stopped for the end of the
+        record at the cursor: True once it is in the buffer (or the input
+        ended). Fails once the record passes `max_record_bytes`."""
+        b: bytes = self._buf.encode()
+        mut n: int = len(b)
+        mut eof: bool = self._eof
+        # Input that cannot be decoded ends the scan at `n`; it is no LF, so
+        # a CR just before it ends its line.
+        mut cut: bool = False
+        if self._bad_at >= 0 and self._bad_at - self._base <= n:
+            n = self._bad_at - self._base
+            eof = False
+            cut = True
+        first: int = self._fe_start - self._base
+        mut i: int = self._fe_at - self._base
+        mut st: int = self._fe_state
+        if not _REFERENCE:
+            r: int = _find_end_at(self._buf, n, first, i, st,
+                                  self._bits(eof, cut))
+            return self._ended(r // 16, r // 2 % 8, r % 2 == 1) !
+        mut found: bool = False
+        while i < n:
+            c: int = b[i]
+            if st == _S_QUOTED:
+                if c == self._quote:
+                    st = _S_QSEEN
+                elif c == self._esc:
+                    st = _S_QESC
+                i += 1
+                continue
+            if st == _S_QESC:
+                st = _S_QUOTED
+                i += 1
+                continue
+            if st == _S_UESC:
+                st = _S_UNQ
+                i += 1
+                continue
+            if st == _S_QSEEN:
+                if c == self._quote and self._dq:
+                    st = _S_QUOTED
+                    i += 1
+                    continue
+                st = _S_UNQ
+            if st == _S_COMMENT:
+                if c != 10 and c != 13:
+                    i += 1
+                    continue
+            elif st == _S_START:
+                if i == first and c == self._comment:
+                    st = _S_COMMENT
+                    i += 1
+                    continue
+                if c == 32 and self._skip_space:
+                    i += 1
+                    continue
+                if c == self._quote:
+                    st = _S_QUOTED
+                    i += 1
+                    continue
+            if c == 10:
+                found = True
+                break
+            if c == 13:
+                if i + 1 < n or eof or cut:
+                    found = True
+                break
+            if st != _S_COMMENT:
+                if c == self._delim:
+                    st = _S_START
+                elif c == self._esc:
+                    st = _S_UESC
+                else:
+                    st = _S_UNQ
+            i += 1
+        if not found and i >= n and eof:
+            found = True
+        return self._ended(i, st, found) !
+
+    def _ended(mut self, i: int, st: int, found: bool) -> bool ! CsvError:
+        """Keep `_find_end`'s stop `i` (relative to the buffer) and state
+        `st`, and answer `found`; fails once the record passes
+        `max_record_bytes`."""
+        self._fe_at = self._base + i
+        self._fe_state = st
+        if self._fe_at - self._fe_start > self._max_bytes:
+            fail self._fail(f"a record longer than {self._max_bytes} bytes",
+                            self._line, self._fe_start - self._line_start + 1)
+        return found
+
+    def _bits(self, eof: bool, cut: bool) -> int:
+        """The dialect and the input's end as csvscan.h's BITS."""
+        mut bits: int = ((self._delim + 1) | (self._quote + 1) << 9 |
+                         (self._esc + 1) << 18 | (self._comment + 1) << 27)
+        if self._dq:
+            bits |= 1 << 36
+        if self._skip_space:
+            bits |= 1 << 37
+        if self._strict:
+            bits |= 1 << 38
+        if eof:
+            bits |= 1 << 39
+        if cut:
+            bits |= 1 << 40
+        return bits
+
+    def _start(mut self, b: bytes, n: int, eof: bool,
+               cut: bool) -> bool ! CsvError:
+        """At the input's start: skip a UTF-8 byte order mark and read
+        Excel's `sep=X` line (with `honor_sep`). False while the bytes so
+        far could still be either (more input is needed to tell). `cut`:
+        undecodable input follows `n`, so only a CR can still end a `sep=`
+        line there."""
+        mut i: int = self._pos
+        mut k: int = 0
+        while k < 3 and i + k < n and b[i + k] == _BOM[k]:
+            k += 1
+        if k == 3:
+            i += 3
+        elif i + k >= n and not (eof or cut):
+            return False
+        if self._honor_sep:
+            k = 0
+            while k < 4 and i + k < n and b[i + k] == _SEP[k]:
+                k += 1
+            if k == 4:
+                # `sep=` + one ASCII byte + a line end or the end; the line
+                # end's CR waits for a following LF.
+                if i + 5 < n and b[i + 5] == 13 and i + 6 >= n:
+                    if not (eof or cut):
+                        return False
+                elif i + 4 >= n or (i + 5 >= n and b[i + 4] < 128):
+                    if not eof:
+                        return False
+            elif i + k >= n and not (eof or cut):
+                return False
+        self._pos = i
+        self._line_start = self._base + i
+        self._started = True
+        if not self._honor_sep or _sep_delim(b, n, i) < 0:
+            return True
+        mut after: int = i + 5
+        d: Dialect = self._d
+        nd: Dialect = Dialect(delimiter=self._buf[i + 4:i + 5],
+                              quote_char=d.quote_char,
+                              escape_char=d.escape_char,
+                              double_quote=d.double_quote,
+                              quoting=d.quoting,
+                              line_terminator=d.line_terminator,
+                              skip_initial_space=d.skip_initial_space,
+                              strict=d.strict, comment_char=d.comment_char,
+                              decimal_char=d.decimal_char)
+        why: str = _dialect_problem(nd)
+        if why != "":
+            fail self._fail(f"sep= names an unusable delimiter: {why}", 1,
+                            i + 5 - self._line_start + self._base)
+        self._delim = b[i + 4]
+        if after < n:
+            if b[after] == 13 and after + 1 < n and b[after + 1] == 10:
+                after += 1
+            after += 1
+            self._line = 2
+        self._pos = after
+        self._line_start = self._base + after
+        return True
+
+    def _scan(mut self) -> List[str] | None ! CsvError:
+        """One record from the cursor, or None when the buffer ends before
+        it does and more input may come (nothing but comment lines is
+        consumed then)."""
+        b: bytes = self._buf.encode()
+        mut n: int = len(b)
+        mut eof: bool = self._eof
+        # Input that cannot be decoded ends the scan at `n` and is no LF, so
+        # a CR just before it ends its line (`ends`).
+        mut cut: bool = False
+        if self._bad_at >= 0 and self._bad_at - self._base <= n:
+            n = self._bad_at - self._base
+            eof = False
+            cut = True
+        ends: bool = eof or cut
+        if not self._started:
+            ok: bool = self._start(b, n, eof, cut) !
+            if not ok:
+                return None
+        if not _REFERENCE:
+            return self._scan_c(n, eof, cut) !
+        mut i: int = self._pos
+        while self._comment >= 0 and i < n and b[i] == self._comment:
+            mut k: int = i
+            while k < n and b[k] != 10 and b[k] != 13:
+                k += 1
+            if k - i > self._max_bytes:
+                fail self._fail(
+                    f"a record longer than {self._max_bytes} bytes",
+                    self._line, self._base + i - self._line_start + 1)
+            if k >= n:
+                if not eof:
+                    return None
+            else:
+                if b[k] == 13:
+                    if k + 1 >= n and not ends:
+                        return None
+                    if k + 1 < n and b[k + 1] == 10:
+                        k += 1
+                k += 1
+                self._line += 1
+            i = k
+            self._pos = i
+            self._line_start = self._base + i
+        start: int = i
+        if start >= n:
+            if eof:
+                self._done = True
+            return None
+        delim: int = self._delim
+        quote: int = self._quote
+        esc: int = self._esc
+        mut line: int = self._line
+        mut ls: int = self._line_start
+        mut row: List[str] = []
+        if b[i] == 10 or b[i] == 13:
+            if b[i] == 13:
+                if i + 1 >= n and not ends:
+                    return None
+                if i + 1 < n and b[i + 1] == 10:
+                    i += 1
+            self._pos = i + 1
+            self._rec_at = self._base + start
+            self._rec_ls = ls
+            self._rec_line = line
+            self._line = line + 1
+            self._line_start = self._base + i + 1
+            self._rec += 1
+            return row
+        while True:
+            if len(row) >= self._max_fields:
+                fail self._fail(f"more than {self._max_fields} fields in a record",
+                                line, self._base + i - ls + 1)
+            mut f0: int = i
+            if self._skip_space:
+                while f0 < n and b[f0] == 32:
+                    f0 += 1
+            mut piece: str = ""
+            mut j: int = f0
+            mut unquoted: bool = True
+            if f0 < n and b[f0] == quote:
+                unquoted = False
+                q_line: int = line
+                q_col: int = self._base + f0 - ls + 1
+                j = f0 + 1
+                mut closed: bool = False
+                while not closed:
+                    mut k: int = j
+                    while k < n and b[k] != quote and b[k] != esc:
+                        if b[k] == 10 or (b[k] == 13 and
+                                          not (k + 1 < n and b[k + 1] == 10)):
+                            line += 1
+                            ls = self._base + k + 1
+                        k += 1
+                    if k >= n:
+                        if not eof:
+                            return None
+                        fail self._fail("unterminated quoted field", q_line,
+                                        q_col)
+                    if piece == "":
+                        piece = self._buf[j:k]
+                    else:
+                        piece += self._buf[j:k]
+                    if b[k] == esc:
+                        if k + 1 >= n:
+                            if not eof:
+                                return None
+                            fail self._fail("an escape at the end of the input",
+                                            line, self._base + k - ls + 1)
+                        if b[k + 1] == 10 or (b[k + 1] == 13 and
+                                              not (k + 2 < n and
+                                                   b[k + 2] == 10)):
+                            line += 1
+                            ls = self._base + k + 2
+                        piece += self._buf[k + 1:k + 2]
+                        j = k + 2
+                    elif k + 1 < n and b[k + 1] == quote and self._dq:
+                        piece += self._buf[k:k + 1]
+                        j = k + 2
+                    elif k + 1 >= n and not eof:
+                        return None
+                    else:
+                        closed = True
+                        j = k + 1
+                if j < n and b[j] != delim and b[j] != 10 and b[j] != 13:
+                    if self._strict:
+                        fail self._fail("text after a closing quote", line,
+                                        self._base + j - ls + 1)
+                    unquoted = True
+            if unquoted:
+                mut k: int = j
+                mut from_: int = j
+                while k < n and b[k] != delim and b[k] != 10 and b[k] != 13:
+                    if b[k] == esc:
+                        if k + 1 >= n:
+                            if not eof:
+                                return None
+                            fail self._fail("an escape at the end of the input",
+                                            line, self._base + k - ls + 1)
+                        if b[k + 1] == 10 or (b[k + 1] == 13 and
+                                              not (k + 2 < n and
+                                                   b[k + 2] == 10)):
+                            line += 1
+                            ls = self._base + k + 2
+                        piece += self._buf[from_:k] + self._buf[k + 1:k + 2]
+                        k += 2
+                        from_ = k
+                    else:
+                        k += 1
+                if k >= n and not eof:
+                    return None
+                if piece == "":
+                    piece = self._buf[from_:k]
+                else:
+                    piece += self._buf[from_:k]
+                j = k
+            if j - start > self._max_bytes:
+                fail self._fail(f"a record longer than {self._max_bytes} bytes",
+                                self._line, start + self._base - self._line_start + 1)
+            row.append(piece)
+            i = j
+            if i < n and b[i] == delim:
+                i += 1
+                if i >= n:
+                    if not eof:
+                        return None
+                    row.append("")
+                    break
+            else:
+                if i < n and b[i] == 13:
+                    if i + 1 >= n and not ends:
+                        return None
+                    if i + 1 < n and b[i + 1] == 10:
+                        i += 1
+                if i < n:
+                    i += 1
+                    line += 1
+                    ls = self._base + i
+                break
+        self._pos = i
+        self._rec_at = self._base + start
+        self._rec_ls = self._line_start
+        self._rec_line = self._line
+        self._line = line
+        self._line_start = ls
+        self._rec += 1
+        return row
+
+    def _scan_c(mut self, n: int, eof: bool,
+                cut: bool) -> List[str] | None ! CsvError:
+        """`_scan` after `_start`, scanned in C: the reader's state and the
+        messages stay here, `_scan_record` answers the offsets."""
+        ans: str = _scan_record(self._buf, n, self._pos, self._line,
+                                self._line_start - self._base,
+                                self._bits(eof, cut), self._max_bytes,
+                                self._max_fields)
+        w: Array[I64] = Array[I64].from_le_bytes(ans.encode())
+        st: int = int(w[0])
+        if st != _SC_RECORD:
+            # Comment lines before the record are consumed in every case.
+            self._pos = int(w[1])
+            self._line = int(w[2])
+            self._line_start = self._base + int(w[3])
+            if st == _SC_MORE:
+                return None
+            if st == _SC_DONE:
+                self._done = True
+                return None
+            kind: int = int(w[4])
+            mut msg: str = "text after a closing quote"
+            if kind == _SC_TOO_LONG:
+                msg = f"a record longer than {self._max_bytes} bytes"
+            elif kind == _SC_FIELDS:
+                msg = f"more than {self._max_fields} fields in a record"
+            elif kind == _SC_UNTERMINATED:
+                msg = "unterminated quoted field"
+            elif kind == _SC_ESCAPE_END:
+                msg = "an escape at the end of the input"
+            fail self._fail(msg, int(w[5]), int(w[6]))
+        nf: int = int(w[7])
+        tail: int = 8 * (8 + 3 * nf)
+        mut row: List[str] = []
+        mut k: int = 8
+        for _ in range(nf):
+            s: int = int(w[k])
+            e: int = int(w[k + 1])
+            if w[k + 2] == 0:
+                row.append(self._buf[s:e])
+            else:
+                row.append(ans[tail + s:tail + e])
+            k += 3
+        self._rec_at = self._base + int(w[1])
+        self._rec_ls = self._base + int(w[3])
+        self._rec_line = int(w[2])
+        self._pos = int(w[4])
+        self._line = int(w[5])
+        self._line_start = self._base + int(w[6])
+        self._rec += 1
+        return row
+
+
+struct SocketReader:
+    """A cursor over CSV rows read from a Socket: `next` parks until its
+    row has come."""
+    # `_r` is a fed reader this one feeds from `_s`: one scanner for every
+    # source, and only this type's `next` parks. `_io_*` a read's final
+    # error.
+    _r: CsvReader
+    _s: Socket
+    _io_failed: bool
+    _io_path: str
+    _io_code: int
+
+    def is_done(self) -> bool:
+        """Whether the input ended and every row was answered."""
+        return self._r._done
+
+    def line(self) -> int:
+        """The physical line where the last row started."""
+        return self._r._rec_line
+
+    def record(self) -> int:
+        """How many records were read, the header included."""
+        return self._r._rec
+
+    def next(mut self) -> List[str] | None ! CsvError | IoError:
+        """The next row, parking until it has come, or None at the end of
+        the input. A blank line is the row `[]`. An error is final: a later
+        call answers it again (an IoError too: a retry would read on past
+        the bytes the failed read lost)."""
+        if self._io_failed:
+            fail IoError(self._io_path, self._io_code)
+        while True:
+            row: List[str] | None = self._r._step() !
+            if row is not None or not self._r._hungry:
+                return row
+            if self._r._eof:
+                return None
+            match _sock_piece(self._s, self._r._want(), self._r._long(),
+                              self._r._tail_state(),
+                              self._r._delim,
+                              self._r._quote, self._r._esc,
+                              self._r._comment, self._r._dq,
+                              self._r._skip_space):
+                case IoError(p, code):
+                    self._io_path = p
+                    self._io_code = code
+                    self._io_failed = True
+                    fail IoError(p, code)
+                case piece:
+                    self._r._append(piece)
+
+
+task _make(src: int, f: File, text: str, d: Dialect, file: str,
+           max_record_bytes: int, max_fields: int, honor_sep: bool,
+           encoding: Encoding, errors: Errors) -> CsvReader:
+    """A reader of any source. FAULTS on an unusable dialect and on
+    `errors=BYTES` with an encoding other than UTF8."""
+    why: str = _dialect_problem(d)
+    if why != "":
+        _misuse(f"unusable dialect: {why}")
+    if errors == Errors.BYTES and encoding != Encoding.UTF8:
+        _misuse("errors=BYTES skips UTF-8's check, so it needs " +
+                "encoding=UTF8")
+    decodes: bool = encoding != Encoding.UTF8 or errors == Errors.REPLACE
+    # A whole text is decoded here, as `_take` decodes a piece.
+    mut buf: str = text
+    mut checked: int = 0
+    mut bad: int = -1
+    mut msg: str = "invalid UTF-8"
+    if decodes and src == _TEXT:
+        dt: _Decoded = _decode(text, encoding, errors, 0, True)
+        buf = dt.text
+        checked = len(buf)
+        if dt.bad >= 0:
+            bad = dt.bad
+            msg = dt.msg
+    return CsvReader(d, _byte(d.delimiter), _byte(d.quote_char),
+                     _byte(d.escape_char), _byte(d.comment_char),
+                     d.double_quote, d.skip_initial_space, d.strict,
+                     honor_sep, src, f, file, buf, 0, 0, 1, 0, 0, 1, False,
+                     src == _TEXT, False, max_record_bytes, max_fields,
+                     checked, bad, -1, 0, _S_START, "", 0, 0, 0, -1, 0, msg,
+                     encoding, errors, decodes, "", 0, False)
+
+
+task reader(text: str, *, dialect: Dialect = Dialect(), file: str = "",
+            max_record_bytes: int = default_max_record_bytes,
+            max_fields: int = default_max_fields,
+            honor_sep: bool = True, encoding: Encoding = Encoding.UTF8,
+            errors: Errors = Errors.STRICT) -> CsvReader:
+    """A reader of the rows of the whole text `text`; errors name `file`.
+    A record over `max_record_bytes` bytes or `max_fields` fields is a
+    `CsvError`; with `honor_sep` a first line `sep=X` sets the delimiter
+    (Excel's). `text` holds bytes in `encoding`, decoded under `errors`;
+    positions count the decoded UTF-8 bytes. FAULTS on an unusable
+    dialect and on `errors=BYTES` with an encoding other than UTF8."""
+    return _make(_TEXT, stdin(), text, dialect, file,
+                 max_record_bytes, max_fields, honor_sep, encoding, errors)
+
+
+task file_reader(f: File, *, dialect: Dialect = Dialect(), file: str = "",
+                 max_record_bytes: int = default_max_record_bytes,
+                 max_fields: int = default_max_fields,
+                 honor_sep: bool = True, encoding: Encoding = Encoding.UTF8,
+                 errors: Errors = Errors.STRICT) -> CsvReader:
+    """A reader of the rows read from `f` (stdin included) in 64 KiB
+    pieces; `f` stays the caller's to close. The keywords are `reader`'s."""
+    return _make(_FILE, f, "", dialect, file, max_record_bytes,
+                 max_fields, honor_sep, encoding, errors)
+
+
+task socket_reader(s: Socket, *, dialect: Dialect = Dialect(),
+                   file: str = "",
+                   max_record_bytes: int = default_max_record_bytes,
+                   max_fields: int = default_max_fields,
+                   honor_sep: bool = True,
+                   encoding: Encoding = Encoding.UTF8,
+                   errors: Errors = Errors.STRICT) -> SocketReader:
+    """A reader of the rows read from `s` (a connection, a subprocess's
+    stdout), its `next` parking while no bytes have come; `s` stays the
+    caller's to close. A row is answered once its record's end has come; a
+    record past 64 KiB reads on until twice the bytes it holds, a piece
+    holding a line end that may end the record, or the end has come, so a
+    long field is read in linear time (under `encoding=UTF16` any line end
+    returns, so a long field of many line breaks costs a copy per piece).
+    The keywords are `reader`'s."""
+    return SocketReader(_make(_FEED, stdin(), "", dialect, file,
+                              max_record_bytes, max_fields, honor_sep,
+                              encoding, errors), s, False, "", 0)
+
+
+task feed_reader(*, dialect: Dialect = Dialect(), file: str = "",
+                 max_record_bytes: int = default_max_record_bytes,
+                 max_fields: int = default_max_fields,
+                 honor_sep: bool = True, encoding: Encoding = Encoding.UTF8,
+                 errors: Errors = Errors.STRICT) -> CsvReader:
+    """A reader of the chunks its caller passes to `feed`, then `finish`:
+    `next` answers None while its input ends inside a record. The keywords
+    are `reader`'s."""
+    return _make(_FEED, stdin(), "", dialect, file,
+                 max_record_bytes, max_fields, honor_sep, encoding, errors)
+
+
+task parse(text: str, *, dialect: Dialect = Dialect()) -> List[List[str]] ! CsvError:
+    """Every row of the whole text `text`, a blank line as `[]`."""
+    mut r: CsvReader = reader(text, dialect=dialect)
+    mut out: List[List[str]] = []
+    while True:
+        match r.next():
+            case CsvError(m, f, l, c, rc, cn):
+                fail CsvError(m, f, l, c, rc, cn)
+            case IoError(_, _):
+                return out
+            case None:
+                return out
+            case row:
+                out.append(row)
+
+
+task rows(mut r: CsvReader) -> yields List[str] ! CsvError | IoError:
+    """Every row `r` answers, until its end. Each row stays alive until the
+    loop ends: for a big input loop over `r.next()` instead."""
+    while True:
+        row: List[str] | None = r.next() !
+        if row is None:
+            return
+        yield row
+
+
+task dict_rows(mut r: CsvReader, *, strict: bool = False) -> yields Dict[str, str] ! CsvError | IoError:
+    """Every row of `r` after its header as a dict of column name to cell;
+    blank rows are skipped and a duplicate header name is an error. A short
+    row's missing cells read as "" and extra cells are ignored, unless
+    `strict`, which makes either an error."""
+    mut keys: List[str] = []
+    while len(keys) == 0:
+        h: List[str] | None = r.next() !
+        if h is None:
+            return
+        keys = h
+    mut seen: Dict[str, int] = {}
+    for k in keys:
+        if k in seen:
+            fail CsvError(f"duplicate column name \"{k}\"", r._file, r.line(),
+                          0, r.record(), k)
+        seen[k] = 1
+    while True:
+        row: List[str] | None = r.next() !
+        if row is None:
+            return
+        if len(row) == 0:
+            continue
+        if strict and len(row) != len(keys):
+            mut name: str = f"#{len(keys) + 1}"
+            if len(row) < len(keys):
+                name = keys[len(row)]
+            fail CsvError(f"{len(row)} fields, the header has {len(keys)}",
+                          r._file, r.line(), 0, r.record(), name)
+        mut out: Dict[str, str] = {}
+        mut i: int = 0
+        while i < len(keys):
+            if i < len(row):
+                out[keys[i]] = row[i]
+            else:
+                out[keys[i]] = ""
+            i += 1
+        yield out
+
+
+# The most of a sample `sniff` reads (64 KiB); a longer one is cut there.
+const _SNIFF_MAX: int = 65536
+# The records `sniff` reads for `has_header`: the first and 21 more.
+const _SNIFF_HEAD_ROWS: int = 22
+
+
+struct Sniffed:
+    """What `sniff` found in a sample: its dialect and whether its first
+    record looks like a header."""
+    dialect: Dialect
+    has_header: bool
+
+
+task _sep_delim(b: bytes, n: int, i: int) -> int:
+    """The byte an Excel `sep=X` line at `i` of `b`'s first `n` bytes
+    names: `sep=`, one ASCII byte X, then a line end or the `n`th byte;
+    else -1. The reader and `sniff` share it."""
+    if i + 5 > n:
+        return -1
+    mut k: int = 0
+    while k < 4:
+        if b[i + k] != _SEP[k]:
+            return -1
+        k += 1
+    if b[i + 4] >= 128:
+        return -1
+    if i + 5 < n and b[i + 5] != 10 and b[i + 5] != 13:
+        return -1
+    return b[i + 4]
+
+
+task _sniff_sep(text: str) -> int:
+    """Where the delimiter of an Excel `sep=X` first line of `text` (after
+    a BOM) sits, or -1."""
+    b: bytes = text.encode()
+    n: int = len(b)
+    mut i: int = 0
+    if n >= 3 and b[0] == _BOM[0] and b[1] == _BOM[1] and b[2] == _BOM[2]:
+        i = 3
+    if _sep_delim(b, n, i) < 0:
+        return -1
+    return i + 4
+
+
+task _sniff_score(text: str, d: Dialect) -> int:
+    """How many non-blank records `text` holds as `d` reads them, when each
+    has the same number of fields and that is above 1; else 0 (an error
+    included). A last record no line end closes may be cut, so it counts
+    only when it is the only one."""
+    mut r: CsvReader = feed_reader(dialect=_dc_dialect(d))
+    r.feed(text)
+    mut n: int = 0
+    mut width: int = 0
+    while True:
+        match _dc_next_text(r):
+            case CsvError(_, _, _, _, _, _):
+                return 0
+            case None:
+                if n > 0 or r.is_done():
+                    return n
+                r.finish()
+            case row:
+                if len(row) > 0:
+                    if width == 0:
+                        if len(row) < 2:
+                            return 0
+                        width = len(row)
+                    elif len(row) != width:
+                        return 0
+                    n += 1
+
+
+task _sniff_rows(text: str, d: Dialect) -> List[List[str]] ! CsvError:
+    """The first non-blank record of `text` as `d` reads them and the
+    records after it, blank ones included (Python counts them), up to
+    `_SNIFF_HEAD_ROWS` in all, by `_sniff_score`'s rule for the last one."""
+    mut r: CsvReader = feed_reader(dialect=_dc_dialect(d))
+    r.feed(text)
+    mut out: List[List[str]] = []
+    while len(out) < _SNIFF_HEAD_ROWS:
+        row: List[str] | None = _dc_next_text(r) !
+        if row is None:
+            if len(out) > 0 or r.is_done():
+                return out
+            r.finish()
+        elif len(row) > 0 or len(out) > 0:
+            out.append(row)
+    return out
+
+
+task _sniff_quote(text: str, delims: str) -> str:
+    """The quote char of `text`, by where quotes sit (Python's heuristic):
+    the one of `"` and `'` that wraps more fields, a field wrapped when the
+    quote starts it (at a line start or after a byte of `delims`, one
+    space allowed) and a later quote, not doubled, ends it (before such a
+    byte, a line end or the end); `"` on a tie."""
+    b: bytes = text.encode()
+    n: int = len(b)
+    mut is_delim: List[bool] = []
+    while len(is_delim) < 256:
+        is_delim.append(False)
+    for c in delims.encode():
+        is_delim[c] = True
+    mut wrapped: List[int] = [0, 0]
+    mut qi: int = 0
+    while qi < 2:
+        q: int = 34
+        if qi == 1:
+            q = 39
+        mut prev: int = 10
+        mut i: int = 0
+        while i < n:
+            mut c: int = b[i]
+            start: bool = prev == 10 or prev == 13 or is_delim[prev]
+            if start and c == 32 and i + 1 < n and b[i + 1] == q:
+                i += 1
+                c = q
+            if start and c == q:
+                mut j: int = i + 1
+                while j < n and (b[j] != q or (j + 1 < n and b[j + 1] == q)):
+                    if b[j] == q:
+                        j += 1
+                    j += 1
+                if j >= n:
+                    i = n
+                else:
+                    if (j + 1 >= n or b[j + 1] == 10 or b[j + 1] == 13 or
+                            is_delim[b[j + 1]]):
+                        wrapped[qi] += 1
+                    prev = q
+                    i = j + 1
+            else:
+                prev = c
+                i += 1
+        qi += 1
+    if wrapped[1] > wrapped[0]:
+        return "'"
+    return "\""
+
+
+task _sniff_num(s: str) -> bool:
+    """Whether `s` reads as a number (`float`, spaces around it allowed):
+    the stand-in for Python's `complex(s)` in `has_header`."""
+    match float(s.strip()):
+        case ValueError(_, _):
+            return False
+        case _:
+            return True
+
+
+task _sniff_chars(s: str) -> int:
+    """How many characters `s` holds (its bytes that start one)."""
+    mut n: int = 0
+    for c in s.encode():
+        if c < 128 or c >= 192:
+            n += 1
+    return n
+
+
+task _sniff_header(rows: List[List[str]]) -> bool:
+    """Python's `Sniffer.has_header` on the first record and the ones after
+    it: each column of the later records as wide as the first keeps one
+    kind, a number or one length in characters, or is dropped when it
+    changes kind; the first record is a header when more kept columns
+    differ from their kind there than agree (a column no later record
+    filled counts as differing, as in Python)."""
+    head: List[str] = rows[0]
+    # A column's kind: -2 none yet, -1 a number, a length, -3 dropped.
+    mut kinds: List[int] = []
+    for _ in head:
+        kinds.append(-2)
+    mut i: int = 1
+    while i < len(rows):
+        row: List[str] = rows[i]
+        if len(row) == len(head):
+            mut k: int = 0
+            while k < len(head):
+                if kinds[k] != -3:
+                    mut t: int = -1
+                    if not _sniff_num(row[k]):
+                        t = _sniff_chars(row[k])
+                    if kinds[k] == -2:
+                        kinds[k] = t
+                    elif kinds[k] != t:
+                        kinds[k] = -3
+                k += 1
+        i += 1
+    mut vote: int = 0
+    mut k: int = 0
+    while k < len(head):
+        t: int = kinds[k]
+        if t >= 0:
+            if _sniff_chars(head[k]) != t:
+                vote += 1
+            else:
+                vote -= 1
+        elif t == -1:
+            if _sniff_num(head[k]):
+                vote -= 1
+            else:
+                vote += 1
+        elif t == -2:
+            vote += 1
+        k += 1
+    return vote > 0
+
+
+task sniff(sample: str, *, delimiters: str = ",;\t|") -> Sniffed ! CsvError:
+    """The dialect of `sample`, the start of a CSV text, from its first
+    64 KiB. The quote char comes first: the one of `"` and `'` that wraps
+    more fields (`"` on a tie); then each
+    delimiter of `delimiters` (an Excel `sep=X` first line makes X the only
+    one) reads the sample with it, a last record no line end closes left
+    out unless it is the only one. The reading with the most records, all
+    with one field count above 1, wins; a tie goes to the earlier
+    delimiter. `has_header` is Python's `Sniffer.has_header` guess. No
+    such reading is a CsvError, never a guess. FAULTS on a delimiter that
+    is not one ASCII byte other than CR and LF."""
+    if delimiters == "":
+        _misuse("sniff needs at least one delimiter")
+    mut seen: List[bool] = []
+    while len(seen) < 128:
+        seen.append(False)
+    mut cands: List[str] = []
+    db: bytes = delimiters.encode()
+    mut k: int = 0
+    while k < len(db):
+        c: int = db[k]
+        if c >= 128 or c == 10 or c == 13:
+            _misuse("sniff's delimiters must be ASCII bytes but CR and LF")
+        if not seen[c]:
+            seen[c] = True
+            cands.append(delimiters[k:k + 1])
+        k += 1
+    head: str = sample[0:_SNIFF_MAX]
+    mut text: str = head[0:_whole(head, len(head))]
+    # A final CR ends its record whether or not an LF follows it.
+    if text.endswith("\r"):
+        text = text + "\n"
+    sep: int = _sniff_sep(text)
+    if sep >= 0:
+        cands = [text[sep:sep + 1]]
+    mut q: str = _sniff_quote(text, "".join(cands))
+    if sep >= 0:
+        if cands[0] == q:
+            q = "'" if q == "\"" else "\""
+        why: str = _dialect_problem(Dialect(delimiter=cands[0],
+                                            quote_char=q))
+        if why != "":
+            fail CsvError(f"sep= names an unusable delimiter: {why}", "", 1,
+                          5, 1, "")
+    mut best: int = 0
+    mut best_d: Dialect = Dialect()
+    for dl in cands:
+        d: Dialect = Dialect(delimiter=dl, quote_char=q)
+        if _dialect_problem(d) == "":
+            n: int = _sniff_score(text, d)
+            if n > best:
+                best = n
+                best_d = d
+    if best == 0:
+        fail CsvError("no dialect reads the sample as records of one " +
+                      "field count above 1", "", 0, 0, 0, "")
+    rows: List[List[str]] = _sniff_rows(text, best_d) !
+    return Sniffed(best_d, _sniff_header(rows))
+
+
+task _field(s: str, d: Dialect, first: bool, only: bool) -> str:
+    """One field as the dialect writes it: Python's rule. The delimiter,
+    CR, LF and a byte of the line terminator make it quoted; the quote is
+    doubled (`double_quote`) or escaped, the escape char escaped; under
+    NONE each of them is escaped. A field the dialect could not read back
+    as written is quoted too (velo's addition): a leading space with
+    `skip_initial_space`, a leading `comment_char` in the row's first
+    field. FAULTS on a field the dialect cannot spell."""
+    b: bytes = s.encode()
+    delim: int = ord(d.delimiter)
+    quote: int = _byte(d.quote_char)
+    esc: int = _byte(d.escape_char)
+    none: bool = d.quoting == Quoting.NONE
+    lt: str = d.line_terminator.replace("\r", "").replace("\n", "")
+    mut quoted: bool = d.quoting == Quoting.ALL
+    mut out: str = ""
+    mut from_: int = 0
+    mut changed: bool = False
+    mut k: int = 0
+    while k < len(b):
+        c: int = b[k]
+        if (c == delim or c == esc or c == quote or c == 10 or c == 13 or
+                (lt != "" and lt.find(s[k:k + 1]) >= 0)):
+            mut want_escape: bool = none
+            mut double: bool = False
+            if not none:
+                if c == quote:
+                    if d.double_quote:
+                        double = True
+                    else:
+                        want_escape = True
+                elif c == esc:
+                    want_escape = True
+                if not want_escape:
+                    quoted = True
+            if want_escape:
+                if esc < 0:
+                    _misuse("a field needs an escape, but the dialect has no escape_char")
+                out = out + s[from_:k] + d.escape_char
+                from_ = k
+                changed = True
+            elif double:
+                out = out + s[from_:k] + d.quote_char
+                from_ = k
+                changed = True
+        k += 1
+    if not changed:
+        out = s
+    else:
+        out = out + s[from_:]
+    mut lead: bool = False
+    if d.skip_initial_space and s.startswith(" "):
+        lead = True
+    if first and d.comment_char != "" and s.startswith(d.comment_char):
+        lead = True
+    if s == "" and (only or (d.delimiter == " " and d.skip_initial_space)):
+        lead = True
+    if lead and not quoted:
+        if none:
+            if s == "":
+                _misuse("quoting=NONE cannot write this empty field")
+            if esc < 0:
+                _misuse("a field needs an escape, but the dialect has no escape_char")
+            out = d.escape_char + out
+        else:
+            quoted = True
+    if quoted:
+        return d.quote_char + out + d.quote_char
+    return out
+
+
+task _guard(s: str) -> str:
+    """`s`, with a `'` first when a spreadsheet would read it as a formula
+    (it starts with =, +, -, @, a tab or a CR)."""
+    if s == "":
+        return s
+    c: str = s[0]
+    if c == "=" or c == "+" or c == "-" or c == "@" or c == "\t" or c == "\r":
+        return "'" + s
+    return s
+
+
+task _format(fields: List[str], d: Dialect, guard: bool) -> str:
+    """One row with its line terminator."""
+    mut parts: List[str] = []
+    only: bool = len(fields) == 1
+    mut first: bool = True
+    for s in fields:
+        mut v: str = s
+        if guard:
+            v = _guard(v)
+        parts.append(_field(v, d, first, only))
+        first = False
+    return d.delimiter.join(parts) + d.line_terminator
+
+
+task format_row(fields: List[str], *, dialect: Dialect = Dialect()) -> str:
+    """One row as the dialect writes it, with its line terminator. FAULTS on
+    an unusable dialect and on a field it cannot spell."""
+    why: str = _dialect_problem(dialect)
+    if why != "":
+        _misuse(f"unusable dialect: {why}")
+    return _format(fields, dialect, False)
+
+
+struct CsvWriter:
+    """Writes rows to a File as its dialect says."""
+    _f: File
+    _d: Dialect
+    _guard: bool
+    _closed: bool
+
+    def write_row(mut self, fields: List[str]) -> None:
+        """Write one row at once. FAULTS after `close`."""
+        if self._closed:
+            _misuse("write_row after close")
+        write(self._f, _format(fields, self._d, self._guard))
+        return None
+
+    def close(mut self) -> None ! IoError:
+        """End the writing and answer a write that failed (`fs.sync`); the
+        File stays the caller's to close."""
+        self._closed = True
+        fs.sync(self._f) !
+        return None
+
+
+task writer(f: File, *, dialect: Dialect = Dialect(), bom: bool = False,
+            guard_formulas: bool = False) -> CsvWriter:
+    """A writer of rows to `f` (stdout included). `bom` writes the UTF-8
+    byte order mark Excel needs; `guard_formulas` puts a `'` before a cell
+    a spreadsheet would run as a formula. FAULTS on an unusable dialect."""
+    why: str = _dialect_problem(dialect)
+    if why != "":
+        _misuse(f"unusable dialect: {why}")
+    if bom:
+        write(f, str(char(65279)))
+    return CsvWriter(f, dialect, guard_formulas, False)
+
+
+# ---- @derive[csv] ---------------------------------------------------------
+# The `_dc_*` tasks are the contract of the code typecheck_derive_csv.c
+# writes for a `@derive[csv]` type: the derived tasks call them, users never
+# do. A Columns never holds its reader: a reader another struct also holds
+# keeps every buffer it reads, so `from_csv` is passed the reader to place a
+# bad cell.
+
+struct Columns:
+    """Where a `@derive[csv]` struct's fields sit in a reader's columns:
+    bound once from the header by `csv.bind[T]`, read by `T.from_csv`."""
+    # `_idx[i]` is field i's column (-1 when the header has none for it),
+    # `_names` each column's name for messages (`#k` without a header),
+    # `_width` how many cells a strict row holds; `_file` and `_decimal` the
+    # bound reader's; `_for` names the type and `_id` is its declaration's
+    # (two modules may each declare one of that name).
+    _for: str
+    _id: str
+    _idx: List[int]
+    _names: List[str]
+    _width: int
+    _header: bool
+    _strict: bool
+    _file: str
+    _decimal: str
+
+
+task _norm(s: str) -> str:
+    """A header or field name as the derive compares them when no name
+    matches exactly: ASCII letters lowercased, each run of other ASCII
+    bytes but digits one `_`, none at either end; bytes 0x80 and up kept."""
+    b: bytes = s.encode()
+    mut out: str = ""
+    mut gap: bool = False
+    mut i: int = 0
+    while i < len(b):
+        c: int = b[i]
+        if (c >= 48 and c <= 57) or (c >= 97 and c <= 122) or c >= 128:
+            if gap and out != "":
+                out += "_"
+            gap = False
+            out += s[i:i + 1]
+        elif c >= 65 and c <= 90:
+            if gap and out != "":
+                out += "_"
+            gap = False
+            out += s[i:i + 1].lower()
+        else:
+            gap = True
+        i += 1
+    return out
+
+
+task _dc_header(mut r: CsvReader, header: bool) -> List[str] | None ! CsvError | IoError:
+    """The header row (blank lines before it skipped), or None at the end
+    of the input; `[]` without `header`, when nothing is read."""
+    if not header:
+        return []
+    while True:
+        h: List[str] | None = r.next() !
+        if h is None:
+            return None
+        if len(h) > 0:
+            return h
+
+
+task _dc_header_sock(mut r: SocketReader, header: bool) -> List[str] | None ! CsvError | IoError:
+    """`_dc_header` over a SocketReader, parking for the header."""
+    if not header:
+        return []
+    while True:
+        h: List[str] | None = r.next() !
+        if h is None:
+            return None
+        if len(h) > 0:
+            return h
+
+
+task _dc_sock_cursor(r: SocketReader) -> CsvReader:
+    """The reader a SocketReader feeds: a typed row's positions."""
+    return r._r
+
+
+task _dc_next_text(mut r: CsvReader) -> List[str] | None ! CsvError:
+    """`r.next()` of a text or fed reader, which reads no file."""
+    match r.next():
+        case CsvError(m, f, l, c, rc, cn):
+            fail CsvError(m, f, l, c, rc, cn)
+        case IoError(_, _):
+            _misuse("a text reader read a file")
+            return None
+        case None:
+            return None
+        case row:
+            return row
+
+
+task _dc_header_text(mut r: CsvReader, header: bool) -> List[str] | None ! CsvError:
+    """`_dc_header` of a text reader, which reads no file."""
+    if not header:
+        return []
+    while True:
+        h: List[str] | None = _dc_next_text(r) !
+        if h is None:
+            return None
+        if len(h) > 0:
+            return h
+
+
+task _dc_both(r: CsvReader, a: str, b: str, field: str) -> CsvError:
+    """Two columns of the header would fill one field."""
+    return CsvError(f"columns \"{a}\" and \"{b}\" both name field \"{field}\"",
+                    r._file, r.line(), 0, r.record(), b)
+
+
+task _dc_columns(r: CsvReader, keys: List[str] | None, typ: str, id: str,
+                 fields: List[str], required: List[bool], header: bool,
+                 strict: bool) -> Columns ! CsvError:
+    """`csv.bind[T]`: T's `fields` matched to the header `keys` (an exact
+    name, else `_norm`'s); without `header` the columns are the fields in
+    order, and at the end of the input (`keys` None) no field has one. A
+    `required` field (no default, not `| None`) with no column, a field two
+    columns would fill, and with `strict` a column no field names are
+    errors at the header's line."""
+    mut idx: List[int] = []
+    mut names: List[str] = []
+    file: str = r._file
+    dec: str = r._d.decimal_char
+    if not header:
+        for f in fields:
+            idx.append(len(idx))
+            names.append(f"#{len(idx)}")
+        return Columns(typ, id, idx, names, len(fields), False, strict, file, dec)
+    if keys is None:
+        for f in fields:
+            idx.append(-1)
+        return Columns(typ, id, idx, names, 0, True, strict, file, dec)
+    mut used: List[bool] = []
+    for k in keys:
+        used.append(False)
+    mut i: int = 0
+    while i < len(fields):
+        name: str = fields[i]
+        mut hit: int = -1
+        mut k: int = 0
+        while k < len(keys):
+            if keys[k] == name:
+                if hit >= 0:
+                    fail _dc_both(r, keys[hit], keys[k], name)
+                hit = k
+            k += 1
+        if hit < 0:
+            want: str = _norm(name)
+            k = 0
+            while k < len(keys):
+                if _norm(keys[k]) == want:
+                    if hit >= 0:
+                        fail _dc_both(r, keys[hit], keys[k], name)
+                    hit = k
+                k += 1
+        if hit < 0 and required[i]:
+            fail CsvError(f"no column for field \"{name}\" of {typ}", file,
+                          r.line(), 0, r.record(), name)
+        if hit >= 0:
+            used[hit] = True
+        idx.append(hit)
+        i += 1
+    if strict:
+        k2: int = 0
+        while k2 < len(keys):
+            if not used[k2]:
+                fail CsvError(f"unknown column \"{keys[k2]}\"", file,
+                              r.line(), 0, r.record(), keys[k2])
+            k2 += 1
+    return Columns(typ, id, idx, keys, len(keys), True, strict, file, dec)
+
+
+task _dc_name(c: Columns, k: int) -> str:
+    """Column `k`'s name for a message."""
+    if k < len(c._names):
+        return c._names[k]
+    return f"#{k + 1}"
+
+
+task _dc_at(r: CsvReader | None, k: int) -> List[int]:
+    """The line, column and record of cell `k` of `r`'s last record (column
+    `k` < 0: the record's line, no column); zeros without a reader."""
+    if r is None:
+        return [0, 0, 0]
+    if k < 0:
+        return [r.line(), 0, r.record()]
+    at: List[int] = r._cell_at(k)
+    return [at[0], at[1], r.record()]
+
+
+task _dc_check(c: Columns, row: List[str], typ: str, id: str,
+               r: CsvReader | None) -> None ! CsvError:
+    """A row about to decode as `typ`: with `strict`, as wide as the
+    header. FAULTS on Columns bound for another type."""
+    if c._id != id:
+        _misuse(f"Columns bound for {c._for} decode a {typ}")
+    if c._strict and len(row) != c._width:
+        mut msg: str = f"{len(row)} fields, expected {c._width}"
+        if c._header:
+            msg = f"{len(row)} fields, the header has {c._width}"
+        at: List[int] = _dc_at(r, -1)
+        fail CsvError(msg, c._file, at[0], 0, at[2],
+                      _dc_name(c, len(row) if len(row) < c._width else c._width))
+    return None
+
+
+task _dc_col(c: Columns, i: int) -> int:
+    """Field `i`'s column, -1 when the header has none for it."""
+    return c._idx[i]
+
+
+task _dc_text(row: List[str], k: int) -> str:
+    """Cell `k` of `row`; "" past a short row's end."""
+    if k < len(row):
+        return row[k]
+    return ""
+
+
+task _dc_err(c: Columns, r: CsvReader | None, k: int, msg: str) -> CsvError:
+    """The error of cell `k` of the reader's last record."""
+    at: List[int] = _dc_at(r, k)
+    return CsvError(msg, c._file, at[0], at[1], at[2], _dc_name(c, k))
+
+
+task _dc_empty(c: Columns, r: CsvReader | None, k: int, what: str) -> CsvError:
+    """An empty cell where a value is required."""
+    return _dc_err(c, r, k, f"empty cell, expected {what}")
+
+
+task _dc_missing(c: Columns, r: CsvReader | None, field: str) -> CsvError:
+    """A required field the Columns hold no column for."""
+    at: List[int] = _dc_at(r, -1)
+    return CsvError(f"no column for field \"{field}\" of {c._for}", c._file,
+                    at[0], 0, at[2], field)
+
+
+task _dc_int(c: Columns, r: CsvReader | None, k: int, s: str) -> int ! CsvError:
+    """Cell `k`, `s`, as `int(s)` reads it."""
+    match int(s):
+        case ValueError(_, _):
+            fail _dc_err(c, r, k, f"expected an integer, got \"{s}\"")
+        case x:
+            return x
+
+
+task _dc_float(c: Columns, r: CsvReader | None, k: int, s: str) -> float ! CsvError:
+    """Cell `k`, `s`, as `float(s)` reads it, the dialect's decimal_char
+    standing for the point (a `.` is then an error)."""
+    mut t: str = s
+    if c._decimal != ".":
+        if "." in s:
+            fail _dc_err(c, r, k, f"expected a number, got \"{s}\"")
+        t = s.replace(c._decimal, ".")
+    match float(t):
+        case ValueError(_, _):
+            fail _dc_err(c, r, k, f"expected a number, got \"{s}\"")
+        case x:
+            return x
+
+
+task _dc_bool(c: Columns, r: CsvReader | None, k: int, s: str) -> bool ! CsvError:
+    """Cell `k`, `s`: true or false in any case, 1 or 0."""
+    t: str = s.lower()
+    if t == "true" or t == "1":
+        return True
+    if t == "false" or t == "0":
+        return False
+    fail _dc_err(c, r, k, f"expected true, false, 1 or 0, got \"{s}\"")
+
+
+task _dc_char(c: Columns, r: CsvReader | None, k: int, s: str) -> char ! CsvError:
+    """Cell `k`, `s`: one character (the reader checked its UTF-8)."""
+    b: bytes = s.encode()
+    n: int = len(b)
+    mut cp: int = -1
+    if n == 1 and b[0] < 128:
+        cp = b[0]
+    elif n == 2 and b[0] >= 194 and b[0] < 224:
+        cp = (b[0] - 192) * 64 + b[1] - 128
+    elif n == 3 and b[0] >= 224 and b[0] < 240:
+        cp = ((b[0] - 224) * 64 + b[1] - 128) * 64 + b[2] - 128
+    elif n == 4 and b[0] >= 240 and b[0] < 245:
+        cp = (((b[0] - 240) * 64 + b[1] - 128) * 64 + b[2] - 128) * 64 + b[3] - 128
+    if cp < 0:
+        fail _dc_err(c, r, k, f"expected one character, got \"{s}\"")
+    return char(cp)
+
+
+task _dc_member(c: Columns, r: CsvReader | None, k: int, s: str,
+                members: List[str]) -> CsvError:
+    """Cell `k`, `s`, names no member."""
+    mut want: str = ""
+    for m in members:
+        if want != "":
+            want += ", "
+        want += f"\"{m}\""
+    return _dc_err(c, r, k, f"expected one of {want}, got \"{s}\"")
+
+
+task _dc_ftext(x: float, d: Dialect) -> str:
+    """`x` as a cell: `str(x)`, with `.0` when that has no point, exponent,
+    nan or inf, so it reads back as a float; the point is the dialect's
+    decimal_char."""
+    mut t: str = str(x)
+    if not ("." in t or "e" in t or "n" in t or "i" in t):
+        t += ".0"
+    if d.decimal_char != ".":
+        t = t.replace(".", d.decimal_char)
+    return t
+
+
+task _dc_btext(b: bool) -> str:
+    """`b` as a cell."""
+    return "true" if b else "false"
+
+
+task _dc_writable(d: Dialect) -> None:
+    """`csv.encode`'s dialect check. FAULTS on an unusable dialect."""
+    why: str = _dialect_problem(d)
+    if why != "":
+        _misuse(f"unusable dialect: {why}")
+    return None
+
+
+task _dc_dialect(d: Dialect) -> Dialect:
+    """A copy of `d`, which a reader the derived code passes on may hold."""
+    return Dialect(d.delimiter, d.quote_char, d.escape_char, d.double_quote,
+                   d.quoting, d.line_terminator, d.skip_initial_space,
+                   d.strict, d.comment_char, d.decimal_char)

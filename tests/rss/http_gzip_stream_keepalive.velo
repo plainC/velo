@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# rss-cap-kb: 49152
+# rss-arms: vm native
+# rss-expect: 2400
+"""rss pin (gitea #2091, Z3c): 2400 requests over ONE keep-alive
+connection, each a pulled body the handler gzips with `compress_response`,
+so it streams gzipped. Every response holds its own deflater (about 36 KiB
+of zlib state), so a connection loop that kept each response, as it did
+before gitea #2156 under a handler that may park, grows past the cap
+natively (killed at 48 MB; flat it peaks at 3.9 MB natively, 29 MB on the
+VM); it gives each back with its pass."""
+
+from http import Request, Response, compress_response, response_source
+from http import response_set_header, serve_ready
+
+
+struct Count:
+    """A pulled body of 10 lines."""
+    n: int
+
+    def next_chunk(mut self) -> str:
+        """The next line; "" after the tenth."""
+        if self.n >= 10:
+            return ""
+        self.n += 1
+        return f"line {self.n} " * 40 + "\n"
+
+
+struct H:
+    """Every request streams; `/stop` also signals a channel, so the handler
+    may park (natively its call is a hidden spawn, #2156's shape)."""
+    stop: Chan[int]
+
+    def handle(self, req: Request) -> Response:
+        """A pulled text body."""
+        if req.path == "/stop":
+            send(self.stop, 1)
+        mut r: Response = response_source(200, Count(0))
+        response_set_header(r, "content-type", "text/plain")
+        return compress_response(req, r)
+
+
+task client(ready: Chan[int], n: int) -> int:
+    """Sends n gzip-accepting requests on one connection, 20 at a time
+    (pipelined, so the run is not paced by delayed ACKs); reads each batch's
+    chunked replies through their last chunks."""
+    port: int = recv(ready)
+    mut ok: int = 0
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            ok = 0
+        case c:
+            req: str = ("GET / HTTP/1.1\r\nHost: x\r\n" +
+                        "Accept-Encoding: gzip\r\n\r\n") * 20
+            mut i: int = 0
+            while i < n:
+                _ = sock_write(c, req)
+                mut got: str = ""
+                mut ends: int = 0
+                mut dead: bool = False
+                while not dead and ends < 20:
+                    r = sock_read(c, 65536)
+                    match r:
+                        case IoError(p2, c2):
+                            dead = True
+                        case data:
+                            if data == "":
+                                dead = True
+                            got = got + data
+                            ends = got.count("\r\n0\r\n\r\n")
+                if dead or got.count("content-encoding: gzip") != 20:
+                    i = n
+                else:
+                    ok += 20
+                i += 20
+            close(c)
+    return ok
+
+
+task main():
+    """One server, one client, port 0 and a ready channel."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan(1)
+    mut ok: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, H(stop), ready, 1,
+                                max_conn_requests=0) inside d
+        cli = spawn client(ready, 2400) inside d
+        ok = await cli
+        rs = await srv
+    print(ok)

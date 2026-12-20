@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_chan_domain.c. This file: a timed request,
+# `ask(ch, v, timeout=d)` -> `Resp ! TimeoutError` (gitea #24, PT-S2); the
+# instants themselves are pinned in virtual time by
+# tests/system/systest/emit_exe.py's `both_timed_ask` row.
+
+# @case timed_ask_basic
+"""a timed ask: answered in time, timed out (the late reply dropped and the
+next call answered right), a poll, None and an `int | None`"""
+import time
+
+
+task server(inbox: Chan[int, int], n: int) -> int:
+    """answers n calls, each after v ms, with v * 10"""
+    mut i: int = 0
+    while i < n:
+        v: int = recv(inbox)
+        time.sleep(v)
+        reply(inbox, v * 10)
+        i = i + 1
+    return 0
+
+
+task main() -> int:
+    """d"""
+    inbox: Chan[int, int] = Chan(8)
+    with Domain() as d:
+        s = spawn server(inbox, 5) inside d
+        match ask(inbox, 5, timeout=2s):
+            case TimeoutError(w):
+                print("timed out", w)
+            case r:
+                print("got", r)
+        match ask(inbox, 400, timeout=20ms):
+            case TimeoutError(w):
+                print("timed out", w)
+            case r:
+                print("got", r)
+        r2 = ask(inbox, 3, timeout=None)
+        match r2:
+            case TimeoutError(w):
+                print("timed out", w)
+            case r:
+                print("got after late", r)
+        t: int | None = None
+        match ask(inbox, 4, timeout=t):
+            case TimeoutError(w):
+                print("timed out", w)
+            case r:
+                print("none got", r)
+        some: int | None = 1
+        match ask(inbox, 400, timeout=some):
+            case TimeoutError(w):
+                print("some timed out", w)
+            case r:
+                print("some got", r)
+        z = await s
+    return 0
+
+# @case timed_ask_full
+"""a timed ask on a full bounded request channel times out before it is
+posted; a poll on a full channel times out at once"""
+import time
+
+
+task filler(inbox: Chan[int, str]) -> int:
+    """posts the one call the channel holds"""
+    r = ask(inbox, 1, timeout=10s)
+    match r:
+        case TimeoutError(w):
+            print("filler timed out", w)
+        case s:
+            print("filler got", s)
+    return 0
+
+
+task main() -> int:
+    """d"""
+    inbox: Chan[int, str] = Chan(1)
+    with Domain() as d:
+        f = spawn filler(inbox) inside d
+        time.sleep(100ms)
+        match ask(inbox, 2, timeout=30ms):
+            case TimeoutError(w):
+                print("full timed out", w)
+            case s:
+                print("full got", s)
+        match ask(inbox, 3, timeout=0):
+            case TimeoutError(w):
+                print("poll timed out", w)
+            case s:
+                print("poll got", s)
+        v: int = recv(inbox)
+        reply(inbox, f"r{v}")
+        z = await f
+    return 0
+
+# @case timed_ask_contexts
+"""a timed ask in a loop, an if, a struct method, a `!` and a Domain body,
+with a by-reference request and reply"""
+import time
+
+
+struct Q:
+    """a query"""
+    key: str
+    n: int
+
+
+struct Client:
+    """holds the inbox"""
+    inbox: Chan[Q, List[str]]
+
+    def get(self, k: str, n: int) -> List[str] ! TimeoutError:
+        """one timed call"""
+        ib: Chan[Q, List[str]] = self.inbox
+        return ask(ib, Q(k, n), timeout=5s)
+
+
+task server(inbox: Chan[Q, List[str]], n: int) -> int:
+    """answers n calls with n copies of the key"""
+    mut i: int = 0
+    while i < n:
+        q: Q = recv(inbox)
+        mut out: List[str] = []
+        mut j: int = 0
+        while j < q.n:
+            out.append(q.key)
+            j = j + 1
+        reply(inbox, out)
+        i = i + 1
+    return 0
+
+
+task strict(c: Client) -> int ! TimeoutError:
+    """propagates a timeout"""
+    xs = c.get("s", 2)!
+    ib: Chan[Q, List[str]] = c.inbox
+    ys = ask(ib, Q("t", 1), timeout=5s)!
+    return len(xs) + len(ys)
+
+
+task main() -> int:
+    """d"""
+    inbox: Chan[Q, List[str]] = Chan(4)
+    c = Client(inbox)
+    with Domain() as d:
+        s = spawn server(inbox, 7) inside d
+        _ = ask(inbox, Q("discard", 1), timeout=5s)
+        mut k: int = 0
+        while k < 3:
+            if k > 0:
+                match ask(inbox, Q("k", k), timeout=5s):
+                    case TimeoutError(w):
+                        print("loop timed out", w)
+                    case xs:
+                        print("loop", k, len(xs))
+            k = k + 1
+        match c.get("m", 3):
+            case TimeoutError(w):
+                print("method timed out", w)
+            case xs:
+                print("method", xs[0], len(xs))
+        match strict(c):
+            case TimeoutError(w):
+                print("strict timed out", w)
+            case n:
+                print("strict", n)
+        match ask(inbox, Q("z", 1), timeout=5s):
+            case TimeoutError(w):
+                print("dom timed out", w)
+            case xs:
+                print("dom", xs[0])
+        z = await s
+    return 0
+
+# @case timed_ask_abandoned_ref
+"""an abandoned call's by-reference reply is reclaimed, and the asker's
+next call gets its own answer"""
+import time
+
+
+task server(inbox: Chan[str, List[str]]) -> int:
+    """answers two calls; the first one late"""
+    k: str = recv(inbox)
+    time.sleep(300)
+    reply(inbox, [k, k, k])
+    k2: str = recv(inbox)
+    reply(inbox, [k2])
+    return 0
+
+
+task main() -> int:
+    """d"""
+    inbox: Chan[str, List[str]] = Chan(2)
+    with Domain() as d:
+        s = spawn server(inbox) inside d
+        match ask(inbox, "slow", timeout=10ms):
+            case TimeoutError(w):
+                print("timed out", w)
+            case xs:
+                print("got", len(xs))
+        match ask(inbox, "fast", timeout=1s):
+            case TimeoutError(w):
+                print("timed out", w)
+            case xs:
+                print("got", xs[0], len(xs))
+        z = await s
+    return 0
+
+# @case timed_ask_bad_timeout
+"""a negative timeout faults before anything is posted"""
+task main() -> int:
+    """d"""
+    inbox: Chan[int, int] = Chan(1)
+    n = -5
+    print("before")
+    r = ask(inbox, 1, timeout=n)
+    print(len(inbox))
+    return 0
+
+# @case timed_ask_closed
+"""a closed request channel faults a timed ask as it faults a bare one"""
+task main() -> int:
+    """d"""
+    inbox: Chan[int, int] = Chan(1)
+    close(inbox)
+    print("before")
+    r = ask(inbox, 1, timeout=10ms)
+    return 0
+
+# @case timed_ask_domain_deadline
+"""a Domain deadline nearer than the timeout fails the reply wait"""
+task asker(inbox: Chan[int, int]) -> int:
+    """asks a server that never answers"""
+    match ask(inbox, 1, timeout=5s):
+        case TimeoutError(w):
+            print("t", w)
+            return 1
+        case v:
+            return v
+
+
+task main() -> int:
+    """d"""
+    inbox: Chan[int, int] = Chan(4)
+    with Domain(20ms) as d:
+        f = spawn asker(inbox) inside d
+        print(await f)
+    return 0
+
+# @case timed_ask_operand_order
+"""the request is evaluated before the timeout, and a faulting request
+faults before the timeout runs"""
+task val(n: int) -> int:
+    """prints"""
+    print("val", n)
+    return n
+
+
+task tmo(n: int) -> int:
+    """prints"""
+    print("tmo", n)
+    return n
+
+
+task main() -> int:
+    """d"""
+    inbox: Chan[int, int] = Chan(4)
+    xs: List[int] = [1]
+    match ask(inbox, val(1), timeout=tmo(0)):
+        case TimeoutError(w):
+            print("t", w)
+        case v:
+            print("v", v)
+    r = ask(inbox, xs[3], timeout=tmo(5))
+    return 0
+
+# @case timed_ask_bounded_domain
+"""a timed ask whose own timeout is nearer than its bounded Domain's
+deadline times out on its own deadline, on the reply wait and on the full
+channel's wait"""
+import time
+
+
+task filler(inbox: Chan[int, int]) -> int:
+    """d"""
+    match ask(inbox, 0, timeout=300ms):
+        case TimeoutError(w):
+            print("filler t", w)
+        case v:
+            print("filler", v)
+    return 0
+
+
+task main() -> int:
+    """d"""
+    inbox: Chan[int, int] = Chan(1)
+    with Domain(10s) as d:
+        match ask(inbox, 1, timeout=30ms):
+            case TimeoutError(w):
+                print("reply wait t", w)
+            case v:
+                print("v", v)
+        c: int = recv(inbox)
+        f = spawn filler(inbox) inside d
+        time.sleep(50ms)
+        match ask(inbox, 2, timeout=30ms):
+            case TimeoutError(w):
+                print("full t", w)
+            case v:
+                print("v", v)
+        q = await f
+    return 0

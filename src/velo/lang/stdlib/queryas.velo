@@ -1,0 +1,455 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `queryas` standard-library module: `@query_as`, the gitea #39
+# SQLx-`query_as!`-style compile-time-checked database macro -- the flagship
+# end-to-end proof that the macro-hardening AND macro-codegen slices compose
+# (MHF-S1 fallible `-> Expr ! MacroError`, MHF-S2 `StructDecl` reflection,
+# the optional type `T | None`, MC-S1's curated `Fail`/`Propagate` rows).
+# Built as an ORDINARY stdlib `@macro` over `sqlparse` + `pq`, NOT hardcoded
+# into the language -- the whole point of #39.
+#
+# STATUS (macro codegen MC-S2, docs/macro-codegen-design.md): CLOSED. Earlier
+# revisions of this module (MHF-S5) validated the SQL against the struct at
+# compile time but handed back only the validated `pq.exec_params(...)` call,
+# leaving the caller to write the whole "check the status, read every
+# column, map a NULL-able column, build the struct, `fail` on error" body by
+# hand -- the macro system had no curated `fail`-shaped statement and no
+# curated postfix-`!`, so a macro could not GENERATE that body (see
+# docs/macro-hardening-design.md's own "MHF-S5 -- as actually shipped"
+# section for the historical account of the gap, and
+# docs/macro-codegen-design.md for the design round that closed it: MC-S1
+# added `ast.Fail`/`ast.Propagate`, MC-S2 -- this revision -- uses them).
+# `@query_as` now GENERATES the full fetch-and-map body; see its own
+# docstring below for the exact shape and the v1 column-type table.
+#
+# THE INVOCATION RESHAPE (DEC-MC-7, ruled): `query_as` is now a STATEMENT
+# macro (`-> Stmt`, not `-> Expr`) -- a macro has one return type, and a
+# body that both `return`s the mapped row and `fail`s the caller's error type
+# cannot be a single expression tree (ast.velo's own `Expr` sum has no
+# binding/statement forms; see the design doc's F1/F2 census). The shipped
+# `-> Expr` validated-call form is RETIRED outright (per the user's ruling)
+# rather than kept under a second name: `@query_as(...)` is written as the
+# LAST STATEMENT of a fallible task, and its generated block both `return`s
+# the mapped row on success and `fail`s the caller's own error type on any
+# failure.
+#
+# SIGNATURE: `query_as` takes an ADDITIONAL `err: StructDecl` parameter (the
+# caller's own error struct) ahead of `conn`/`sql`/`arg` -- a macro can
+# reference the caller's type only when it arrives as an invocation argument
+# (macro free-reference hygiene refuses a bare name resolving to a decl the
+# macro's own module cannot see), so `fail`ing with the CALLER's error type
+# needs it named explicitly. `err`'s FIRST FIELD must be `str` (the
+# message) -- checked at expansion (`_check_err_struct`, below), not
+# assumed, since the macro builds `err(<message>)` itself.
+#
+# $N SCOPE (unchanged from MHF-S5): `arg: Expr` is the v1 signature's ONE
+# trailing argument (matching the driving example's single `$1`), because a
+# procedural macro's parameter list may not be a `List[Expr]`/variadic
+# (macros-design.md's "v1 scope AS ACTUALLY SHIPPED") -- `query_as`
+# therefore supports exactly one bound parameter; a SQL statement needing
+# `$1` AND `$2` is a compile-time `MacroError` (`_check_param_count`
+# below), not silently truncated.
+#
+# THE V1 COLUMN-TYPE TABLE (see `query_as`'s own docstring for the mapping):
+# `str`, `int`, `float`, and `T | None` of those three -- anything else
+# (a `bool` field, a struct field, a `bool | None`, ...) is a named
+# `MacroError` naming the field and its type, never a silent truncation or a
+# boxed fallback (this project's no-boxing invariant). Widening the table is
+# additive future work, not this slice's scope.
+#
+# PRECONDITION (unchanged from MHF-S5, review-caught): the generated call
+# spells `pq.exec_params`/`pq.result_status`/etc. literally, so the CALLER's
+# module must `import pq` under exactly that name -- this is a
+# deliberate departure from the hygiene the rest of the macro system
+# otherwise guarantees (an ordinary reified `Ident`/`Attr` is not resolved or
+# hygiene-checked against the use site the way a `@quote`-templated one is).
+# An importer that has not done so sees an ordinary `error: unbound name
+# 'pq'` at the `@query_as(...)` invocation.
+#
+# NEW PRECONDITION (MC-S2): a row struct with an `int`/`float` (or
+# `int | None`/`float | None`) column makes the generated body
+# `Propagate` an `int(...)`/`float(...)` conversion, which can fail with
+# `ValueError` -- the CALLER's declared error set must include it (in
+# addition to `err`), or the checker reports the ordinary "does not include
+# every error it can carry" diagnostic at the invocation, exactly as it
+# would for a hand-written `int(s)!`. `query_as` performs no separate check
+# for this: the reified `Propagate` is checked by the SAME existing arm a
+# hand-written `!` is, which is the whole point of building on curated `ast`
+# nodes rather than a bespoke code-generation path.
+"""queryas: `@query_as`, a compile-time-checked database query macro over
+`sqlparse` + `pq` (gitea #39 flagship, macro hardening + macro codegen).
+`@query_as(Row, Err, conn, sql, arg)` validates `sql` against `Row`'s fields
+at COMPILE TIME (SELECTed columns must name-match, in order; the SQL's `$N`
+count must be exactly one) and, on success, GENERATES the full
+fetch-and-map body: run the query, check its status and row count, read and
+convert every column (mapping a `T | None` field through `pq.is_null`),
+build and `return` the row struct, and `fail Err(...)` on any failure. See
+this module's own header for the full v1 scope (the column-type table, the
+`err: StructDecl` first-field precondition, the `ValueError` precondition
+for an `int`/`float` column) and `examples/query_as_demo.velo` for the
+end-to-end usage.
+
+@author Velo"""
+
+from ast import *
+from sqlparse import parse_select, SqlSelect, SqlParseError
+
+
+task _sql_text_of(sql: Expr) -> str ! MacroError:
+    """The SQL text `sql` names, unescaped -- `sql` must be a plain string
+    literal (an `ast.Str` node), never a computed expression or an
+    f-string: the whole point of parsing it at COMPILE TIME is that its
+    text is known without running anything."""
+    match sql:
+        case Str(text, pos):
+            return str_value(Str(text, pos))!
+        case _:
+            fail MacroError(
+                "query_as: the SQL argument must be a string literal, so " +
+                "its text is known at compile time")
+
+
+task _field_names(row: StructDecl) -> List[str]:
+    """`row`'s field names, in source order -- the `field_names`/
+    `describe_fields` pins' own walk (tests/lang_cases/codegen/)."""
+    mut names: List[str] = []
+    for f in row.fields:
+        names.append(f.name)
+    return names
+
+
+task _check_columns(row_name: str, columns: List[str],
+                    fields: List[str]) -> bool ! MacroError:
+    """The ruled field-match check (macro-hardening-design.md's driving
+    example, step 4): SELECTed column names must match the struct's field
+    names, ONE FOR ONE, in order -- COUNT first (a clearer message than a
+    positional check running off one list's end), then each name. Column
+    TYPES are never consulted (`sqlparse.SqlSelect`'s own doc: "matching by
+    NAME only is the #39 ruling") and neither is a field's `| None` --
+    both backends already prove `T | None` reflects distinguishably
+    (`Type.nullable`, macro_struct_fields_nullable_arg); this check has no
+    need to re-read
+    it, since v1 never validates a column's TYPE, nullable or not -- the
+    per-column TYPE only matters once the generated body decides how to
+    READ each column (`_column_read`, below). A bare `*` (sqlparse's
+    literal `"*"` placeholder, since a star names no single field) can
+    never match a real field name, so it surfaces through the ordinary
+    per-name mismatch below rather than a special case."""
+    if len(columns) != len(fields):
+        fail MacroError(
+            f"query_as: SELECT names {len(columns)} column(s) but struct " +
+            f"'{row_name}' has {len(fields)} field(s)")
+    mut i: int = 0
+    while i < len(columns):
+        if columns[i] != fields[i]:
+            fail MacroError(
+                f"query_as: SELECT column '{columns[i]}' does not match " +
+                f"struct '{row_name}' field '{fields[i]}' (position {i})")
+        i += 1
+    return True
+
+
+task _check_param_count(n: int) -> bool ! MacroError:
+    """`query_as` binds exactly ONE trailing argument (the module header's
+    "$N SCOPE" note) -- a SQL statement whose placeholder count is anything
+    else is refused here rather than silently binding the wrong thing or
+    leaving a placeholder unbound. Returns `bool` rather than `None` --
+    `sqlparse.velo`'s own `_skip_trivia` doc: "the C backend does not lower
+    a fallible task whose ok half is `None`"."""
+    if n != 1:
+        fail MacroError(
+            f"query_as: SQL references {n} parameter(s), but query_as " +
+            "takes exactly one trailing argument (no variadic parameter " +
+            "list exists for a procedural macro yet)")
+    return True
+
+
+task _check_err_struct(err: StructDecl) -> bool ! MacroError:
+    """DEC-MC-5's precondition: `query_as` builds `err(<message>)` itself,
+    a ONE-ARGUMENT constructor call (a `Fail(Call(Ident(err.name),
+    [Str(msg)]))`/`[Ident(qa_msg)]`), so `err` must declare EXACTLY ONE
+    field, and it must be a plain `str` -- both checked here, at
+    expansion, rather than assumed and left to surface as an opaque type
+    error deep inside the reified body (review-caught, MC-S2: checking
+    only the first field's TYPE let a two-field error struct -- the
+    stdlib's own `ValueError` is exactly this shape -- through to the
+    reified `Call`, which then failed with the compiler's own arity
+    message, "struct 'X' has 2 field(s), got 1", naming nothing about
+    `query_as`). `err` itself already being a STRUCT (not an enum/sum/
+    protocol/refinement type) is checked by `macro_resolve_structdecl_arg`
+    before this task's parameter even binds, the same way `row`'s is --
+    no duplicate check needed here."""
+    if len(err.fields) == 0:
+        fail MacroError(
+            f"query_as: error struct '{err.name}' must declare " +
+            "exactly one field ('str', the message) -- found none")
+    head: Field = err.fields[0]
+    if head.type_ann.name != "str":
+        fail MacroError(
+            f"query_as: error struct '{err.name}' first field " +
+            "must be 'str' (the message), found " +
+            f"'{head.type_ann.name}'")
+    if len(err.fields) > 1:
+        extra: Field = err.fields[1]
+        fail MacroError(
+            f"query_as: error struct '{err.name}' must " +
+            "declare exactly one field ('str', the message) " +
+            f"-- found a second field '{extra.name}'")
+    return True
+
+
+@macro
+task query_as(row: StructDecl, err: StructDecl, conn: Expr, sql: Expr, arg: Expr) -> Stmt ! MacroError:
+    """Compile-time-validate `sql` against `row`'s fields (SELECTed column
+    names must match, by name, one for one, in order; the SQL's `$N` count
+    must be exactly one; `err`'s first field must be `str`) and, on
+    success, return the GENERATED fetch-and-map body as a `Stmt` -- written
+    as the LAST statement of a fallible task (DEC-MC-7: `query_as` is a
+    STATEMENT macro, not an expression one, because its body both
+    `return`s the mapped row and `fail`s `err` on failure, neither of which
+    an `ast.Expr` tree can do). The generated block (every binder
+    hygienically renamed `qa_...` at splice time, DEC-MC-4):
+
+        qa_res = pq.exec_params(conn, sql, [str(arg)])
+        if qa_res == None:
+            fail err("query_as: no connection")
+        if pq.result_status(qa_res) != int(pq.ExecStatus.TUPLES_OK):
+            qa_msg = pq.result_errmsg(qa_res)
+            pq.clear(qa_res)
+            fail err(qa_msg)
+        if pq.ntuples(qa_res) != 1:
+            pq.clear(qa_res)
+            fail err("query_as: expected exactly one row")
+        <every column's RAW value read -- pq.get_value into qa_r<col>, and
+         for a `T | None` column also pq.is_null into qa_n<col>; both are
+         INFALLIBLE, so this block can never itself return early>
+        pq.clear(qa_res)
+        <every column CONVERTED from its qa_r<col>/qa_n<col> raw binding,
+         see the v1 type table below -- never re-reading qa_res, which is
+         already cleared by this point>
+        qa_row = Row(qa_c0, qa_c1, ...)
+        return qa_row
+
+    `pq.clear(qa_res)` sits on EVERY exit path that has a live result (the
+    two post-status-check fails, the ntuples fail, and the ONE
+    unconditional clear between the raw reads and the conversions) -- a
+    missed `clear` is a leak `tools/parity-asan.sh` is designed to catch;
+    the `None`-check fail has no live result to clear. READING EVERY RAW
+    VALUE BEFORE CLEARING, THEN CONVERTING AFTER, IS LOAD-BEARING (review-
+    caught, MC-S2): an EARLIER version read and converted each column in
+    one pass (`Let(qa_c0, Propagate(int(get_value)))`), so a `!` that
+    actually propagated (a NULL cell in a plain `int` column, or any
+    non-numeric text) took its early return BEFORE `qa_res` was ever
+    cleared -- a real, reachable leak no pin here could see, since none of
+    them reaches a live `TUPLES_OK` result. Splitting into "read every raw
+    value (infallible) -> clear (unconditional) -> convert (fallible)"
+    removes the leak class entirely: nothing after the clear still holds a
+    live result to leak. `pq.get_value`'s `str` is already a COPY out of
+    libpq's own memory (every `@extern -> str` result is copied into the
+    arena/string pool on both backends), so it safely outlives `pq.clear`.
+
+    THE V1 PER-COLUMN TYPE TABLE (`Field.type_ann` read exactly as
+    written; `qa_r<col>`/`qa_n<col>` are the raw value/null-flag bindings
+    from the read pass above; every binder below is `qa_c<col>`,
+    hygienic-renamed at splice time):
+
+      str                  -> Let(qa_c<col>, qa_r<col>)
+      int / float          -> Let(qa_c<col>, Propagate(T(qa_r<col>))) --
+                              the Propagate sits at this Let's OWN root, the
+                              native root-position rule (native_tryprop_
+                              root_ok) requires
+      str | None           -> Let(mut qa_c<col>: str | None, None);
+                              If(not qa_n<col>,
+                                 [Assign(qa_c<col>, qa_r<col>)], [])
+      int/float | None     -> Let(mut qa_c<col>: T | None, None);
+                              If(not qa_n<col>, [Let(v, Propagate(T(qa_r<col>))),
+                              Assign(qa_c<col>, v)], []) --
+                              the conversion stays at its OWN Let root, and
+                              T(qa_r<col>) is never attempted on a NULL cell
+      anything else        -> fail MacroError naming the field and its type
+
+    Built INLINE in this task's own loop below rather than factored into a
+    helper (as MC-S1's own pins factor a `Fail`/`Propagate` builder): an
+    ORDINARY (non-`@macro`) top-level task returning `ast.Expr`/`ast.Stmt`/
+    `List[ast.Stmt]` stays in the merged program after macro expansion (only
+    an `@macro`-tagged decl is dropped, `drop_macro_decls`) and so is
+    gate-checked for native lowering like any other declaration, EVEN
+    THOUGH it is only ever called from this dropped macro body at compile
+    time and never survives into a runtime call. That gate declines it --
+    fence-lifted and confirmed live at HEAD (docs/macro-codegen-design.md's
+    MC-S2 "as shipped" note carries the two exact messages, from BEFORE
+    gitea #69 JL-S4 un-cons-listed the `ast` module -- the annotation
+    named there was `StmtList`, the curated Nil/Cons sum this module used at
+    the time): a plain `-> Expr` return can fail `task_ret_cgproto_crosses_
+    boundary_ok` ("a sum/protocol return is not boundary-copyable") once
+    the program also instantiates an unrelated generic, and a fallible
+    `-> List[Stmt] ! MacroError` return fails even earlier (`the return
+    type is not a native ctype`) -- neither is this module's call to make,
+    so the
+    per-column dispatch stays inline here instead of factored into a
+    reusable non-macro task. A field of any other type, or a `T | None`
+    whose held type is not `int`/`float`/`str`, is refused by name -- v1's
+    boundary, never a silent drop or a boxed fallback.
+
+    PRECONDITIONS (this module's own header comment has the full text):
+    the caller's module must `import pq` under exactly that name; an
+    `int`/`float` (or `| None` of either) column requires `ValueError` in
+    the caller's declared error set, alongside `err`, checked by the
+    ORDINARY propagate arm against the reified `Propagate` -- no separate
+    check in this macro."""
+    ok_err: bool = _check_err_struct(err)!
+    text: str = _sql_text_of(sql)!
+    fields: List[str] = _field_names(row)
+    match parse_select(text):
+        case SqlParseError(msg, pos):
+            fail MacroError(f"query_as: invalid SQL at byte {pos}: {msg}")
+        case parsed:
+            ok_cols: bool = _check_columns(row.name, parsed.columns, fields)!
+            ok_params: bool = _check_param_count(parsed.param_count)!
+
+    res_ident: Expr = Ident("qa_res")
+
+    exec_call: Expr = Call(
+        Attr(Ident("pq"), "exec_params"),
+        [conn, sql, ListLit([Call(Ident("str"), [arg])])])
+    let_res: Stmt = Let("qa_res", False, False, Type("", []), True, exec_call)
+
+    none_then: List[Stmt] = [
+        Fail(Call(Ident(err.name), [Str("\"query_as: no connection\"")]))]
+    none_check: Stmt = If(
+        Binary(BinOp.EQ, res_ident, NoneLit()), none_then, [])
+
+    status_expr: Expr = Call(
+        Attr(Ident("pq"), "result_status"), [res_ident])
+    tuples_ok: Expr = Call(
+        Ident("int"), [Attr(Attr(Ident("pq"), "ExecStatus"), "TUPLES_OK")])
+    status_then: List[Stmt] = [
+        Let("qa_msg", False, False, Type("", []), True,
+            Call(Attr(Ident("pq"), "result_errmsg"), [res_ident])),
+        ExprStmt(Call(Attr(Ident("pq"), "clear"), [res_ident])),
+        Fail(Call(Ident(err.name), [Ident("qa_msg")]))]
+    status_check: Stmt = If(
+        Binary(BinOp.NE, status_expr, tuples_ok), status_then, [])
+
+    ntuples_expr: Expr = Call(
+        Attr(Ident("pq"), "ntuples"), [res_ident])
+    ntuples_then: List[Stmt] = [
+        ExprStmt(Call(Attr(Ident("pq"), "clear"), [res_ident])),
+        Fail(Call(Ident(err.name),
+                 [Str("\"query_as: expected exactly one row\"")]))]
+    ntuples_check: Stmt = If(
+        Binary(BinOp.NE, ntuples_expr, Int("1")), ntuples_then, [])
+
+    # REVIEW BLOCKER (independent review, MC-S2; the ORDERING this fixed is
+    # unchanged by gitea #69 JL-S4's un-cons-listing below -- only the
+    # container changed): the first version of this macro read AND
+    # CONVERTED each column in one pass -- `Let(qa_c0,
+    # Propagate(int(get_value)))` -- so a `!` that actually propagated
+    # (a NULL cell in a plain `int` column, or any non-numeric text) took
+    # the EARLY RETURN before `qa_res` was ever cleared: a real, reachable
+    # leak invisible to every pin here because none reaches a live
+    # TUPLES_OK result. Fixed by splitting into passes over `field_list`
+    # (`row.fields`, now a plain `List[Field]` -- see ast.velo's module
+    # comment; `_fields_as_list` and its Nil/Cons walk are gone, JL-S4):
+    # (1) build `row_args`, (2) the RAW reads (`pq.get_value`/`pq.is_null`
+    # -- both INFALLIBLE, so this pass can never itself take an early
+    # return) and the ONE unconditional `pq.clear(qa_res)`, appended
+    # straight onto `body`, (3) the CONVERSION statements (Let/If using raw
+    # values by NAME, never re-reading `qa_res`, which is already cleared
+    # by this point), then the row construction + return, also appended
+    # straight onto `body`. The spliced order is therefore: read every raw
+    # value, THEN `pq.clear`, THEN convert -- so a `Propagate` conversion's
+    # early return never has a live result to leak. `pq.get_value`'s `str`
+    # is already a COPY out of libpq's own memory (every `@extern -> str`
+    # result is copied into the arena/string pool on both backends), so it
+    # outlives `pq.clear` safely. A real `List[Stmt]` needs no backward
+    # walk-and-prepend the way the old Nil/Cons chain did (Cons only ever
+    # PREPENDS): each pass below simply walks columns FORWARD and
+    # `.append()`s, in the same final order the old backward-prepend walk
+    # produced UP TO one per-column detail (review-caught, not a defect):
+    # a NULL-able column's two raw reads swap places -- old: is_null THEN
+    # get_value; new: get_value THEN is_null. Both are independent,
+    # infallible reads of the SAME live result with no dependency on each
+    # other, so this changes nothing the leak-prevention property or any
+    # pin here cares about (every raw read of every column still precedes
+    # the ONE `pq.clear`, which still precedes every conversion).
+    field_list: List[Field] = row.fields
+    n: int = len(field_list)
+    mut row_args: List[Expr] = []
+    mut ri: int = 0
+    while ri < n:
+        row_args.append(Ident(f"qa_c{ri}"))
+        ri += 1
+
+    let_row: Stmt = Let(
+        "qa_row", False, False, Type("", []), True,
+        Call(Ident(row.name), row_args))
+    ret_stmt: Stmt = Return(True, Ident("qa_row"))
+
+    mut body: List[Stmt] = [let_res, none_check, status_check, ntuples_check]
+
+    # Pass 1: the raw reads (INFALLIBLE: pq.get_value/pq.is_null never
+    # `fail`, so this pass can never take an early return), then the single
+    # unconditional `pq.clear(qa_res)`.
+    mut gi: int = 0
+    while gi < n:
+        f: Field = field_list[gi]
+        get_value: Expr = Call(
+            Attr(Ident("pq"), "get_value"),
+            [res_ident, Int("0"), Int(str(gi))])
+        body.append(
+            Let(f"qa_r{gi}", False, False, Type("", []), True, get_value))
+        if f.type_ann.nullable:
+            is_null: Expr = Call(
+                Attr(Ident("pq"), "is_null"),
+                [res_ident, Int("0"), Int(str(gi))])
+            body.append(
+                Let(f"qa_n{gi}", False, False, Type("", []), True, is_null))
+        gi += 1
+    body.append(ExprStmt(Call(Attr(Ident("pq"), "clear"), [res_ident])))
+
+    # Pass 2: conversions, reading each column's RAW value (`qa_r<i>`, and
+    # for a `T | None` column its `qa_n<i>` null flag) by name -- never
+    # re-calling `pq.get_value`/`pq.is_null` here, since `qa_res` is
+    # already cleared by the time these statements run.
+    mut ci: int = 0
+    while ci < n:
+        f: Field = field_list[ci]
+        name: str = f"qa_c{ci}"
+        raw: Expr = Ident(f"qa_r{ci}")
+        tname: str = f.type_ann.name
+        if f.type_ann.nullable:
+            if tname != "str" and tname != "int" and tname != "float":
+                fail MacroError(
+                    f"query_as: unsupported field type '{tname} | None'" +
+                    f" for field '{f.name}' (v1 maps int, float, str and " +
+                    "each of those '| None')")
+            opt_t: Type = Type(tname, [], [], [], [], False, [], False, True)
+            body.append(Let(name, True, True, opt_t, True, NoneLit()))
+            not_null: Expr = Unary(UnOp.NOT, Ident(f"qa_n{ci}"))
+            mut if_body: List[Stmt] = []
+            if tname == "str":
+                if_body.append(Assign(Ident(name), AssignOp.SET, raw))
+            else:
+                vname: str = f"qa_c{ci}_v"
+                conv2: Expr = Propagate(Call(Ident(tname), [raw]))
+                if_body.append(
+                    Let(vname, False, False, Type("", []), True, conv2))
+                if_body.append(
+                    Assign(Ident(name), AssignOp.SET, Ident(vname)))
+            body.append(If(not_null, if_body, []))
+        elif tname == "str":
+            body.append(Let(name, False, False, Type("", []), True, raw))
+        elif tname == "int" or tname == "float":
+            conv: Expr = Propagate(Call(Ident(tname), [raw]))
+            body.append(Let(name, False, False, Type("", []), True, conv))
+        else:
+            fail MacroError(
+                f"query_as: unsupported field type '{tname}' for field " +
+                f"'{f.name}' (v1 maps int, float, str and each of those " +
+                "'| None')")
+        ci += 1
+
+    body.append(let_row)
+    body.append(ret_stmt)
+    return Block(body)

@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_nightly: the latest nightly run as the loop board reads it from
+# the nightly wrapper log and its ladder log, and the `/nightly` page (gitea
+# #1350). A module of apps-velo/loopboard.velo, not a program: no `task main`
+# here.
+#
+# THIS BOX'S page shows the run (start, commit, verdict, rc, the failed cases
+# the ladder log names) and the last `log_tail` lines of its ladder log,
+# escaped. The log is read by the board's own guarded reader (a regular file,
+# never one holding a token under `--secrets`; see `loopboard.velo`), and the
+# page names the log only by what the wrapper log says, never by a request.
+# A pushed box (the Mac) has no log here: its page shows what its last box
+# report carried, the nightly's rc and age. THE WINDOWS NIGHTLY runs from
+# this box (tools/windows_nightly.sh, 05:00) and leaves its verdict here,
+# `<scratch>/nightly-win/latest.verdict` (`key=value` lines: stamp, commit,
+# rc, run, failed, summary, retried, log) beside the end of its log,
+# `latest.tail`: the board shows it in the box table's `win` row and on
+# `/nightly?box=win`.
+"""loopboard_nightly: the latest nightly and its page."""
+
+import html
+from loopboard_box import BoxReport, Cell, age_text, epoch_iso, iso_epoch, nightly_red_s, role_label
+from loopboard_page import ago_el, page, time_el
+
+
+# The lines of the ladder log the page shows, from its end.
+const log_tail: int = 200
+# How long tools/windows_nightly.sh may wait for an idle box before its
+# run writes the next verdict: its --max-hours default (WIN_NIGHTLY_MAX_SECS
+# overrides it, unseen here). The stamp is the run's start, so 26 h leaves
+# the run itself 2 h past a full idle wait.
+const win_wait_s: int = 14400
+
+
+struct NightlyRun:
+    """The latest nightly the wrapper log records; `commit` "" for none,
+    `rc` "" while it has not ended."""
+    started: str
+    commit: str
+    verdict: str
+    log: str
+    ended: str
+    rc: str
+
+
+task nightly_run(text: str) -> NightlyRun:
+    """The latest run in a nightly wrapper log's text: its start, commit,
+    verdict ("running" before one), ladder log path, end and exit status. A
+    start that never names a commit (a skipped or aborted night) is not a
+    run: its end belongs to no run."""
+    mut commit: str = ""
+    mut log: str = ""
+    mut verdict: str = ""
+    mut started: str = ""
+    mut pending: str = ""
+    mut ended: str = ""
+    mut rc: str = ""
+    mut bound: bool = False
+    for line in text.split("\n"):
+        if line.startswith("== ") and line.endswith(" velo-nightly start"):
+            pending = line[3:line.find(" velo-nightly")]
+            bound = False
+        if line.startswith("== ") and line.find(" velo-nightly end rc=") > 0 and bound:
+            ended = line[3:line.find(" velo-nightly")]
+            rc = line[line.find(" velo-nightly end rc=") + 21:]
+        if line.startswith("nightly: ") and line.find(", log ") > 0:
+            started = pending
+            bound = True
+            ended = ""
+            rc = ""
+            commit = line[9:line.find(", log ")]
+            log = line[line.find(", log ") + 6:]
+            verdict = ""
+        elif line.startswith("nightly: ") and log != "":
+            verdict = line[9:]
+    if verdict == "":
+        verdict = "running"
+    return NightlyRun(started, commit, verdict, log, ended, rc)
+
+
+task tail_lines(text: str, n: int) -> str:
+    """The last `n` lines of `text`, a final newline not counting."""
+    mut lines: List[str] = text.split("\n")
+    if len(lines) > 0 and lines[len(lines) - 1] == "":
+        lines = lines[0:len(lines) - 1]
+    return "\n".join(lines[max(0, len(lines) - n):])
+
+
+task failed_cases(ladder_log: str) -> List[str]:
+    """The cases ctest lists under `The following tests FAILED:`, each as
+    `N - name (Failed)` without a label after it."""
+    mut out: List[str] = []
+    mut listing: bool = False
+    for line in ladder_log.split("\n"):
+        t: str = line.strip()
+        if t == "The following tests FAILED:":
+            listing = True
+        elif listing and t.find(" - ") > 0 and t.find(")") > 0:
+            out.append(t[0:t.find(")") + 1])
+        elif listing:
+            listing = False
+    return out
+
+
+struct WinVerdict:
+    """The Windows nightly's latest verdict: when it started (epoch
+    seconds, -1 for no verdict), the commit, its exit status, the run kind
+    (`real`, or a dry run), the failed cases, ctest's summary line, the
+    cases retried, and its log's path."""
+    stamp: int
+    commit: str
+    rc: int
+    run: str
+    failed: str
+    summary: str
+    retried: str
+    log: str
+
+
+task verdict_field(text: str, key: str) -> str:
+    """The value of the `key=value` line `key` of `text`, "" without one."""
+    for line in text.split("\n"):
+        if line.startswith(key + "="):
+            return line[len(key) + 1:].strip()
+    return ""
+
+
+task whole_or_none(s: str) -> int:
+    """`s` as a whole number, -1 when it is not one."""
+    match int(s):
+        case ValueError(m, c):
+            return -1
+        case n:
+            return n
+
+
+task win_verdict(text: str) -> WinVerdict:
+    """The verdict file's verdict; `stamp` -1 when it holds none."""
+    return WinVerdict(whole_or_none(verdict_field(text, "stamp")), verdict_field(text, "commit"),
+                      whole_or_none(verdict_field(text, "rc")), verdict_field(text, "run"),
+                      verdict_field(text, "failed"), verdict_field(text, "summary"),
+                      verdict_field(text, "retried"), verdict_field(text, "log"))
+
+
+task win_cell(v: WinVerdict, now_s: int) -> Cell:
+    """The Windows nightly as the box table shows it: red when it failed or
+    is stale (past 26 h, plus the 4 h the next night may wait for an idle
+    box before it writes its verdict), green, amber for none or a green dry
+    run; with its age, commit, ctest's summary (which names a retry) and the
+    failed cases."""
+    if v.stamp < 0 or v.rc < 0:
+        return Cell("no nightly recorded", "warn")
+    age: int = max(0, now_s - v.stamp)
+    mut text: str = ("green" if v.rc == 0 else f"rc={v.rc}") + f", {age_text(age)} ago"
+    text += f" at {v.commit[0:10]}" if v.commit != "" else ""
+    if v.summary != "":
+        text += f": {v.summary}"
+    if v.failed != "":
+        text += f"; failed: {v.failed}"
+    mut level: str = "bad" if v.rc != 0 or age > nightly_red_s + win_wait_s else "ok"
+    if v.run != "real":
+        text += " (dry run)"
+        if level == "ok":
+            level = "warn"
+    return Cell(text, level)
+
+
+task win_page(v: WinVerdict, tail: str, now_s: int, who: str) -> str:
+    """`GET /nightly?box=win`: the Windows nightly's verdict and the end of
+    its log (`tail`: "" when it is unavailable or withheld)."""
+    mut sec = html.section()
+    sec.add(html.h1().text("Nightly: " + role_label("work", "win")))
+    if v.stamp < 0:
+        sec.add(html.p().text("no Windows nightly verdict recorded"))
+        return page("Nightly", sec, who)
+    mut t = html.tbody()
+    started: str = epoch_iso(v.stamp)
+    t.add(fact("started", html.td().add(time_el(started))))
+    t.add(fact("age", html.td().add(ago_el(age_text(max(0, now_s - v.stamp)) + " ago", started))))
+    mut code = html.code().text(v.commit)
+    t.add(fact("commit", html.td().add(code)))
+    t.add(fact("exit status", html.td().text(str(v.rc))))
+    t.add(fact("run", html.td().text(v.run)))
+    t.add(fact("summary", html.td().text(v.summary if v.summary != "" else "none")))
+    t.add(fact("failed cases", html.td().text(v.failed if v.failed != "" else "none")))
+    t.add(fact("retried", html.td().text(v.retried if v.retried != "" else "none")))
+    sec.add(html.table().add(t))
+    sec.add(html.h2().text(f"Log (last {log_tail} lines)"))
+    if tail == "":
+        sec.add(html.p().text("the log's end is not available"))
+    else:
+        sec.add(html.pre().text(tail_lines(tail, log_tail)))
+    return page("Nightly", sec, who)
+
+
+task fact(label: str, mut value: html.Element) -> html.Element:
+    """One `label: value` row of a nightly page."""
+    return html.tr().add(html.th().text(label)).add(value)
+
+
+task linux_page(given: NightlyRun, ladder_log: str, log_shown: str, now_s: int, who: str) -> str:
+    """`GET /nightly` for this box: the latest run and the end of its ladder
+    log (`log_shown`: "" when it is unavailable or withheld)."""
+    mut run: NightlyRun = given.deepcopy()
+    mut sec = html.section()
+    sec.add(html.h1().text("Nightly: " + role_label("control", "linux")))
+    if run.commit == "":
+        sec.add(html.p().text("no nightly run recorded"))
+        return page("Nightly", sec, who)
+    mut t = html.tbody()
+    t.add(fact("started", html.td().add(time_el(run.started))))
+    mut code = html.code().text(f"{run.commit}")
+    t.add(fact("commit", html.td().add(code)))
+    t.add(fact("verdict", html.td().text(run.verdict)))
+    t.add(fact("exit status", html.td().text(run.rc if run.rc != "" else "not ended")))
+    started: int = iso_epoch(run.started)
+    t.add(fact("age", html.td().add(ago_el(age_text(now_s - started) + " ago", run.started)) if started >= 0 and now_s >= started else html.td().text("unknown")))
+    failed: List[str] = failed_cases(ladder_log)
+    t.add(fact("failed cases", html.td().text(", ".join(failed) if len(failed) > 0 else "none")))
+    mut verify: str = "no verify line"
+    for line in ladder_log.split("\n"):
+        if line.startswith("verify: "):
+            verify = line[8:]
+    t.add(fact("ladder", html.td().text(verify)))
+    sec.add(html.table().add(t))
+    sec.add(html.h2().text(f"Log (last {log_tail} lines)"))
+    if log_shown == "":
+        sec.add(html.p().text("the ladder log is not available"))
+    else:
+        sec.add(html.pre().text(tail_lines(log_shown, log_tail)))
+    return page("Nightly", sec, who)
+
+
+task pushed_page(given: BoxReport, kept: bool, mut report: html.Element, now_s: int, who: str) -> str:
+    """`GET /nightly?box=<name>` for a box that pushes its row: what its last
+    report carried, then, when the store keeps this box (`kept`), `report`,
+    its newest run in the nightly report store."""
+    mut b: BoxReport = given.deepcopy()
+    at: int = iso_epoch(b.reported_at)
+    mut sec = html.section()
+    sec.add(html.h1().text("Nightly: " + role_label(b.role, b.name)))
+    if b.nightly_rc < 0 or b.nightly_age_s < 0 or at < 0:
+        sec.add(html.p().text("its last report carried no nightly verdict"))
+    else:
+        age: int = b.nightly_age_s + max(0, now_s - at)
+        mut t = html.tbody()
+        t.add(fact("exit status", html.td().text(str(b.nightly_rc))))
+        t.add(fact("age", html.td().add(ago_el(age_text(age) + " ago", epoch_iso(at - b.nightly_age_s)))))
+        t.add(fact("reported", html.td().add(time_el(b.reported_at))))
+        sec.add(html.table().add(t))
+        sec.add(html.p().cls("rec").text("The exit status and age above are what the box's own report carried."))
+    if kept:
+        sec.add(html.p().cls("rec").text("The run below is the newest the nightly report store keeps."))
+        sec.add(report)
+    return page("Nightly", sec, who)

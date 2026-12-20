@@ -1,0 +1,2953 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: `with Domain()` bodies, nested
+# and grandchild spawns, faults, natives and `select` under a Domain; the
+# async methods and the awaits inside expressions are in
+# 06_domain_async_methods.velo and 06_domain_await_exprs.velo.
+
+# Slice 3: a park-bearing `match` INSIDE a `with Domain()` — its arms are
+# gated domain-valid, so a spawn/await in an arm lowers against the nursery.
+# domain_branch_ok had no MATCH arm at all before, so every one of these
+# declined. The subject is derived from len() rather than a literal so the
+# taken arm is a RUNTIME choice: a constant would let the emitted C exercise
+# one arm's code only, which is not what a dispatcher does.
+# @case native_domain_match_await
+"""m"""
+task triple(v: int) -> int:
+    """d"""
+    return v * 3
+
+task main() -> int:
+    """Arm 2 taken at runtime: 3 * 14 = 42."""
+    mut r: int = 0
+    mode: int = len("ab")
+    with Domain() as g:
+        match mode:
+            case 1:
+                a = spawn triple(1) inside g
+                r = await a
+            case 2:
+                b = spawn triple(14) inside g
+                r = await b
+            case _:
+                r = 0
+    return r
+# The RECV-parking arm of the same widening: an arm receives from a child the
+# owner spawned, rather than awaiting its future. Pins that slice 2's standalone
+# recv park composes with slice 3's Domain-body match arms.
+# @case native_domain_match_recv
+"""m"""
+task reporter(ch: Chan[int], v: int) -> None:
+    """d"""
+    send(ch, v)
+
+task main() -> int:
+    """The recv arm is taken: 42."""
+    ch: Chan[int] = Chan()
+    mut r: int = 0
+    mode: int = len("ab")
+    with Domain() as g:
+        spawn reporter(ch, 42) inside g
+        match mode:
+            case 1:
+                r = 0
+            case 2:
+                r = recv(ch)
+            case _:
+                r = 0
+    return r
+# A match with ASYMMETRIC park counts across its arms (0 in one, 2 in another),
+# inside a Domain coop loop. This is the STATE-CEILING pin: native_block_park_count
+# sums each arm's parks through the same walker arms the emitter uses, and a
+# disagreement between the count and what emit_async_match plants trips the
+# f4f61b4 fill-site drift assert — a hard abort in a Debug build, so the case
+# fails loudly rather than subtly if the two ever diverge.
+# @case native_domain_match_asymmetric_parks
+"""m"""
+task worker(v: int) -> int:
+    """d"""
+    return v * 2
+
+task main() -> int:
+    """Iterations 0 and 2 take the park-free arm; 1 and 3 take the two-park
+    arm. 2*(1+1) + 2*(3+3) = 16."""
+    mut n: int = 0
+    with Domain() as d:
+        coop for i in range(0, 4):
+            match i % 2:
+                case 0:
+                    n += 0
+                case _:
+                    a = spawn worker(i) inside d
+                    n += await a
+                    b = spawn worker(i) inside d
+                    n += await b
+    return n
+# Backlog #55: a recv-LOOP inside a `with Domain()` — an owner draining a
+# channel its own children feed, rather than receiving once (slice 2) or
+# delegating to a consumer task. domain_branch_ok had no while_is_recv_loop
+# arm, so this declined while the identical loop lowered outside a Domain.
+# The arm's PLACEMENT is the contract: after the coop arm, before the plain
+# park-loop arm, mirroring emit_async_branch's dispatch order.
+# @case native_domain_recv_loop
+"""m"""
+task producer(ch: Chan[int], v: int) -> None:
+    """d"""
+    send(ch, v)
+
+task main() -> int:
+    """Four children feed the owner's loop: 9+10+11+12 = 42."""
+    ch: Chan[int] = Chan()
+    mut r: int = 0
+    mut i: int = 0
+    with Domain() as g:
+        spawn producer(ch, 9) inside g
+        spawn producer(ch, 10) inside g
+        spawn producer(ch, 11) inside g
+        spawn producer(ch, 12) inside g
+        while i < 4:
+            r += recv(ch)
+            i += 1
+    return r
+# The BY-REF twin: each iteration adopts the sender's region, and the
+# per-binding region SLOT (`s___I___brgn`) destroys the previous one at the
+# re-adopt, which is what keeps THIS shape's memory flat. The slot is gated per
+# name by the escape analysis, so it is not universal — see
+# native_domain_recv_loop_pool for the fallback path, which grows until
+# terminate.
+# @case native_domain_recv_loop_byref
+"""m"""
+task producer(ch: Chan[str], s: str) -> None:
+    """d"""
+    send(ch, s)
+
+task main() -> int:
+    """3 + 5 + 4 = 12 chars, + 30 = 42."""
+    ch: Chan[str] = Chan()
+    mut n: int = 0
+    mut i: int = 0
+    with Domain() as g:
+        spawn producer(ch, "abc") inside g
+        spawn producer(ch, "hello") inside g
+        spawn producer(ch, "quux") inside g
+        while i < 3:
+            s: str = recv(ch)
+            n += len(s)
+            i += 1
+    return n + 30
+# The POOL-FALLBACK twin of the by-ref recv loop. The per-binding region slot
+# is gated per NAME by the escape analysis (collect_slot_candidate ->
+# binding_value_escapes); when it declines, the emitter tracks the region in
+# the task's region POOL instead, freed only at terminate. A sum consumed by
+# `match` is one such shape, so this case exercises the adopt path the
+# slot-engaging pins never touch — and it is why the memory claim in the docs
+# is qualified rather than stated flat.
+# @case native_domain_recv_loop_pool
+"""m"""
+struct Num:
+    """A number."""
+    v: int
+
+struct Word:
+    """A word."""
+    w: str
+
+type Item = Num | Word
+
+task producer(ch: Chan[Item], it: Item) -> None:
+    """d"""
+    send(ch, it)
+
+task main() -> int:
+    """20 + 22 = 42 (the Word arm contributes its length, unused here)."""
+    ch: Chan[Item] = Chan()
+    mut r: int = 0
+    mut i: int = 0
+    with Domain() as g:
+        spawn producer(ch, Num(20)) inside g
+        spawn producer(ch, Num(22)) inside g
+        while i < 2:
+            it: Item = recv(ch)
+            match it:
+                case Num(v):
+                    r += v
+                case Word(w):
+                    r += len(w)
+            i += 1
+    return r
+# Slice 4: a `with Domain()` INSIDE a loop. The Domain emission moved out of
+# emit_native_async_run's top-level statement loop into a shared
+# emit_async_domain_block so the walker can reach it; the one per-task nursery
+# is re-initialised each iteration and its drain-join joins that batch before
+# the next opens. Two TOP-LEVEL-ONLY assumptions broke on the way and are the
+# reason this case is compiled and run rather than grepped: task_has_domain
+# scanned only top-level statements, so the task was not classified an owner
+# and its struct lost the velo__nursery member; task_has_select_timeout did the
+# same for velo__deadline. Both emitted uncompilable C.
+# @case native_domain_in_loop
+"""m"""
+task worker(v: int) -> int:
+    """d"""
+    return v * 2
+
+task main() -> int:
+    """Three per-iteration Domains: 2*(1+2+3) = 12, + 30 = 42."""
+    mut r: int = 0
+    for i in range(1, 4):
+        with Domain() as g:
+            c = spawn worker(i) inside g
+            got: int = await c
+            r += got
+    return r + 30
+# The velo__deadline half of the same lesson: a `select` with a `timeout` arm
+# inside a NESTED Domain. task_has_select_timeout only scanned top-level
+# `with` statements, so the persisted deadline field was never emitted while
+# the select machinery still wrote to it.
+# @case native_domain_in_loop_select_timeout
+"""m"""
+task worker(v: int) -> int:
+    """d"""
+    return v * 2
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    mut i: int = 1
+    while i < 3:
+        with Domain() as g:
+            c = spawn worker(i) inside g
+            select:
+                case v = await c:
+                    r += v
+                timeout 50:
+                    r += 0
+        i += 1
+    return r + 36
+
+# The Domain ESCAPE-JOIN, native half. A `return` out of the block must emit
+# the block's drain-join on the way out, exactly as falling off the end does.
+#
+# The SLOW SIBLING is what gives this teeth. Without the escape-join the return
+# falls through to `terminate:`, which also joins — but CANCELS first, so the
+# sleeper never reaches its print. With it, the escape WAITS and "child-done"
+# is printed. The parity harness diffs stdout, so that one line is the whole
+# discriminator; the result value 14 is identical either way.
+# @case native_domain_return_escape
+"""m"""
+task slow() -> int:
+    """d"""
+    time.sleep(50)
+    print("child-done")
+    return 1
+
+task w(n: int) -> int:
+    """d"""
+    return n * 2
+
+task main() -> int:
+    """Return out of a Domain, with a sibling still running: 2*7 = 14."""
+    with Domain() as g:
+        a = spawn slow() inside g
+        c = spawn w(7) inside g
+        got: int = await c
+        return got
+    return 0
+import time
+# The escape edge's ORDER, which native got wrong until the value was hoisted.
+# The VM compiles the return expression, THEN emits defers -> DOMAIN_JOIN ->
+# outer defers; native emitted the join first, so a side-effecting return
+# expression was observed after the child instead of before it. Pure order —
+# no defers involved. Correct: escape-expr / child / 5.
+# @case native_domain_return_escape_expr_order
+"""m"""
+task note(n: int) -> int:
+    """d"""
+    print("escape-expr")
+    return n
+
+task w(n: int) -> int:
+    """d"""
+    time.sleep(20)
+    print("child")
+    return n
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        spawn w(1) inside d
+        return note(5)
+    return 0
+import time
+# Backlog #40's rule on the escape edge: the return VALUE is captured BEFORE
+# any defer runs. A Domain-body defer that mutates the returned local must not
+# be visible in the result. Native returned 99 here until the hoist landed;
+# the VM has always returned 1. The value is the whole assertion.
+# @case native_domain_return_escape_defer_value
+"""m"""
+task w(n: int) -> int:
+    """d"""
+    return n
+
+task main() -> int:
+    """d"""
+    mut x: int = 1
+    with Domain() as d:
+        defer:
+            x = 99
+        spawn w(1) inside d
+        return x
+    return 0
+
+# The escape arm lives in domain_branch_ok, which is ALSO the branch gate for
+# a park-bearing if. So a return in a PARK-FREE branch of one is newly
+# admitted, and the join has to land on a branch with no park of its own.
+# @case native_domain_return_escape_in_branch
+"""m"""
+task slow() -> int:
+    """d"""
+    time.sleep(20)
+    print("child-done")
+    return 1
+
+task w(n: int) -> int:
+    """d"""
+    return n * 2
+
+task main() -> int:
+    """d"""
+    mut k: int = 0
+    with Domain() as g:
+        a = spawn slow() inside g
+        c = spawn w(7) inside g
+        k = await c
+        if k > 0:
+            return k
+        else:
+            time.sleep(1ms)
+    return 0
+import time
+# A VALUE-LESS return out of a Domain. The escape arm emits this edge itself
+# rather than delegating to the sync lowerer, so the no-value shape is its own
+# path (it skips the result store and emits only defers -> join -> jump).
+# Correct: before / child / None — the join still WAITS for the sleeper.
+# @case native_domain_return_escape_valueless
+"""m"""
+task w(n: int) -> int:
+    """d"""
+    time.sleep(20)
+    print("child")
+    return n
+
+task main():
+    """d"""
+    with Domain() as d:
+        spawn w(1) inside d
+        print("before")
+        return
+import time
+# break OUT of a Domain nested in a loop. The block is left, so it must join —
+# and the join WAITS, so the sleeper's "child-done" prints. Without the escape
+# join the break jumps straight to the loop's done label, leaving the nursery
+# open; the terminate join then cancels the sleeper and the line vanishes.
+# stdout is the discriminator; the value 32 is the same either way.
+# @case native_domain_break_escape
+"""m"""
+task slow() -> int:
+    """d"""
+    time.sleep(20)
+    print("child-done")
+    return 1
+
+task w(n: int) -> int:
+    """d"""
+    return n * 2
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    for i in range(1, 4):
+        with Domain() as g:
+            a = spawn slow() inside g
+            c = spawn w(1) inside g
+            r += await c
+            break
+    return r + 30
+import time
+# The NEGATIVE half: a loop opened INSIDE the block. Its break stays in the
+# block and must emit NO join.
+#
+# The inner loop is PARK-BEARING on purpose. A park-free one is emitted whole
+# by the sync lowerer, so its break never reaches the async walker and cannot
+# exercise the emitter's `!lctx->in_domain` test at all (measured: neutering
+# that test leaves such a case passing, and only trips the exact-count assert).
+# A parking loop IS walked, so its break reaches the arm and the test decides.
+#
+# The spawn sits AFTER the loop for the second measured reason: a spurious join
+# closes the nursery before the spawn reaches it. With the spawn before the
+# loop the child is already joined, and a dead nursery drains as 0 with an
+# idempotent fini, so the mistake is absorbed in silence.
+# @case native_domain_inner_loop_break_stays
+"""m"""
+task w(n: int) -> int:
+    """d"""
+    return n * 2
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as d:
+        mut i: int = 0
+        while i < 3:
+            i += 1
+            time.sleep(1ms)
+            if i == 2:
+                break
+            r += 1
+        c = spawn w(1) inside d
+        r += await c
+    return r
+import time
+# continue OUT of a Domain — the edge break cannot stand in for. It jumps to
+# lctx->cont (so the `_cont` label must be emitted, which needs
+# block_has_own_continue to descend through the WITH), and unlike break it
+# RE-ENTERS the block: the next iteration runs velo_nursery_init again after
+# this escape's join already fini'd the nursery and freed the pools. Two
+# iterations, so "child-done" prints twice; 2+2+30 = 34.
+# @case native_domain_continue_escape
+"""m"""
+task slow() -> int:
+    """d"""
+    time.sleep(20)
+    print("child-done")
+    return 1
+
+task w(n: int) -> int:
+    """d"""
+    return n * 2
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    mut i: int = 0
+    while i < 2:
+        i += 1
+        with Domain() as g:
+            a = spawn slow() inside g
+            c = spawn w(1) inside g
+            r += await c
+            continue
+    return r + 30
+import time
+# The escape edge's DEFER/JOIN SEAM, native twin of the VM's
+# test_vm_domain_escape_defer_order. The block's own defers run, THEN the join,
+# THEN the outer scopes' — the fall-through edge's order. Only stdout shows it,
+# and the child's sleep is what puts "child" between the two defers rather than
+# merely proving both ran. Correct: inner-defer / child / outer-defer.
+# @case native_domain_escape_defer_order
+"""m"""
+task w() -> int:
+    """d"""
+    time.sleep(20)
+    print("child")
+    return 1
+
+task main() -> int:
+    """d"""
+    defer:
+        print("outer-defer")
+    with Domain() as d:
+        defer:
+            print("inner-defer")
+        spawn w() inside d
+        return 5
+    return 0
+import time
+# The same seam on the BREAK edge, which splits its defers in separate code
+# from the return edge — here the outer range runs down to the LOOP-entry mark
+# rather than to 0. Correct: inner-defer / child / loop-defer.
+# @case native_domain_break_defer_order
+"""m"""
+task w() -> int:
+    """d"""
+    time.sleep(20)
+    print("child")
+    return 1
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    for i in range(1, 3):
+        defer:
+            print("loop-defer")
+        with Domain() as d:
+            defer:
+                print("inner-defer")
+            spawn w() inside d
+            r += 1
+            break
+    return r + 6
+import time
+# `d.cancel()` on the native side. A parity case can only prove the two backends
+# AGREE — remove the cancel and both change alike — so the behaviour itself is
+# pinned by the VM pair (domain_cancel_stops_children + its control). What this
+# adds is that native cancels at the same point and still JOINS afterwards:
+# slow() never prints on either backend, and the block still yields 7.
+# @case native_domain_cancel
+"""m"""
+task slow() -> int:
+    """d"""
+    time.sleep(300)
+    print("slow-finished")
+    return 1
+
+task quick() -> int:
+    """d"""
+    return 5
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn slow() inside d
+        c = spawn quick() inside d
+        r = await c
+        d.cancel()
+    return r + 2
+import time
+# Awaiting a CANCELLED child. Unlike native_domain_cancel, this one IS a
+# legitimate parity case: with the bug present the VM raises (broken future)
+# while native fulfilled a zeroed result and printed 0, so the two backends
+# genuinely disagreed and assert_codegen sees it. The child never reaches its
+# return, so its future must settle as BROKEN on both sides.
+# @case native_domain_cancel_await_raises
+"""m"""
+task slow() -> int:
+    """d"""
+    time.sleep(300)
+    return 1
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        a = spawn slow() inside d
+        d.cancel()
+        r: int = await a
+    return r
+import time
+# GRANDCHILDREN (#60 slice 3): a SPAWNED task that opens its own Domain. Every
+# middle generation is a CHILD and an OWNER at once, which the emitter used to
+# treat as mutually exclusive — the struct emitted owner members ELSE child
+# members, so once the gate admitted this shape the generated C referenced a
+# velo__future its own struct did not have and would not compile. This case is
+# the compile-AND-run pin for the union.
+# @case native_grandchild_domain
+"""m"""
+task leaf() -> int:
+    """d"""
+    time.sleep(5)
+    return 7
+
+task worker() -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn leaf() inside d
+        r = await a
+    return r + 1
+
+task main() -> int:
+    """d"""
+    mut v: int = 0
+    with Domain() as d:
+        w = spawn worker() inside d
+        v = await w
+    return v
+import time
+# Cancellation reaching GENERATION THREE. main cancels its Domain; the
+# owner-child's terminate must cancel and JOIN its own grandchild before settling
+# the result future its parent awaits — the ordering the terminate emitter now
+# gets by running the owner half BEFORE the child half. The grandchild's sleep is
+# long enough that a cleanup which failed to cancel it would be obvious, and the
+# print is what makes a straggler visible on either side.
+# @case native_grandchild_cancel
+"""m"""
+task leaf() -> int:
+    """d"""
+    time.sleep(300)
+    print("leaf-finished")
+    return 1
+
+task worker() -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn leaf() inside d
+        r = await a
+    return r
+
+task main() -> int:
+    """d"""
+    with Domain() as d:
+        spawn worker() inside d
+        time.sleep(10)
+        d.cancel()
+    return 9
+import time
+# An owner-child with a BY-REF PARAM. Its snapshot region is built by the spawner
+# and adopted + destroyed by the child, and the struct field, the adopt and the
+# destroy must all key off the CHILD axis. Slice 3 moved the field and left the
+# other two on `!is_owner`, so this shape declared the field, had it filled, and
+# never claimed it: a leaked region plus its copied body. NOTE what this case can
+# and cannot do — it pins that the shape LOWERS and computes 4 + 3 = 7; the LEAK
+# itself was proved by a hand ASan run, because the parity harness compiles the
+# generated C without a sanitizer (see the note in run_tests.py).
+# @case native_grandchild_byref_param
+"""m"""
+task leaf() -> int:
+    """d"""
+    time.sleep(5)
+    return 4
+
+task worker(xs: List[int]) -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn leaf() inside d
+        r = await a
+    return r + len(xs)
+
+task main() -> int:
+    """d"""
+    ys: List[int] = [1, 2, 3]
+    mut v: int = 0
+    with Domain() as d:
+        w = spawn worker(ys) inside d
+        v = await w
+    return v
+import time
+# An owner-child returning the awaited by-ref value UNCHANGED. One token from
+# native_grandchild_byref_result, and a different path: with no expression built
+# around it the value ESCAPES, so it stays in the adoption POOL rather than a
+# per-binding slot — and the terminate used to free that pool BEFORE the settle
+# that copies out of it. Same caveat as above: this pins the shape and the answer
+# (len("abcdefghij") = 10); the use-after-free was proved under ASan by hand.
+# @case native_grandchild_byref_escaping
+"""m"""
+task leaf() -> str:
+    """d"""
+    time.sleep(5)
+    return "abcdefghij"
+
+task worker() -> str:
+    """d"""
+    mut s: str = ""
+    with Domain() as d:
+        a = spawn leaf() inside d
+        s = await a
+    return s
+
+task main() -> int:
+    """d"""
+    mut t: str = ""
+    with Domain() as d:
+        w = spawn worker() inside d
+        t = await w
+    return len(t)
+import time
+# NEITHER an owner nor a child: a `main` with no Domain that recvs a by-ref
+# channel element. The regression control for the owner/child axis split — the
+# adoption-pool MEMBER moved onto the child axis while its FREE stayed on
+# `!is_owner`, so this previously-working program emitted a free of a member it no
+# longer declared. Unlike its two siblings above this one has REAL teeth in CI: it
+# is a compile failure, which the parity harness does see. len("hello") = 5.
+# @case native_neither_owner_nor_child_byref_recv
+"""m"""
+task main() -> int:
+    """d"""
+    ch: Chan[str] = Chan()
+    send(ch, "hello")
+    s: str = recv(ch)
+    return len(s)
+
+# An owner-child that ALSO receives a BY-REF channel element. Both halves of the
+# struct emitter want a velo__regions pool — the owner arm for adopted
+# await/select results, the child arm for adopted recv elements — so the emitted
+# struct must carry exactly ONE, and both free sites must agree on it. This case
+# is the pin for that de-duplication: getting it wrong is a duplicate member, and
+# THAT is what has teeth here (it does not compile). A doubled
+# velo_lang_region_pool_free would be silent — the pool resets — so that half is
+# not pinned by this case. 4 + len("hello world") = 15.
+# @case native_grandchild_byref_recv
+"""m"""
+task leaf() -> int:
+    """d"""
+    time.sleep(5)
+    return 4
+
+task producer(ch: Chan[str]) -> None:
+    """d"""
+    send(ch, "hello world")
+
+task worker(ch: Chan[str]) -> int:
+    """d"""
+    s: str = recv(ch)
+    mut r: int = 0
+    with Domain() as d:
+        a = spawn leaf() inside d
+        r = await a
+    return r + len(s)
+
+task main() -> int:
+    """d"""
+    ch: Chan[str] = Chan()
+    mut v: int = 0
+    with Domain() as g:
+        w = spawn worker(ch) inside g
+        spawn producer(ch) inside g
+        v = await w
+    return v
+import time
+# An owner-child whose own RESULT is by-reference: it adopts its grandchild's str
+# region on await, then hands its own str out through the future its parent
+# awaits. Two region crossings in one task, which only an owner-child can have.
+# len("abc" + "!") = 4.
+# @case native_grandchild_byref_result
+"""m"""
+task leaf() -> str:
+    """d"""
+    time.sleep(5)
+    return "abc"
+
+task worker() -> str:
+    """d"""
+    mut s: str = ""
+    with Domain() as d:
+        a = spawn leaf() inside d
+        s = await a
+    return s + "!"
+
+task main() -> int:
+    """d"""
+    mut t: str = ""
+    with Domain() as d:
+        w = spawn worker() inside d
+        t = await w
+    return len(t)
+import time
+# An owner-child cancelling its OWN Domain: the DOMAIN_CANCEL path running on a
+# spawned task rather than on main, with its block's join then waiting for the
+# cancelled grandchild.
+# @case native_grandchild_self_cancel
+"""m"""
+task leaf() -> int:
+    """d"""
+    time.sleep(300)
+    print("leaf-finished")
+    return 1
+
+task worker() -> int:
+    """d"""
+    with Domain() as d:
+        spawn leaf() inside d
+        time.sleep(10)
+        d.cancel()
+    return 11
+
+task main() -> int:
+    """d"""
+    mut v: int = 0
+    with Domain() as d:
+        h = spawn worker() inside d
+        v = await h
+    return v
+
+import time
+# @case native_nested_domains
+"""m"""
+task kid(n: int) -> int:
+    """d"""
+    time.sleep(5)
+    return n
+
+task main() -> int:
+    """NESTED `with Domain()` (#60 slice 4c). Each scope holds an OUTSTANDING
+    child while the next opens, which is what makes it a nesting test: with one
+    shared nursery the inner init re-initialised a live one and the outer's
+    child was stranded (measured native 2 against the VM's 112). It also pins
+    the FUTURE-POOL guard — `ha` is awaited AFTER the inner blocks close, so an
+    inner join that freed the pool would hand a live await a freed future.
+    WHICH NEUTER EACH CASE CATCHES, measured by planting both — the three
+    nested-Domain cases are a SET, and simplifying any one of them re-opens a
+    hole. Against a SHARED nursery (`slot = 0`) THIS case diverges (native 2,
+    VM 112) and the two escape cases stay green; against a SINGLE-LEVEL escape
+    (only the innermost scope joined) it is the other way round. A join emitted
+    BEFORE its level's defers is caught by the escape cases too, and only by
+    their per-level `defer`s — the KID lines cannot see it.
+
+    WHAT THIS SET DOES NOT COVER, stated because a pin that looks total is
+    worse than one with a stated edge: nothing here reaches `velo__terminate`
+    with an inner scope still OPEN, since every case leaves its scopes by an
+    ordinary edge that joins them on the way out. Narrowing the terminate sweep
+    to slot 0 leaves all three green. That path is pinned instead by
+    test_codegen_signalled_owner_joins_nested_children, which signals an owner
+    parked inside a nested block.
+
+    100 + 10 + 2 = 112."""
+    mut s: int = 0
+    with Domain() as a:
+        ha = spawn kid(100) inside a
+        with Domain() as b:
+            hb = spawn kid(10) inside b
+            with Domain() as c:
+                hc = spawn kid(2) inside c
+                yc: int = await hc
+                s = s + yc
+            yb: int = await hb
+            s = s + yb
+        ya: int = await ha
+        s = s + ya
+    return s
+import time
+# @case native_nested_domain_return_escape
+"""m"""
+task kid(ms: int, n: int) -> int:
+    """d"""
+    time.sleep(ms)
+    print("KID")
+    return n
+
+task main() -> int:
+    """A `return` out of a NESTED Domain must join BOTH scopes, innermost
+    first, WAITING rather than cancelling.
+
+    THE SLEEPS ARE STAGGERED ON PURPOSE, and an equal pair is what makes this
+    case toothless: with both children sleeping the same 5ms the OUTER one has
+    already finished and printed by the time the inner join returns, so a
+    single-level escape that never joins scope `a` still prints two KIDs and
+    passes. Measured — a review neutered emit_domain_exit_joins to one level and
+    this case, in that form, stayed green. At 300ms the outer child cannot have
+    finished, so an unjoined scope `a` reaches the terminate cancel and prints
+    ONE KID.
+
+    The per-level `defer`s are the second half: they pin the ORDER and the
+    interleaving (each scope's own defers run before its join), which the KID
+    lines alone cannot see. b-defer must precede a-defer, and each must precede
+    its own scope's child."""
+    with Domain() as a:
+        defer: print("a-defer")
+        h1 = spawn kid(300, 10) inside a
+        with Domain() as b:
+            defer: print("b-defer")
+            h2 = spawn kid(5, 2) inside b
+            y: int = await h2
+            return y
+    return 99
+import time
+# @case native_nested_domain_break_escape
+"""m"""
+task kid(ms: int, n: int) -> int:
+    """d"""
+    time.sleep(ms)
+    print("KID")
+    return n
+
+task main() -> int:
+    """A `break` whose target loop lies OUTSIDE both scopes crosses TWO of them
+    and must join twice. The single-level `loop_ctx_t.in_domain` BOOL this
+    replaced could not express that — it joined one and left the other to be
+    cancelled — and a one-level-deep loop case cannot catch it either, since
+    joining one satisfies that edge too.
+
+    Staggered and defer-bearing for the same reason as the return case: equal
+    sleeps let the outer child finish on its own, which hides an unjoined outer
+    scope behind a KID it printed anyway."""
+    mut s: int = 0
+    mut i: int = 0
+    while i < 3:
+        with Domain() as a:
+            defer: print("a-defer")
+            h1 = spawn kid(300, 10) inside a
+            with Domain() as b:
+                defer: print("b-defer")
+                h2 = spawn kid(5, 2) inside b
+                y: int = await h2
+                s = s + y
+                break
+        i = i + 1
+    return s
+import time
+# A FAULT must not let a park WAIT — backlog #66.
+#
+# Under the latch model a faulting op only sets *velo__err; the statements after
+# it skip themselves. A PARK cannot skip itself — it waits — so a faulted owner
+# sat on its children while the VM, which unwinds and CANCELS, did not. Both
+# backends still FAIL (rc=1), so the exit status agrees and only the child's
+# OUTPUT tells them apart: the child's 400ms sleep and print are the whole
+# assertion, and a parity case is the right net precisely because the two
+# backends disagreed.
+#
+# FIVE of the EIGHT park emitters were missing or mis-placing the same guard:
+# the block's fall-through drain-join, the await park, the select park, the recv
+# park (whose guard existed but sat before a label that is also its loop
+# back-edge target, so it was unreachable), and the implicit owner's end join.
+# The sleep, bounded-send and socket parks already had it.
+#
+# A case per FAILURE MODE, not per emitter: the implicit-owner guard has no case
+# because no divergence is constructible for it today, and the recv park has TWO
+# because its back edge is a distinct edge the other cases cannot reach.
+# @case native_fault_skips_domain_join
+"""m"""
+task slow(tag: int) -> int:
+    """d"""
+    time.sleep(400)
+    print("SLOW-RAN")
+    return tag
+
+task main() -> int:
+    """The block's FALL-THROUGH drain-join. The fault is the last statement, so
+    the next thing reached is the join itself."""
+    mut s: int = 0
+    with Domain() as a:
+        spawn slow(1) inside a
+        xs: List[int] = [1, 2]
+        s = s + xs[9]
+    return s
+import time
+# @case native_fault_skips_await_park
+"""m"""
+task slow(tag: int) -> int:
+    """d"""
+    time.sleep(400)
+    print("SLOW-RAN")
+    return tag
+
+task main() -> int:
+    """The AWAIT park. Its pre-existing bail covered a FAILED FUTURE (the child
+    faulted); this is the other direction — the OWNER faulted first."""
+    mut s: int = 0
+    with Domain() as a:
+        h = spawn slow(1) inside a
+        xs: List[int] = [1, 2]
+        s = s + xs[9]
+        y: int = await h
+        s = s + y
+    return s
+import time
+# @case native_fault_skips_select_park
+"""m"""
+task slow(tag: int) -> int:
+    """d"""
+    time.sleep(400)
+    print("SLOW-RAN")
+    return tag
+
+task main() -> int:
+    """The SELECT park — same two directions as await, and the same fix."""
+    mut y: int = 0
+    with Domain() as a:
+        f = spawn slow(1) inside a
+        xs: List[int] = [1, 2]
+        y = y + xs[9]
+        select:
+            case x = await f:
+                y = x + 1
+    return y
+import time
+# @case native_fault_skips_recv_park
+"""m"""
+task fill(ch: Chan[int]) -> None:
+    """d"""
+    time.sleep(400)
+    print("SENT")
+    send(ch, 7)
+
+task main() -> int:
+    """The RECV park."""
+    mut s: int = 0
+    ch: Chan[int] = Chan()
+    with Domain() as a:
+        spawn fill(ch) inside a
+        xs: List[int] = [1, 2]
+        s = s + xs[9]
+        v: int = recv(ch)
+        s = s + v
+    return s
+import time
+# The recv loop's BACK-EDGE, which the four cases above cannot reach: each of
+# them faults BEFORE its park, so none crosses a back edge. This emitter's
+# `_s<N>_label` is both the resume target AND the loop back-edge target, so a
+# bail emitted before it is jumped straight past on every iteration — the guard
+# was present and unreachable.
+# @case native_fault_skips_recv_loop_backedge
+"""m"""
+task fill(ch: Chan[int]) -> None:
+    """d"""
+    send(ch, 1)
+    time.sleep(400)
+    print("SENT-2")
+    send(ch, 2)
+
+task main() -> int:
+    """The fault is in the loop BODY TAIL, so control reaches it only after one
+    successful recv — i.e. only via the back edge."""
+    mut s: int = 0
+    mut i: int = 0
+    ch: Chan[int] = Chan()
+    with Domain() as a:
+        spawn fill(ch) inside a
+        while i < 2:
+            v: int = recv(ch)
+            xs: List[int] = [1, 2]
+            s = s + v + xs[9]
+            i = i + 1
+    return s
+import time
+# The same back edge in a CHILD with nobody left to send — a WORSE class than
+# the rest of #66 and the reason this shape earns a second case. Everything else
+# in #66 has both backends FAILING (rc=1) with only the child's output
+# differing; here the deadlocked owner and child quiesce, the engine shuts down,
+# and native returned SUCCESS WITH THE WRONG VALUE (rc=0, '0') against the VM's
+# failure. The exit codes do not even agree.
+# @case native_fault_skips_recv_loop_in_child
+"""m"""
+task consumer(ch: Chan[int]) -> int:
+    """d"""
+    mut s: int = 0
+    mut i: int = 0
+    while i < 2:
+        v: int = recv(ch)
+        xs: List[int] = [1, 2]
+        s = s + v + xs[9]
+        i = i + 1
+    return s
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    ch: Chan[int] = Chan()
+    with Domain() as a:
+        h = spawn consumer(ch) inside a
+        send(ch, 1)
+        r = await h
+    return r
+
+# The two PRE-EXISTING guards that had no test. Neutering the shared helper left
+# 605 of 611 passing: the sleep, bounded-send and socket park guards were
+# untested, which the single named helper made visible in one grep. They predate
+# #66, so this is old debt, but it is cheap to close and the helper is exactly
+# what a future regression would touch. (The socket park stays uncovered here —
+# its guard needs an AF_UNIX fixture, which is POSIX-only.)
+# @case native_fault_skips_sleep_park
+"""m"""
+task slow(tag: int) -> int:
+    """d"""
+    time.sleep(400)
+    print("SLOW-RAN")
+    return tag
+
+task main() -> int:
+    """The SLEEP park's guard, which has been there since review S3 untested."""
+    mut s: int = 0
+    with Domain() as a:
+        spawn slow(1) inside a
+        xs: List[int] = [1, 2]
+        s = s + xs[9]
+        time.sleep(10)
+    return s
+import time
+# @case native_fault_skips_send_park
+"""m"""
+task drain(ch: Chan[int]) -> None:
+    """d"""
+    time.sleep(400)
+    print("DRAINED")
+    v: int = recv(ch)
+
+task main() -> int:
+    """The BOUNDED-SEND park's guard (the chan-cap latch)."""
+    mut s: int = 0
+    ch: Chan[int] = Chan(1)
+    with Domain() as a:
+        spawn drain(ch) inside a
+        send(ch, 1)
+        xs: List[int] = [1, 2]
+        s = s + xs[9]
+        send(ch, 2)
+    return s
+import time
+# THE FORWARDER / BROADCASTER: a recv AND a send inside ONE resumable loop body
+# (backlog #52). It ran on the VM and declined natively, because the recv-loop's
+# body gate refused any further park-bearing statement in the tail.
+#
+# An UNBOUNDED send needs nothing from that emitter — it never parks, so the tail
+# lowers it as an ordinary statement. That is the whole widening. Its BOUNDED
+# twin lowers too, with the send as a second resume state in the loop body:
+# native_recv_forwarder_bounded, whose interleaving is the pin (emitting the
+# send without its park would silently drop BACKPRESSURE: the core channel
+# grows, so no value is lost, only the interleaving changes).
+# @case native_recv_forwarder
+"""m"""
+task source(ch: Chan[int], n: int) -> None:
+    """d"""
+    mut i: int = 0
+    while i < n:
+        send(ch, i + 1)
+        i = i + 1
+
+task sink(out: Chan[int], n: int) -> int:
+    """d"""
+    mut total: int = 0
+    mut i: int = 0
+    while i < n:
+        v: int = recv(out)
+        total = total + v
+        i = i + 1
+    return total
+
+task main() -> int:
+    """main forwards every value it receives: 1+2+3 = 6."""
+    mut r: int = 0
+    inp: Chan[int] = Chan()
+    out: Chan[int] = Chan()
+    with Domain() as d:
+        spawn source(inp, 3) inside d
+        h = spawn sink(out, 3) inside d
+        mut i: int = 0
+        while i < 3:
+            v: int = recv(inp)
+            send(out, v)
+            i = i + 1
+        r = await h
+    return r
+
+# The forwarder as a SPAWNED task rather than inline in main's Domain body —
+# a DIFFERENT call site into while_is_recv_loop (the async-block gate, not the
+# Domain-body gate), and the shape backlog #52 actually describes. The inline
+# case above does not reach it.
+# @case native_recv_forwarder_spawned
+"""m"""
+task fwd(inp: Chan[int], out: Chan[int], k: int) -> int:
+    """d"""
+    mut i: int = 0
+    while i < k:
+        v: int = recv(inp)
+        send(out, v)
+        i = i + 1
+    return i
+
+task consumer(ch: Chan[int], k: int) -> int:
+    """d"""
+    mut total: int = 0
+    mut i: int = 0
+    while i < k:
+        total += recv(ch)
+        i = i + 1
+    return total
+
+task main() -> int:
+    """42 forwarded through fwd to consumer."""
+    mut r: int = 0
+    a: Chan[int] = Chan()
+    b: Chan[int] = Chan()
+    with Domain() as g:
+        f = spawn fwd(a, b, 1) inside g
+        c = spawn consumer(b, 1) inside g
+        send(a, 42)
+        r = await c
+    return r
+
+# A BY-REF element forwarded out of a recv-loop tail. The widened arm admits
+# every boundary-copyable element, which reaches lower_chan_byref_send's
+# region+envelope build INSIDE a resumable loop, against the recv's own
+# per-binding region reclaim — an emitter path first reachable with this slice,
+# and the axis the int-only cases above do not sweep.
+# @case native_recv_forwarder_byref
+"""m"""
+task source(ch: Chan[str], n: int) -> None:
+    """d"""
+    mut i: int = 0
+    while i < n:
+        send(ch, "v")
+        i = i + 1
+
+task sink(out: Chan[str], n: int) -> int:
+    """d"""
+    mut total: int = 0
+    mut i: int = 0
+    while i < n:
+        s: str = recv(out)
+        total = total + len(s)
+        i = i + 1
+    return total
+
+task main() -> int:
+    """3 one-char strings forwarded = 3."""
+    mut r: int = 0
+    inp: Chan[str] = Chan()
+    out: Chan[str] = Chan()
+    with Domain() as d:
+        spawn source(inp, 3) inside d
+        h = spawn sink(out, 3) inside d
+        mut i: int = 0
+        while i < 3:
+            v: str = recv(inp)
+            send(out, v)
+            i = i + 1
+        r = await h
+    return r
+
+# A FALLIBLE Domain owner whose block RETURNS (backlog #65). The owner's result
+# slot is an error UNION, so the escape edge must WRAP the ok value into it —
+# the same two-armed shape the sync return path has always had. Missing that arm
+# it assigned a bare int to a velo_cgeu_* member and the emitted C did not
+# compile, which `--emit-c` (exit 0) and examples_lower_natively (emission only)
+# both miss; it was fenced to a clean decline until the wrap landed.
+#
+# The fallible task is a SPAWNED CHILD, not main — slice 3's admission of a
+# spawned Domain owner is what makes a fallible one lowerable at all, and `main`
+# may not return a union. main uses a BARE spawn because a parent that INSPECTS
+# the union (`match await c`) declines for an unrelated, pre-existing reason:
+# a match-on-await is not admitted in a Domain body.
+# @case native_fallible_domain_owner_returns
+"""m"""
+error struct Bad:
+    """d"""
+    code: int
+
+task w(n: int) -> int:
+    """d"""
+    time.sleep(10)
+    return n
+
+task child(n: int) -> int ! Bad:
+    """d"""
+    with Domain() as a:
+        h = spawn w(n) inside a
+        y: int = await h
+        return y + 1
+    return 0
+
+task main() -> int:
+    """1."""
+    mut s: int = 0
+    with Domain() as d:
+        _ = spawn child(5) inside d
+        s = s + 1
+    return s
+import time
+# CALL CHAINS (A -> B -> C): a sync call to an async task, from a task that is
+# ITSELF a spawned child (backlog #47). The fence that declined this had an
+# EXPIRED PREMISE — it called an implicit spawn "the same nested-nursery
+# decline", but that capability shipped in #60 slice 3, which made owner-ness
+# and child-ness independent axes. An implicit owner is an owner shape, so a
+# child may be one.
+# @case native_call_chain
+"""m"""
+task c(n: int) -> int:
+    """d"""
+    time.sleep(5)
+    return n + 1
+
+task b(n: int) -> int:
+    """d"""
+    v: int = c(n)
+    return v + 1
+
+task main() -> int:
+    """7 + 1 + 1 = 9."""
+    v: int = b(7)
+    return v
+import time
+# THREE deep, so the widening is not pinned only at the depth it was found at:
+# every link but the last is both a child and an implicit owner.
+# @case native_call_chain_deep
+"""m"""
+task c3(n: int) -> int:
+    """d"""
+    time.sleep(5)
+    return n + 1
+
+task b3(n: int) -> int:
+    """d"""
+    v: int = c3(n)
+    return v + 1
+
+task a3(n: int) -> int:
+    """d"""
+    v: int = b3(n)
+    return v + 1
+
+task main() -> int:
+    """10."""
+    v: int = a3(7)
+    return v
+import time
+# A BY-REF result through the chain: each link's str result crosses a task
+# boundary in a region the caller adopts, and does so at every hop.
+# @case native_call_chain_byref
+"""m"""
+task tail(s: str) -> str:
+    """d"""
+    time.sleep(5)
+    return s + "-t"
+
+task midd(s: str) -> str:
+    """d"""
+    v: str = tail(s)
+    return v + "-m"
+
+task main() -> int:
+    """x-t-m is 5 characters."""
+    v: str = midd("x")
+    print(v)
+    return len(v)
+import time
+# An EXPLICITLY spawned owner-child with a top-level sync call — the other way
+# into the shape #47's chain widening admits (the chain cases reach it through
+# an implicit spawn from main).
+# @case native_spawned_child_call_root
+"""m"""
+task leaf(n: int) -> int:
+    """d"""
+    time.sleep(5)
+    return n + 1
+
+task mid(n: int) -> int:
+    """d"""
+    v: int = leaf(n)
+    return v + 1
+
+task main() -> int:
+    """9."""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn mid(7) inside d
+        r = await h
+    return r
+import time
+# A `-> None` owner-child: a top-level sync call and NO `return` ANYWHERE. The
+# implicit-end label is otherwise targeted only by a return's jump, so this
+# emitted a label nothing used and the C did not compile
+# (-Werror=unused-label) — the compile-failure class, invisible to --emit-c
+# (exit 0) and to examples_lower_natively (emission only). The shape became
+# reachable with #47's widening; a test comment had recorded it as
+# "UNREACHABLE this slice", which is what expired.
+# @case native_call_root_void_owner_child
+"""m"""
+task leaf2(n: int) -> int:
+    """d"""
+    time.sleep(5)
+    return n + 1
+
+task mid2(n: int) -> None:
+    """d"""
+    v: int = leaf2(n)
+    print(v)
+
+task main() -> int:
+    """8 then 0."""
+    with Domain() as d:
+        spawn mid2(7) inside d
+    return 0
+import time
+# A CANCELLED owner-child must BREAK its future, not fulfil a zero. The guard
+# read sched_state AT THE SETTLE, but an owner-child's cleanup SUSPENDS (it
+# joins its own children) and resumes with sched_state no longer TERMINATING —
+# so it fulfilled velo__result at its calloc'd 0 and `d.cancel()` then `await h`
+# returned 0 where the VM fails. Cancellation is now snapshotted at the top of
+# terminate. PRE-EXISTING for the explicit owner-child shape (it diverged
+# before #47 too); the widening would have spread it to every chain.
+# @case native_cancelled_owner_child_breaks
+"""m"""
+task grand(ms: int) -> int:
+    """d"""
+    time.sleep(ms)
+    return 1
+
+task mid3() -> int:
+    """d"""
+    mut s: int = 0
+    with Domain() as g:
+        h = spawn grand(5000) inside g
+        s = await h
+    return s
+
+task main() -> int:
+    """The await of a cancelled child RAISES, so this fails on both backends."""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn mid3() inside d
+        time.sleep(20)
+        d.cancel()
+        r = await h
+    return r
+import time
+# `fail` ESCAPING AN OPEN `with Domain()` MUST JOIN THE BLOCK, NOT CANCEL IT,
+# AND THE DEFERS MUST INTERLEAVE WITH THE JOINS PER SCOPE.
+#
+# `return` / `break` / `continue` already closed the block on the way out;
+# `fail` is their error twin and was declined until it did the same. THE ORDER
+# IS THE ASSERTION, and it pins two separate things that an earlier version of
+# this slice got wrong together:
+#   worker finished  -> the escape WAITED (cancelling loses this line);
+#   outer defer      -> the defer OUTSIDE the block runs AFTER the block's join.
+# Joining at the terminate label instead of on the edge runs every armed defer
+# before any join and swaps those two -- disagreeing with the VM AND with
+# native's own `return` edge, which interleaves per scope like this one.
+# @case native_fail_escape_joins_and_interleaves_defers
+"""m"""
+task worker() -> int:
+    """Outlives the failing statement by a wide margin."""
+    time.sleep(200)
+    print("worker finished")
+    return 7
+
+task collect() -> int ! IoError:
+    """d"""
+    defer:
+        print("outer defer")
+    with Domain() as d:
+        spawn worker() inside d
+        fail IoError("boom", 5)
+    return 1
+
+task main() -> int:
+    """d"""
+    with Domain() as outer:
+        h = spawn collect() inside outer
+        res = await h
+    match res:
+        case IoError(path, code):
+            print("handled")
+            return 3
+        case n:
+            return n
+import time
+# AN ESCAPING TASK MUST STAY CANCELLABLE WHILE IT JOINS. The escape's join runs
+# BEFORE the task marks itself unwinding, so a `cancel` arriving mid-wait still
+# lands. Joining at the terminate label instead puts the wait AFTER that mark,
+# where a later TERMINATE signal is a no-op: `mid` then waited out its whole
+# 300ms grandchild and printed its line, where the VM returns at once. That is
+# also the unbounded-wait hazard in general form -- a task waiting on children
+# nothing can cancel, bounded only by the opt-in shutdown deadline.
+# @case native_fail_escape_stays_cancellable
+"""m"""
+task grand() -> int:
+    """Never finishes -- the cancel reaches it through the escaping owner."""
+    time.sleep(300)
+    print("worker finished")
+    return 7
+
+task mid() -> int ! IoError:
+    """Escapes at once, holding a long-lived grandchild."""
+    with Domain() as g:
+        spawn grand() inside g
+        fail IoError("boom", 5)
+    return 1
+
+task main() -> int:
+    """d"""
+    with Domain() as top:
+        _ = spawn mid() inside top
+        time.sleep(50)
+        top.cancel()
+    print("done")
+    return 0
+import time
+# THE CONTROL FOR THE TWO ABOVE, and the measurement that says why the join has
+# to live on the EDGE rather than at the shared exit label. A RUNTIME fault — an
+# out-of-range index — reaches that same label with the same latch set, and
+# there the VM does NOT wait: it tears down, and the child's line never prints
+# on either backend. Any scheme that makes terminate itself join passes the two
+# cases above and breaks this one, which is exactly the drift a control is
+# for.
+# @case native_runtime_fault_in_domain_does_not_join
+"""m"""
+task slow2() -> int:
+    """Never gets to print — the fault tears the block down."""
+    time.sleep(300)
+    print("child done")
+    return 7
+
+task main() -> int:
+    """d"""
+    xs: List[int] = [1, 2, 3]
+    mut i: int = 0
+    with Domain() as d:
+        spawn slow2() inside d
+        i = xs[99]
+    print("after")
+    return i
+import time
+# THE errdefer HALF OF THE ESCAPE EDGE, at TWO nesting levels — the shape that
+# pins `error_exit=True`. Flipping that flag to False drops every `errdefer`
+# body and the whole codegen suite still passed, so without this case the
+# error-exit dimension of emit_domain_exit_joins asserts nothing.
+#
+# The order is the assertion and it is per SCOPE, innermost first — MEASURED,
+# not assumed: `D-b E-b child-b / D-a E-a child-a / D-outer E-outer`. Each
+# level runs its defer bodies — the errdefer is NOT a separate phase; it sits
+# among the defers at its arming position, and they run in REVERSE arming order
+# (LIFO), which is why `D-b` precedes `E-b` when the errdefer was armed first —
+# then that level's drain-join. `child-<tag>` lands last within its level
+# because the join is what waits for it. Only then does the next level out get
+# a turn. Running the defers level-by-level but the joins all at the end (or
+# the reverse) reorders these lines without changing any value, which is why
+# only an ordered pin can see it.
+#
+# `w` PINS STEP 1 SEPARATELY — backlog #40's rule that the error VALUE is
+# constructed BEFORE any defer body runs. The innermost defer sets w = 500, so
+# the reported code is 11 if the value led and 500 if it did not. Nothing else
+# covers that on THIS edge: the existing #40 pin exercises the SYNC fail arm,
+# and the Domain-escape arm is a separate emitter — moving the hoist after the
+# joins passed all 642 tests, this case included, until `w` was added.
+# @case native_fail_escape_runs_errdefers_per_scope
+"""m"""
+task child(tag: str, ms: int) -> int:
+    """d"""
+    time.sleep(ms)
+    print("child-" + tag)
+    return 1
+
+task collect() -> int ! IoError:
+    """d"""
+    mut w: int = 11
+    errdefer:
+        print("E-outer")
+    defer:
+        print("D-outer")
+    with Domain() as a:
+        spawn child("a", 120) inside a
+        errdefer:
+            print("E-a")
+        defer:
+            print("D-a")
+        with Domain() as b:
+            spawn child("b", 60) inside b
+            errdefer:
+                print("E-b")
+            defer:
+                w = 500
+                print("D-b")
+            fail IoError("boom", w)
+    return 1
+
+task main() -> int:
+    """d"""
+    with Domain() as outer:
+        h = spawn collect() inside outer
+        res = await h
+    match res:
+        case IoError(path, code):
+            print("handled")
+            return code
+        case n:
+            return n
+import time
+# A TASK THAT IS BOTH SPAWNED AND CALLED (#53). The emit dispatch used to write
+# EITHER a state-machine run_fn OR a plain callable, so being a spawn target
+# cost a task its plain symbol and an ordinary call to it declined — honestly,
+# but needlessly, since nothing in `twice` parks. Both are emitted now, and the
+# call gate asks the same question the emitter answers (task_emits_plain_fn).
+#
+# THE ASSERTION IS THAT BOTH PATHS AGREE: 20 through the spawn+await and 2
+# through the direct call, and the sum can only be 22 if one body lowered two
+# ways produced the same answer twice. That agreement is the new risk this
+# widening introduces — before it, no task was ever lowered by both emitters in
+# one program — and it is the reason the case sums rather than checking either
+# path alone. (The run_fn still INLINES the body rather than calling the plain
+# function; making it call is the follow-up, and this case is what would catch
+# the two drifting apart in the meantime.)
+# @case native_task_both_spawned_and_called
+"""m"""
+task twice(v: int) -> int:
+    """No park: it lowers as a plain callable, and as a spawn target."""
+    return v * 2
+
+task main() -> int:
+    """d"""
+    mut r: int = 0
+    with Domain() as g:
+        c = spawn twice(10) inside g
+        r = await c
+    return r + twice(1)
+
+# THE SAME TASK SPAWNED ONLY BY AN UNREACHABLE TASK, AND CALLED FROM MAIN.
+# `ghost` is never spawned, so it is unreachable and emits nothing — but it is
+# what makes `twice` a spawn target, and therefore what puts `twice` on the
+# run_fn path. The reachability test belongs to the RUN_FN arm alone: as an
+# early `continue` it also skipped the plain-fn arm, so `twice` got no
+# definition at all while the call gate still admitted `twice(1)` — uncompilable
+# C, the class this pair of predicates exists to prevent. Nothing in the corpus
+# covered a spawner that is itself dead, which is why a full green ladder missed
+# it.
+# @case native_sync_task_spawned_only_by_unreachable
+"""m"""
+task twice(v: int) -> int:
+    """No park; spawned by a dead task and called by a live one."""
+    return v * 2
+
+task ghost() -> int:
+    """Nothing ever spawns this, so it is unreachable and emits nothing."""
+    mut r: int = 0
+    with Domain() as g:
+        c = spawn twice(10) inside g
+        r = await c
+    return r
+
+task main() -> int:
+    """d"""
+    return twice(1)
+
+# BOTH PATHS AGREE FOR A TASK THAT ALLOCATES. The int case beside this one is
+# the weakest possible shape — no allocation, no error latch — so it exercises
+# neither convention that actually DIFFERS between the two emitters: the run_fn
+# velo_arena_inits its own arena into the task struct, while the plain function
+# borrows the caller's. A body lowered twice can only be trusted where that
+# asymmetry is exercised, so this shape returns a by-ref value built in the
+# arena, through both paths, and sums them.
+# @case native_allocating_task_both_spawned_and_called
+"""m"""
+task label(n: int) -> str:
+    """Builds a str — arena-allocating, and lowered by BOTH emitters."""
+    mut s: str = "x"
+    mut i: int = 0
+    while i < n:
+        s = s + "y"
+        i = i + 1
+    return s
+
+task main() -> int:
+    """d"""
+    mut a: int = 0
+    with Domain() as g:
+        c = spawn label(3) inside g
+        r: str = await c
+        a = len(r)
+    return a + len(label(2))
+
+# A LOOP CONDITION MUST NOT BE EVALUATED BY A FAULTED TASK (#68) — a live
+# SIGSEGV before this, native rc=139 against the VM's clean rc=1.
+#
+# Under the latch model a faulting op does not jump: it sets *velo__err and the
+# statements after it skip themselves. So `xs`'s initialiser is skipped and `xs`
+# stays NULL — and the loop pre-guard then read `i < (xs)->velo__len`. The BACK
+# EDGE had carried the latch term all along; only the pre-guards had not, which
+# is why the crash needs a fault BEFORE the loop rather than inside it.
+#
+# It is not a park, so emit_fault_bail_if_latched is the wrong tool: there is
+# nothing to bail to, and the answer is "do not enter the loop" rather than
+# "jump to cleanup". Skipping is sound because the latch is sticky — everything
+# after it skips too, so an unentered loop changes nothing.
+#
+# THE FIRST FIX FOR THIS WAS TOO NARROW and the cases below are why. Pushing the
+# latch into the CONDITION string covered the condition and nothing hoisted
+# above it, so `for i in range(len(xs))` — the natural spelling — still crashed.
+# The guard is now a standalone skip emitted before a construct's whole setup
+# (emit_latch_skip_to), and these cases cover each thing that setup can read.
+# @case native_loop_cond_not_read_when_latched
+"""m"""
+task main() -> int:
+    """d"""
+    ys: List[int] = [1]
+    bad: int = ys[99]
+    xs: List[int] = [1, 2, 3]
+    mut i: int = 0
+    mut n: int = 0
+    while i < len(xs):
+        time.sleep(1ms)
+        n = n + 1
+        i = i + 1
+    return n + bad
+import time
+# THE RECV-LOOP TWIN of the case above. Its pre-guard is a different emitter
+# with its own guard placement rule, and it needed the same term: the park bail
+# below the label asks "have I faulted, so should I refuse to WAIT", while this
+# asks "have I faulted, so should I refuse to LOOK" — and looking is what
+# dereferences the skipped local. Neither implies the other.
+# @case native_recv_loop_cond_not_read_when_latched
+"""m"""
+task feed(ch: Chan[int], n: int) -> None:
+    """d"""
+    mut i: int = 0
+    while i < n:
+        send(ch, 1)
+        i = i + 1
+
+task main() -> int:
+    """d"""
+    ys: List[int] = [1]
+    bad: int = ys[99]
+    xs: List[int] = [1, 2, 3]
+    ch: Chan[int] = Chan()
+    mut total: int = 0
+    mut i: int = 0
+    with Domain() as d:
+        spawn feed(ch, 3) inside d
+        while i < len(xs):
+            total += recv(ch)
+            i = i + 1
+    return total + bad
+
+# THE RANGE BOUND, hoisted into a persisted temp BEFORE the loop condition
+# exists — so a guard living in the condition cannot protect it. This is the
+# natural way to loop over a list by index, and it segfaulted after the first
+# #68 fix, which is exactly why the guard moved above the setup block.
+# @case native_range_stop_not_read_when_latched
+"""m"""
+task main() -> int:
+    """d"""
+    ys: List[int] = [1]
+    bad: int = ys[99]
+    xs: List[int] = [1, 2, 3]
+    mut n: int = 0
+    for i in range(len(xs)):
+        time.sleep(1ms)
+        n = n + 1
+    return n + bad
+import time
+# A COOP for over the same computed bound — the coop emitter shares the setup
+# block, and this one needs NO park at all to crash, so it is the cheapest
+# reproduction of the class.
+# @case native_coop_range_bound_not_read_when_latched
+"""m"""
+task main() -> int:
+    """d"""
+    ys: List[int] = [1]
+    bad: int = ys[99]
+    xs: List[int] = [1, 2, 3]
+    mut n: int = 0
+    coop for i in range(len(xs)):
+        n = n + 1
+    return n + bad
+
+# THE ASYNC `if` CONDITION. Same root cause, different emitter: the sync lowerer
+# wraps each statement in `if (*velo__err == VELO_SUCCESS)`, which skips a whole
+# if bodily, but the async goto-machine cannot wrap a construct that spans
+# labels — so every condition site in codegen_async.c must carry the skip. It
+# jumps to the END label, not the else: a faulted task takes NEITHER arm.
+# @case native_if_cond_not_read_when_latched
+"""m"""
+task main() -> int:
+    """d"""
+    ys: List[int] = [1]
+    bad: int = ys[99]
+    xs: List[int] = [1, 2, 3]
+    mut n: int = 0
+    if len(xs) > 1:
+        time.sleep(1ms)
+        n = 5
+    return n + bad
+import time
+# THE ASYNC `match` SCRUTINEE — evaluated into a temp before any arm is tested,
+# and it reads locals like any condition does.
+# @case native_match_scrutinee_not_read_when_latched
+"""m"""
+task main() -> int:
+    """d"""
+    ys: List[int] = [1]
+    bad: int = ys[99]
+    xs: List[int] = [1, 2, 3]
+    mut n: int = 0
+    match len(xs):
+        case 3:
+            time.sleep(1ms)
+            n = 5
+        case _:
+            n = 1
+    return n + bad
+import time
+# THE RECV LOOP'S BACK EDGE, and THE FAULT RECIPE THAT FINDS IT.
+#
+# Every earlier case here used the WEAK recipe — fault, then a SKIPPED
+# initialiser — which can only leave NULL in a local that was never assigned.
+# It structurally cannot reach a back edge: getting there proves the pre-guard
+# passed, so the operands were live. That reasoning was written into a comment
+# calling this asymmetry harmless, and it was WRONG.
+#
+# The STRONG recipe reaches it: `row = build(ys[99])` faults in the ARGUMENT, so
+# `build` is ENTERED latched, returns its zero value, and a LIVE non-NULL local
+# BECOMES NULL. The statement's own guard cannot help — the latch was set inside
+# the statement. rc=139 against the VM's rc=1 until the back edge carried the
+# term emit_async_loop's always had.
+# @case native_recv_back_edge_not_read_when_latched
+"""m"""
+task build(n: int) -> List[int]:
+    """m"""
+    return [n, n, n]
+
+task feed(ch: Chan[int], n: int) -> None:
+    """m"""
+    mut i: int = 0
+    while i < n:
+        send(ch, 1)
+        i = i + 1
+
+task main() -> int:
+    """m"""
+    ys: List[int] = [1]
+    mut row: List[int] = [1, 2]
+    ch: Chan[int] = Chan()
+    mut total: int = 0
+    with Domain() as d:
+        spawn feed(ch, 3) inside d
+        while total < len(row):
+            total += recv(ch)
+            row = build(ys[99])
+    return total
+
+# A SPAWN'S ARGUMENTS, evaluated by an emission that BYPASSES the sync
+# lowerer's per-statement wrap — so nothing guarded them. Beyond the crash, this
+# also stops a latched owner running velo_nursery_init / velo_region_create and
+# handing a child a NULL by-ref argument, which was masked only by the owner
+# reaching terminate before the child could be dispatched.
+# @case native_spawn_args_not_read_when_latched
+"""m"""
+task build(n: int) -> List[int]:
+    """m"""
+    return [n, n, n]
+
+task child(k: int) -> int:
+    """m"""
+    time.sleep(1ms)
+    return k
+
+task main() -> int:
+    """m"""
+    ys: List[int] = [1]
+    mut row: List[int] = [1, 2]
+    mut total: int = 0
+    with Domain() as d:
+        row = build(ys[99])
+        f = spawn child(len(row)) inside d
+        total = await f
+    return total
+import time
+# gitea #251: an omitted TRAILING DEFAULT at a spawn site. native_spawn_ok used
+# to require call->items.count == child->items.count exactly (every parameter
+# supplied at the site, "defaults/varargs -> boxed" per its own old comment),
+# so adding a defaulted parameter to an existing async task declined every
+# spawn that omitted it — found twice (#241, #193). Now bound through
+# velo_ast_bind_call, the same resolver a plain call's defaults go through.
+# @case native_spawn_default_scalar
+"""m"""
+task child(x: int = 5) -> int:
+    """the default is the CHILD's own expression."""
+    return x
+
+task main() -> int:
+    """spawn with the trailing default omitted -> 5."""
+    with Domain() as d:
+        h = spawn child() inside d
+        r: int = await h
+    return r
+
+# The sync-call-to-async twin of the case above (call_to_async_ok /
+# async_callee_fences_ok): a plain `r = slow()` root at a Domain's top level
+# lowers as an implicit spawn+await through the SAME emitter
+# (lower_native_async_spawn_call), so it shares the same arity fence and the
+# same fix.
+# @case native_synccall_default_scalar
+"""m"""
+task helper() -> int:
+    """m"""
+    return 3
+
+task slow(x: int = 7) -> int:
+    """GENUINELY ASYNC (opens its own Domain), so a plain `slow()` call at
+    main's top level is the sync-call-to-async ruling's shape
+    (async_callee_fences_ok), not an ordinary plain-function call — a
+    non-async default-taking callee would never reach that gate at all."""
+    with Domain() as d2:
+        h = spawn helper() inside d2
+        v: int = await h
+    return v + x
+
+task main() -> int:
+    """a sync call to an async task, its trailing default omitted ->
+    3 + 7 = 10."""
+    with Domain() as d:
+        r: int = slow()
+    return r
+
+# A KEYWORD argument skipping a DEFAULTED MIDDLE parameter: velo_ast_bind_call
+# resolves each argument (positional or keyword) to the PARAMETER it fills, so
+# `c=5` binds to the third parameter while the second (`b`) falls back to its
+# own default — the same resolution a plain call already gets.
+# @case native_spawn_kwarg_skips_default
+"""m"""
+task combo(a: int, b: int = 10, c: int = 100) -> int:
+    """m"""
+    return a + b + c
+
+task main() -> int:
+    """1 + 10 (default) + 5 (keyword) = 16."""
+    with Domain() as d:
+        h = spawn combo(1, c=5) inside d
+        r: int = await h
+    return r
+
+# A `str` DEFAULT: immutable, so the spawn machinery SHARES it with the child
+# (the same borrow an explicit str argument gets) rather than deep-copying —
+# byref_copy_kind's ARG_COPY_NONE arm for CT_STRING, unchanged by this fix;
+# the new part is only that the value now comes from `param->b` instead of a
+# written argument.
+# @case native_spawn_default_str
+"""m"""
+task greet(name: str = "world") -> str:
+    """m"""
+    return "hi " + name
+
+task main() -> int:
+    """the entry task may not return a `str` directly; return its length
+    instead ("hi world" -> 9)."""
+    with Domain() as d:
+        h = spawn greet() inside d
+        r: str = await h
+    return len(r)
+
+# A STRUCT DEFAULT: constructed fresh at the spawn call
+# (bound_arg_mod resolves `Point(7, 8)` in the CHILD's module) and then
+# SNAPSHOTTED into a region the child adopts, exactly like an explicit struct
+# argument — struct_crosses_boundary_ok and emit_native_spawn_arg's
+# ARG_COPY_STRUCT arm need no change of their own for this to work.
+# @case native_spawn_default_struct
+"""m"""
+struct Point:
+    """m"""
+    x: int
+    y: int
+
+task consume(p: Point = Point(7, 8)) -> int:
+    """a park between the spawn and the read proves the value already
+    crossed rather than being read from a shared parent object."""
+    time.sleep(1)
+    return p.x * 10 + p.y
+
+task main() -> int:
+    """7*10 + 8 = 78."""
+    with Domain() as d:
+        h = spawn consume() inside d
+        r: int = await h
+    return r
+import time
+# gitea #251 review, Blocker B1: a `Chan()` DEFAULT used to be invisible to
+# decl_has_channels, the program-wide latch deciding whether the emitted C
+# declares `velo__chans` at all -- it scanned only a task's BODY, never a
+# parameter's own default expression. That gap predates #251 (a PLAIN call
+# omitting a Chan()-default already failed to compile the same way at HEAD),
+# but #251's own bind is what makes it reachable at a SPAWN site for the
+# first time -- gitea #241's own flagship shape, `ready: Chan[int] = Chan()`.
+# No OTHER channel syntax appears anywhere in this case (the only
+# construction lives in the default, never a written argument or a body), so
+# a latch regression reproduces the exact `velo__chans' undeclared` compile
+# failure this pin exists to catch.
+# @case native_spawn_default_chan_only_use
+"""m"""
+task child(n: int, c: Chan[int] = Chan()) -> int:
+    """m"""
+    return n
+
+task main() -> int:
+    """spawn with the Chan() default omitted -> 1."""
+    with Domain() as d:
+        h = spawn child(1) inside d
+        r: int = await h
+    return r
+
+# gitea #278: program_uses_struct_set_of's own #251-shaped gap -- a
+# Set[<struct>] value whose ONLY appearance anywhere in the program is a
+# PARAMETER's own default, the parameter itself never read in the body.
+# Before the fix this compiled to `implicit declaration of function
+# 'velo_cgset_P_new'` (GENERATED C DID NOT COMPILE, exit 4): the per-struct
+# set helpers are gated on program_uses_struct_set_of, whose scan was
+# body-only and so never saw the default construction that calls straight
+# into velo_cgset_P_new at the call site.
+# @case native_struct_set_of_default_param_only_use
+"""m"""
+@derive[eq, hash]
+struct P:
+    x: int
+    y: int
+
+task use_default(s: Set[P] = {P(1, 2), P(1, 2), P(3, 4)}) -> int:
+    """m"""
+    return 0
+
+task main() -> int:
+    """m"""
+    return use_default()
+
+# gitea #278: the same program_uses_struct_set_of gap, but the Set[<struct>]
+# literal is a STRUCT FIELD's own default rather than a parameter's --
+# program_uses_struct_set_of never scanned a struct's fields at all (not even
+# their defaults), so this is a SECOND site the shared walker's own doc
+# argues for: a field's default rides the identical AST slot a param
+# default does. Before the fix: `implicit declaration of function
+# 'velo_cgset_P_new'`.
+# @case native_struct_set_of_default_field_only_use
+"""m"""
+@derive[eq, hash]
+struct P:
+    x: int
+    y: int
+
+struct Holder:
+    seen: Set[P] = {P(1, 2), P(1, 2), P(3, 4)}
+
+task main() -> int:
+    """m"""
+    h: Holder = Holder()
+    return 0
+
+# gitea #278: program_uses_struct_dict_of's identical gap (the set scan's
+# key-side twin) -- a Dict[<struct>, V] whose only appearance is a
+# PARAMETER's own default. Before the fix: `implicit declaration of function
+# 'velo_cgdict_P_new'`.
+# @case native_struct_dict_of_default_param_only_use
+"""m"""
+@derive[eq, hash]
+struct P:
+    x: int
+    y: int
+
+task use_default(d: Dict[P, int] = {P(1, 2): 10, P(3, 4): 20}) -> int:
+    """m"""
+    return 0
+
+task main() -> int:
+    """m"""
+    return use_default()
+
+# gitea #278: program_uses_struct_dict_of's field-default site, the dict
+# scan's twin of native_struct_set_of_default_field_only_use above.
+# @case native_struct_dict_of_default_field_only_use
+"""m"""
+@derive[eq, hash]
+struct P:
+    x: int
+    y: int
+
+struct Holder:
+    m: Dict[P, int] = {P(1, 2): 10, P(3, 4): 20}
+
+task main() -> int:
+    """m"""
+    h: Holder = Holder()
+    return 0
+
+# A BOUNDED DOMAIN'S DEADLINE EXPRESSION, evaluated above the block's first
+# guard. Wrapped rather than skipped: at that point the block has no label to
+# jump to.
+# @case native_domain_deadline_not_read_when_latched
+"""m"""
+task build(n: int) -> List[int]:
+    """m"""
+    return [n, n]
+
+task child() -> int:
+    """m"""
+    time.sleep(1ms)
+    return 1
+
+task main() -> int:
+    """m"""
+    ys: List[int] = [1]
+    mut row: List[int] = [1, 2]
+    mut t: int = 0
+    row = build(ys[99])
+    with Domain(len(row)) as d:
+        f = spawn child() inside d
+        t = await f
+    return t
+
+# THE LAZY GENERATOR'S STEP FN — a SECOND goto machine with the same
+# obligation and, until now, none of it. The proof it was a drop rather than a
+# design: the EAGER lowering of this very body emits the latch term while the
+# lazy step fn did not. Its labels are un-qualified, which is exactly what
+import time
+# THE LAZY GENERATOR'S STEP FN is a SECOND goto machine with the same
+# obligation, and it had none of it — the EAGER lowering of the same body emits
+# the latch term while the lazy step fn did not, so this was a drop, not a
+# design. Its labels are un-qualified, which is what emit_latch_skip_to's
+# nullable `task` is for.
+#
+# FIVE CASES, NOT ONE, and the reason is a toothless test these replace. The
+# first version faulted in MAIN and iterated a generator; it passed with every
+# guard in the file absent, because a park-free main is lowered by the SYNC
+# lowerer and the step fn's own entry guard refuses entry before any of these
+# sites is reached. THE FAULT HAS TO HAPPEN INSIDE THE GENERATOR. And one case
+# cannot pin five sites in one machine: each of these fails only when its own
+# guard is removed.
+# @case native_gen_while_cond_not_read_when_latched
+"""m"""
+task build(n: int) -> List[int]:
+    """d"""
+    return [n, n]
+
+task nums(row: List[int]) -> yields int:
+    """A lazy generator: its step fn is a second goto machine."""
+    mut i: int = 0
+    while i < len(row):
+        yield i
+        i = i + 1
+
+task main() -> int:
+    """d"""
+    ys: List[int] = [1]
+    mut row: List[int] = [1, 2]
+    mut t: int = 0
+    row = build(ys[99])
+    for v in nums(row):
+        t = t + v
+    return t
+
+# The generator's `if` — same machine, different arm.
+# @case native_gen_if_cond_not_read_when_latched
+"""m"""
+task build(n: int) -> List[int]:
+    """m"""
+    return [n, n]
+task nums(ys: List[int]) -> yields int:
+    """m"""
+    mut row: List[int] = [1, 2]
+    row = build(ys[99])
+    if len(row) > 1:
+        yield 1
+task main() -> int:
+    """m"""
+    ys: List[int] = [1]
+    mut t: int = 0
+    for v in nums(ys):
+        t = t + v
+    return t
+
+# The generator's for-range START, evaluated in the setup block ABOVE the
+# loop's first label. The guard sat AFTER the loop-var assignment and a review
+# measured the crash, while the comment beside it claimed the bound was covered.
+# @case native_gen_range_start_not_read_when_latched
+"""m"""
+task build(n: int) -> List[int]:
+    """d"""
+    return [n, n]
+task nums(row: List[int]) -> yields int:
+    """d"""
+    for i in range(len(row), 9):
+        yield i
+task main() -> int:
+    """d"""
+    ys: List[int] = [1]
+    mut row: List[int] = [1, 2]
+    mut t: int = 0
+    row = build(ys[99])
+    for v in nums(row):
+        t = t + v
+    return t
+
+# The YIELD VALUE itself. The pre-existing check below the assignment catches a
+# fault raised BY the expression; it does nothing for a latch set earlier in the
+# same step, and wrapping only the assignment would hand the consumer a stale
+# *velo__out with `return True`.
+# @case native_gen_yield_value_not_read_when_latched
+"""m"""
+task build(n: int) -> List[int]:
+    """d"""
+    return [n, n]
+task nums(ys: List[int]) -> yields int:
+    """d"""
+    mut row: List[int] = [1, 2]
+    row = build(ys[99])
+    yield len(row)
+task main() -> int:
+    """d"""
+    ys: List[int] = [1]
+    mut t: int = 0
+    for v in nums(ys):
+        t = t + v
+    return t
+
+# A NESTED generator: the inner constructor's arguments, evaluated between the
+# inner state's arena allocation and the loop label.
+# @case native_gen_nested_ctor_not_read_when_latched
+"""m"""
+task build(n: int) -> List[int]:
+    """d"""
+    return [n, n]
+task inner(n: int) -> yields int:
+    """d"""
+    mut i: int = 0
+    while i < n:
+        yield i
+        i = i + 1
+task outer(ys: List[int]) -> yields int:
+    """d"""
+    mut row: List[int] = [1, 2]
+    row = build(ys[99])
+    for v in inner(len(row)):
+        yield v
+task main() -> int:
+    """d"""
+    ys: List[int] = [1]
+    mut t: int = 0
+    for v in outer(ys):
+        t = t + v
+    return t
+
+# `@sizeof` folds in the FRONT END, so this case's real claim is that both
+# backends carry the SAME number: the VM's answer and the compiled C's must
+# agree, and the C additionally carries a `_Static_assert` proving the model
+# it was folded from matches the layout the C compiler chose. Scalars, an
+# enum, a padded record, a pointer field and a unit type in one program.
+# @case native_sizeof
+"""m"""
+enum Color:
+    """A C enum, 4 bytes."""
+    RED
+    GREEN
+
+struct Header:
+    """enum (4) + 4 padding + a str pointer (8) = 16."""
+    tag: Color
+    name: str
+
+struct Unit:
+    """No fields: one placeholder byte."""
+
+task main() -> int:
+    """8 + 1 + 4 + 16 + 1 = 30, and again through a variable: 46."""
+    h: Header = Header(Color.RED, "x")
+    scalars: int = @sizeof(int) + @sizeof(bool) + @sizeof(Color)
+    records: int = @sizeof(Header) + @sizeof(Unit) + @sizeof(h)
+    return scalars + records
+
+# A spawn site's `priority <expr>` OVERRIDES the callee's `@priority`, and the
+# effect is an ORDER — which this harness can see, since it diffs the two
+# backends' stdout as well as their result. `work` is declared LOW; the second
+# spawn overrides to HIGH and prints first despite being queued second.
+# @case native_spawn_priority_override
+"""m"""
+from velo.core import TaskPriority
+
+@priority[LOW]
+task work(tag: str) -> int:
+    """Bulk by default."""
+    print(tag)
+    return 1
+
+task main() -> int:
+    """Prints urgent, then bulk; returns 2."""
+    mut total: int = 0
+    with Domain() as d:
+        a = spawn work("bulk") inside d
+        b = spawn work("urgent") inside d priority TaskPriority.HIGH
+        x: int = await a
+        y: int = await b
+        total = x + y
+    return total
+
+# The override in the OTHER direction, and through a VARIABLE rather than a
+# member: a HIGH-declared task demoted to LOW at one spawn site, with the band
+# held in a local. Both are the same emitter path as the upward literal case
+# above, but neither was exercised by it.
+# @case native_spawn_priority_downward
+"""m"""
+from velo.core import TaskPriority
+
+@priority[HIGH]
+task work(tag: str) -> int:
+    """Urgent by default."""
+    print(tag)
+    return 1
+
+task main() -> int:
+    """`late` is demoted to LOW through a variable, so it prints second even
+    though it was spawned first. Returns 2."""
+    mut total: int = 0
+    low: TaskPriority = TaskPriority.LOW
+    with Domain() as d:
+        a = spawn work("late") inside d priority low
+        b = spawn work("first") inside d
+        x: int = await a
+        y: int = await b
+        total = x + y
+    return total
+
+# A USER TASK MAY SHADOW A BUILTIN, and the backends must agree about which one
+# runs. Both `print` and `set_priority` are resolved by NAME in codegen, and
+# both used to ignore a shadow: the VM called the user's task while the emitted
+# C called the runtime — a silent divergence that no test could see, since the
+# result value was the same either way. Measured before the fix:
+# `native='7\n5' vm='5'`. Here the user's tasks RETURN values that the program
+# adds up, so a backend that called the builtin instead would get 0 for them.
+# @case native_builtin_shadowed_by_user_task
+"""m"""
+task print(x: int) -> int:
+    """The USER's print: doubles, and prints nothing."""
+    return x * 2
+
+task set_priority(x: int) -> int:
+    """The USER's set_priority: triples, and re-bands nothing."""
+    return x * 3
+
+task worker() -> int:
+    """Async, so it lowers to a run_fn — the shape where the builtin emitters
+    fire. Both calls are STATEMENTS, which is the position that diverged."""
+    mut t: int = 0
+    # STATEMENT position — the shape that actually diverged: with the shadow
+    # ignored the emitter writes an fprintf here, so the two backends' STDOUT
+    # differ and this harness's diff catches it.
+    print(3)
+    set_priority(4)
+    # …and value position, where the same mistake instead makes the program
+    # DECLINE natively (an fprintf yields nothing to add). Note that when the
+    # shadow rule is removed it is this decline that fails the case first —
+    # "the C backend cannot natively compile this program" — before the stdout
+    # diff above gets to report the divergence. Both are the regression.
+    t = t + print(7)
+    t = t + set_priority(5)
+    time.sleep(1)
+    return t
+
+task main() -> int:
+    """14 + 15 = 29."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn worker() inside d
+        t = await h
+    return t
+import time
+# @case native_bits_popcount
+"""A `@native` stdlib builtin lowers to a DIRECT call of the registry row's C
+function — the same C the VM reaches through the row's fn pointer, so the two
+backends cannot disagree about the answer.
+
+The shapes that mattered while this was built, each of which produced a
+DIFFERENT wrong native answer before its fix: a call in value position, one in
+argument position, and one as the returned expression. With the emitter arm
+missing, the call collapsed to its own argument (`popcount(255)` emitted as
+`(255)`) — which COMPILES and returns 255, so only a stdout/result diff like
+this one catches it."""
+from bits import popcount
+
+task main() -> int:
+    """8 + 0 + 64 + 1 + 32 = 105."""
+    print(popcount(255))
+    print(popcount(0))
+    mut t: int = popcount(0 - 1)
+    t = t + popcount(1024)
+    # argument position, and an alternating pattern (32 bits set)
+    print(popcount(6148914691236517205))
+    # INT64_MIN — the sign bit alone, and the input where an int64 -> uint64
+    # reinterpretation would differ from a conversion if either backend did one
+    print(popcount(0 - 9223372036854775807 - 1))
+    return 8 + 0 + t + popcount(6148914691236517205)
+
+# @case native_bits_rotl_contract
+"""rotl's CONTRACT, pinned before its implementation moved from velo to C.
+
+Written against the velo implementation (`(x << m) | ushr(x, 64 - m)` with
+`m = k & 63`) and run green there FIRST — a characterization test that does not
+pass before the change is not pinning anything. The identities are what any
+correct rotate satisfies; the absolutes catch a cascade that satisfies them
+vacuously. Distances past 64 and NEGATIVE distances are the cases where a
+naive port differs: velo's `k & 63` and C's `(unsigned)k & 63` agree only
+because both keep the low 6 bits."""
+from bits import rotl, popcount
+
+task main() -> int:
+    """0 on every check; any 1 is a broken identity."""
+    mut bad: int = 0
+    for x in [0, 1, -1, 255, 6148914691236517205, 0 - 9223372036854775807 - 1]:
+        # EVERY distance 0..64, not a hand-picked list: the picked one reached
+        # only m in {0, 1, 63} and left the middle of the range untested. The
+        # negative and past-the-width cases are checked by the identity below,
+        # which compares k against k + 64.
+        for k in range(0, 65):
+            # the modulus: k and k+64 rotate identically
+            if rotl(x, k) != rotl(x, k + 64):
+                bad = bad + 1
+            # composition: rotating twice is rotating by the sum
+            if rotl(rotl(x, k), 7) != rotl(x, k + 7):
+                bad = bad + 1
+            # a rotate PERMUTES bits, so it never changes their count
+            if popcount(rotl(x, k)) != popcount(x):
+                bad = bad + 1
+        if rotl(x, 0) != x:
+            bad = bad + 1
+        if rotl(x, 64) != x:
+            bad = bad + 1
+    # absolutes: the sign bit is where a wrong shift width shows up first
+    if rotl(1, 1) != 2:
+        bad = bad + 1
+    if rotl(1, 63) != 0 - 9223372036854775807 - 1:
+        bad = bad + 1
+    if rotl(0 - 9223372036854775807 - 1, 1) != 1:
+        bad = bad + 1
+    if rotl(255, 60) != 0 - 1152921504606846961:
+        bad = bad + 1
+    print(bad)
+    return bad
+
+# @case native_bits_all_ops
+"""Every `bits` native across the backend boundary, in the positions that
+lower differently: value, argument, condition and returned expression.
+
+The one-argument ops and the two-argument rotates take separate paths through
+the call lowering (the rotates carry a second operand), and bswap32 is the only
+one whose result is deliberately NOT the whole word — it keeps the low 32 bits
+and zero-extends, so a wrong cast shows up here as a negative number."""
+from bits import popcount, clz, ctz, ffs, parity
+from bits import bit_reverse, bswap32, bswap64, rotl, rotr
+
+task main() -> int:
+    """Each line is a different op; the result sums the scalar ones."""
+    print(popcount(255), popcount(0 - 1), popcount(0 - 9223372036854775807 - 1))
+    print(clz(1), clz(0), ctz(1024), ctz(0))
+    print(ffs(0), ffs(1), ffs(0 - 9223372036854775807 - 1))
+    print(parity(7), parity(0), parity(0 - 1))
+    print(bit_reverse(1), bit_reverse(0 - 1))
+    print(bswap32(16909060), bswap32(0 - 1), bswap64(1))
+    print(rotl(1, 1), rotl(1, 63), rotl(1, 65), rotl(1, 0 - 1))
+    print(rotr(1, 1), rotr(0 - 1, 5), rotr(255, 60))
+    # condition position, and a nested call as an argument
+    if popcount(rotl(255, 13)) == popcount(255):
+        print("rotation preserves popcount")
+    # EVERY op folds into the returned value, not just the five scalar ones.
+    # A review planted four mutations — bswap32 sign-extending, bswap64 and
+    # bit_reverse as the identity, rotr calling the LEFT rotate — and all four
+    # passed while these appeared only in print(), which the harness compares
+    # backend-against-backend and therefore against nothing once both call the
+    # same C. (test_bitlang.c pins the C bodies directly; this keeps the velo
+    # path honest too.)
+    mut acc: int = popcount(255) + clz(1) + ctz(1024) + ffs(8) + parity(7)
+    acc = acc + bswap32(0 - 1) + bswap64(1) + bit_reverse(1) + rotr(255, 60)
+    return acc
+
+# @case native_bits_bit_length_contract
+"""bit_length's CONTRACT, pinned before its implementation changed from a
+64-iteration `ushr` loop to `64 - clz(x)`.
+
+Written against the loop and run green there FIRST. The identities are what
+any correct implementation satisfies; the ABSOLUTE sum is what makes them
+mean anything, since a wrong bit_length would be wrong identically on both
+backends once it rests on a `@native` clz — the same blindness that let four
+mutations through the parity suite in slice 3.
+
+The interesting inputs are the two ends and the run boundaries: 0 (which must
+be 0, not 1), a value with the high bit set (64, which is where a SIGNED shift
+would loop forever), and `2^i - 1` against `2^i`, where the answer steps."""
+from bits import bit_length, ushr
+
+task main() -> int:
+    """Sum over every single bit and every low-bit run, plus the boundaries."""
+    mut acc: int = 0
+    mut bad: int = 0
+    for i in range(0, 64):
+        v: int = 1 << i
+        # a single bit at index i has bit_length i+1; the run below it has i
+        if bit_length(v) != i + 1:
+            bad = bad + 1
+        if bit_length(v - 1) != i:
+            bad = bad + 1
+        acc = acc + bit_length(v) + bit_length(v - 1)
+    if bit_length(0) != 0:
+        bad = bad + 1
+    if bit_length(0 - 1) != 64:
+        bad = bad + 1
+    if bit_length(255) != 8:
+        bad = bad + 1
+    # the property secrets depends on: the smallest all-ones mask covering a
+    # span is ushr(-1, 64 - bit_length(span - 1)), so the mask must be >= the
+    # span it covers and no wider than the next power of two
+    for span in [2, 3, 7, 8, 1000, 65536]:
+        mask: int = ushr(0 - 1, 64 - bit_length(span - 1))
+        if mask < span - 1:
+            bad = bad + 1
+        if mask > (span - 1) * 2 + 1:
+            bad = bad + 1
+    # The top of the range, asserted DIRECTLY rather than through the doubling
+    # bound above: at span-1 = -2 that bound wraps past 2^63 and velo's signed
+    # compare reports a False positive on a CORRECT mask. bit_length(-2) is 64,
+    # so the shift is 0 and the mask is all ones.
+    if ushr(0 - 1, 64 - bit_length(0 - 2)) != 0 - 1:
+        bad = bad + 1
+    # A PURE DISCREPANCY COUNTER, and the shape matters: returning `acc + bad`
+    # let a wrong bit_length CANCEL ITSELF, because `bad` counts an error while
+    # `acc` is lowered by the same one. Measured — a planted `bit_length(1<<40)
+    # == 40` gave acc 4095 + bad 1 = 4096 and the case passed. Folding the
+    # absolute into `bad` means an error can only ever RAISE the result.
+    if acc != 4096:
+        bad = bad + 1
+    print(acc, bad)
+    return bad
+
+# @case dunder_truediv
+"""`a / b` dispatches to `a.__truediv__(b)` when the LEFT operand is a struct
+that defines it (gitea issue #5 slice 1, the operator `Path("a") / "b"` needs).
+
+The dispatch is a rewrite to a method CALL, so no backend sees a dunder — which
+is why this case checks RESULTS rather than emission. Four positions, because
+`/` reaches the checker differently in each: a bound value, an unannotated
+local, a nested expression, and — the one that matters — an UNANNOTATED TASK
+RETURN.
+
+That last one is the only shape that reaches the provisional (`quiet`) pass,
+where the dispatch must return the dunder's declared type WITHOUT rewriting the
+tree. A review measured that the first three never enter it (quiet is set only
+for Pass 1.5 over unannotated task bodies) and that NOTHING in the whole lang
+suite did — so the arm was unexercised for `+`/`-`/`*` as well as for `/`.
+
+Numeric division is untouched: `7 / 2` is still 3.5, and it must stay float
+even though the operator now has a struct arm."""
+
+struct Frac:
+    """A fraction, dividing by reciprocal multiplication."""
+    num: int
+    den: int
+
+    def __truediv__(self, other: Frac) -> Frac:
+        """self / other == self * (1/other)."""
+        return Frac(self.num * other.den, self.den * other.num)
+
+task half():
+    """UNANNOTATED RETURN: the task's type comes from the dunder, through the
+    provisional pass. This is the only shape in the suite that reaches it."""
+    a: Frac = Frac(1, 2)
+    b: Frac = Frac(3, 4)
+    return a / b
+
+task main() -> int:
+    """4/6 counted twice, the two checks, and half()'s inferred result:
+    10 + 10 + 1 + 1 + 10 = 32."""
+    mut t: int = 0
+    a: Frac = Frac(1, 2)
+    b: Frac = Frac(3, 4)
+    c: Frac = a / b
+    t = t + c.num + c.den
+    # unannotated: the type comes from the dunder's return
+    d = a / b
+    t = t + d.num + d.den
+    # nested, and the numeric operator must still be float division
+    e: Frac = (a / b) / Frac(1, 1)
+    t = t + int(e.num == 4) + int(7 / 2 == 3.5)
+    h = half()
+    t = t + h.num + h.den
+    print(c.num, c.den, t)
+    return t
+
+# @case path_lexical
+"""The `path` module's lexical operations, across the backend boundary (gitea
+issue #5 slice 2).
+
+A PURE DISCREPANCY COUNTER returning 0, for the reason slice 3 of #12 recorded:
+these rest on a `@native` platform predicate, so both backends compute through
+the same C and a cross-backend diff cannot see a shared wrong answer. Every
+check below can only RAISE the result — and the absolute is asserted with
+assert_case_vm_int, not inferred from the two backends agreeing.
+
+The cases are the ones probing turned up as interesting, several of which were
+wrong in a first cut: a path that normalizes away is "." (the current
+directory) rather than "", `..` is KEPT because removing it lexically is wrong
+across a symlink, a leading dot is not a suffix, and an absolute right-hand
+operand replaces the left instead of appending."""
+from path import Path, make, joined, is_absolute, name, parent, stem, suffix
+from path import with_suffix, parts, sep
+
+task check(got: str, want: str) -> int:
+    """0 when they match, 1 otherwise."""
+    if got == want:
+        return 0
+    print("MISMATCH got [" + got + "] want [" + want + "]")
+    return 1
+
+task main() -> int:
+    """0 — every check agrees."""
+    mut bad: int = 0
+    s: str = sep()
+    # normalization: separators collapse, `.` goes, a trailing one is dropped
+    bad = bad + check(str(make("a//b///c")), "a" + s + "b" + s + "c")
+    bad = bad + check(str(make("a/./b")), "a" + s + "b")
+    bad = bad + check(str(make("a/b/")), "a" + s + "b")
+    # `..` is kept deliberately
+    bad = bad + check(str(make("a/../b")), "a" + s + ".." + s + "b")
+    # a path that normalizes away is "here", not nothing
+    bad = bad + check(str(make("")), ".")
+    bad = bad + check(str(make(".")), ".")
+    bad = bad + check(str(make("./.")), ".")
+    # components
+    p: Path = make("folder/sub/file.txt")
+    bad = bad + check(name(p), "file.txt")
+    bad = bad + check(stem(p), "file")
+    bad = bad + check(suffix(p), ".txt")
+    bad = bad + check(str(parent(p)), "folder" + s + "sub")
+    # a dot at EITHER end is part of the name, not a suffix. The trailing case
+    # is `..`, which this module keeps — getting it wrong made stem("..") "."
+    # and silently addressed the current directory instead of the parent.
+    bad = bad + check(suffix(make(".bashrc")), "")
+    bad = bad + check(stem(make(".bashrc")), ".bashrc")
+    bad = bad + check(suffix(make("..")), "")
+    bad = bad + check(stem(make("..")), "..")
+    bad = bad + check(suffix(make("a.")), "")
+    bad = bad + check(stem(make("a.")), "a.")
+    # with_suffix on a path with no name leaves it alone rather than making an
+    # absolute path relative
+    bad = bad + check(str(with_suffix(make(s), ".md")), s)
+    # joining, and the absolute-wins rule
+    bad = bad + check(str(p / "x.md"), "folder" + s + "sub" + s + "file.txt" + s + "x.md")
+    bad = bad + check(str(joined("base", "rel")), "base" + s + "rel")
+    bad = bad + check(str(joined("", "rel")), "rel")
+    # ABSOLUTE WINS — and this line exists because a review deleted the rule
+    # from `joined` and this case still returned 0: the empty-base check above
+    # exercises a DIFFERENT branch, and is_absolute was imported and never
+    # called. A rule named in a docstring and not exercised is the shape this
+    # project pays for most.
+    bad = bad + check(str(joined("base", s + "abs")), s + "abs")
+    if is_absolute(make("x")) or not is_absolute(make(s + "x")):
+        bad = bad + 1
+    # walking upward terminates
+    bad = bad + check(str(parent(make("file.txt"))), ".")
+    # with_suffix replaces, and an empty ext removes
+    bad = bad + check(str(with_suffix(make("a/b.txt"), ".md")), "a" + s + "b.md")
+    bad = bad + check(str(with_suffix(make("a/b.txt"), "")), "a" + s + "b")
+    # equality is by normalized text, so two spellings of one path agree
+    if make("a//b/") != make("a/b"):
+        bad = bad + 1
+    # a Path is usable as a dict key, which is why __hash__ tracks __eq__
+    mut d: Dict[Path, int] = {}
+    d[make("a/b")] = 7
+    if d[make("a//b/")] != 7:
+        bad = bad + 1
+    # parts, and the count of a relative path
+    if len(parts(p)) != 3:
+        bad = bad + 1
+    print(bad)
+    return bad
+
+# @case path_filesystem
+"""The `path` module's four filesystem queries, across the backend boundary
+(gitea issue #5 slice 3).
+
+SELF-CONTAINED BY CONSTRUCTION: the case writes its own fixture into the
+CURRENT DIRECTORY and queries that, because (a) a test that depends on the
+repository layout answers differently under the parity harness, which runs from
+a temp directory — measured, an earlier probe reported the opposite result
+there — and (b) a hardcoded absolute path like "/tmp/x" does not exist on
+Windows, which is a trap CLAUDE.md records. A relative name in the CWD is the
+one shape that works on both.
+
+A pure discrepancy counter with an absolute, because these rest on `@native`
+bindings: both backends reach the SAME C, so a cross-backend diff cannot see a
+shared wrong answer.
+
+A MISSING path is an ANSWER to the predicates (exists() is False) and an
+IoError from size(): 1403 for it, 1407 for a directory (gitea #1133)."""
+from path import Path, make, exists, is_file, is_dir, size
+
+task size_or_code(p: Path) -> int:
+    """`size(p)`, or minus the IoError code it fails with."""
+    match size(p):
+        case IoError(f, code):
+            return 0 - code
+        case n:
+            return n
+
+task fixture(p: Path) -> int ! IoError:
+    """Write a known 10 bytes. Fallible, because `open` is — `!` propagates to
+    the caller, so the task that uses it must say so in its signature."""
+    with open(str(p), "w") ! as f:
+        write(f, "0123456789")
+    return 0
+
+task main() -> int:
+    """0 — every query agrees with what the case just created."""
+    mut bad: int = 0
+    p: Path = make("velo_path_case.tmp")
+    # A path that is NEVER created, rather than asserting p's state before
+    # writing it: this case runs TWICE against the same directory (once per
+    # backend) and the first run leaves the fixture behind, so a "does not
+    # exist yet" assertion about p passes on the VM and fails natively.
+    # Measured — that is a self-inflicted divergence, not a real one.
+    missing: Path = make("velo_path_never_created.tmp")
+    if exists(missing):
+        bad = bad + 1
+    if is_file(missing) or is_dir(missing):
+        bad = bad + 1
+    if size_or_code(missing) != -1403:
+        bad = bad + 1
+    # create it with a known length
+    match fixture(p):
+        case IoError(path, code):
+            print("fixture failed", path, code)
+            return 99
+        case _:
+            pass
+    if not exists(p):
+        bad = bad + 1
+    if not is_file(p):
+        bad = bad + 1
+    if is_dir(p):
+        bad = bad + 1
+    if size_or_code(p) != 10:
+        bad = bad + 1
+    # a directory answers the other way round. "." is always there, and is the
+    # one directory name that means the same thing on both platforms.
+    d: Path = make(".")
+    if not exists(d):
+        bad = bad + 1
+    if not is_dir(d):
+        bad = bad + 1
+    if is_file(d):
+        bad = bad + 1
+    # a directory has no size: IS_DIR, told apart from an empty file
+    if size_or_code(d) != -1407:
+        bad = bad + 1
+    print(bad)
+    return bad
+
+# @case meta_function_introspection
+"""`@is_function(T)` and `@return_type(T)` (gitea issue #9 slice 1).
+
+Both are folded away in the FRONT END — no backend ever sees a meta node — so
+this checks results, and pins the three positions each form has to work in:
+`@is_function` as a value and as an `@if` CONDITION (which is folded by a
+DIFFERENT function, and was silently not taking its arm until that one was
+taught too), and `@return_type` as an annotation.
+
+An absolute, not just the cross-backend diff: a meta form that folds WRONG
+folds wrong for both backends identically. The first cut wrote the bool into
+the wrong AST field and every answer came out `False`, which a diff cannot see.
+
+NOTE the type argument is `@typeof(<task>)` rather than a function-typed LOCAL,
+but not because function values box — `f: (int) -> int = twice` lowers and has
+parity. The native closure's C type is hardcoded to ONE int argument and an int
+return (`int64_t (*)(velo_arena_t *, void *, int64_t)`), so a
+`(bool) -> bool` local declines, and binding one here would make the case
+decline for a reason that has nothing to do with these operators. `@typeof`'s
+argument is only TYPED, never evaluated, so naming the task reaches the same
+type without materialising a value at all."""
+
+task twice(x: int) -> int:
+    """d"""
+    return x * 2
+
+task flag(b: bool) -> bool:
+    """d"""
+    return not b
+
+task main() -> int:
+    """0 — every check agrees."""
+    mut bad: int = 0
+    # value position
+    if not @is_function(@typeof(twice)):
+        bad = bad + 1
+    if @is_function(int) or @is_function(str):
+        bad = bad + 1
+    if @is_function(bool):
+        bad = bad + 1
+    # condition position — a different folder, and the one the issue is for
+    # BOTH arms, because a one-sided pin does not catch the bug it names: with
+    # the condition folded to a constant FALSE, the True arm's payload is
+    # simply never observed and the case still passes. Measured — that plant
+    # survived the first version of this check. The @else is what fails.
+    @if @is_function(@typeof(flag)):
+        if not @is_function(@typeof(flag)):
+            bad = bad + 1
+    @else:
+        bad = bad + 1
+    @if @is_function(int):
+        bad = bad + 1
+    # @return_type stands where a type does, and names the right one
+    r: @return_type(@typeof(twice)) = twice(21)
+    if r != 42:
+        bad = bad + 1
+    b: @return_type(@typeof(flag)) = flag(False)
+    if not b:
+        bad = bad + 1
+    # and it composes with the existing comparison form
+    @if @return_type(@typeof(twice)) == int:
+        bad = bad + 0
+    @else:
+        bad = bad + 1
+    print(bad)
+    return bad
+
+# @case meta_parameter_types
+"""`@for t in @parameter_types(T)` (gitea issue #9 slice 2).
+
+The loop variable binds a TYPE, not a name string — the first `@for` to do so.
+Each iteration splices the parameter's SPELLED annotation in place of `t`, so
+the body compares it (`@if t == int`) exactly as a hand-written type would.
+
+TOTAL over function types, which is why this form shipped and the
+name-yielding one was dropped: parameter NAMES exist only when the type came
+from a declaration (`@typeof(<task>)`), so a generic handed an
+annotation-derived type saw none. Types are always there — the LITERAL
+SIGNATURE below carries no names at all and still yields every type.
+
+An absolute, because the unroll folds identically on both backends: a wrong
+count or a wrong comparison is wrong on each side, so the diff is blind."""
+
+task mixed(a: int, b: str, c: bool) -> int:
+    """d"""
+    return a
+
+task none() -> int:
+    """d"""
+    return 0
+
+task main() -> int:
+    """0 — every check agrees."""
+    mut bad: int = 0
+    # a declared task: the count, and the per-type comparison
+    mut ints: int = 0
+    mut strs: int = 0
+    mut others: int = 0
+    @for t in @parameter_types(@typeof(mixed)):
+        @if t == int:
+            ints = ints + 1
+        @elif t == str:
+            strs = strs + 1
+        @else:
+            others = others + 1
+    if ints != 1 or strs != 1 or others != 1:
+        bad = bad + 1
+    # zero parameters unrolls zero times
+    mut z: int = 0
+    @for t in @parameter_types(@typeof(none)):
+        z = z + 1
+    if z != 0:
+        bad = bad + 1
+    # a LITERAL SIGNATURE — no declaration anywhere, so no parameter names
+    # exist; every type still does. A compound type comes back whole.
+    #
+    # ORDER-SENSITIVE on purpose: `ints`/`strs` above are counters, so a
+    # REVERSED unroll would pass them. Here each parameter appends its own
+    # digit, and only the exact sequence 213 is right.
+    mut seq: int = 0
+    @for t in @parameter_types((List[int], int, bool) -> str):
+        @if t == int:
+            seq = seq * 10 + 1
+        @elif t == List[int]:
+            seq = seq * 10 + 2
+        @else:
+            seq = seq * 10 + 3
+    if seq != 213:
+        bad = bad + 1
+    # `t` is a TYPE, so it stands in an ANNOTATION as well as a comparison.
+    mut sum: int = 0
+    @for t in @parameter_types((int, int) -> bool):
+        v: t = 3
+        sum = sum + v
+    if sum != 6:
+        bad = bad + 1
+    print(bad)
+    return bad
+
+
+# @case meta_has_signature
+"""`@has_signature(T)` — the guard for the signature-reading operators.
+
+`@is_function` used to differ from it on exactly one type, the opaque `Func`
+(a function type with no signature). `Func` is RESERVED-ONLY since gitea #621
+(DEC-567-5), so every function type a program can spell carries its
+signature and the two predicates now agree; this case pins the answers
+`@has_signature` gives, and the guard property below.
+
+THE GUARD PROPERTY IS A COMPILE PROPERTY, and the fourth block below shows it:
+the dead `@if` arm is never type-checked, so the `@return_type(int)` inside it
+— an error ("needs a function type") anywhere the checker actually looks —
+is never reached. If the predicate ever answered True for `int`, this case
+would STOP COMPILING.
+
+Like `@has_field`, a type that could never qualify is FALSE rather than an
+error, so a generic may ask about any `T` without first establishing that it
+is a function at all.
+
+An absolute, because both backends fold this in the front end: a cross-backend
+diff cannot see a wrong answer.
+
+The generic guarded on `@has_signature(@typeof(v))` — the case this operator
+most exists for — is pinned separately in `meta_has_signature_generic` below:
+it could not be pinned until backlog #77's checker use-after-free was fixed,
+because that exact shape (one generic instantiated with a function-typed
+argument, then again) read freed memory."""
+
+task twice(x: int) -> int:
+    """d"""
+    return x * 2
+
+task main() -> int:
+    """0 — every check agrees."""
+    mut bad: int = 0
+    # a spelled signature: True
+    @if @has_signature((int, str) -> bool):
+        bad = bad + 0
+    @else:
+        bad = bad + 1
+    # not a function at all: False, NOT an error — this is what makes it a guard
+    @if @has_signature(int):
+        bad = bad + 1
+    # every spellable function type has a signature, so @is_function agrees
+    @if @is_function((int, str) -> bool):
+        bad = bad + 0
+    @else:
+        bad = bad + 1
+    # THE GUARD PROPERTY: dead arm, so its `@return_type(int)` never fires.
+    @if @has_signature(int):
+        r: @return_type(int) = 0
+        bad = bad + r + 1
+    # and as an ordinary bool VALUE, not only as a condition
+    ok: bool = @has_signature(@typeof(twice))
+    no: bool = @has_signature(int)
+    if not ok or no:
+        bad = bad + 1
+    print(bad)
+    return bad
+
+# @case meta_has_signature_generic
+"""The case `@has_signature` most exists for: a GENERIC guarded on
+`@has_signature(@typeof(v))`, instantiated once with a task VALUE and once
+with an int — each instantiation folds its own arm, so one body serves
+signature-bearing and plain types alike.
+
+ALSO BACKLOG #77's REGRESSION TEST, and unwritable before that fix: this
+exact sequence — monomorphize a generic with a FUNCTION-typed argument, then
+instantiate the same generic again — made `clone_for` re-read a recorded
+tuple whose `sig` pointed into the realloc'd signature table. A use-after-free
+on an ordinary run (ASan: `inst_type_same`, typecheck.c); in this suite's
+binary the dangling read is a SEGFAULT, which is what reverting the fix
+reproduces. (A spurious "same" CANNOT silently misanswer THIS case — the int
+tuple differs in KIND before the dangling `sig` is ever read, and a planted
+always-same `inst_type_same` stops compiling rather than answering wrong.)
+
+The ABSOLUTE per-instantiation rows pin the property the feature rests on:
+each instantiation folds its OWN `@if` arm (2 for the task value, 1 for the
+int). A one-shot or shared fold would hand both clones the same answer, and
+since BOTH backends fold in the front end, no parity diff could see it —
+only the stated expectation can. The fix made the sig table an array of
+individually allocated signatures, so recorded pointers survive its
+growth."""
+
+task twice(x: int) -> int:
+    """d"""
+    return x * 2
+
+task describe[T](v: T) -> int:
+    """d"""
+    @if @has_signature(@typeof(v)):
+        return 2
+    return 1
+
+task main() -> int:
+    """0 — an ABSOLUTE, one row per instantiation."""
+    mut bad: int = 0
+    if describe(twice) != 2:
+        bad = bad + 1
+    if describe(41) != 1:
+        bad = bad + 1
+    print(bad)
+    return bad

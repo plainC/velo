@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: 0BSD
+# OpenCL hello world (gitea #1698): add two 1M-element float vectors ON THE
+# GPU and check every element of the result against its EXACT value.
+#
+# The kernel is OpenCL C source held right here, compiled at run time by the
+# driver (clBuildProgram); `gpu.opencl` is the explicit binding over the
+# OpenCL ICD loader (docs/opencl-design.md), so the same program runs on an
+# Intel, NVIDIA or AMD GPU. a[i] = i and b[i] = 2i, so c[i] = 3i, and every
+# 3i < 2^24 is exactly representable as a float32: the check is equality,
+# not a tolerance.
+#
+# It runs on device 0 (the first GPU; see `opencl.open_device`), or on the
+# device numbered by its first argument, and says how many there are
+# (tools/opencl_gate.sh runs it once per device). No OpenCL (no ICD loader, no
+# platform, no device: a box without a driver): it prints a line and exits 77,
+# the "skipped" status; under wine, wine's opencl.dll usually bridges to the
+# host's driver, and it runs there. Device memory is three 4 MB buffers, all
+# released on every path by `defer`.
+#
+# Run it:  velo examples/opencl_hello.velo [device]
+"""OpenCL hello world: a vector add on the GPU, checked exactly."""
+
+import sys
+from gpu import opencl
+from gpu.opencl import OpenclError
+
+const kernel_source: str = """__kernel void add(__global const float *a, __global const float *b,
+                  __global float *c, int n)
+{
+    int i = get_global_id(0);
+    if (i < n) {
+        c[i] = a[i] + b[i];
+    }
+}
+"""
+
+const n: int = 1048576
+
+task run(ordinal: int) -> int ! OpenclError:
+    """Upload, launch, download, check; the number of wrong elements."""
+    dev = opencl.open_device(ordinal) !
+    defer:
+        opencl.close_device(dev)
+    print(f"device {ordinal} of {opencl.device_count()}: {dev.name} " +
+          f"({dev.platform})")
+    k = opencl.compile(dev, kernel_source, "add") !
+    defer:
+        opencl.unload(k)
+    mut a = Array[F32](n)
+    mut b = Array[F32](n)
+    for i in range(n):
+        a[i] = float(i)
+        b[i] = float(2 * i)
+    da = opencl.upload(dev, a) !
+    defer:
+        opencl.free_buffer(da)
+    db = opencl.upload(dev, b) !
+    defer:
+        opencl.free_buffer(db)
+    dc = opencl.alloc(dev, n) !
+    defer:
+        opencl.free_buffer(dc)
+    mut args = opencl.args()
+    args.buffer(da)
+    args.buffer(db)
+    args.buffer(dc)
+    args.i32(n)
+    opencl.launch(k, n // 256, 256, args) !
+    mut c = Array[F32](n)
+    opencl.download(dc, c) !
+    mut bad: int = 0
+    for i in range(n):
+        if c[i] != float(3 * i):
+            bad += 1
+    print(f"c[0] = {c[0]}, c[1] = {c[1]}, c[{n - 1}] = {c[n - 1]}")
+    return bad
+
+task main() -> int:
+    """Skip (77) without OpenCL; otherwise 0 when every element is exact."""
+    if not opencl.is_available():
+        print("opencl: no OpenCL platform or device; skipping")
+        return 77
+    mut ordinal: int = 0
+    argv = sys.args()
+    if len(argv) > 0:
+        match int(argv[0]):
+            case ValueError(msg, _):
+                print(f"opencl_hello: the device must be a number: {msg}")
+                return 2
+            case v:
+                ordinal = v
+    match run(ordinal):
+        case OpenclError(code, source, message):
+            print(f"opencl error {code} ({source}): {message}")
+            return 1
+        case bad:
+            print(f"checked {n} elements on the GPU: {bad} wrong")
+            return 0 if bad == 0 else 1

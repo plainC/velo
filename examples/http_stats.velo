@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: 0BSD
+# An HTTP server whose connection handlers count into SHARED collections
+# (gitea #1052, dogfood for #68): `http.serve` spawns one handler task per
+# connection and the scheduler places them across cores, so the per-status
+# and per-route counters are written from every core at once. A
+# `shared Dict[int, int]` is the right home for them: `d[k] += 1` is one
+# atomic read-modify-write, so no increment is lost, and the handlers take no
+# lock and send no message. The two dictionaries are fields of the `Handler`
+# struct; each connection's copy of the struct shares the ONE collection
+# (the handle crosses a spawn by share).
+#
+# Routes: `/` (route 0), `/hello` (1), `/stats` (2, reads the counters), any
+# other path (3, a 404). Keys are pre-seeded: `+=` on a missing key faults.
+# `/stats` reports the status counts of the requests answered BEFORE it, its
+# own included in the route counts only.
+#
+# No argument: a self-test. Workers on their own connections issue a fixed
+# request mix, then main reads the counters straight off the handles and
+# checks every total against the requests sent. Prints deterministic lines.
+#   velo --cores 4 examples/http_stats.velo
+# Serving (for bench/http_stats/run.sh, or a load tool of your choice):
+#   velo examples/http_stats.velo --serve [--plain] [--loops N]
+# prints `port <p>` and serves until killed; `--plain` serves the same routes
+# with no counters (the baseline of the overhead measurement).
+"""Serve counted routes over TCP and check the shared counters add up."""
+
+from http import Handler, Request, Response, response, response_error, serve_ready
+
+
+struct StatsHandler:
+    """The counted application: the two shared dictionaries, `statuses`
+    (HTTP status code to answers sent) and `routes` (route id to requests
+    seen)."""
+    statuses: shared Dict[int, int]
+    routes: shared Dict[int, int]
+
+    def handle(self, req: Request) -> Response:
+        """Count the route, build the reply, then count its status."""
+        mut rid: int = 3
+        if req.method == "GET" and req.path == "/":
+            rid = 0
+        elif req.method == "GET" and req.path == "/hello":
+            rid = 1
+        elif req.method == "GET" and req.path == "/stats":
+            rid = 2
+        self.routes[rid] += 1
+        mut r: Response = response_error(404)
+        if rid == 0:
+            r = response(200, "index")
+        elif rid == 1:
+            r = response(200, "hello")
+        elif rid == 2:
+            r = response(200, render(self.statuses, self.routes))
+        self.statuses[r.status] += 1
+        return r
+
+
+struct PlainHandler:
+    """The same routes with no counters: the baseline of the measurement."""
+    def handle(self, req: Request) -> Response:
+        """Build the reply."""
+        if req.method == "GET" and req.path == "/":
+            return response(200, "index")
+        if req.method == "GET" and req.path == "/hello":
+            return response(200, "hello")
+        if req.method == "GET" and req.path == "/stats":
+            return response(200, "plain")
+        return response_error(404)
+
+
+task render(statuses: shared Dict[int, int], routes: shared Dict[int, int]) -> str:
+    """The `/stats` body: every route count, then every status count."""
+    return f"routes {routes[0]} {routes[1]} {routes[2]} {routes[3]} statuses {statuses[200]} {statuses[404]}"
+
+
+task make_stats() -> StatsHandler:
+    """A handler over fresh, pre-seeded dictionaries."""
+    statuses: shared Dict[int, int] = {}
+    routes: shared Dict[int, int] = {}
+    statuses[200] = 0
+    statuses[404] = 0
+    for k in range(4):
+        routes[k] = 0
+    return StatsHandler(statuses, routes)
+
+
+task fetch(port: int, path: str) -> str:
+    """One connection, one `GET`; the whole reply, or "" on any I/O error."""
+    match connect("127.0.0.1", port):
+        case IoError(ep, code):
+            return ""
+        case c:
+            _ = sock_write(c, "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            resp = sock_read(c, 4096)
+            close(c)
+            match resp:
+                case IoError(ep2, code2):
+                    return ""
+                case body:
+                    return body
+    return ""
+
+
+task worker(port: int, rounds: int, out: Chan[int]) -> int:
+    """`rounds` rounds of the request mix (`/`, `/hello`, `/hello`, `/nope`),
+    one connection each; sends the replies that carried a status line to
+    `out`."""
+    mut got: int = 0
+    for i in range(rounds):
+        for p in ["/", "/hello", "/hello", "/nope"]:
+            if fetch(port, p).startswith("HTTP/1.1 "):
+                got += 1
+    send(out, got)
+    return got
+
+
+task client(ready: Chan[int], h: StatsHandler, workers: int, rounds: int) -> int:
+    """After the readiness signal: `workers` concurrent workers, then one
+    `/stats` request, then the exact-sum check straight off the shared
+    handles. Returns 0 when every total equals the requests sent."""
+    port: int = recv(ready)
+    if port < 0:
+        return 1
+    mut got: int = 0
+    with Domain() as d:
+        results: Chan[int] = Chan()
+        for w in range(workers):
+            spawn worker(port, rounds, results) inside d
+        for w in range(workers):
+            got += recv(results)
+    sent: int = workers * rounds * 4
+    body: str = fetch(port, "/stats")
+    print(body.split("\r\n\r\n")[1])
+    route_sum: int = h.routes[0] + h.routes[1] + h.routes[2] + h.routes[3]
+    status_sum: int = h.statuses[200] + h.statuses[404]
+    print(f"sent {sent} answered {got}")
+    print(f"route total {route_sum} status total {status_sum}")
+    if got == sent and route_sum == sent + 1 and status_sum == sent + 1:
+        return 0
+    return 1
+
+
+task self_test(workers: int, rounds: int) -> int:
+    """Serve `workers * rounds * 4 + 1` connections, drive them, check."""
+    h: StatsHandler = make_stats()
+    ready: Chan[int] = Chan()
+    mut rc: int = 1
+    with Domain(60000ms) as d:
+        srv = spawn serve_ready(0, h, ready, workers * rounds * 4 + 1) inside d
+        cli = spawn client(ready, h, workers, rounds) inside d
+        rc = await cli
+        match await srv:
+            case IoError(path, code):
+                print(f"cannot listen on {path} (error {code})", flush=True)
+                rc = 1
+            case served:
+                pass
+    return rc
+
+
+task serve_forever(plain: bool, loops: int) -> int:
+    """Print the bound port, then serve until the process is killed. A
+    failed `listen` sends -1 on `ready`; the server's `IoError` is then
+    awaited and reported, and the exit status is 1."""
+    ready: Chan[int] = Chan()
+    mut h: Handler = PlainHandler()
+    if not plain:
+        h = make_stats()
+    mut rc: int = 0
+    with Domain() as d:
+        srv = spawn serve_ready(0, h, ready, 0, 30000, 30000, Chan(), 50, accept_loops=loops) inside d
+        port = recv(ready)
+        if port < 0:
+            rc = 1
+            match await srv:
+                case IoError(path, code):
+                    print(f"cannot listen on {path} (error {code})", flush=True)
+                case served:
+                    pass
+        else:
+            print(f"port {port}", flush=True)
+    return rc
+
+
+task main(argv: List[str]) -> int ! ValueError:
+    """No argument: the self-test. `--serve [--plain] [--loops N]`: serve."""
+    if len(argv) == 0:
+        return self_test(4, 6)
+    mut plain: bool = False
+    mut loops: int = 1
+    mut i: int = 1
+    if argv[0] != "--serve":
+        print("usage: http_stats [--serve [--plain] [--loops N]]")
+        return 2
+    while i < len(argv):
+        if argv[i] == "--plain":
+            plain = True
+        elif argv[i] == "--loops" and i + 1 < len(argv):
+            loops = int(argv[i + 1]) !
+            i += 1
+        i += 1
+    return serve_forever(plain, loops)

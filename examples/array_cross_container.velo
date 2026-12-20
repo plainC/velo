@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: 0BSD
+# An `Array`/`Tensor` crossing a task boundary at the two positions gitea
+# #111's C1a slice left fenced (C1b): the OK HALF of a bare
+# `-> Array[F32] ! E`, and a CONTAINER ELEMENT — `List[Array[F32]]`,
+# `Dict[str, Tensor[F32, [4]]]`, and a `List[Array]` sitting in a struct field.
+#
+# AN EXAMPLE, NOT ONLY A `tests/lang_cases` CASE, for the reason
+# `array_cross_region.velo` beside it carries: `codegen_parity_asan` globs
+# `examples/`, not `tests/lang_cases/`, and two of the shapes here are
+# INVISIBLE to any absolute expectation — a future whose Array ok half is
+# NEVER AWAITED (its region is minted and dropped) and the LOSING arm of a
+# `select` over a fallible Array child (its region is minted and never
+# adopted). Nothing in either can be read back, so the only witness is a
+# sanitizer, and the only way a sanitizer sees them every run is a file in
+# this directory.
+#
+# Run it:  velo examples/array_cross_container.velo   ->  prints 75213
+
+"""Every Array/Tensor crossing position gitea #111 C1b admits, in one program,
+so the ASan gate covers the ok-half and per-element copy paths permanently."""
+import time
+
+error struct LoadError:
+    """The error half of the fallible loader below."""
+    code: int
+
+
+struct Batch:
+    """A struct whose field is a container OF blocks — the copy walks the
+    field with the same per-element dup a bare container crossing uses."""
+    rows: List[Array[F32, 2]]
+    n: int
+
+
+task load(k: int) -> Array[F32, 4] ! LoadError:
+    """A BARE Array ok half: the union crosses by value, its block deep-copied
+    into the region under the `is_err` guard."""
+    time.sleep(1ms)
+    if k < 0:
+        fail LoadError(4)
+    mut a = Array[F32, 4]()
+    a[0] = float(k)
+    return a
+
+
+task via_list(mut xs: List[Array[F32, 2]]) -> int:
+    """Mutate a received list's elements; the sender's blocks stay its own."""
+    xs[0][0] = 7.0
+    return int(xs[0][0])
+
+
+task via_dict(m: Dict[str, Tensor[F32, [4]]]) -> int:
+    """A dict VALUE crosses per value — the raw slot dup would share it."""
+    return int(m["p"][0])
+
+
+task via_field(g: Batch) -> int:
+    """A container-of-blocks STRUCT FIELD."""
+    return int(g.rows[0][1]) + g.n
+
+
+task main() -> int:
+    """Cross a block at every position C1b admits and fold the readings into
+    one number: 7 (list element) * 10000 + 5 (dict value) * 1000 + 2 (struct
+    field) * 100 + 1 (fallible ok half) * 10 + 3 (fallible error half)."""
+    mut a = Array[F32, 2]()
+    a[1] = 1.0
+    mut xs: List[Array[F32, 2]] = []
+    xs.append(a)
+    mut t = Tensor[F32, [4]]()
+    t[0] = 5.0
+    mut m: Dict[str, Tensor[F32, [4]]] = {}
+    m["p"] = t
+    g = Batch(xs, 1)
+    mut list_r: int = 0
+    mut dict_r: int = 0
+    mut field_r: int = 0
+    mut ok_r: int = 0
+    mut err_r: int = 0
+    with Domain() as d:
+        f = spawn via_list(xs) inside d
+        list_r = await f
+        p = spawn via_dict(m) inside d
+        dict_r = await p
+        q = spawn via_field(g) inside d
+        field_r = await q
+        # A fallible Array-returning child whose union IS awaited.
+        u = spawn load(1) inside d
+        v = await u
+        match v:
+            case LoadError(code):
+                ok_r = code
+            case arr:
+                ok_r = int(arr[0])
+        # The error half, so the `is_err` guard is exercised both ways.
+        w = spawn load(-1) inside d
+        e = await w
+        match e:
+            case LoadError(code):
+                err_r = code - 1
+            case arr2:
+                err_r = int(arr2[0])
+        # THE TWO SANITIZER-ONLY SHAPES.
+        #
+        # A `select` over a fallible Array child: the LOSING arm's child still
+        # mints a region for its ok half and nobody ever adopts it. An arm
+        # capturing a scalar would exercise none of that, which is the
+        # mistake C1a's own example made and its review caught.
+        s1 = spawn load(2) inside d
+        s2 = spawn load(3) inside d
+        select:
+            case r1 = await s1:
+                match r1:
+                    case LoadError(c1):
+                        list_r = list_r + c1 - c1
+                    case a1:
+                        list_r = list_r + int(a1[0]) - int(a1[0])
+            case r2 = await s2:
+                match r2:
+                    case LoadError(c2):
+                        list_r = list_r + c2 - c2
+                    case a2:
+                        list_r = list_r + int(a2[0]) - int(a2[0])
+        # A NEVER-AWAITED fallible Array child: the ok half's region is
+        # minted, published through a future nothing reads, and freed with the
+        # Domain. A shared block would be freed twice or read after free.
+        _ = spawn load(9) inside d
+    return list_r * 10000 + dict_r * 1000 + field_r * 100 + ok_r * 10 + err_r

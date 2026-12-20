@@ -1,0 +1,952 @@
+# SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-Velo-Tool
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The Debug Adapter Protocol server's PROTOCOL BRAIN, written in velo
+# (gitea #50, D3-S3, docs/dap-design.md §6.1). The C driver
+# (src/velo/apps/debug_dap.c) owns the byte stream — Content-Length framing,
+# the stdout/stderr discipline, the seq counter, the launch sequencing and the
+# run — and this module owns every PROTOCOL BYTE that crosses it (DEC-D3-EVENTS:
+# the velo handler authors all protocol JSON; the driver frames what it captured
+# and builds exactly one fixed-string error shape of its own).
+#
+# A PER-MESSAGE HANDLER, NOT A LOOP — the same census finding dbg.velo records.
+# A velo module command runs to completion on the calling thread with no engine
+# and the emitter refuses an asynchronous `main`, so this cannot own the read
+# loop or hold state between messages. The driver reads one frame, wraps it in
+# an ENVELOPE, and hands the whole thing here as `args`; every DAP message the
+# client sends is one invocation of `main`, and this module remembers nothing
+# between them (all session state lives in C, read back through `debug` rows —
+# which v0 does not yet need).
+#
+# THE ENVELOPE (driver -> handler), the `args` string. A header line, then a
+# newline, then the payload:
+#
+#     <baseSeq> <kind>\n<payload>
+#
+#   - kind `request`: the payload is the raw request JSON. `baseSeq` is the seq
+#     this handler must number its FIRST emitted message with (a stateless
+#     handler cannot number its own messages); each further message it emits
+#     takes baseSeq+1, baseSeq+2, ...
+#   - kind `run-end`: the header is `<baseSeq> run-end <exitCode>` and the
+#     payload is empty (the drained program output rides here in S5's `output`
+#     events; v0 emits none). The handler answers with the `terminated` and
+#     `exited` events.
+#   - kind `stop` (D3-S4): the header is `<baseSeq> stop` and the payload is
+#     empty — the poll hook's own stop-detection latch (the `announced` bool
+#     debug_repl.c's poll hook already carries) noticed a NEW stop and asks the
+#     handler to announce it. Nothing needs marshalling across this boundary:
+#     the stop's own details (why, which task) live in the C session already,
+#     read back through the same `stop_reason`/`stop_task_id` rows dbg.velo's
+#     `where` uses. The handler answers with the `stopped` event.
+#   - kind `output` (D3-S5): the header is `<baseSeq> output` and the payload
+#     is the NEW slice of the debuggee's own `print` capture the driver just
+#     drained — verbatim, embedded newlines included (a multi-line print
+#     stays one payload; this kind's payload is simply everything after the
+#     header's one newline, exactly like a `request` body). The handler
+#     answers with one `output` event; the JSON writer's own escaping is what
+#     keeps that one line on the wire regardless of what the text contains.
+#
+# THE REPLY (handler -> driver), one line per message on the capture stream.
+# Two line shapes, told apart by the first byte:
+#
+#   - a line starting with `{` is a DAP message; the driver frames it with its
+#     own Content-Length header and forwards it verbatim.
+#   - a line starting with `#dap ` is a CONTROL DIRECTIVE for the driver, never
+#     forwarded: `#dap run` (the pre-run config phase is complete, start the
+#     debuggee) and `#dap disconnect` (end the session). This is the reply half
+#     of the envelope, its spelling owned by this slice (docs/dap-design.md
+#     §6.2); the `#`/`{` split is unambiguous because the json writer never
+#     emits a line that does not start with `{`.
+#
+# REQUEST SET so far (DEC-D3-REQUESTS): D3-S3 shipped `initialize`
+# (capabilities + the `initialized` event), `launch` (held open — the run
+# starts after `configurationDone`), `configurationDone` (completes config,
+# `#dap run`), `disconnect`. D3-S4 added `setBreakpoints` (DEC-D3-BREAKPOINTS —
+# S2's enumerate/clear-while-stopped surface), `threads` (DEC-D3-THREADS — the
+# S1/S5 cursor, one controllable TARGET), and the execution-control set
+# `continue`/`next`/`stepIn`/`stepOut`/`pause`, plus the `stopped`/`continued`
+# events (DEC-D3-EVENTS). D3-S5 adds inspection: `stackTrace` (the D2 frame
+# rows, innermost first — DAP's own convention, the reverse of `bt`'s), one
+# static "Locals" `scopes` per frame (`variablesReference = frame index + 1`,
+# §6.4), `variables` (decoded back through `set_frame` + `frame_locals` + the
+# `local_*` columns — an Array's value string is its shape/dtype plus the S4
+# statistics, the tensor-debugging dogfood), `evaluate` (the `print`
+# mechanism: an in-scope name only, rendered the same way `variables` does),
+# and `output` events from the driver's print-stream drain. Every other
+# request still answers a clean `success:false`.
+#
+# Run it:        (driven only by `velo --dap prog.velo`, not a shell command)
+# Regenerate:    velo --emit-module modules/dap/dap.velo > modules/dap/dap.gen.c
+
+# `@abi[prefix="dapcmd"]` (R19, docs/lang/naming.md; docs/modules.md "Several
+# module units in one binary"): this unit imports `json`, and the loader merges
+# a whole imported module's declarations rather than only the names used — so
+# any second checked-in unit that ever imports `json` would collide at link
+# under the default `velo_user_` prefix, exactly as `cd`/`pwd` did over `path`.
+# The prefix is carried from birth, per R19, even though `dap` is the sole
+# `json` importer today.
+@abi[prefix="dapcmd"]
+"""dap: the Debug Adapter Protocol server's per-message protocol handler.
+
+@author Velo"""
+
+import json
+from json import Json, JsonError, JsonWriter, make_writer
+from json import obj_get, arr_len, arr_at, as_int, as_str
+
+from debug import break_set, break_count, break_line, break_path
+from debug import break_clear_others, interrupt
+from debug import stopped, stop_reason, stop_task_id, stop_nframes, StopReason
+from debug import repl_continue, repl_step_into, repl_step_over, repl_step_out
+from debug import tasks_request, tasks_id, tasks_type
+from debug import debuggee_scheduler, targets_has
+from debug import set_frame, frame, frame_locals
+from debug import frame_name, frame_path, frame_line, frame_col
+from debug import local_defined, local_kind, local_int, local_float, local_bool
+from debug import ValueKind
+from debug import local_name_len, local_name_byte
+from debug import local_str_len, local_str_byte, local_str_cap
+from debug import array_request, array_count, array_nan_count
+from debug import array_min, array_max, array_mean
+from debug import array_ndim, array_dim, array_dtype
+
+
+task parse_uint(s: str) -> int:
+    """`s` as a non-negative decimal, or -1 if it is not one. Hand-rolled
+    rather than `int(s)` for dbg.velo's reason: `int` is fallible, and a
+    module `main` that faults prints a truncated reply and no diagnostic —
+    the envelope is driver-built and always well-formed, so this never
+    actually returns -1, but the total shape keeps `main` non-fallible."""
+    if len(s) == 0:
+        return -1
+    mut acc: int = 0
+    mut i: int = 0
+    while i < len(s):
+        c: str = s[i]
+        o: int = ord(c)
+        if o < 48 or o > 57:
+            return -1
+        acc = acc * 10 + (o - 48)
+        i += 1
+    return acc
+
+
+task response_head(mut w: JsonWriter, seq: int, req_seq: int, success: bool,
+                   command: str):
+    """The five members every DAP response opens with, on an already-open
+    object `w`: `seq`, `type`, `request_seq`, `success`, `command`. The
+    caller adds `body`/`message` and closes."""
+    w.member_int("seq", seq)
+    w.member_str("type", "response")
+    w.member_int("request_seq", req_seq)
+    w.member_bool("success", success)
+    w.member_str("command", command)
+
+
+task emit_ok(seq: int, req_seq: int, command: str):
+    """A bare successful response with no body — `launch`,
+    `configurationDone`, `disconnect`."""
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    response_head(w, seq, req_seq, True, command)
+    w.obj_end()
+    print(w.text())
+
+
+task emit_fail(seq: int, req_seq: int, command: str, message: str):
+    """A `success:false` response carrying a human-readable `message` — the v0
+    answer to every request outside the handled set (DEC-D3-REQUESTS)."""
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    response_head(w, seq, req_seq, False, command)
+    w.member_str("message", message)
+    w.obj_end()
+    print(w.text())
+
+
+task emit_event(seq: int, event: str):
+    """A body-less event — `initialized`, `terminated`."""
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    w.member_int("seq", seq)
+    w.member_str("type", "event")
+    w.member_str("event", event)
+    w.obj_end()
+    print(w.text())
+
+
+task emit_initialize(seq: int, req_seq: int):
+    """The `initialize` response: the capabilities body v0 promises. Only
+    `supportsConfigurationDoneRequest` is claimed true — the driver's launch
+    sequencing holds the run until `configurationDone` (docs/dap-design.md
+    §6.3). Every other capability flag defaults false; note that is about
+    OPTIONAL negotiated VARIANTS of a request (conditional/function
+    breakpoints, evaluating on HOVER specifically, …), not about whether the
+    plain request is handled at all — `setBreakpoints`/`continue`/`next`/
+    `stepIn`/`stepOut`/`pause`/`threads` (D3-S4) and `stackTrace`/`scopes`/
+    `variables`/`evaluate` (D3-S5, handled below and past it) are all
+    requests a DAP client sends unconditionally, capabilities or not."""
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    response_head(w, seq, req_seq, True, "initialize")
+    w.member_obj_begin("body")
+    w.member_bool("supportsConfigurationDoneRequest", True)
+    w.obj_end()
+    w.obj_end()
+    print(w.text())
+
+
+task emit_exited(seq: int, code: int):
+    """The `exited` event, carrying the debuggee's exit code."""
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    w.member_int("seq", seq)
+    w.member_str("type", "event")
+    w.member_str("event", "exited")
+    w.member_obj_begin("body")
+    w.member_int("exitCode", code)
+    w.obj_end()
+    w.obj_end()
+    print(w.text())
+
+
+task emit_stopped(seq: int, reason: str, thread_id: int):
+    """The `stopped` event (D3-S4). `allThreadsStopped` is always false: v1
+    controls exactly one TARGET task (DEC-D3-THREADS), so a stop pauses that
+    task alone and every other one keeps running."""
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    w.member_int("seq", seq)
+    w.member_str("type", "event")
+    w.member_str("event", "stopped")
+    w.member_obj_begin("body")
+    w.member_str("reason", reason)
+    w.member_int("threadId", thread_id)
+    w.member_bool("allThreadsStopped", False)
+    w.obj_end()
+    w.obj_end()
+    print(w.text())
+
+
+task emit_continued(seq: int, thread_id: int):
+    """The `continued` event (D3-S4), emitted alongside a successful
+    `continue`/`next`/`stepIn`/`stepOut` response."""
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    w.member_int("seq", seq)
+    w.member_str("type", "event")
+    w.member_str("event", "continued")
+    w.member_obj_begin("body")
+    w.member_int("threadId", thread_id)
+    w.member_bool("allThreadsContinued", False)
+    w.obj_end()
+    w.obj_end()
+    print(w.text())
+
+
+# --- v1's one controllable TARGET (DEC-D3-THREADS) ---------------------------
+
+task type_letter(b: int) -> str:
+    """A task's type byte as one printable character, or `?` — the same
+    rendering `ps` uses (modules/ps/ps.velo's `type_letter`), reused here to
+    synthesize a `threads` name: DEC-D0-ENUM's held fence means there is no
+    name column to report verbatim."""
+    if b >= 32 and b < 127:
+        return chr(b)
+    return "?"
+
+
+task arg_thread_id(args: Json) -> int:
+    """`arguments.threadId`, or -1 when `arguments` or the field is absent."""
+    if args == None:
+        return -1
+    v: Json = obj_get(args, "threadId")
+    if v == None:
+        return -1
+    return as_int(v)
+
+
+task is_control_target(thread_id: int) -> bool:
+    """Whether an execution-control request naming `thread_id` may proceed.
+    `targets_has` is THE ONE COPY of "would a breakpoint stop this task",
+    which DEC-D3-THREADS reuses verbatim as "is this the controllable
+    target": v1 debugs exactly one task, so the two questions have the same
+    answer. A request naming NO thread (-1: `arguments` or `threadId` was
+    absent, which a conforming DAP client never sends for these requests) is
+    let through rather than guessed at either way."""
+    if thread_id < 0:
+        return True
+    return targets_has(thread_id)
+
+
+# --- rendering one local (D3-S5) ---------------------------------------------
+#
+# A PRIVATE COPY of dbg.velo's own byte-assembly and local-rendering helpers,
+# not a shared import: a module cannot import another module's private tasks
+# (modules/dbg/dbg.velo's own `pad_left`/`pad_right` note makes the same call
+# for the same reason), and the two renderings differ anyway — a debugger
+# escapes a string for a TERMINAL, this one hands a raw value to a JSON writer
+# that already escapes it. EVERY HELPER BELOW THAT TAKES A FRAME NUMBER SPELLS
+# IT `fr`, NEVER `frame` — dbg.velo's own `local_name` doc names the exact
+# trap: a parameter named `frame` shadows the imported ROW of that name, which
+# the CHECKER accepts and the native GATE then declines.
+
+task local_name(fr: int, index: int) -> str:
+    """Slot `index`'s source name, or "" for a compiler temporary."""
+    n: int = local_name_len(fr, index)
+    mut s: str = ""
+    mut i: int = 0
+    while i < n:
+        s = s + chr(local_name_byte(fr, index, i))
+        i += 1
+    return s
+
+task local_str_value(fr: int, index: int) -> str:
+    """Slot `index`'s RAW string bytes (no quoting or escaping — the
+    `JsonWriter` member/elem calls do that), with a byte count appended when
+    it is longer than the accessor will read."""
+    full: int = local_str_len(fr, index)
+    cap: int = local_str_cap()
+    n: int = full
+    if n > cap:
+        n = cap
+    mut s: str = ""
+    mut i: int = 0
+    while i < n:
+        s = s + chr(local_str_byte(fr, index, i))
+        i += 1
+    if full > n:
+        s = s + " ... (" + str(full) + " bytes)"
+    return s
+
+task local_scalar_text(fr: int, index: int, k: ValueKind) -> str:
+    """A DEFINED slot's value as one line of text, for every kind the value
+    accessors can actually read. Anything compound OTHER than an Array (a
+    list, dict, struct, ...) renders as `<kind N>` — DEC-D0-VALUE (b) taken
+    literally, as `dbg.velo`'s own `local_text` does: no accessor hands back a
+    pointer into the paused task's pools."""
+    match k:
+        case ValueKind.NONE:
+            return "None"
+        case ValueKind.INT:
+            return str(local_int(fr, index))
+        case ValueKind.FLOAT:
+            return str(local_float(fr, index))
+        case ValueKind.BOOL:
+            if local_bool(fr, index):
+                return "True"
+            return "False"
+        case ValueKind.STR:
+            return local_str_value(fr, index)
+        case _:
+            return "<kind " + str(int(k)) + ">"
+
+task variable_type_name(kind: ValueKind) -> str:
+    """The `type` field for a scalar/str kind. Array is handled by its own
+    caller (its type string names the dtype, which this has no access to)."""
+    match kind:
+        case ValueKind.NONE:
+            return "NoneType"
+        case ValueKind.INT:
+            return "int"
+        case ValueKind.FLOAT:
+            return "float"
+        case ValueKind.BOOL:
+            return "bool"
+        case ValueKind.STR:
+            return "str"
+        case _:
+            return "<kind " + str(int(kind)) + ">"
+
+task shape_text() -> str:
+    """The LATCHED array's shape as `[d0, d1, ...]` — see `array_request`'s
+    own doc for why a request must precede a read of it."""
+    mut s: str = "["
+    mut i: int = 0
+    while i < array_ndim():
+        if i > 0:
+            s = s + ", "
+        s = s + str(array_dim(i))
+        i += 1
+    return s + "]"
+
+task array_value_text() -> str:
+    """The LATCHED array's DEC-D2-STATS (a) summary as one line: dtype, shape,
+    then the five columns `inspect` prints — the tensor-debugging dogfood
+    landing in a DAP client's variables pane (docs/dap-design.md §6.4), for
+    the price of one `array_request` call already made by the caller."""
+    return (array_dtype() + " " + shape_text() + "  count "
+            + str(array_count()) + "   min " + str(array_min())
+            + "   max " + str(array_max()) + "   mean " + str(array_mean())
+            + "   nan " + str(array_nan_count()))
+
+task write_value_and_type(mut w: JsonWriter, fr: int, index: int, value_key: str,
+                          type_key: str):
+    """Write slot `index`'s value and type as two members of the currently
+    open object, under `value_key`/`type_key` — shared by `variables`
+    (`"value"`/`"type"`) and `evaluate` (`"result"`/`"type"`) so the two verbs
+    can never disagree about what a slot's rendering is, and so an Array's
+    ONE `array_request` walk (see its own doc — nine reads would be nine
+    chances for min/max to describe different objects) is made exactly once
+    here rather than once per caller."""
+    if not local_defined(fr, index):
+        w.member_str(value_key, "<unset>")
+        w.member_str(type_key, "")
+        return
+    k: ValueKind = local_kind(fr, index)
+    if k == ValueKind.ARRAY:
+        # An Array/Tensor local renders its shape/dtype plus the S4
+        # statistics, never its raw elements (no accessor hands back a
+        # pointer into the paused task's pools).
+        rc: int = array_request(fr, index)
+        if rc == 0:
+            w.member_str(value_key, array_value_text())
+            w.member_str(type_key, "Array[" + array_dtype() + "]")
+        else:
+            w.member_str(value_key, "<Array unavailable>")
+            w.member_str(type_key, "Array")
+        return
+    w.member_str(value_key, local_scalar_text(fr, index, k))
+    w.member_str(type_key, variable_type_name(k))
+
+task write_variable(mut w: JsonWriter, fr: int, index: int):
+    """Write one `variables` array element: name/value/type/
+    variablesReference. NO CHILD EXPANSION in v1 (docs/dap-design.md §6.5),
+    so every reference is 0 — a struct or a list local still renders (via
+    `local_scalar_text`'s `<kind N>` fallback), it just cannot be drilled
+    into."""
+    w.obj_begin()
+    w.member_str("name", local_name(fr, index))
+    write_value_and_type(w, fr, index, "value", "type")
+    w.member_int("variablesReference", 0)
+    w.obj_end()
+
+task is_identifier(s: str) -> bool:
+    """Whether `s` is a plain identifier — `evaluate`'s whole admission test
+    (DEC-D3-EVALUATE): the `print` mechanism is a name lookup, not an
+    evaluator, so anything that is not exactly one bare name is declined
+    before the frame is even scanned."""
+    if len(s) == 0:
+        return False
+    mut i: int = 0
+    while i < len(s):
+        o: int = ord(s[i])
+        lower: bool = o >= 97 and o <= 122
+        upper: bool = o >= 65 and o <= 90
+        digit: bool = o >= 48 and o <= 57
+        if i == 0:
+            if not (lower or upper or o == 95):
+                return False
+        elif not (lower or upper or digit or o == 95):
+            return False
+        i += 1
+    return True
+
+
+# --- setBreakpoints (D3-S4, DEC-D3-BREAKPOINTS) ------------------------------
+
+task do_set_breakpoints(seq: int, req_seq: int, args: Json) -> int:
+    """DAP's per-source REPLACE. v1 debugs one LAUNCHED file — the FILE BEING
+    COMPILED, which every `debug` row spells as an empty module path
+    (`break_path`'s own convention) — so "this source" is exactly the
+    empty-path breakpoints, whatever `arguments.source.path` names (there is
+    no second source in a launch-only, one-file v1 session to disagree with
+    it). The enumeration below still walks the WHOLE set and keeps anything
+    with a NON-empty path defensively, the way `break <path>:<line>` already
+    lets a multi-module program address one — nothing sets one via DAP today,
+    but `break_clear_others` would otherwise silently drop it.
+
+    `break_clear_others` (S2) is what makes this safe to call whether or not
+    a task is stopped: it clears everything EXCEPT the stopped task's own
+    ACTIVE site, so a replace-while-stopped never un-patches the one site a
+    paused task resumes through."""
+    bps: Json = None
+    if args != None:
+        bps = obj_get(args, "breakpoints")
+    n_new: int = arr_len(bps)
+
+    mut kept_lines: List[int] = []
+    mut kept_paths: List[str] = []
+    old_count: int = break_count()
+    i: int = 0
+    while i < old_count:
+        bp_path: str = break_path(i)
+        if len(bp_path) > 0:
+            kept_lines.append(break_line(i))
+            kept_paths.append(bp_path)
+        i += 1
+
+    break_clear_others()
+
+    j: int = 0
+    while j < len(kept_lines):
+        break_set(kept_paths[j] + ":" + str(kept_lines[j]))
+        j += 1
+
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    response_head(w, seq, req_seq, True, "setBreakpoints")
+    w.member_obj_begin("body")
+    w.member_arr_begin("breakpoints")
+    k: int = 0
+    while k < n_new:
+        bp: Json = arr_at(bps, k)
+        line: int = 0
+        line_v: Json = obj_get(bp, "line")
+        if line_v != None:
+            line = as_int(line_v)
+        rc: int = break_set(str(line))
+        verified: bool = rc > 0
+        landed: int = line
+        if verified:
+            landed = rc
+        elif rc == -4:
+            # Already patched — the active site a stopped task resumes
+            # through, kept above by break_clear_others. Verified either
+            # way: a breakpoint IS installed there, just not by this call.
+            verified = True
+        w.obj_begin()
+        w.member_bool("verified", verified)
+        w.member_int("line", landed)
+        w.obj_end()
+        k += 1
+    w.arr_end()
+    w.obj_end()
+    w.obj_end()
+    print(w.text())
+    return 1
+
+
+# --- threads (D3-S4, DEC-D3-THREADS) -----------------------------------------
+
+task do_threads(seq: int, req_seq: int) -> int:
+    """Every task the S1/S5 cursor reports, named `task <id> (<type>)`."""
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    response_head(w, seq, req_seq, True, "threads")
+    w.member_obj_begin("body")
+    w.member_arr_begin("threads")
+    sid: int = debuggee_scheduler()
+    if sid >= 0:
+        rows: int = tasks_request(sid)
+        i: int = 0
+        while i < rows:
+            tid: int = tasks_id(i)
+            w.obj_begin()
+            w.member_int("id", tid)
+            w.member_str("name", "task " + str(tid) + " ("
+                          + type_letter(tasks_type(i)) + ")")
+            w.obj_end()
+            i += 1
+    w.arr_end()
+    w.obj_end()
+    w.obj_end()
+    print(w.text())
+    return 1
+
+
+# --- execution control (D3-S4) -----------------------------------------------
+
+task do_continue(seq: int, req_seq: int, thread_id: int) -> int:
+    """`continue`: the D2 REPL's own `repl_continue`. Captures the resuming
+    task's id BEFORE resuming it — resuming clears the session's stop, and
+    `stop_task_id` reads 0 once nothing is stopped."""
+    if not is_control_target(thread_id):
+        emit_fail(seq, req_seq, "continue",
+                  "v1 debugs one task - use the target task's id")
+        return 1
+    resuming: int = stop_task_id()
+    resumed: int = repl_continue()
+    emit_ok(seq, req_seq, "continue")
+    if resumed == 1:
+        emit_continued(seq + 1, resuming)
+        return 2
+    return 1
+
+
+task do_step_response(seq: int, req_seq: int, command: str, thread_id: int,
+                      rc: int) -> int:
+    """The response shared by `next`/`stepIn`/`stepOut`, given the D2 step
+    core's own rc (0 accepted, 1 not stopped, 2 no session, 3 could not
+    arm) — modules/dbg/dbg.velo's `do_step` reports the same three
+    refusals."""
+    if rc == 0:
+        emit_ok(seq, req_seq, command)
+        emit_continued(seq + 1, thread_id)
+        return 2
+    if rc == 1:
+        emit_fail(seq, req_seq, command, "not stopped")
+        return 1
+    if rc == 2:
+        emit_fail(seq, req_seq, command, "no debug session")
+        return 1
+    emit_fail(seq, req_seq, command,
+              "could not arm the step sites (out of memory)")
+    return 1
+
+
+task do_step(seq: int, req_seq: int, command: str, thread_id: int,
+            kind: int) -> int:
+    """`next`/`stepIn`/`stepOut`: gate on the control target, capture the
+    resuming task's id (see do_continue's note), then dispatch onto the
+    matching D2 step row. `kind`: 0 next (over), 1 stepIn (into), 2 stepOut
+    (out) — three named rows in one C core (debug.velo), not one row taking a
+    kind, so this int stays entirely local to this dispatch."""
+    if not is_control_target(thread_id):
+        emit_fail(seq, req_seq, command,
+                  "v1 debugs one task - use the target task's id")
+        return 1
+    resuming: int = stop_task_id()
+    rc: int = 0
+    if kind == 0:
+        rc = repl_step_over()
+    elif kind == 1:
+        rc = repl_step_into()
+    else:
+        rc = repl_step_out()
+    return do_step_response(seq, req_seq, command, resuming, rc)
+
+
+task do_pause(seq: int, req_seq: int, thread_id: int) -> int:
+    """`pause`: S2's `interrupt` — arms a stop at the debuggee's next
+    statement and returns immediately; the eventual `stopped` event (reason
+    `pause`) rides the poll hook's own stop-detection dispatch (`handle_stop`
+    below), not this response."""
+    if not is_control_target(thread_id):
+        emit_fail(seq, req_seq, "pause",
+                  "v1 debugs one task - use the target task's id")
+        return 1
+    rc: int = interrupt()
+    if rc == 3:
+        emit_fail(seq, req_seq, "pause", "no debug session")
+        return 1
+    if rc == 4:
+        emit_fail(seq, req_seq, "pause",
+                  "could not arm the pause (out of memory)")
+        return 1
+    # 0 armed, 1 a task is already stopped, 2 a pause is already outstanding —
+    # every one of these is honestly "acknowledged", never an error.
+    emit_ok(seq, req_seq, "pause")
+    return 1
+
+
+# --- inspection (D3-S5) -------------------------------------------------------
+
+task do_stack_trace(seq: int, req_seq: int) -> int:
+    """`stackTrace`: every frame of the stopped task, INNERMOST FIRST — DAP's
+    own convention (a client's stack view puts "where you are" at the top),
+    the reverse of `bt`'s (dbg.velo prints outermost first; see its own note
+    on why). Frame `id` is the velo frame NUMBER unchanged — 0-based from the
+    entry body — which is exactly what `scopes`/`variables` decode back
+    through `set_frame`, so no second numbering is invented here."""
+    if not stopped():
+        emit_fail(seq, req_seq, "stackTrace", "not stopped")
+        return 1
+    n: int = stop_nframes()
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    response_head(w, seq, req_seq, True, "stackTrace")
+    w.member_obj_begin("body")
+    w.member_arr_begin("stackFrames")
+    mut i: int = n - 1
+    while i >= 0:
+        name: str = frame_name(i)
+        if len(name) == 0:
+            name = "<unnamed>"
+        w.obj_begin()
+        w.member_int("id", i)
+        w.member_str("name", name)
+        w.member_obj_begin("source")
+        w.member_str("path", frame_path(i))
+        w.obj_end()
+        w.member_int("line", frame_line(i))
+        w.member_int("column", frame_col(i))
+        w.obj_end()
+        i -= 1
+    w.arr_end()
+    w.member_int("totalFrames", n)
+    w.obj_end()
+    w.obj_end()
+    print(w.text())
+    return 1
+
+
+task do_scopes(seq: int, req_seq: int, args: Json) -> int:
+    """`scopes`: one static "Locals" scope per frame. `variablesReference =
+    frameId + 1` (docs/dap-design.md §6.4) — 0 is DAP's own "not expandable",
+    which a `frameId` outside the stopped task's frame range falls back to,
+    the same defensive posture `do_variables` takes on the way back."""
+    if not stopped():
+        emit_fail(seq, req_seq, "scopes", "not stopped")
+        return 1
+    frame_id: int = -1
+    if args != None:
+        fidx: Json = obj_get(args, "frameId")
+        if fidx != None:
+            frame_id = as_int(fidx)
+    ref: int = 0
+    if frame_id >= 0 and frame_id < stop_nframes():
+        ref = frame_id + 1
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    response_head(w, seq, req_seq, True, "scopes")
+    w.member_obj_begin("body")
+    w.member_arr_begin("scopes")
+    w.obj_begin()
+    w.member_str("name", "Locals")
+    w.member_int("variablesReference", ref)
+    w.member_bool("expensive", False)
+    w.obj_end()
+    w.arr_end()
+    w.obj_end()
+    w.obj_end()
+    print(w.text())
+    return 1
+
+
+task do_variables(seq: int, req_seq: int, args: Json) -> int:
+    """`variables`: decode `variablesReference` back to a frame number
+    (§6.4's `frameId + 1`), select it with `set_frame`, and render every
+    NAMED slot of `frame_locals` — a compiler temporary (no source name) is
+    skipped here, unlike `dbg.velo`'s `locals` verbatim listing, since an IDE
+    user has no use for a slot number. An out-of-range or zero reference
+    (0 is DAP's "not expandable", never sent back as a request) answers an
+    empty list rather than refusing the whole request."""
+    if not stopped():
+        emit_fail(seq, req_seq, "variables", "not stopped")
+        return 1
+    ref: int = 0
+    if args != None:
+        ridx: Json = obj_get(args, "variablesReference")
+        if ridx != None:
+            ref = as_int(ridx)
+    fr: int = ref - 1
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    response_head(w, seq, req_seq, True, "variables")
+    w.member_obj_begin("body")
+    w.member_arr_begin("variables")
+    if fr >= 0 and fr < stop_nframes() and set_frame(fr):
+        sel: int = frame()
+        n: int = frame_locals(sel)
+        mut i: int = 0
+        while i < n:
+            if len(local_name(sel, i)) > 0:
+                write_variable(w, sel, i)
+            i += 1
+    w.arr_end()
+    w.obj_end()
+    w.obj_end()
+    print(w.text())
+    return 1
+
+
+task do_evaluate(seq: int, req_seq: int, args: Json) -> int:
+    """`evaluate` (DEC-D3-EVALUATE): exactly `print`'s mechanism — a slot scan
+    by source name over the SELECTED frame (`arguments.frameId` selects it
+    when present, exactly as `scopes`/`variables` decode it), rendered the
+    same way `variables` does (Array statistics included). Anything that is
+    not a plain in-scope name — a compound expression, or a name `print`
+    itself would have answered "no local named" for — answers the same
+    decline: v1 has no evaluator, and telling "not an identifier" from "not
+    found" apart would claim a precision this handler does not have."""
+    if not stopped():
+        emit_fail(seq, req_seq, "evaluate", "not stopped")
+        return 1
+    if args != None:
+        fidx: Json = obj_get(args, "frameId")
+        if fidx != None:
+            want: int = as_int(fidx)
+            # Mirror do_variables' own guard: an out-of-range frameId leaves
+            # the selection where it was rather than reaching set_frame at
+            # all — set_frame already no-ops on one (its own doc), but
+            # checking here first keeps this request's admission test
+            # identical to do_variables' instead of relying on that no-op
+            # incidentally producing the same outcome (review, D3-S5).
+            if want >= 0 and want < stop_nframes():
+                set_frame(want)
+    sel: int = frame()
+    expr: str = ""
+    if args != None:
+        eidx: Json = obj_get(args, "expression")
+        if eidx != None:
+            expr = as_str(eidx)
+    if is_identifier(expr):
+        n: int = frame_locals(sel)
+        mut i: int = 0
+        while i < n:
+            if local_name(sel, i) == expr:
+                mut w: JsonWriter = make_writer()
+                w.obj_begin()
+                response_head(w, seq, req_seq, True, "evaluate")
+                w.member_obj_begin("body")
+                write_value_and_type(w, sel, i, "result", "type")
+                w.member_int("variablesReference", 0)
+                w.obj_end()
+                w.obj_end()
+                print(w.text())
+                return 1
+            i += 1
+    emit_fail(seq, req_seq, "evaluate", "expressions are not supported yet")
+    return 1
+
+
+task emit_output(seq: int, text: str):
+    """The `output` event (D3-S5): the debuggee's own `print` text, forwarded
+    verbatim under DAP's `category: "stdout"` — velo's only print destination
+    a debug session lets a program reach (the driver's print-stream capture,
+    docs/dap-design.md §2.1)."""
+    mut w: JsonWriter = make_writer()
+    w.obj_begin()
+    w.member_int("seq", seq)
+    w.member_str("type", "event")
+    w.member_str("event", "output")
+    w.member_obj_begin("body")
+    w.member_str("category", "stdout")
+    w.member_str("output", text)
+    w.obj_end()
+    w.obj_end()
+    print(w.text())
+
+
+task handle_output(base_seq: int, text: str) -> int:
+    """A new slice of drained debuggee output (D3-S5): one `output` event.
+    `text` may itself contain embedded newlines (a multi-line print) — the
+    envelope discipline hands everything after the header's own single
+    newline as one payload for exactly this reason, so nothing here needs to
+    split them apart; the JSON writer's escaping is what keeps the result one
+    line on the wire regardless of what the text contains. Empty text (the
+    driver never dispatches this kind for zero new bytes, but a stateless
+    handler should still answer nothing for nothing) emits no event."""
+    if len(text) == 0:
+        return 0
+    emit_output(base_seq, text)
+    return 1
+
+
+task handle_request(base_seq: int, body: str) -> int:
+    """Parse one DAP request and emit its reply message(s). Returns the number
+    of DAP MESSAGE lines emitted (control directives excluded), so the driver
+    can advance its seq counter by exactly that many — the handler numbered
+    them base_seq .. base_seq + n - 1."""
+    match json.parse(body):
+        case JsonError(msg, pos):
+            # A malformed request body: the driver guarantees complete frames,
+            # so this is a client bug, not a framing one. Answer it on the wire
+            # rather than faulting (which would trip the driver's C error path
+            # with no request_seq at all).
+            emit_fail(base_seq, 0, "", "malformed request JSON")
+            return 1
+        case root:
+            cmd_v: Json = obj_get(root, "command")
+            seq_v: Json = obj_get(root, "seq")
+            if cmd_v == None or seq_v == None:
+                emit_fail(base_seq, 0, "", "request missing command or seq")
+                return 1
+            command: str = as_str(cmd_v)
+            req_seq: int = as_int(seq_v)
+            args: Json = obj_get(root, "arguments")
+            if command == "initialize":
+                emit_initialize(base_seq, req_seq)
+                emit_event(base_seq + 1, "initialized")
+                return 2
+            if command == "launch":
+                # Held open per §6.3: the response says the launch was accepted;
+                # the debuggee does not start until `configurationDone`.
+                emit_ok(base_seq, req_seq, "launch")
+                return 1
+            if command == "configurationDone":
+                emit_ok(base_seq, req_seq, "configurationDone")
+                print("#dap run")
+                return 1
+            if command == "disconnect":
+                emit_ok(base_seq, req_seq, "disconnect")
+                print("#dap disconnect")
+                return 1
+            if command == "setBreakpoints":
+                return do_set_breakpoints(base_seq, req_seq, args)
+            if command == "threads":
+                return do_threads(base_seq, req_seq)
+            if command == "continue":
+                return do_continue(base_seq, req_seq, arg_thread_id(args))
+            if command == "next":
+                return do_step(base_seq, req_seq, "next",
+                               arg_thread_id(args), 0)
+            if command == "stepIn":
+                return do_step(base_seq, req_seq, "stepIn",
+                               arg_thread_id(args), 1)
+            if command == "stepOut":
+                return do_step(base_seq, req_seq, "stepOut",
+                               arg_thread_id(args), 2)
+            if command == "pause":
+                return do_pause(base_seq, req_seq, arg_thread_id(args))
+            if command == "stackTrace":
+                return do_stack_trace(base_seq, req_seq)
+            if command == "scopes":
+                return do_scopes(base_seq, req_seq, args)
+            if command == "variables":
+                return do_variables(base_seq, req_seq, args)
+            if command == "evaluate":
+                return do_evaluate(base_seq, req_seq, args)
+            emit_fail(base_seq, req_seq, command,
+                      "request not supported in this DAP server (v0)")
+            return 1
+
+
+task handle_run_end(base_seq: int, code: int) -> int:
+    """The debuggee finished: emit `terminated` then `exited`."""
+    emit_event(base_seq, "terminated")
+    emit_exited(base_seq + 1, code)
+    return 2
+
+
+task handle_stop(base_seq: int) -> int:
+    """A new stop the driver's poll hook just detected (D3-S4): the `stopped`
+    event, with the reason the session itself recorded, and naming the one
+    task DEC-D3-THREADS makes controllable."""
+    reason: str = "breakpoint"
+    r: StopReason = stop_reason()
+    if r == StopReason.STEP:
+        reason = "step"
+    elif r == StopReason.PAUSE:
+        reason = "pause"
+    emit_stopped(base_seq, reason, stop_task_id())
+    return 1
+
+
+task main(args: str) -> int:
+    """Dispatch ONE envelope from the driver. The header line selects the kind;
+    the payload after the first newline is the request JSON (for `request`),
+    the drained text (for `output`), or empty (for `run-end`, whose exit code
+    rides in the header, and `stop`, which carries none at all)."""
+    nl: int = args.find("\n")
+    header: str = args
+    body: str = ""
+    if nl >= 0:
+        header = args[0:nl]
+        body = args[nl + 1:len(args)]
+
+    # header words: `<baseSeq> <kind> [<extra>]`
+    sp1: int = header.find(" ")
+    if sp1 < 0:
+        return 0
+    base_seq: int = parse_uint(header[0:sp1])
+    rest: str = header[sp1 + 1:len(header)]
+    sp2: int = rest.find(" ")
+    kind: str = rest
+    extra: str = ""
+    if sp2 >= 0:
+        kind = rest[0:sp2]
+        extra = rest[sp2 + 1:len(rest)]
+
+    if kind == "request":
+        return handle_request(base_seq, body)
+    if kind == "run-end":
+        code: int = parse_uint(extra)
+        if code < 0:
+            code = 0
+        return handle_run_end(base_seq, code)
+    if kind == "stop":
+        return handle_stop(base_seq)
+    if kind == "output":
+        return handle_output(base_seq, body)
+    return 0

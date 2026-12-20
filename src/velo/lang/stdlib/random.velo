@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `random` standard-library module: a seedable, reproducible generator.
+#
+# Ordinary velo source, embedded into the binary at build time (see
+# cmake/embed_velo.cmake) — no bridge, no FFI, no @extern. The generator is
+# written in velo itself, so the SAME source runs on the bytecode VM and lowers
+# to native C, and both produce the identical sequence for a given seed. That is
+# not a nicety: a pseudo-random generator can only be parity-tested (VM value ==
+# codegen value) if it is reproducible, and the only way to guarantee that
+# across two backends is to compute it in velo, over velo's own defined
+# arithmetic. It works on -DVELO_EXTERN=OFF, the same as `limits`.
+#
+# The engine is SplitMix64 (Vigna): a single 64-bit word of state, advanced by
+# the golden-ratio increment and run through two multiply-xorshift mixing steps.
+# It is the canonical seeder for the xoshiro family and a perfectly good
+# general-purpose generator on its own. The public API hides it, so a future
+# slice can swap in a stronger engine without touching a caller.
+#
+# NOTE: this is NOT a cryptographic generator. Its output is deterministic in
+# the seed and must not be used for keys, tokens, or anything security-bearing.
+# A CSPRNG needs OS entropy (getrandom/urandom) and is a separate, @extern
+# module — it can only be property-tested, never parity-tested.
+"""A seedable, reproducible pseudo-random number generator (SplitMix64), and
+the weighted draw `choices` over it.
+
+@author Velo"""
+
+# velo's only integer is a SIGNED 64-bit two's-complement `int` that wraps on
+# overflow, so `+`/`*`/`^`/`&`/`<<` all carry the exact bit patterns SplitMix64
+# needs — the constants below have their high bit set and simply read as
+# negative ints with the right bits. The ONE place signed and unsigned differ is
+# the right shift: velo's `>>` is arithmetic (it sign-extends), while the
+# algorithm wants a LOGICAL (zero-filling) shift. That is `ushr`, from the
+# `bits` module — one stdlib module reaching for another, all pure velo.
+
+from bits import ushr
+
+struct Random:
+    """A generator's state: one 64-bit word. Same seed, same sequence."""
+    state: int
+
+    def next(mut self) -> int:
+        """Draw the next raw 64-bit value and advance the state."""
+        self.state = self.state + 0x9E3779B97F4A7C15
+        z: int = self.state
+        z = (z ^ ushr(z, 30)) * 0xBF58476D1CE4E5B9
+        z = (z ^ ushr(z, 27)) * 0x94D049BB133111EB
+        return z ^ ushr(z, 31)
+
+    def randint(mut self, lo: int, hi: int) -> int:
+        """A uniform integer in the inclusive range [lo, hi] (lo <= hi)."""
+        # Mask the draw to non-negative (clear the sign bit) before %, so the
+        # remainder is in [0, span). The modulo introduces a negligible bias for
+        # a span that does not divide 2^63; that is acceptable for this slice.
+        span: int = hi - lo + 1
+        r: int = self.next() & 9223372036854775807
+        return lo + r % span
+
+    def random(mut self) -> float:
+        """A uniform float in [0.0, 1.0), from the top 53 bits of a draw."""
+        # 53 bits is a double's mantissa, so every result is exactly
+        # representable and the division by 2^53 is exact.
+        bits: int = ushr(self.next(), 11)
+        return float(bits) / 9007199254740992.0
+
+task seeded(seed: int) -> Random:
+    """Create a generator seeded with `seed`. The same seed always replays the
+    same sequence, on either backend."""
+    return Random(seed)
+
+task _weights_must_be_int_or_float(weights: List[float]) -> List[float]:
+    """The refusal arm of `choices`: a weights List of any element type but int
+    or float reaches this signature, and the checker's error names the rule."""
+    return weights
+
+task _fault_choices(why: str):
+    """FAULTS, the message saying `why` the call broke `choices`'
+    contract."""
+    fault(f"random.choices: {why}")
+
+task choices[T, W](mut r: Random, xs: List[T], weights: List[W],
+                   k: int = 1) -> List[T]:
+    """`k` elements of `xs` drawn WITH replacement (Python's
+    `random.choices`), element i with probability weights[i] / sum(weights).
+    `weights` (required) is a List of int or float, as long as `xs`, with a
+    positive finite sum; a length mismatch, an empty `xs` or a sum that is
+    not positive and finite faults, after printing why. Each draw takes one `r.random()` and bisects the cumulative
+    weights, so a seed replays the same picks on either backend. A k <= 0
+    draws nothing."""
+    # The cumulative weights, one float each, accumulated left to right: an
+    # int weight converts exactly up to 2^53.
+    mut cum: List[float] = []
+    mut total: float = 0.0
+    @if @typeof(weights) == List[float]:
+        for w in weights:
+            total = total + w
+            cum.append(total)
+    @elif @typeof(weights) == List[int]:
+        for w in weights:
+            total = total + float(w)
+            cum.append(total)
+    @else:
+        cum = _weights_must_be_int_or_float(weights)
+    if len(xs) == 0:
+        _fault_choices("empty population")
+    if len(weights) != len(xs):
+        _fault_choices("weights length differs from xs")
+    # `not >` so a NaN sum is refused too; inf - inf is NaN, never 0.
+    if not (total > 0.0 and total - total == 0.0):
+        _fault_choices("weights must sum to a positive finite number")
+    mut out: List[T] = []
+    for _i in range(k):
+        x: float = r.random() * total
+        # bisect_right over cum[0 : len - 1]: the first i with x < cum[i],
+        # else the last element.
+        mut lo = 0
+        mut hi = len(cum) - 1
+        while lo < hi:
+            mid: int = (lo + hi) // 2
+            if x < cum[mid]:
+                hi = mid
+            else:
+                lo = mid + 1
+        out.append(xs[lo])
+    return out

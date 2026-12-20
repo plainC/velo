@@ -1,0 +1,250 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_reports: the board's Nightly reports section over the report
+# store (gitea #1687). A module of apps-velo/loopboard.velo, not a program.
+#
+# THE STORE is tools/nightly_reports.sh's: `<scratch>/nightly-reports/
+# <platform>/<stamp>-<sha>/` per run, for the platforms `linux`, `mac` and
+# `win`, holding `verdict` (`key=value` lines), `tail`, `stats` and `log`
+# (or `log.omitted`, its size, for a log over the store's cap). Super pulls
+# every platform's run into it; the board only reads it.
+#
+# THE SECTION shows one run per platform, the newest unless
+# `?nightly=<platform>&n=<k>` picks the k-th newer-to-older one (0 is the
+# newest) for that platform: its start, end and duration, commit, result, ctest's
+# summary, the failed cases, the end of its log (folded), and a link to the
+# full log, `/nightly/report/<platform>/<run>`. A k past the oldest run shows
+# the oldest; the links step one run newer or older and never past either
+# end.
+"""loopboard_reports: the nightly report store's runs, one platform at a time."""
+
+import html
+from loopboard_box import age_text, epoch_iso
+from loopboard_lanes import name_ok
+from loopboard_nightly import verdict_field, whole_or_none
+from loopboard_page import is_digits, time_el
+
+
+struct Report:
+    """One kept run: its platform and directory name (`run`), and what its
+    verdict says: the start and end (epoch seconds, the end -1 unknown),
+    the commit, the exit status (-1 unknown), the run kind (`real` or
+    `dry`), the failed cases, ctest's summary, the LNK1235 retry, the
+    duration in seconds (-1 unknown) and
+    the Linux run's note on the Mac's cases; then its log's end, whether
+    the full log is kept, and the size of one that was not ("" for none)."""
+    platform: str
+    run: str
+    start: int
+    end: int
+    commit: str
+    rc: int
+    kind: str
+    failed: str
+    summary: str
+    retried: str
+    secs: int
+    mac: str
+    tail: str
+    has_log: bool
+    omitted: str
+
+
+struct Shown:
+    """The run a platform's block shows: `n` of the `count` kept (0 the
+    newest; `count` 0 for none, `report` then empty)."""
+    report: Report
+    n: int
+    count: int
+
+
+task platforms() -> List[str]:
+    """The platforms the store keeps, in the section's order."""
+    return ["linux", "mac", "win"]
+
+
+task platform_title(p: str) -> str:
+    """A platform as the section names it."""
+    if p == "linux":
+        return "Linux (super)"
+    if p == "mac":
+        return "macOS (the Mac mini)"
+    return "Windows (MSVC)"
+
+
+task is_platform(p: str) -> bool:
+    """Whether `p` is one of `platforms`."""
+    for q in platforms():
+        if q == p:
+            return True
+    return False
+
+
+task run_ok(name: str) -> bool:
+    """A run directory's name, `<digits>-<sha or unknown>`: what the
+    section lists and the log route serves."""
+    dash: int = name.find("-")
+    return dash > 0 and is_digits(name[0:dash]) and name_ok(name[dash + 1:], False) and name[dash + 1:].find("-") < 0
+
+
+task run_stamp_of(name: str) -> int:
+    """The start a run's name carries, -1 for a name `run_ok` refuses."""
+    if not run_ok(name):
+        return -1
+    return whole_or_none(name[0:name.find("-")])
+
+
+task newest_first(names: List[str]) -> List[str]:
+    """The run names among `names`, newest start first (a number, not
+    text: 100 is newer than 99), then by name."""
+    mut keyed: List[str] = []
+    for n in names:
+        if run_ok(n):
+            s: str = n[0:n.find("-")]
+            keyed.append(("0" * max(0, 20 - len(s))) + s + "\t" + n)
+    keyed.sort()
+    keyed.reverse()
+    mut out: List[str] = []
+    for k in keyed:
+        out.append(k[k.find("\t") + 1:])
+    return out
+
+
+task report_index(raw: str, count: int) -> int:
+    """The run `n=<raw>` picks among `count` (0 the newest): anything not a
+    number is 0, and one past the oldest is the oldest."""
+    s: str = raw.strip()
+    if count <= 0 or not is_digits(s):
+        return 0
+    if len(s) > 6:
+        return count - 1
+    return min(whole_or_none(s), count - 1)
+
+
+task report_of(platform: str, run: str, verdict: str, tail: str, has_log: bool, omitted: str) -> Report:
+    """The run `run` of `platform` from its verdict's text and the rest."""
+    return Report(platform, run, verdict_start(verdict, run), verdict_end(verdict), verdict_field(verdict, "commit"),
+                  whole_or_none(verdict_field(verdict, "rc")), verdict_field(verdict, "run"),
+                  verdict_field(verdict, "failed"), verdict_field(verdict, "summary"),
+                  verdict_field(verdict, "retried"), verdict_secs(verdict),
+                  verdict_field(verdict, "mac"), tail, has_log, omitted.strip())
+
+
+task verdict_start(verdict: str, run: str) -> int:
+    """A kept run's start: its `start=`, else its stamp, else the stamp its
+    directory's name carries."""
+    start: int = whole_or_none(verdict_field(verdict, "start"))
+    if start >= 0:
+        return start
+    stamp: int = whole_or_none(verdict_field(verdict, "stamp"))
+    return stamp if stamp >= 0 else run_stamp_of(run)
+
+
+task verdict_end(verdict: str) -> int:
+    """A kept run's end, `end=` (-1 without one)."""
+    return whole_or_none(verdict_field(verdict, "end"))
+
+
+task verdict_secs(verdict: str) -> int:
+    """A kept run's duration in seconds: `secs=` (tools/nightly_reports.sh
+    records it for every run), else a writer's older `wall_s=`; -1 for
+    neither."""
+    secs: int = whole_or_none(verdict_field(verdict, "secs"))
+    return secs if secs >= 0 else whole_or_none(verdict_field(verdict, "wall_s"))
+
+
+task report_href(platform: str, n: int) -> str:
+    """The section's link to run `n` of `platform`."""
+    return f"/?nightly={platform}&n={n}#nightly-{platform}"
+
+
+task report_nav(platform: str, n: int, count: int) -> html.Element:
+    """The links under a platform's run `n` of `count`: one run newer, one
+    older, never past either end, and which run this is."""
+    mut p = html.p().cls("rec")
+    if n > 0:
+        p.add(html.a().attr("href", report_href(platform, n - 1)).text("← newer"))
+        p.add(html.text(" "))
+    p.add(html.text(f"run {n + 1} of {count}"))
+    if n + 1 < count:
+        p.add(html.text(" "))
+        p.add(html.a().attr("href", report_href(platform, n + 1)).text("older →"))
+    return p
+
+
+task result_cell(r: Report) -> html.Element:
+    """The run's result: green, the exit status, or unknown; amber for a
+    dry run or an unknown one, red for a failure."""
+    mut text: str = "unknown"
+    mut level: str = "warn"
+    if r.rc == 0:
+        text = "green"
+        level = "ok"
+    elif r.rc > 0:
+        text = f"rc={r.rc}"
+        level = "bad"
+    if r.kind != "" and r.kind != "real":
+        text += f" ({r.kind} run)"
+        if level == "ok":
+            level = "warn"
+    return html.td().cls("lv-" + level).text(text)
+
+
+task row(label: str, mut value: html.Element) -> html.Element:
+    """One `label: value` row of a run's table."""
+    return html.tr().add(html.th().text(label)).add(value)
+
+
+task no_report(platform: str) -> Report:
+    """A platform's empty report: none kept yet."""
+    return Report(platform, "", -1, -1, "", -1, "", "", "", "", -1, "", "", False, "")
+
+
+task report_block(s: Shown) -> html.Element:
+    """One platform's run, or that none is kept yet."""
+    r: Report = s.report
+    n: int = s.n
+    count: int = s.count
+    mut sec = html.div().id("nightly-" + r.platform)
+    sec.add(html.h3().text(platform_title(r.platform)))
+    if count == 0:
+        sec.add(html.p().cls("rec").text("no nightly report kept yet"))
+        return sec
+    mut t = html.tbody()
+    t.add(row("started", html.td().add(time_el(epoch_iso(r.start)))))
+    t.add(row("ended", html.td().add(time_el(epoch_iso(r.end))) if r.end >= 0 else html.td().text("not recorded")))
+    t.add(row("duration", html.td().text(age_text(r.secs) if r.secs >= 0 else "not recorded")))
+    t.add(row("commit", html.td().add(html.code().text(r.commit if r.commit != "" else "unknown"))))
+    t.add(row("result", result_cell(r)))
+    if r.summary != "":
+        t.add(row("summary", html.td().text(r.summary)))
+    t.add(row("failed cases", html.td().text(r.failed if r.failed != "" else "none")))
+    if r.retried != "":
+        t.add(row("retried", html.td().text(r.retried)))
+    if r.mac != "":
+        t.add(row("the Mac's cases", html.td().text(r.mac)))
+    mut log = html.td()
+    if r.has_log:
+        log.add(html.a().attr("href", f"/nightly/report/{r.platform}/{r.run}").text("full log"))
+    elif r.omitted != "":
+        log.text(f"not kept ({r.omitted} bytes)")
+    else:
+        log.text("not kept")
+    t.add(row("log", log))
+    sec.add(html.table().add(t))
+    if r.tail != "":
+        mut d = html.element("details")
+        d.add(html.element("summary").text("the end of the log"))
+        d.add(html.pre().text(r.tail))
+        sec.add(d)
+    sec.add(report_nav(r.platform, n, count))
+    return sec
+
+
+task reports_section(shown: List[Shown]) -> html.Element:
+    """The Nightly reports section: one block per platform."""
+    mut sec = html.section().id("nightly")
+    sec.add(html.h2().text("Nightly reports"))
+    for s in shown:
+        sec.add(report_block(s))
+    return sec

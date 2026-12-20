@@ -1,0 +1,436 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# a fallible lazy pull `for v in g()!` whose body parks in a Domain body, its
+# `!` leaving the Domain, and an async callee called from a select arm in a
+# Domain body (gitea #1646).
+
+# @case domain_fallible_pull_parks
+"""A fallible pull whose body parks (a `d.cancel()`, a sleep, an async call)
+in a Domain body, its `!` leaving the Domain through the drain-join: in a
+task body beside a `defer`, under an `if` / `else`, in a `while`, in a
+`match` arm of a method's Domain body. Mode 0 ends the pull, mode 1 cancels,
+mode 2 fails at three; only the uncancelled runs print `finished`."""
+import time
+error struct Bad:
+    """The pull's failure."""
+    why: str
+
+task slow(n: int) -> int:
+    """Outlives the clocks, then says so."""
+    time.sleep(300ms)
+    print("finished", n)
+    return n
+
+task nap(n: int) -> int:
+    """Parks briefly."""
+    time.sleep(1ms)
+    return n
+
+task g(n: int) -> yields int ! Bad:
+    """0..n-1, failing at three."""
+    for i in range(n):
+        if i == 3:
+            fail Bad("at three")
+        yield i
+
+task top(mode: int) -> int ! Bad:
+    """Beside a defer; the body sleeps, calls and cancels."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn slow(1) inside d
+        defer:
+            print("defer", t)
+        for v in g(mode + 2)!:
+            time.sleep(1ms)
+            t += nap(v)
+            if v == 1 and mode == 1:
+                d.cancel()
+    return t
+
+task branches(mode: int) -> int ! Bad:
+    """Under an if / else, then in a while."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn slow(2) inside d
+        if mode >= 0:
+            for v in g(mode + 2)!:
+                t += nap(v)
+                if v == 1 and mode == 1:
+                    d.cancel()
+        else:
+            pass
+        mut k: int = 0
+        while k < 1:
+            k += 1
+            for w in g(2)!:
+                t += nap(w * 10)
+    return t
+
+struct Puller:
+    """Pulls in a method."""
+    n: int
+
+    def go(self, mode: int) -> int ! Bad:
+        """In a match arm of the method's Domain body."""
+        mut t: int = 0
+        with Domain() as d:
+            h = spawn slow(3) inside d
+            match mode:
+                case 9:
+                    pass
+                case other:
+                    for v in g(mode + self.n)!:
+                        t += nap(v)
+                        if v == 1 and mode == 1:
+                            d.cancel()
+        return t
+
+task show(r: int ! Bad) -> None:
+    """Prints a result."""
+    match r:
+        case Bad(why):
+            print("bad", why)
+        case other:
+            print("ok", other)
+
+task main() -> int:
+    """Each mode, each shape."""
+    for m in range(3):
+        show(top(m))
+        show(branches(m))
+        show(Puller(2).go(m))
+    return 0
+
+# @case domain_select_arm_calls
+"""An async callee called from a select arm in a Domain body: a binding in
+the await arm, a call and an async method beside a bare call in a second
+await arm, a call under an `if` / `else` and in a `for` of the timeout arm
+(then a cancel), a select in a `while`, and a select in a method's Domain
+body. Prints `shout 41`, `shout 4`, `shout 9`, `41 4 9`, 5 and 8."""
+import time
+task slow(n: int) -> int:
+    """Outlives the clocks."""
+    time.sleep(300ms)
+    return n
+
+task nap(n: int) -> int:
+    """Parks briefly."""
+    time.sleep(1ms)
+    return n + 1
+
+task maybe(mode: int) -> int:
+    """Quick on mode 2, else outlives the clocks."""
+    if mode == 2:
+        time.sleep(1ms)
+    else:
+        time.sleep(300ms)
+    return 4
+
+task shout(n: int) -> None:
+    """Parks, then prints."""
+    time.sleep(1ms)
+    print("shout", n)
+
+struct Acc:
+    """Accumulates through an async method."""
+    t: int
+
+    def add(mut self, n: int) -> int:
+        """Parks, then adds."""
+        time.sleep(1ms)
+        self.t += n
+        return self.t
+
+    def pick(self) -> int:
+        """A select in the method's Domain body."""
+        mut r: int = 0
+        with Domain() as d:
+            h = spawn slow(1) inside d
+            select:
+                case x = await h:
+                    r = x
+                timeout 5ms:
+                    r = nap(self.t)
+            d.cancel()
+        return r
+
+task arms(mode: int) -> int:
+    """Calls in the await arms and the timeout arm."""
+    mut r: int = 0
+    mut a: Acc = Acc(0)
+    with Domain() as d:
+        h = spawn slow(2) inside d
+        g = spawn maybe(mode) inside d
+        select:
+            case x = await h:
+                r = nap(x)
+            case v = await g:
+                r = nap(v) + a.add(v)
+                shout(r)
+            timeout 20ms:
+                if mode == 0:
+                    r = nap(40)
+                else:
+                    for i in range(2):
+                        r += a.add(i + 1)
+                shout(r)
+                d.cancel()
+    return r
+
+task in_loop() -> int:
+    """A select in a while in the Domain body."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn slow(3) inside d
+        mut k: int = 0
+        while k < 2:
+            k += 1
+            select:
+                case x = await h:
+                    t += x
+                timeout 5ms:
+                    t += nap(k)
+        d.cancel()
+    return t
+
+task main() -> int:
+    """Each shape."""
+    print(arms(0), arms(1), arms(2))
+    print(in_loop())
+    print(Acc(7).pick())
+    return 0
+
+# @case domain_fallible_pull_edges_outside
+"""Fallible parking pulls OUTSIDE a Domain, whose propagate path now sits
+above the loop (gitea #1646): a `continue`, a `break`, exhaustion and failure
+beside a `defer` and an `errdefer`, a fallible pull nested in another, and a
+pull re-entered by a `while`."""
+import time
+error struct Bad:
+    """The pull's failure."""
+    why: str
+
+task g(n: int) -> yields int ! Bad:
+    """0..n-1, failing at three."""
+    for i in range(n):
+        if i == 3:
+            fail Bad("at three")
+        yield i
+
+task nap(n: int) -> int:
+    """Parks briefly."""
+    time.sleep(1ms)
+    return n
+
+task plain(mode: int) -> int ! Bad:
+    """break, continue, exhaustion, failure; defer + errdefer."""
+    mut t: int = 0
+    defer:
+        print("defer", t)
+    errdefer:
+        print("errdefer", t)
+    for v in g(mode + 2)!:
+        time.sleep(1ms)
+        if v == 0:
+            continue
+        t += nap(v)
+        if mode == 0 and v == 1:
+            break
+    return t
+
+task nested(mode: int) -> int ! Bad:
+    """A fallible parking pull inside another."""
+    mut t: int = 0
+    for a in g(mode + 2)!:
+        for b in g(mode + 1)!:
+            t += nap(a * 10 + b)
+    return t
+
+task again(mode: int) -> int ! Bad:
+    """The same pull re-entered by a while."""
+    mut t: int = 0
+    mut k: int = 0
+    while k < 3:
+        k += 1
+        for v in g(k + mode)!:
+            t += nap(v)
+    return t
+
+task show(r: int ! Bad) -> None:
+    """Prints a result."""
+    match r:
+        case Bad(why):
+            print("bad", why)
+        case other:
+            print("ok", other)
+
+task main() -> int:
+    """Each mode."""
+    for m in range(3):
+        show(plain(m))
+        show(nested(m))
+        show(again(m))
+    return 0
+
+# @case domain_fallible_pull_edges
+"""Fallible parking pulls in a Domain body (gitea #1646): a `continue` and a
+`break` beside an `errdefer`, nested fallible pulls, and a pull whose body
+spawns into the Domain and awaits."""
+import time
+error struct Bad:
+    """The pull's failure."""
+    why: str
+
+task g(n: int) -> yields int ! Bad:
+    """0..n-1, failing at three."""
+    for i in range(n):
+        if i == 3:
+            fail Bad("at three")
+        yield i
+
+task nap(n: int) -> int:
+    """Parks briefly."""
+    time.sleep(1ms)
+    return n
+
+task slow(n: int) -> int:
+    """Outlives the clocks."""
+    time.sleep(50ms)
+    print("finished", n)
+    return n
+
+task brk(mode: int) -> int ! Bad:
+    """break and continue."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn slow(1) inside d
+        errdefer:
+            print("errdefer", t)
+        for v in g(mode + 2)!:
+            if v == 0:
+                continue
+            t += nap(v)
+            if mode == 0 and v == 1:
+                break
+    return t
+
+task nest(mode: int) -> int ! Bad:
+    """Nested fallible pulls in a Domain."""
+    mut t: int = 0
+    with Domain() as d:
+        h = spawn slow(2) inside d
+        for a in g(mode + 2)!:
+            for b in g(mode + 1)!:
+                t += nap(a * 10 + b)
+    return t
+
+task inner_domain(mode: int) -> int ! Bad:
+    """A pull in a Domain body, its body spawning."""
+    mut t: int = 0
+    with Domain() as d:
+        for v in g(mode + 2)!:
+            h = spawn slow(v + 10) inside d
+            t += await h
+    return t
+
+task show(r: int ! Bad) -> None:
+    """Prints a result."""
+    match r:
+        case Bad(why):
+            print("bad", why)
+        case other:
+            print("ok", other)
+
+task main() -> int:
+    """Each mode."""
+    for m in range(3):
+        show(brk(m))
+        show(nest(m))
+        show(inner_domain(m))
+    return 0
+
+# @case domain_select_arm_call_shapes
+"""Select arms in a Domain body (gitea #1646): a `return` of an async call
+from an arm, a `!` over an async call in an arm, and a select nested in a
+timeout arm. Prints 4, `ok 1`, `bad two` and 105."""
+import time
+error struct Bad:
+    """A failure."""
+    why: str
+
+task slow(n: int) -> int:
+    """Outlives the clocks."""
+    time.sleep(300ms)
+    return n
+
+task nap(n: int) -> int:
+    """Parks briefly."""
+    time.sleep(1ms)
+    return n + 1
+
+task napf(n: int) -> int ! Bad:
+    """Parks, fails on 2."""
+    time.sleep(1ms)
+    if n == 2:
+        fail Bad("two")
+    return n
+
+task ret(mode: int) -> int:
+    """A return of a call from an arm."""
+    with Domain() as d:
+        h = spawn slow(1) inside d
+        select:
+            case x = await h:
+                return nap(x)
+            timeout 5ms:
+                d.cancel()
+                return nap(mode)
+    return 0
+
+task prop(mode: int) -> int ! Bad:
+    """A bang over an async call in an arm."""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn slow(1) inside d
+        select:
+            case x = await h:
+                r = napf(x)!
+            timeout 5ms:
+                r = napf(mode)!
+                d.cancel()
+    return r
+
+task nested(mode: int) -> int:
+    """A select in a select arm."""
+    mut r: int = 0
+    with Domain() as d:
+        h = spawn slow(1) inside d
+        k = spawn slow(2) inside d
+        select:
+            case x = await h:
+                r = nap(x)
+            timeout 5ms:
+                select:
+                    case y = await k:
+                        r = nap(y)
+                    timeout 5ms:
+                        r = nap(mode + 100)
+                d.cancel()
+    return r
+
+task show(r: int ! Bad) -> None:
+    """Prints a result."""
+    match r:
+        case Bad(why):
+            print("bad", why)
+        case other:
+            print("ok", other)
+
+task main() -> int:
+    """Each shape."""
+    print(ret(3))
+    show(prop(1))
+    show(prop(2))
+    print(nested(4))
+    return 0

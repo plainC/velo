@@ -1,0 +1,837 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/. This file:
+# MM v4 (gitea #1526, docs/mm-v4-design.md), stores into outer containers
+# beyond `str`: T0, a shrinking mutator of an outer container stores nothing,
+# so its pass rewinds; T1, an outer struct, sum or protocol value is stored as
+# it is (natively a sum or protocol element's cell is minted in the long-lived
+# region); T2, a constructor at the store is built in the long-lived region;
+# slice C, a called task's store through a `mut` parameter keeps into the
+# region its caller names. Every container is read back after its loop. The
+# `scope_rewind_` prefix runs each under codegen_parity_asan;
+# tests/unit/test_lang_codegen_long_lived.c holds the absolute output and
+# tests/unit/test_lang_escape.c the verdicts.
+
+# @case scope_rewind_shrink_outer
+"""m"""
+struct Row:
+    """A row."""
+    name: str
+    n: int
+
+struct Hole:
+    """No row."""
+    why: str
+
+type Slot = Row | Hole
+
+struct Stack:
+    """A stack in a field."""
+    items: List[Row]
+
+task drain(mut xs: List[Slot], mut st: Stack, n: int) -> int:
+    """A called task: shrinks a parameter and a field of one."""
+    mut t = 0
+    for i in range(n):
+        s = f"pass{i}"
+        t = t + len(s)
+        if len(xs) > 0:
+            match xs.pop():
+                case Row(name, k):
+                    t = t + len(name) + k
+                case Hole(why):
+                    t = t + len(why)
+        if len(st.items) > 1:
+            r = st.items.pop(0)
+            t = t + len(r.name)
+    return t
+
+task main():
+    """Shrinks lists of str, structs and sums, a Set and a Dict."""
+    mut names: List[str] = []
+    mut rows: List[Row] = []
+    mut slots: List[Slot] = []
+    for k in range(300):
+        names.append(f"name{k}")
+        rows.append(Row(f"row{k}", k))
+        if k % 3 == 0:
+            slots.append(Hole(f"hole{k}"))
+        else:
+            slots.append(Row(f"slot{k}", k))
+    mut seen: Set[str] = set()
+    mut d: Dict[str, Row] = {}
+    for k in range(100):
+        seen.add(f"s{k}")
+        d[f"d{k}"] = Row(f"drow{k}", k)
+    mut t = 0
+    for i in range(200):
+        s = f"x{i}-{i * 3}"
+        t = t + len(s)
+        if i % 2 == 0:
+            p = names.pop()
+            t = t + len(p)
+            r = rows.pop(i % len(rows))
+            t = t + r.n
+        else:
+            seen.discard(f"s{i % 50}")
+            gone = d.pop(f"d{i % 45}", Row("none", 0))
+            t = t + len(gone.name)
+        if i % 50 == 49:
+            names.remove(names[0])
+            kv = d.popitem()
+            t = t + len(kv[0]) + kv[1].n
+        if i == 150:
+            seen.clear()
+    print(len(names), names[0], names[len(names) - 1], len(rows), rows[0].name,
+          rows[len(rows) - 1].name, len(seen), len(d), t)
+    mut st = Stack([Row("a", 1), Row("bb", 2), Row("ccc", 3)])
+    print(drain(slots, st, 120), len(slots), len(st.items), st.items[0].name)
+    match slots[len(slots) - 1]:
+        case Row(name, k):
+            print(name, k)
+        case Hole(why):
+            print(why)
+
+# @case scope_rewind_keep_outer
+"""m"""
+struct Row:
+    """A row."""
+    name: str
+    n: int
+
+    def size(self) -> int:
+        """Name length plus n."""
+        return len(self.name) + self.n
+
+struct Hole:
+    """No row."""
+    why: str
+
+    def size(self) -> int:
+        """Reason length."""
+        return len(self.why)
+
+type Slot = Row | Hole
+
+protocol Sized:
+    """Has a size."""
+    def size(self) -> int
+
+struct Box:
+    """Fields of struct and sum type."""
+    last: Row
+    slot: Slot
+
+task keep_into(mut out: List[Slot], mut rows: List[Row], n: int) -> int:
+    """A called task (per-call region): stores outer rows into a param."""
+    mut t = 0
+    for i in range(n):
+        s = f"pass{i}-{i * 3}"
+        t = t + len(s)
+        if i % 7 == 0:
+            out.append(rows[i % len(rows)])
+    return t
+
+task slot_size(v: Slot | None) -> int:
+    """A sum element's size, 0 for None."""
+    match v:
+        case Row(name, k):
+            return len(name) + k
+        case Hole(why):
+            return len(why)
+    return 0
+
+task main():
+    """Outer structs, sums and protocol values kept in every destination."""
+    mut rows: List[Row] = []
+    mut slots: List[Slot] = []
+    mut sized: List[Sized] = []
+    for k in range(50):
+        rows.append(Row(f"row{k}", k))
+        if k % 2 == 0:
+            slots.append(Hole(f"hole{k}"))
+            sized.append(Hole(f"h{k}"))
+        else:
+            slots.append(Row(f"srow{k}", k))
+            sized.append(Row(f"r{k}", k))
+    mut picked: List[Row] = []
+    mut spicked: List[Slot] = []
+    mut ring: List[Row] = [rows[0], rows[1], rows[2]]
+    mut sring: List[Slot] = [slots[0], slots[1]]
+    mut maybe: List[Row | None] = [None, None]
+    mut holes: List[Slot | None] = []
+    mut byname: Dict[str, Row] = {}
+    mut sbyid: Dict[int, Slot] = {}
+    mut ps: List[Sized] = []
+    mut pby: Dict[int, Sized] = {}
+    mut box = Box(rows[0], slots[0])
+    mut t = 0
+    for i in range(3000):
+        s = f"x{i}-{i * 7}"
+        t = t + len(s)
+        r = rows[i % 50]
+        if i % 10 == 0:
+            picked.append(r)
+            spicked.append(slots[i % 50])
+            spicked.append(r)
+            holes.append(slots[(i + 7) % 50])
+            ps.append(sized[i % 50])
+        ring[i % 3] = r
+        sring[i % 2] = slots[(i + 3) % 50]
+        maybe[i % 2] = r
+        byname[r.name] = r
+        sbyid[i % 9] = slots[i % 50]
+        pby[i % 4] = sized[(i + 5) % 50]
+        box.last = r
+        box.slot = slots[(i + 1) % 50]
+    mut u = 0
+    for p in picked:
+        u = u + p.n + len(p.name)
+    for q in spicked:
+        u = u + slot_size(q)
+    for q in sbyid.values():
+        u = u + slot_size(q)
+    for q in sring:
+        u = u + slot_size(q)
+    for h in holes:
+        u = u + slot_size(h)
+    for z in ps:
+        u = u + z.size()
+    for z in pby.values():
+        u = u + z.size()
+    for m in maybe:
+        if m is not None:
+            u = u + m.n
+    mut out: List[Slot] = []
+    t = t + keep_into(out, rows, 500)
+    for q in out:
+        u = u + slot_size(q)
+    print(len(picked), len(spicked), len(holes), len(ps), ring[0].name,
+          len(byname), box.last.name, slot_size(box.slot), len(out), t, u)
+
+# @case scope_rewind_build_ctor
+"""T2: a constructor at the store is built in the long-lived region (its str
+fields copied there, an outer List shared, a nested constructor built there
+too), by append, index, Dict value and field store, into struct, sum and
+protocol containers. A kept record stays one object with its aliases."""
+struct Span:
+    """A range."""
+    lo: int
+    hi: int
+
+struct Hole:
+    """No range."""
+    why: str
+
+    def size(self) -> int:
+        """Reason length."""
+        return len(self.why)
+
+type Where = Span | Hole
+
+struct Tok:
+    """A token."""
+    text: str
+    n: int
+    span: Span
+    at: Where
+    tags: List[str]
+    note: str = "dflt"
+
+    def size(self) -> int:
+        """Text length plus n."""
+        return len(self.text) + self.n
+
+type Item = Tok | Hole
+
+protocol Sized:
+    """Has a size."""
+    def size(self) -> int
+
+struct Box:
+    """A field of struct type."""
+    last: Tok
+
+struct Named:
+    """Nullable str fields and a protocol field."""
+    name: str | None
+    p: Sized
+    tag: str | None = None
+
+task where_size(w: Where) -> int:
+    """A range's width or a reason's length."""
+    match w:
+        case Span(lo, hi):
+            return hi - lo
+        case Hole(why):
+            return len(why)
+    return 0
+
+task fill(mut xs: List[Tok], mut tags: List[str], n: int) -> int:
+    """A called task (per-call region): its constructor stores keep the pass."""
+    for i in range(n):
+        s = f"fill{i}"
+        if i % 5 == 0:
+            xs.append(Tok(s, i, Span(0, i), Hole(s), tags))
+    return len(xs)
+
+task main():
+    """Constructors built long-lived in every destination."""
+    mut tags: List[str] = ["a"]
+    mut toks: List[Tok] = []
+    mut items: List[Item] = []
+    mut sized: List[Sized] = []
+    mut ring: List[Tok] = []
+    for k in range(3):
+        ring.append(Tok("", k, Span(k, k), Hole(""), tags))
+    mut by: Dict[str, Tok] = {}
+    mut box = Box(ring[0])
+    mut named: List[Named] = []
+    mut t = 0
+    for i in range(2000):
+        s = f"t{i}-{i * 7}"
+        t = t + len(s)
+        if i % 50 == 0:
+            m: str | None = None
+            if i % 100 == 0:
+                m = f"m{i}"
+            named.append(Named(m, Hole(s)))
+            named.append(Named(None, ring[0], s))
+        if i % 10 == 0:
+            toks.append(Tok(s, i, Span(i, i + len(s)), Hole(s + "!"), tags))
+            items.append(Hole(f"h{i}"))
+            items.append(Tok(s, 1, Span(0, 1), Span(i, i + 2), tags, "x"))
+            sized.append(Tok(s, 2, Span(1, 1), Hole("y"), tags))
+        j = i % 3
+        ring[j] = Tok(s, j, Span(j, i), Span(0, j), tags)
+        key = f"k{i % 7}"
+        by[key] = Tok(s, i % 7, Span(0, 0), Hole(s), tags)
+        box.last = Tok(s, i, Span(i, i * 2), Hole("b"), tags)
+    tags.append("b")
+    mut first = toks[0]
+    first.n = 4242
+    mut u = 0
+    for tk in toks:
+        u = u + tk.size() + where_size(tk.at) + tk.span.hi - tk.span.lo
+    for it in items:
+        match it:
+            case Tok(text, n, span, at, tg, note):
+                u = u + len(text) + n + where_size(at) + len(note)
+            case Hole(why):
+                u = u + len(why)
+    for z in sized:
+        u = u + z.size()
+    for v in by.values():
+        u = u + v.n + len(v.text)
+    for nm in named:
+        a = nm.name
+        if a is not None:
+            u = u + len(a)
+        b = nm.tag
+        if b is not None:
+            u = u + len(b)
+        u = u + nm.p.size()
+    mut more: List[Tok] = []
+    t = t + fill(more, tags, 40)
+    print(len(toks), toks[0].n, len(toks[5].tags), toks[7].note, ring[2].text,
+          box.last.span.hi, len(by), len(more), len(named), t, u)
+
+# @case scope_rewind_callee_dest
+"""Slice C: a pass hands its root locals to per-call helpers whose stores
+through a `mut` parameter (append, Dict key and value, Set add, field and
+index store, a placed concatenation) keep into the region the pass names:
+the region root's own, a per-call caller's own region, or a forwarded one
+down a chain and a recursion. A helper with stores of its own and stores
+into its destination keeps each in its own region."""
+struct Rec:
+    """A record whose str field a helper rewrites."""
+    name: str
+    hits: int
+
+task cov_add(mut seen: List[str], key: str):
+    """Record `key` once."""
+    for k in seen:
+        if k == key:
+            return
+    seen.append(key)
+
+task put_all(mut xs: List[str], mut d: Dict[str, str], mut s: Set[str],
+             mut r: Rec, i: int):
+    """Every store kind into a `mut` parameter, outside any loop."""
+    xs.append(f"a{i}" + "-" + str(i % 3))
+    d[f"k{i % 50}"] = f"v{i}"
+    s.add(f"s{i % 40}")
+    r.name = f"n{i}" + "!"
+    r.hits = r.hits + 1
+    if len(xs) > 0:
+        xs[0] = f"first{i}"
+
+task mixed(mut xs: List[str], i: int) -> int:
+    """Its own pass keeps into its own root local and into the destination."""
+    mut own: List[str] = []
+    for j in range(3):
+        t = f"o{i}.{j}"
+        own.append(t + "#")
+        xs.append(t + "@")
+    return len(own)
+
+task rec(mut xs: List[str], depth: int):
+    """A recursion forwards the destination."""
+    if depth == 0:
+        return
+    xs.append(f"r{depth}")
+    rec(xs, depth - 1)
+
+task chain2(mut xs: List[str], i: int):
+    """The middle of a chain."""
+    rec(xs, i % 3)
+    cov_add(xs, f"c{i % 5}")
+
+task chain3(mut xs: List[str], i: int):
+    """The head of a chain."""
+    chain2(xs, i)
+
+task fill2(m: int) -> int:
+    """A per-call task whose pass hands its own root locals on."""
+    mut mine: List[str] = []
+    mut d: Dict[str, str] = {}
+    mut s: Set[str] = set()
+    mut r: Rec = Rec("f", 0)
+    mut t: int = 0
+    for i in range(m):
+        t = t + mixed(mine, i)
+        put_all(mine, d, s, r, i)
+        chain3(mine, i)
+    for x in mine:
+        t = t + len(x)
+        if x.endswith("@"):
+            t = t + 1
+    for k in d:
+        t = t + len(k) + len(d[k])
+    for x in s:
+        t = t + len(x)
+    return t + len(mine) + len(d) + len(s) + r.hits + len(r.name)
+
+task main():
+    """A region root's pass hands its root locals to the helpers."""
+    mut xs: List[str] = []
+    mut d: Dict[str, str] = {}
+    mut s: Set[str] = set()
+    mut r: Rec = Rec("start", 0)
+    mut t: int = 0
+    for i in range(3000):
+        tmp = f"tmp{i}"
+        put_all(xs, d, s, r, i)
+        t = t + mixed(xs, i) + len(tmp)
+        chain3(xs, i)
+        if i % 500 == 0:
+            t = t + fill2(40)
+        if len(xs) > 100:
+            keep = xs[len(xs) - 1]
+            xs.clear()
+            xs.append(keep)
+    mut ks: List[str] = []
+    for k in d:
+        ks.append(k)
+    print(len(xs), xs[0], len(d), d["k7"], len(s), r.name, r.hits, t,
+          len(ks))
+
+# @case scope_rewind_callee_records
+"""Slice C2: a helper's record stores through a `mut` parameter keep into the
+region its caller names: a constructor built there (append, index, Dict
+value and field store, a sum container, a forwarding chain), an outer sum
+value whose cell is minted there, and a per-call scanner whose own pass
+builds into its parameter. A per-call helper with its own pass builds into
+its caller's destination and into its own root local alike."""
+struct Span:
+    """A range."""
+    lo: int
+    hi: int
+
+struct Tok:
+    """A token."""
+    text: str
+    n: int
+    span: Span
+
+struct Mark:
+    """No range."""
+    why: str
+
+type Piece = Tok | Mark
+
+struct Box:
+    """A field of struct type."""
+    last: Tok
+
+task push_tok(mut xs: List[Tok], s: str, i: int):
+    """Build a Tok, a nested Span too."""
+    xs.append(Tok(s + "#", i, Span(i, i + len(s))))
+
+task add_piece(mut ps: List[Piece], s: str, i: int):
+    """Build into a sum container."""
+    if i % 2 == 0:
+        ps.append(Mark(s))
+    else:
+        ps.append(Tok(s, i, Span(0, i)))
+
+task put_piece(mut ps: List[Piece], mut p: Piece):
+    """An outer sum value, its cell minted in the destination."""
+    ps.append(p)
+
+task set_slot(mut ring: List[Tok], j: int, s: str):
+    """Overwrite a slot."""
+    ring[j] = Tok(s, j, Span(j, j))
+
+task set_val(mut by: Dict[str, Tok], k: str, s: str, i: int):
+    """Store a Dict value."""
+    by[k] = Tok(s, i, Span(0, 0))
+
+task set_last(mut b: Box, s: str, i: int):
+    """Store a field."""
+    b.last = Tok(s, i, Span(i, i * 2))
+
+task chain(mut xs: List[Tok], s: str, i: int):
+    """Forward the destination."""
+    push_tok(xs, s, i)
+    if i % 3 == 0:
+        xs.append(Tok(s, -i, Span(0, 1)))
+
+task scan(n: int, mut out: List[Tok]) -> int:
+    """A per-call scanner: its own pass builds into its parameter."""
+    mut t: int = 0
+    for i in range(n):
+        src = f"w{i} = {i * 3}"
+        t = t + len(src)
+        if i % 4 == 0:
+            out.append(Tok(src[0:3], i, Span(i, i + 1)))
+    return t
+
+task mid(mut xs: List[Tok], base: int) -> int:
+    """Its own pass builds into the caller's destination and its own local."""
+    mut mine: List[Tok] = []
+    mut t: int = 0
+    for j in range(12):
+        s = f"m{base}.{j}"
+        t = t + len(s)
+        if j % 4 == 0:
+            push_tok(xs, s, base + j)
+            push_tok(mine, s, j)
+    for tk in mine:
+        t = t + tk.n + len(tk.text)
+    return t
+
+task main():
+    """A region root's pass hands its root locals to the helpers."""
+    mut toks: List[Tok] = []
+    mut pieces: List[Piece] = []
+    mut ring: List[Tok] = []
+    for k in range(3):
+        ring.append(Tok("", k, Span(k, k)))
+    mut by: Dict[str, Tok] = {}
+    mut box = Box(ring[0])
+    mut outer: Piece = Mark("outer")
+    mut scanned: List[Tok] = []
+    mut t = 0
+    for i in range(2000):
+        s = f"t{i}-{i * 7}"
+        t = t + len(s)
+        if i % 10 == 0:
+            push_tok(toks, s, i)
+            add_piece(pieces, s, i)
+            chain(toks, s, i)
+        if i % 25 == 0:
+            put_piece(pieces, outer)
+        set_slot(ring, i % 3, s)
+        set_val(by, f"k{i % 7}", s, i)
+        set_last(box, s, i)
+        if i % 400 == 0:
+            t = t + scan(20, scanned) + mid(toks, i)
+    mut direct: List[Tok] = []
+    t = t + scan(9, direct)
+    mut u = 0
+    for tk in toks:
+        u = u + tk.n + len(tk.text) + tk.span.hi - tk.span.lo
+    for p in pieces:
+        match p:
+            case Tok(text, n, span):
+                u = u + len(text) + n + span.hi
+            case Mark(why):
+                u = u + len(why)
+    for v in by.values():
+        u = u + v.n + len(v.text)
+    for tk in scanned:
+        u = u + tk.n + len(tk.text)
+    print(len(toks), toks[0].text, toks[5].span.hi, len(pieces), ring[2].text,
+          len(by), by["k3"].text, box.last.span.hi, len(scanned),
+          scanned[4].text, len(direct), t, u)
+
+# @case scope_rewind_callee_no_dest
+"""Slice C: a call that names no region for a helper's destination. A
+helper with no rewinding loop that hands no destination on keeps straight
+into the arena its call allocates in (put), so a call per op borrows no
+region; one that forwards a destination (put_fwd) or rewinds a loop of its
+own (put_loop) still borrows one."""
+
+task put(mut d: Dict[int, int], mut names: Dict[int, str], mut xs: List[str],
+         k: int):
+    """Stores a word, a placed concatenation and an append, outside any
+    loop."""
+    d[k] = k * 3
+    names[k % 97] = f"n{k}" + "!"
+    xs.append(f"x{k}")
+
+task put_fwd(mut d: Dict[int, int], mut names: Dict[int, str],
+             mut xs: List[str], k: int):
+    """Forwards its destinations to put."""
+    put(d, names, xs, k + 1)
+    d[k] = 1
+
+task put_loop(mut xs: List[str], k: int):
+    """A rewinding loop of its own."""
+    for j in range(3):
+        t = f"t{j}"
+        xs.append(t + str(k))
+
+task fill(mut d: Dict[int, int], mut names: Dict[int, str], mut xs: List[str],
+          n: int) -> int:
+    """A loop over parameters handed in: each call names no region."""
+    for k in range(n):
+        put(d, names, xs, k)
+    return len(d)
+
+task main():
+    """Calls outside a loop name no region either."""
+    mut d: Dict[int, int] = {}
+    mut names: Dict[int, str] = {}
+    mut xs: List[str] = []
+    put(d, names, xs, 1)
+    put_fwd(d, names, xs, 10)
+    put_loop(xs, 5)
+    t = fill(d, names, xs, 5000)
+    print(t, len(xs), len(names), d[1], d[4999], names[3], xs[0],
+          xs[len(xs) - 1])
+
+# @case scope_rewind_method_regions
+"""gitea #1756 S1: a struct method's loop rewinds into the method's own
+per-call region, called directly, through a protocol, through a sum's
+match, as a generic struct's instance and from a lambda; its `mut`
+parameter keeps there too. A method storing into its receiver still
+refuses its caller's loop (Acc.note in main's first loop)."""
+
+protocol Parts:
+    """Has parts."""
+    def parts(self) -> List[str]
+
+struct Cir:
+    """A circle."""
+    r: int
+
+    def parts(self) -> List[str]:
+        """Parts."""
+        mut o: List[str] = []
+        for i in range(self.r):
+            junk = f"junk-{i}" * 3
+            o.append(f"c{i}" + junk[0:1])
+        return o
+
+struct Sq:
+    """A square."""
+    s: int
+
+    def parts(self) -> List[str]:
+        """Parts."""
+        mut o: List[str] = []
+        for i in range(self.s):
+            o.append(f"s{i}-{i}")
+        return o
+
+type Shape = Cir | Sq
+
+struct Acc:
+    """Accumulates."""
+    names: List[str]
+    last: str
+
+    def note(mut self, s: str):
+        """Stores into the receiver."""
+        self.last = s + "!"
+        self.names.append(s + "?")
+
+    def build(self, n: int) -> List[str]:
+        """Kept strings leave through the result."""
+        mut out: List[str] = []
+        for i in range(n):
+            junk = f"junk-{i}-" * 4
+            out.append(f"b{i}" + junk[0:2])
+        return out
+
+    def nest(self, n: int) -> List[str]:
+        """Calls another method per pass."""
+        mut out: List[str] = []
+        for i in range(n):
+            part = self.build(3)
+            out.append(part[i % 3] + str(i))
+        return out
+
+    def collect(self, mut out: List[str], n: int):
+        """Keeps into a `mut` parameter."""
+        for i in range(n):
+            s = f"c{i}"
+            out.append(s + "/" + str(i))
+
+    def depth(self, d: int) -> List[str]:
+        """Recursive."""
+        mut r: List[str] = []
+        for i in range(3):
+            r.append(f"d{d}.{i}")
+        if d > 0:
+            for s in self.depth(d - 1):
+                r.append(s)
+        return r
+
+struct Box[T]:
+    """Generic."""
+    v: T
+
+    def show(self, n: int) -> List[str]:
+        """A generic instance's loop."""
+        mut out: List[str] = []
+        for i in range(n):
+            out.append(f"{i}:" + str(self.v))
+        return out
+
+task via_proto(p: Parts) -> int:
+    """Protocol dispatch."""
+    return len(p.parts()[0])
+
+task via_sum(sh: Shape) -> List[str]:
+    """Sum dispatch by match."""
+    match sh:
+        case Cir(r):
+            return Cir(r).parts()
+        case Sq(w):
+            return Sq(w).parts()
+    return []
+
+task main():
+    """Caller loops over every way in."""
+    mut a = Acc([], "")
+    for k in range(200):
+        tmp = f"t{k}" + "x" * (k % 5)
+        a.note(tmp)
+    mut total = 0
+    mut kept: List[str] = []
+    for k in range(200):
+        bs = a.build(10)
+        total += len(bs[9])
+        ns = a.nest(5)
+        kept.append(ns[k % 5])
+    mut out: List[str] = []
+    a.collect(out, 300)
+    mut keep: List[str] = []
+    for k in range(20):
+        for s in a.depth(3):
+            keep.append(s)
+    mut pc = 0
+    mut sh: List[Shape] = [Cir(4), Sq(3)]
+    for k in range(100):
+        pc += via_proto(Cir(k % 4 + 1)) + via_proto(Sq(k % 3 + 1))
+        pc += len(via_sum(sh[k % 2])[0])
+    b = Box[int](7)
+    xs = b.show(50)
+    f: (int) -> List[str] = lambda k: a.build(k)
+    ys = f(40)
+    print(len(a.names), a.names[199], a.last, total, len(kept), kept[0],
+          kept[199], len(out), out[299], len(keep), keep[len(keep) - 1], pc,
+          xs[49], ys[39])
+
+# @case scope_rewind_method_async_slot
+"""gitea #1756 S1: a protocol slot one implementation parks in runs every
+implementation natively as a task of its own, so Fast.grow, which never
+parks, gets no per-call region: its loop keeps nothing a C frame would
+have to wrap."""
+import time
+protocol Tagger:
+    """Grows tags."""
+    def grow(mut self, n: int) -> List[str]
+
+struct Slow:
+    """Parks."""
+    tag: str
+
+    def grow(mut self, n: int) -> List[str]:
+        """Sleeps once."""
+        time.sleep(1)
+        return [self.tag]
+
+struct Fast:
+    """Never parks; its loop keeps into a local."""
+    tag: str
+
+    def grow(mut self, n: int) -> List[str]:
+        """Builds n entries."""
+        mut out: List[str] = []
+        for i in range(n):
+            junk = f"j{i}-" * 4
+            out.append(junk[0:3] + self.tag)
+        return out
+
+task main():
+    """Dispatches through the slot in a loop."""
+    mut ts: List[Tagger] = [Slow("s"), Fast("f")]
+    mut keep: List[str] = []
+    for k in range(20):
+        mut t = ts[k % 2]
+        xs = t.grow(k % 5 + 1)
+        keep.append(xs[len(xs) - 1])
+    print(len(keep), keep[0], keep[1], keep[19])
+
+# @case scope_rewind_method_async_slot_by_ctype
+"""gitea #1756 S1: Fast is no Tagger (no label), but its grow matches the
+slot by name and ctypes, which is what puts a method in the async
+dispatch's switch: it gets no per-call region either."""
+import time
+protocol Tagger:
+    """Grows tags."""
+    def grow(mut self, n: int) -> List[str]
+    def label(self) -> str
+
+struct Slow:
+    """Parks."""
+    tag: str
+
+    def grow(mut self, n: int) -> List[str]:
+        """Sleeps once."""
+        time.sleep(1)
+        return [self.tag]
+
+    def label(self) -> str:
+        """Label."""
+        return self.tag
+
+struct Fast:
+    """Never parks; not a Tagger (no label)."""
+    tag: str
+
+    def grow(mut self, n: int) -> List[str]:
+        """Builds n entries."""
+        mut out: List[str] = []
+        for i in range(n):
+            junk = f"j{i}-" * 4
+            out.append(junk[0:3] + self.tag)
+        return out
+
+task main():
+    """Dispatches through the slot in a loop and calls Fast directly."""
+    mut ts: List[Tagger] = [Slow("s"), Slow("t")]
+    mut keep: List[str] = []
+    for k in range(20):
+        mut t = ts[k % 2]
+        xs = t.grow(k % 5 + 1)
+        keep.append(xs[len(xs) - 1])
+    mut f = Fast("f")
+    for k in range(5):
+        ys = f.grow(k + 1)
+        keep.append(ys[len(ys) - 1])
+    print(len(keep), keep[0], keep[1], keep[19], keep[24])

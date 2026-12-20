@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# velo_load_ctl: the rules of the load governor apps-velo/velo_load.velo
+# (gitea #1713): a request and when it has ended, the target the live
+# requests combine to, and the damped step that sizes the burners. Every
+# reading arrives as an argument (the time, the load, the /proc root), so
+# the tests drive it with a fake clock, a fake load and a fixture /proc.
+#
+# The model: the kernel's 1-minute load average decays by 1884/2048 every
+# 5 s sample and adds the runnable count. A busy burner is always runnable,
+# so the governor, ticking at the same period, keeps the same average of
+# its own burner count; the load less that share is the other work's, and
+# the burners asked are the target less the other work's load. With the
+# share modelled there is no loop through the governor's own burners to
+# oscillate on.
+"""velo_load_ctl: load requests, their combined target and the burner step."""
+
+import fs
+
+# The kernel's per-sample decay of the 1-minute load average (EXP_1 /
+# FIXED_1).
+const decay: float = 0.919921875
+# The governor's tick: the kernel's load sample period.
+const tick_s: int = 5
+# A change waits until it has been asked for this many ticks running (a
+# shrink of more than one burner happens at once).
+const grow_ticks: int = 2
+# Within this much of the target the bias integrates the error, by this
+# gain a tick (about a 100 s time constant: slower than the average it
+# corrects, so it cannot ring with it).
+const settle_band: float = 3.0
+const bias_gain: float = 0.05
+# The longest TTL a request may have (12 h), and the default (30 min).
+const ttl_max_s: int = 43200
+const ttl_default_s: int = 1800
+# The load factors a request may ask (files keep two decimals).
+const factor_min: float = 0.01
+const factor_max: float = 4.0
+
+
+struct Request:
+    """A load request: its number, the load factor (a multiple of nproc),
+    who asked, the owner's pid and start time (pid 0: no owner, only the
+    TTL ends it), and when it was made and expires (epoch seconds)."""
+    number: int
+    factor: float
+    who: str
+    pid: int
+    start: int
+    at: int
+    expires: int
+
+
+struct Ctl:
+    """The control state: the burners running, the model of their share
+    of the 1-minute load, the ticks a change has been asked for (a grow
+    counting up, a shrink down), the burner generation (each change of
+    the count takes the next), the other work's load as last estimated,
+    and the bias the error near the target has integrated."""
+    burners: int
+    own: float
+    asking: int
+    gen: int
+    other: float
+    bias: float
+
+
+struct Reading:
+    """What the box reads: the 1-minute load average (-1.0 unread) and the
+    CPU pressure, the share of the last 10 s some task waited for a CPU
+    (-1.0 unread)."""
+    load1: float
+    psi10: float
+
+
+task fresh_ctl() -> Ctl:
+    """The state of a governor that has just started: no burners."""
+    return Ctl(0, 0.0, 0, 0, 0.0, 0.0)
+
+
+task step(c: Ctl, load1: float, target: float, nproc: int) -> Ctl:
+    """One tick. `load1` is the 1-minute load just read, `target` the load
+    the live requests ask (0.0 for none). The burners that ran the last tick
+    join the own-share model, the rest of the load is the other work's, and
+    the burners asked are the target less that, plus the bias, within
+    0..nproc. Near the target the bias integrates the error past half a
+    burner (what the lag of the average leaves while other work trends).
+    A change of more than one burner down happens at once, as does a stop;
+    any other change once asked for `grow_ticks` ticks running, a grow by
+    at most a quarter of nproc (at least 2) a tick."""
+    own: float = c.own * decay + float(c.burners) * (1.0 - decay)
+    other: float = max(0.0, load1 - own)
+    err: float = target - load1
+    mut bias: float = 0.0
+    if target > 0.0:
+        bias = c.bias
+        # Half a burner of error is what whole burners leave: integrating
+        # it would only flip the count back and forth.
+        if abs(err) < settle_band and abs(err) > 0.5:
+            lim: float = float(max(2, nproc // 8))
+            past: float = err - 0.5 if err > 0.0 else err + 0.5
+            bias = min(lim, max(0.0 - lim, bias + bias_gain * past))
+    mut want: int = 0
+    if target > 0.0:
+        want = min(nproc, max(0, round(target - other + bias)))
+    if want == c.burners:
+        return Ctl(want, own, 0, c.gen, other, bias)
+    if want == 0 or want < c.burners - 1:
+        return Ctl(want, own, 0, c.gen + 1, other, bias)
+    # Ticks asking more count up, ticks asking fewer down: a turn starts over.
+    asking: int = (max(0, c.asking) + 1) if want > c.burners else (min(0, c.asking) - 1)
+    if abs(asking) < grow_ticks:
+        return Ctl(c.burners, own, asking, c.gen, other, bias)
+    n: int = want if want < c.burners else min(want, c.burners + max(2, nproc // 4))
+    return Ctl(n, own, asking if n != want else 0, c.gen + 1, other, bias)
+
+
+task target_of(reqs: List[Request], nproc: int) -> float:
+    """The load the requests ask: the LARGEST factor times nproc (requests
+    combine as their maximum, never their sum); 0.0 for none."""
+    mut f: float = 0.0
+    for r in reqs:
+        f = max(f, r.factor)
+    return f * float(nproc)
+
+
+task int_of(s: str) -> int:
+    """`s` as an int, -1 when it is not one."""
+    match int(s.strip()):
+        case ValueError(m, c):
+            return -1
+        case n:
+            return n
+
+
+task float_of(s: str) -> float:
+    """`s` as a float, -1.0 when it is not one."""
+    match float(s.strip()):
+        case ValueError(m, c):
+            return -1.0
+        case x:
+            return x
+
+
+task read_or_empty(p: str) -> str:
+    """The file `p`, "" when it cannot be read."""
+    match fs.read_file(p):
+        case IoError(ep, code):
+            return ""
+        case text:
+            return text
+
+
+task stat_fields(proc: str, pid: str) -> List[str]:
+    """The fields of `<proc>/<pid>/stat` after the command name (the
+    first is the state, field 3), empty when there is no such process.
+    The name is the text up to the LAST `)`: it may hold spaces and
+    parentheses."""
+    text: str = read_or_empty(proc + "/" + pid + "/stat")
+    at: int = text.rfind(")")
+    if at < 0:
+        return []
+    return text[at + 1:].strip().split(" ")
+
+
+task proc_start(proc: str, pid: int) -> int:
+    """The start time of process `pid` (field 22 of its stat, in clock
+    ticks since boot), -1 when there is no such process."""
+    if pid <= 0:
+        return -1
+    f: List[str] = stat_fields(proc, str(pid))
+    return int_of(f[19]) if len(f) > 19 else -1
+
+
+task owner_alive(proc: str, pid: int, start: int) -> bool:
+    """Whether a request's owner still runs: no owner (pid 0) always does;
+    otherwise the process `pid` must exist, not a zombie, with the start
+    time recorded at the request, since pids are reused."""
+    if pid == 0:
+        return True
+    f: List[str] = stat_fields(proc, str(pid))
+    if start < 0 or len(f) < 20 or f[0] == "Z" or f[0] == "X":
+        return False
+    return int_of(f[19]) == start
+
+
+task request_live(r: Request, now: int, proc: str) -> bool:
+    """Whether `r` still stands at `now`: before its expiry, and its owner
+    alive."""
+    return now < r.expires and owner_alive(proc, r.pid, r.start)
+
+
+task live_requests(reqs: List[Request], now: int, proc: str) -> List[Request]:
+    """The requests of `reqs` that still stand."""
+    mut out: List[Request] = []
+    for r in reqs:
+        if request_live(r, now, proc):
+            out.append(r)
+    return out
+
+
+task read_box(proc: str) -> Reading:
+    """The 1-minute load from `<proc>/loadavg` and the `some avg10` CPU
+    pressure from `<proc>/pressure/cpu`, each -1.0 when unread."""
+    la: List[str] = read_or_empty(proc + "/loadavg").split(" ")
+    load1: float = float_of(la[0]) if la[0] != "" else -1.0
+    mut psi: float = -1.0
+    for line in read_or_empty(proc + "/pressure/cpu").split("\n"):
+        if line.startswith("some "):
+            for w in line.split(" "):
+                if w.startswith("avg10="):
+                    psi = float_of(w[6:])
+    return Reading(load1, psi)
+
+
+task nproc_of(proc: str) -> int:
+    """The CPUs: the `cpu<N>` lines of `<proc>/stat` (at least 1)."""
+    mut n: int = 0
+    for line in read_or_empty(proc + "/stat").split("\n"):
+        if line.startswith("cpu") and len(line) > 3 and line[3:4].isdigit():
+            n += 1
+    return max(1, n)
+
+
+task field(text: str, key: str) -> str:
+    """The value of `key=` in the key=value lines `text`, "" without it."""
+    for line in text.split("\n"):
+        if line.startswith(key + "="):
+            return line[len(key) + 1:]
+    return ""
+
+
+task word_field(text: str, key: str) -> str:
+    """The value of `key ` in the `key value` lines `text` (landq's
+    files), "" without it."""
+    for line in text.split("\n"):
+        if line.startswith(key + " "):
+            return line[len(key) + 1:].strip()
+    return ""
+
+
+task landing_holds(request: str, state: str, box: str) -> bool:
+    """Whether a landq request (its `request` and `state` files) is a
+    landing ladder's lease granted on `box`: the governor stands its
+    burners down for it."""
+    return word_field(request, "kind") == "landing" and word_field(state, "state") == "granted" and word_field(state, "box") == box
+
+
+task request_text(r: Request) -> str:
+    """A request as its file's lines (the number is the file's name)."""
+    return f"factor={r.factor:.2f}\nwho={r.who}\npid={r.pid}\nstart={r.start}\nat={r.at}\nexpires={r.expires}\n"
+
+
+task request_of(number: int, text: str) -> Request:
+    """The request of file `number` holding `text`; a file that does not
+    parse reads as one already expired (expires 0)."""
+    f: float = float_of(field(text, "factor"))
+    e: int = int_of(field(text, "expires"))
+    pid: int = int_of(field(text, "pid"))
+    if f <= 0.0 or e < 0 or pid < 0:
+        return Request(number, 0.0, field(text, "who"), 0, 0, 0, 0)
+    return Request(number, f, field(text, "who"), pid, int_of(field(text, "start")), int_of(field(text, "at")), e)
+
+
+task parse_ttl(s: str) -> int:
+    """A TTL `<n>`, `<n>s`, `<n>m` or `<n>h` in seconds, -1 when it is not
+    one or not within 1 s..`ttl_max_s`."""
+    if s == "":
+        return -1
+    mut unit: int = 1
+    mut digits: str = s
+    last: str = s[len(s) - 1:]
+    if last == "s" or last == "m" or last == "h":
+        digits = s[:len(s) - 1]
+        unit = 60 if last == "m" else (3600 if last == "h" else 1)
+    if digits == "" or not digits.isdigit():
+        return -1
+    n: int = int_of(digits)
+    if n < 1 or n * unit > ttl_max_s:
+        return -1
+    return n * unit
+
+
+task parse_factor(s: str) -> float:
+    """A load factor from `factor_min` to `factor_max`, -1.0 when `s` is
+    not one."""
+    f: float = float_of(s)
+    return f if f >= factor_min and f <= factor_max else -1.0
+
+
+task status_text(c: Ctl, r: Reading, target: float, nproc: int, cap: int, now: int, paused: str) -> str:
+    """The governor's status file (key=value lines), rewritten each tick:
+    the board and `velo-load status` read it. `paused` names what stands
+    the burners down ("-" for nothing)."""
+    return f"at={now}\nnproc={nproc}\ncap={cap}\npaused={paused}\ntarget={target:.2f}\nload1={r.load1:.2f}\nother={c.other:.2f}\nbias={c.bias:.2f}\nburners={c.burners}\npsi10={r.psi10:.2f}\n"
+
+
+task duration_text(s: int) -> str:
+    """`s` seconds as `<h>h<m>m`, `<m>m<s>s` or `<s>s`."""
+    if s >= 3600:
+        return f"{s // 3600}h{(s % 3600) // 60}m"
+    if s >= 60:
+        return f"{s // 60}m{s % 60}s"
+    return f"{s}s"
+
+
+task request_line(r: Request, now: int) -> str:
+    """One request as `status` lists it."""
+    owner: str = "no owner" if r.pid == 0 else f"owner pid {r.pid}"
+    return f"  {r.number} {r.who} {r.factor:.2f} ({owner}, expires in {duration_text(max(0, r.expires - now))})"

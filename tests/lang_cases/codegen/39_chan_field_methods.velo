@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; velo_case("codegen", name) and every
+# tool search the whole directory, and a case name must be unique across
+# it). Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_*.c. This file: send / recv / close on a Chan
+# FIELD of `self` inside a struct METHOD (the whole struct stays native).
+
+# @case chan_field_method_send_recv
+"""A method sends through `self.ch` and another receives through it, called
+from a task. The queue is FIFO: 7, 9 in; 7 comes out of the field read in
+main, 9 out of the method. 7 * 10 + 9 = 79."""
+
+struct Box:
+    """Holds the channel."""
+    ch: Chan[int]
+
+    def push(self, v: int) -> int:
+        """Send through the field."""
+        send(self.ch, v)
+        return v
+
+    def pull(self) -> int:
+        """Receive through the field."""
+        x: int = recv(self.ch)
+        return x
+
+task main() -> int:
+    """Push twice, drain once directly and once through the method."""
+    b: Box = Box(Chan(4))
+    b.push(7)
+    b.push(9)
+    first: int = recv(b.ch)
+    second: int = b.pull()
+    return first * 10 + second
+
+# @case chan_field_method_parks_twice
+"""One method with two receive parks on the same field, a send between them.
+The channel holds 3 and 4; the method echoes each, offset by 100, onto the
+second channel. Out: 103 then 104, summed with the returned 3 + 4: 214."""
+
+struct Relay:
+    """An input and an output channel."""
+    a: Chan[int]
+    b: Chan[int]
+
+    def hop(self) -> int:
+        """recv, send, recv, send: two parks, one frame."""
+        x: int = recv(self.a)
+        send(self.b, x + 100)
+        y: int = recv(self.a)
+        send(self.b, y + 100)
+        return x + y
+
+task main() -> int:
+    """Pre-load the input, run the hop, read the echoes."""
+    r: Relay = Relay(Chan(4), Chan(4))
+    send(r.a, 3)
+    send(r.a, 4)
+    h: int = r.hop()
+    u: int = recv(r.b)
+    v: int = recv(r.b)
+    return h + u + v
+
+# @case chan_field_method_two_fields
+"""A struct with TWO channel fields; each method touches a different one, so
+a swapped field read would change the answer. `lo` carries 1, 2; `hi` carries
+10, 20. take_lo + take_hi + take_lo = 1 + 10 + 2 = 13, then 20 left on hi
+(read directly) and 13 * 100 + 20 = 1320."""
+
+struct Duo:
+    """Two independent channels."""
+    lo: Chan[int]
+    hi: Chan[int]
+
+    def take_lo(self) -> int:
+        """Receive from the first field."""
+        x: int = recv(self.lo)
+        return x
+
+    def take_hi(self) -> int:
+        """Receive from the second field."""
+        x: int = recv(self.hi)
+        return x
+
+task main() -> int:
+    """Load both, interleave the takes."""
+    d: Duo = Duo(Chan(4), Chan(4))
+    send(d.lo, 1)
+    send(d.lo, 2)
+    send(d.hi, 10)
+    send(d.hi, 20)
+    a: int = d.take_lo()
+    b: int = d.take_hi()
+    c: int = d.take_lo()
+    rest: int = recv(d.hi)
+    return (a + b + c) * 100 + rest
+
+# @case chan_field_method_recv_loop
+"""A receive inside a `while` in a method: each pass re-reads `self.ch` and
+parks if it is empty. 1 + 2 + 3 + 4 + 5 = 15, left over 6 read directly:
+15 * 10 + 6 = 156."""
+
+struct Bin:
+    """Holds the channel."""
+    ch: Chan[int]
+
+    def drain(self, n: int) -> int:
+        """Sum the next n values."""
+        s: int = 0
+        i: int = 0
+        while i < n:
+            v: int = recv(self.ch)
+            s += v
+            i += 1
+        return s
+
+task main() -> int:
+    """Six values in, drain five."""
+    b: Bin = Bin(Chan(8))
+    mut k: int = 1
+    while k <= 6:
+        send(b.ch, k)
+        k += 1
+    s: int = b.drain(5)
+    left: int = recv(b.ch)
+    return s * 10 + left
+
+# @case chan_field_method_bounded_send_parks
+"""A method SENDS through a field of a cap-1 channel, so every send after the
+first parks until the consumer takes one. The consumer is a spawned task
+holding the same channel. 0 + 1 + 4 + 9 + 16 + 25 = 55 received, 6 returned
+by the method: 55 * 10 + 6 = 556."""
+
+struct Src:
+    """A bounded channel."""
+    out: Chan[int]
+
+    def produce(self, n: int) -> int:
+        """Send n squares; parks while the channel is full."""
+        i: int = 0
+        while i < n:
+            send(self.out, i * i)
+            i += 1
+        return n
+
+task consumer(c: Chan[int], n: int) -> int:
+    """Sum n values."""
+    s: int = 0
+    i: int = 0
+    while i < n:
+        v: int = recv(c)
+        s += v
+        i += 1
+    return s
+
+task main() -> int:
+    """Produce through the method while the consumer drains."""
+    s: Src = Src(Chan(1))
+    mut total: int = 0
+    mut made: int = 0
+    with Domain() as d:
+        f = spawn consumer(s.out, 6) inside d
+        made = s.produce(6)
+        total = await f
+    return total * 10 + made
+
+# @case chan_field_method_closed_drain
+"""Close a field channel, then receive: queued values still drain after the
+close (7, 8), and the receive past them faults "channel closed" on both
+backends (exit 1)."""
+
+struct Box:
+    """Holds the channel."""
+    ch: Chan[int]
+
+    def shut(self):
+        """Close through the field."""
+        close(self.ch)
+
+    def take(self) -> int:
+        """Receive through the field."""
+        x: int = recv(self.ch)
+        return x
+
+task main() -> int:
+    """Two values, close, three receives: the third faults."""
+    b: Box = Box(Chan(4))
+    send(b.ch, 7)
+    send(b.ch, 8)
+    b.shut()
+    x: int = b.take()
+    y: int = b.take()
+    print(x * 10 + y)
+    z: int = b.take()
+    print(z)
+    return 0
+
+# @case chan_field_method_reassigned_field
+"""The field is REASSIGNED while a child is parked in a method receive on it:
+the child holds its OWN copy of the struct (shared channel pointer), so it
+keeps waiting on the OLD channel. The parent rebinds `b.ch`, sends 7 on the
+new channel (the child must not see it) and 9 on the old one: the child
+returns 9, not 7. A native receive that re-read the PARENT's field after
+resume would return 7."""
+import time
+struct Box:
+    """Holds the channel."""
+    ch: Chan[int]
+
+    def pull(self) -> int:
+        """Receive through the field."""
+        x: int = recv(self.ch)
+        return x
+
+task waiter(b: Box) -> int:
+    """Park in the method."""
+    return b.pull()
+
+task main() -> int:
+    """Rebind after the child parked."""
+    old: Chan[int] = Chan(2)
+    fresh: Chan[int] = Chan(2)
+    mut b: Box = Box(old)
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn waiter(b) inside d
+        time.sleep(10)
+        b.ch = fresh
+        send(fresh, 7)
+        time.sleep(10)
+        send(old, 9)
+        r = await f
+    return r
+
+# @case chan_field_method_after_join
+"""A struct that CARRIES a channel built inline (`Src(Chan(2))`) is freed by
+the task's channel pool, which outlives the Domain's join here: a receive
+through the field after the block reads the live cell: 5 then 1."""
+
+struct Src:
+    """Holds the channel."""
+    out: Chan[int]
+
+task work(n: int) -> int:
+    """A trivial child."""
+    return n
+
+task main() -> int:
+    """Build, join, then receive through the field."""
+    s: Src = Src(Chan(2))
+    send(s.out, 5)
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn work(1) inside d
+        r = await f
+    got: int = recv(s.out)
+    print(got)
+    return r
+
+# @case borrow_chan_field_assign_after_join
+"""A parking callee assigns a fresh Chan to a field of its `mut` struct
+argument and uses it after a Domain join inside the callee. The struct
+crosses by the frame borrow (gitea #967), so the Chan lives in the
+caller's pool. Result 51."""
+
+struct Src:
+    """Holds the channel."""
+    out: Chan[int]
+
+task work(n: int) -> int:
+    """A trivial child."""
+    return n
+
+task go(mut s: Src) -> int:
+    """Rebind the field, join, then receive through it."""
+    s.out = Chan(2)
+    send(s.out, 5)
+    mut r: int = 0
+    with Domain() as d:
+        f = spawn work(1) inside d
+        r = await f
+    got: int = recv(s.out)
+    return got * 10 + r
+
+task main() -> int:
+    """Run it."""
+    mut s: Src = Src(Chan(1))
+    return go(s)

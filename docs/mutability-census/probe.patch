@@ -1,0 +1,906 @@
+diff --git a/src/velo/lang/typecheck.c b/src/velo/lang/typecheck.c
+index 8d45b760..3a7c0de9 100644
+--- a/src/velo/lang/typecheck.c
++++ b/src/velo/lang/typecheck.c
+@@ -1610,6 +1610,10 @@ typecheck_run(const velo_ast_node_t *program, velo_lang_eval_diag_t *diag,
+      * checked, so the transitive half reads each callee's recorded body. */
+     VELO_CHECKSTATS_BEGIN(VELO_CHECKSTATS_DUNDER_RO);
+     tc_check_dunder_readonly(&tc, program);
++    {
++        void tc_mutprobe(tc_t *tc, const velo_ast_node_t *program);
++        tc_mutprobe(&tc, program);
++    }
+     VELO_CHECKSTATS_END(VELO_CHECKSTATS_DUNDER_RO);
+     /* A TlsContext moved into a task that frees it is not used again (gitea
+      * #460, DEC-460-1 (b)): it reads every callee's recorded body. */
+diff --git a/src/velo/lang/typecheck_dunder.c b/src/velo/lang/typecheck_dunder.c
+index 3821cab9..6669cca4 100644
+--- a/src/velo/lang/typecheck_dunder.c
++++ b/src/velo/lang/typecheck_dunder.c
+@@ -459,3 +459,886 @@ tc_check_dunder_readonly(tc_t *tc, const velo_ast_node_t *program)
+     }
+     free((void *)w.seen);
+ }
++
++/* ===================================================================== */
++/* gitea #802 THROWAWAY census probe (never committed).                    */
++/* VELO_MUTPROBE=fail   -> tc_fail at the first door site                    */
++/* VELO_MUTPROBE=report -> append every site to $VELO_MUTPROBE_LOG          */
++/* ===================================================================== */
++#include <stdio.h>
++
++#include "velo/lang/slot.h"
++
++typedef struct {
++    const char *name;
++    uint32_t len;
++    bool mut;
++    bool taint;
++    bool decl; /* declared `mut` (or a mut param / mut self) */
++    char alias; /* '1'/'2': bound eagerly-refused; report lazily at mutation */
++    char kind; /* L local, P param, S self, F for-var, C capture */
++} mp_sym_t;
++
++typedef struct {
++    tc_t *tc;
++    const velo_ast_node_t *program;
++    const velo_ast_node_t *decl;
++    const velo_ast_node_t *owner;
++    mp_sym_t *syms;
++    size_t n;
++    size_t cap;
++    ro_t ro;
++    FILE *log;
++    bool fail;
++    bool done;
++    const velo_ast_node_t *spawn_call;
++    bool owner_mode;
++    bool subj_frozen;
++} mp_t;
++
++static mp_sym_t *
++mp_find(mp_t *p, const char *name, uint32_t len)
++{
++    for (size_t i = p->n; i > 0; i--) {
++        mp_sym_t *s = &p->syms[i - 1];
++        if (s->len == len && memcmp(s->name, name, len) == 0) {
++            return s;
++        }
++    }
++    return NULL;
++}
++
++static mp_sym_t *
++mp_define(mp_t *p, const char *name, uint32_t len, bool mut, bool taint,
++          char kind)
++{
++    if (p->n == p->cap) {
++        size_t nc = p->cap ? p->cap * 2 : 64;
++        mp_sym_t *ns = realloc(p->syms, nc * sizeof *ns);
++        if (ns == NULL) {
++            return NULL;
++        }
++        p->syms = ns;
++        p->cap = nc;
++    }
++    mp_sym_t *s = &p->syms[p->n++];
++    s->name = name;
++    s->len = len;
++    s->mut = mut;
++    s->taint = taint;
++    s->alias = 0;
++    s->decl = mut;
++    s->kind = kind;
++    return s;
++}
++
++static bool
++mp_proto_mutable(const velo_ast_node_t *pd)
++{
++    if (pd == NULL || pd->kind != VELO_AST_PROTOCOL_DECL || pd->b == NULL) {
++        return true;
++    }
++    for (size_t i = 0; i < pd->b->items.count; i++) {
++        const velo_ast_node_t *m = pd->b->items.items[i];
++        if (m != NULL && m->items.count > 0 && m->items.items[0] != NULL &&
++            m->items.items[0]->flag) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool
++mp_is_ref(const velo_lang_type_t *t)
++{
++    if (t == NULL) {
++        return false;
++    }
++    if (velo_lang_type_is_extern_handle(t)) {
++        return false;
++    }
++    if (t->kind == VELO_LT_PROTOCOL) {
++        return mp_proto_mutable(t->sdecl);
++    }
++    if (ro_is_shared(t) || t->kind == VELO_LT_VAR) {
++        return true;
++    }
++    if (t->kind == VELO_LT_TUPLE) {
++        for (uint32_t i = 0; i < t->nelems; i++) {
++            if (mp_is_ref(t->elems[i])) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++static bool
++mp_ty_ref(type_t t)
++{
++    switch (t.kind) {
++    case TY_LIST:
++    case TY_DICT:
++    case TY_SET:
++    case TY_STRUCT:
++    case TY_PROTOCOL:
++    case TY_SUM:
++    case TY_ARRAY:
++    case TY_VAR:
++        return true;
++    case TY_TUPLE:
++        for (uint32_t i = 0; i < t.nelems; i++) {
++            if (t.elems != NULL && mp_ty_ref(*t.elems[i])) {
++                return true;
++            }
++        }
++        return false;
++    default:
++        return false;
++    }
++}
++
++/* Does a value of @p t hold a reference-typed value inside it (a nested
++ * container or a struct with a reference field)? -> deepcopy territory. */
++static bool
++mp_has_interior(mp_t *p, const velo_lang_type_t *t)
++{
++    if (t == NULL) {
++        return false;
++    }
++    switch (t->kind) {
++    case VELO_LT_LIST:
++    case VELO_LT_SET:
++        return mp_is_ref(t->elem);
++    case VELO_LT_DICT:
++        return mp_is_ref(t->elem) || mp_is_ref(t->key);
++    case VELO_LT_TUPLE:
++        return mp_is_ref(t);
++    case VELO_LT_STRUCT:
++    case VELO_LT_SUM:
++    case VELO_LT_PROTOCOL: {
++        const velo_ast_node_t *sd = t->sdecl;
++        if (sd == NULL || sd->kind != VELO_AST_STRUCT_DECL) {
++            return true; /* sum / protocol: conservatively yes */
++        }
++        uint16_t saved = p->tc->cur_mod;
++        p->tc->cur_mod = sd->mod_id;
++        bool r = false;
++        for (size_t i = 0; i < sd->items.count && !r; i++) {
++            const velo_ast_node_t *f = sd->items.items[i];
++            if (f != NULL && f->kind == VELO_AST_FIELD) {
++                r = mp_ty_ref(tc_field_type(p->tc, f));
++            }
++        }
++        p->tc->cur_mod = saved;
++        return r;
++    }
++    default:
++        return false;
++    }
++}
++
++static const velo_ast_node_t *
++mp_chain_root(const velo_ast_node_t *n, int *depth)
++{
++    int d = 0;
++    while (n != NULL && ((n->kind == VELO_AST_ATTR &&
++                          n->aux != VELO_AST_ATTR_MODULE_MEMBER) ||
++                         n->kind == VELO_AST_INDEX)) {
++        n = n->a;
++        d++;
++    }
++    if (depth != NULL) {
++        *depth = d;
++    }
++    return n != NULL && n->kind == VELO_AST_IDENT ? n : NULL;
++}
++
++/* The origin when @p e (a reference value) is reached from an IMMUTABLE
++ * binding, or through a shallow-shared interior of a tainted mut local. */
++static mp_sym_t *mp_inner(mp_t *p, const velo_ast_node_t *e);
++
++static mp_sym_t *
++mp_rooted_at(mp_t *p, const velo_ast_node_t *e, int extra)
++{
++    int d = 0;
++    const velo_ast_node_t *r = mp_chain_root(e, &d);
++    if (r == NULL) {
++        return NULL;
++    }
++    mp_sym_t *s = mp_find(p, r->text, r->text_len);
++    if (s == NULL) {
++        return NULL;
++    }
++    if (!s->mut) {
++        return s;
++    }
++    if (s->taint && d + extra >= 1) {
++        return s;
++    }
++    return NULL;
++}
++
++static mp_sym_t *
++mp_rooted(mp_t *p, const velo_ast_node_t *e)
++{
++    if (e == NULL || !mp_is_ref(e->rtype)) {
++        return NULL;
++    }
++    switch (e->kind) {
++    case VELO_AST_IDENT:
++    case VELO_AST_ATTR:
++    case VELO_AST_INDEX:
++        if (e->kind == VELO_AST_ATTR && e->aux == VELO_AST_ATTR_MODULE_MEMBER) {
++            return NULL;
++        }
++        return mp_rooted_at(p, e, 0);
++    case VELO_AST_COND: {
++        mp_sym_t *s = mp_rooted(p, e->b);
++        return s != NULL ? s : mp_rooted(p, e->c);
++    }
++    case VELO_AST_CALL:
++        if (e->items.count > 0 &&
++            (e->aux == VELO_AST_CALL_BUILTIN_DICT_GET)) {
++            return mp_rooted_at(p, e->items.items[0], 1);
++        }
++        if (e->items.count > 0 &&
++            (e->aux == VELO_AST_CALL_BUILTIN_TENSOR_RESHAPE ||
++             e->aux == VELO_AST_CALL_BUILTIN_TENSOR_TRANSPOSE ||
++             e->aux == VELO_AST_CALL_BUILTIN_TENSOR_SLICE)) {
++            const velo_ast_node_t *recv = velo_ast_view_recv(e);
++            return recv != NULL ? mp_rooted_at(p, recv, 0) : NULL;
++        }
++        return NULL;
++    default:
++        return NULL;
++    }
++}
++
++/* A FRESH spine whose interior is shared with an immutable (or tainted)
++ * origin: a literal / constructor / slice holding a rooted value. */
++static mp_sym_t *
++mp_inner(mp_t *p, const velo_ast_node_t *e)
++{
++    if (e == NULL) {
++        return NULL;
++    }
++    switch (e->kind) {
++    case VELO_AST_LIST:
++    case VELO_AST_SET:
++    case VELO_AST_TUPLE:
++    case VELO_AST_DICT:
++        for (size_t i = 0; i < e->items.count; i++) {
++            mp_sym_t *s = mp_rooted(p, e->items.items[i]);
++            if (s == NULL) {
++                s = mp_inner(p, e->items.items[i]);
++            }
++            if (s != NULL) {
++                return s;
++            }
++        }
++        return NULL;
++    case VELO_AST_IDENT: {
++        mp_sym_t *s = mp_find(p, e->text, e->text_len);
++        return s != NULL && s->mut && s->taint ? s : NULL;
++    }
++    case VELO_AST_SLICE:
++        if (e->a != NULL && mp_has_interior(p, e->a->rtype)) {
++            mp_sym_t *s = mp_rooted(p, e->a);
++            return s != NULL ? s : mp_inner(p, e->a);
++        }
++        return NULL;
++    case VELO_AST_COMPREHENSION:
++        if (mp_is_ref(e->a != NULL ? e->a->rtype : NULL) && e->c != NULL) {
++            mp_sym_t *s = mp_rooted(p, e->c);
++            return s != NULL ? s : mp_inner(p, e->c);
++        }
++        return NULL;
++    case VELO_AST_COND: {
++        mp_sym_t *s = mp_rooted(p, e->b);
++        if (s == NULL) {
++            s = mp_inner(p, e->b);
++        }
++        if (s == NULL) {
++            s = mp_rooted(p, e->c);
++        }
++        return s != NULL ? s : mp_inner(p, e->c);
++    }
++    case VELO_AST_CALL:
++        if (e->aux == VELO_AST_CALL_STRUCT_CTOR) {
++            for (size_t i = 0; i < e->items.count; i++) {
++                const velo_ast_node_t *v = e->items.items[i];
++                if (v != NULL && v->kind == VELO_AST_KWARG) {
++                    v = v->a;
++                }
++                mp_sym_t *s = mp_rooted(p, v);
++                if (s == NULL) {
++                    s = mp_inner(p, v);
++                }
++                if (s != NULL) {
++                    return s;
++                }
++            }
++            return NULL;
++        }
++        if (e->items.count > 0 &&
++            (e->aux == VELO_AST_CALL_BUILTIN_DICT_VALUES ||
++             e->aux == VELO_AST_CALL_BUILTIN_DICT_KEYS) &&
++            mp_has_interior(p, e->items.items[0]->rtype)) {
++            mp_sym_t *s = mp_rooted(p, e->items.items[0]);
++            return s != NULL ? s : mp_inner(p, e->items.items[0]);
++        }
++        return NULL;
++    default:
++        return NULL;
++    }
++}
++
++static bool
++mp_used_after(const velo_ast_node_t *n, const mp_sym_t *s, uint32_t line)
++{
++    if (n == NULL || s == NULL) {
++        return false;
++    }
++    if (n->kind == VELO_AST_IDENT && n->line > line && n->text_len == s->len &&
++        memcmp(n->text, s->name, s->len) == 0) {
++        return true;
++    }
++    if (mp_used_after(n->a, s, line) || mp_used_after(n->b, s, line) ||
++        mp_used_after(n->c, s, line)) {
++        return true;
++    }
++    for (size_t i = 0; i < n->items.count; i++) {
++        if (mp_used_after(n->items.items[i], s, line)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void
++mp_report(mp_t *p, const velo_ast_node_t *at, const char *door,
++          const mp_sym_t *o)
++{
++    if (p->done || at == NULL) {
++        return;
++    }
++    uint32_t dn = 0;
++    const char *dname = decl_name(p->decl, &dn);
++    if (p->fail) {
++        if (strcmp(door, "R") == 0 || strcmp(door, "1L") == 0 ||
++            strcmp(door, "2L") == 0) {
++            return;
++        }
++        uint16_t saved = p->tc->cur_mod;
++        p->tc->cur_mod = p->decl->mod_id;
++        tc_fail(p->tc, VELO_ERROR_LANG_TYPE, at,
++                "MUTPROBE door %s: '%.*s' (%c) flows into a mutable place",
++                door, o ? (int)o->len : 1, o ? o->name : "?",
++                o ? o->kind : '?');
++        p->tc->cur_mod = saved;
++        p->done = true;
++        return;
++    }
++    if (p->log != NULL) {
++        const char *path = module_path(p->tc, p->decl->mod_id);
++        static char prog[512];
++        if (path == NULL) {
++            if (prog[0] == 0) {
++                FILE *cf = fopen("/proc/self/cmdline", "rb");
++                char buf[4096];
++                size_t k = cf ? fread(buf, 1, sizeof buf - 1, cf) : 0;
++                if (cf) {
++                    fclose(cf);
++                }
++                buf[k] = 0;
++                const char *last = buf;
++                for (size_t j = 0; j + 1 < k; j++) {
++                    if (buf[j] == 0) {
++                        last = buf + j + 1;
++                    }
++                }
++                snprintf(prog, sizeof prog, "MAIN:%s", last);
++            }
++            path = prog;
++        }
++        fprintf(p->log, "%s\t%u\t%s\t%c\t%d\t%.*s\t%.*s\n",
++                path ? path : "?", at->line, door, o ? o->kind : '?',
++                o ? (int)mp_used_after(p->decl->b, o, at->line) : 0,
++                o ? (int)o->len : 1, o ? o->name : "?", (int)dn,
++                dname ? dname : "?");
++    }
++}
++
++static bool
++mp_mutates_self(mp_t *p, const velo_ast_node_t *m, const velo_ast_node_t *owner)
++{
++    ro_t *w = &p->ro;
++    w->nseen = 0;
++    w->depth = 1;
++    w->hop = NULL;
++    w->hop_owner = NULL;
++    w->hop_call = NULL;
++    w->at = NULL;
++    w->roots = NULL;
++    w->all_params = false;
++    return ro_enter(w, NULL, m, owner);
++}
++
++static void mp_mutation_of(mp_t *p, const velo_ast_node_t *obj,
++                           const velo_ast_node_t *at);
++
++/* An argument list against @p d's params (first = 1 for a method). */
++static void
++mp_args(mp_t *p, const velo_ast_node_t *call, const velo_ast_node_t *d,
++        size_t first)
++{
++    for (size_t i = 0; i < call->items.count; i++) {
++        const velo_ast_node_t *arg = call->items.items[i];
++        const velo_ast_node_t *param = NULL;
++        const velo_ast_node_t *val = arg;
++        if (arg->kind == VELO_AST_KWARG) {
++            val = arg->a;
++            for (size_t k = 0; k < d->items.count; k++) {
++                const velo_ast_node_t *pp = d->items.items[k];
++                if (pp != NULL && pp->kind == VELO_AST_PARAM &&
++                    pp->text_len == arg->text_len &&
++                    memcmp(pp->text, arg->text, arg->text_len) == 0) {
++                    param = pp;
++                }
++            }
++        } else if (first + i < d->items.count) {
++            param = d->items.items[first + i];
++        }
++        if (param == NULL || val == NULL || param->kind != VELO_AST_PARAM ||
++            !param->flag || !mp_is_ref(val->rtype)) {
++            continue;
++        }
++        mp_sym_t *o = mp_rooted(p, val);
++        if (o != NULL) {
++            mp_report(p, val, "3", o);
++            continue;
++        }
++        mp_mutation_of(p, val, val);
++        o = mp_inner(p, val);
++        if (o != NULL && mp_has_interior(p, val->rtype)) {
++            mp_report(p, val, "3d", o);
++        }
++    }
++}
++
++/* An in-place mutation of the object @p obj (an expression): door 5 when
++ * it is an interior of a tainted mut local. */
++static void
++mp_mutation_of(mp_t *p, const velo_ast_node_t *obj, const velo_ast_node_t *at)
++{
++    int d = 0;
++    const velo_ast_node_t *r = mp_chain_root(obj, &d);
++    if (r == NULL) {
++        return;
++    }
++    mp_sym_t *s = mp_find(p, r->text, r->text_len);
++    if (s != NULL && s->alias != 0) {
++        mp_report(p, at, s->alias == '1' ? "1L" : "2L", s);
++        s->alias = 0;
++    }
++    if (s != NULL && s->mut && s->taint && d >= 1) {
++        mp_report(p, at, "5", s);
++    }
++}
++
++/* A store of @p val into the object @p obj. */
++static void
++mp_store(mp_t *p, const velo_ast_node_t *obj, const velo_ast_node_t *val,
++         const velo_ast_node_t *at)
++{
++    if (val == NULL || !mp_is_ref(val->rtype)) {
++        return;
++    }
++    mp_sym_t *o = mp_rooted(p, val);
++    if (o == NULL) {
++        o = mp_inner(p, val);
++    }
++    if (o == NULL) {
++        return;
++    }
++    const velo_ast_node_t *r = mp_chain_root(obj, NULL);
++    if (r == NULL) {
++        return;
++    }
++    mp_sym_t *s = mp_find(p, r->text, r->text_len);
++    if (s == NULL || !s->mut) {
++        return;
++    }
++    if (s->kind == 'L') {
++        s->taint = true;
++    } else if (s->kind == 'P' || s->kind == 'S') {
++        mp_report(p, at, "7", o);
++    }
++}
++
++static void mp_walk(mp_t *p, const velo_ast_node_t *n);
++
++/* OWNER mode: is a value bound IMMUTABLY from @p e frozen (owned by an
++ * immutable binding)? A fresh value is owned by the new binding itself. */
++static bool
++mp_frozen_of(mp_t *p, const velo_ast_node_t *e)
++{
++    if (e == NULL || !mp_is_ref(e->rtype)) {
++        return false;
++    }
++    if (mp_chain_root(e, NULL) != NULL || e->kind == VELO_AST_COND) {
++        return mp_rooted(p, e) != NULL;
++    }
++    return true;
++}
++
++/* OWNER mode: is an ELEMENT of @p it (a for-var / match capture) frozen? */
++static bool
++mp_elem_frozen(mp_t *p, const velo_ast_node_t *it)
++{
++    if (it == NULL) {
++        return true;
++    }
++    if (mp_chain_root(it, NULL) != NULL) {
++        return mp_rooted_at(p, it, 1) != NULL;
++    }
++    return mp_inner(p, it) != NULL;
++}
++
++static void
++mp_pattern(mp_t *p, const velo_ast_node_t *pat)
++{
++    if (pat == NULL) {
++        return;
++    }
++    if (pat->kind == VELO_AST_PATTERN &&
++        (pat->aux == VELO_AST_PAT_CAPTURE || pat->aux == VELO_AST_PAT_REFINE) &&
++        pat->text != NULL && pat->text_len > 0) {
++        mp_sym_t *cs = mp_define(p, pat->text, pat->text_len,
++                                 p->owner_mode && !p->subj_frozen, false, 'C');
++        if (cs != NULL) {
++            cs->decl = false;
++        }
++    }
++    for (size_t i = 0; i < pat->items.count; i++) {
++        mp_pattern(p, pat->items.items[i]);
++    }
++}
++
++static void
++mp_call(mp_t *p, const velo_ast_node_t *n)
++{
++    const velo_ast_node_t *callee = n->a;
++    if (callee == NULL) {
++        return;
++    }
++    bool spawned = n == p->spawn_call;
++    switch (n->aux) {
++    case VELO_AST_CALL_BUILTIN_APPEND:
++    case VELO_AST_CALL_BUILTIN_SET_ADD:
++        if (callee->kind == VELO_AST_IDENT && n->items.count == 2) {
++            mp_mutation_of(p, n->items.items[0], n);
++            mp_store(p, n->items.items[0], n->items.items[1], n);
++        }
++        return;
++    case VELO_AST_CALL_BUILTIN_POP:
++    case VELO_AST_CALL_BUILTIN_SET_REMOVE:
++        if (callee->kind == VELO_AST_IDENT && n->items.count >= 1) {
++            mp_mutation_of(p, n->items.items[0], n);
++        }
++        return;
++    default:
++        break;
++    }
++    if (n->resolved_decl != NULL &&
++        n->resolved_decl->kind == VELO_AST_TASK_DECL &&
++        callee->kind != VELO_AST_ATTR) {
++        if (!spawned) {
++            mp_args(p, n, n->resolved_decl, 0);
++        }
++        return;
++    }
++    if (callee->kind != VELO_AST_ATTR ||
++        callee->aux == VELO_AST_ATTR_MODULE_MEMBER) {
++        if (n->resolved_decl != NULL &&
++            n->resolved_decl->kind == VELO_AST_TASK_DECL && !spawned) {
++            mp_args(p, n, n->resolved_decl, 0);
++        }
++        return;
++    }
++    const velo_ast_node_t *recv = callee->a;
++    if (recv == NULL || recv->rtype == NULL || recv->rtype->sdecl == NULL) {
++        return;
++    }
++    const velo_ast_node_t *sd = recv->rtype->sdecl;
++    bool mutates = false;
++    if (recv->rtype->kind == VELO_LT_STRUCT ||
++        recv->rtype->kind == VELO_LT_ENUM) {
++        const velo_ast_node_t *m =
++            method_lookup(sd, callee->text, callee->text_len);
++        if (m == NULL) {
++            return;
++        }
++        if (!spawned) {
++            mp_args(p, n, m, 1);
++        }
++        mutates = ro_name_is(callee, "__setitem__") ||
++                  mp_mutates_self(p, m, sd);
++    } else if (recv->rtype->kind == VELO_LT_PROTOCOL) {
++        const velo_ast_node_t *slot =
++            method_lookup(sd, callee->text, callee->text_len);
++        if (slot != NULL && slot->items.count > 0 &&
++            slot->items.items[0] != NULL && slot->items.items[0]->flag) {
++            mutates = true;
++        }
++        for (size_t i = 0; i < p->program->items.count && !mutates; i++) {
++            const velo_ast_node_t *d = p->program->items.items[i];
++            if (d->kind != VELO_AST_STRUCT_DECL ||
++                !struct_satisfies_protocol(d, sd)) {
++                continue;
++            }
++            const velo_ast_node_t *m =
++                method_lookup(d, callee->text, callee->text_len);
++            if (m != NULL) {
++                mutates = mp_mutates_self(p, m, d);
++            }
++        }
++    }
++    if (mutates) {
++        mp_sym_t *o = mp_rooted(p, recv);
++        if (o != NULL) {
++            mp_report(p, n, "4", o);
++        } else {
++            mp_mutation_of(p, recv, n);
++        }
++    }
++}
++
++static void
++mp_children(mp_t *p, const velo_ast_node_t *n)
++{
++    mp_walk(p, n->a);
++    mp_walk(p, n->b);
++    mp_walk(p, n->c);
++    for (size_t i = 0; i < n->items.count; i++) {
++        mp_walk(p, n->items.items[i]);
++    }
++}
++
++static void
++mp_walk(mp_t *p, const velo_ast_node_t *n)
++{
++    if (n == NULL || p->done) {
++        return;
++    }
++    switch (n->kind) {
++    case VELO_AST_LET: {
++        mp_walk(p, n->b);
++        bool taint = false;
++        if (n->b != NULL && n->flag && mp_is_ref(n->b->rtype)) {
++            mp_sym_t *o = mp_rooted(p, n->b);
++            if (o != NULL) {
++                mp_report(p, n, mp_has_interior(p, n->b->rtype) ? "1n" : "1",
++                          o);
++                mp_sym_t *ns =
++                    mp_define(p, n->text, n->text_len, true, false, 'L');
++                if (ns != NULL) {
++                    ns->alias = '1';
++                }
++                return;
++            }
++            taint = mp_inner(p, n->b) != NULL;
++        }
++        if (n->flag) {
++            mp_define(p, n->text, n->text_len, true, taint, 'L');
++        } else {
++            mp_sym_t *ns = mp_define(p, n->text, n->text_len,
++                                     p->owner_mode && !mp_frozen_of(p, n->b), false,
++                                     'L');
++            if (ns != NULL) {
++                ns->decl = false;
++            }
++        }
++        return;
++    }
++    case VELO_AST_ASSIGN: {
++        mp_walk(p, n->b);
++        const velo_ast_node_t *t = n->a;
++        if (t == NULL) {
++            return;
++        }
++        if (t->kind == VELO_AST_IDENT) {
++            mp_sym_t *s = mp_find(p, t->text, t->text_len);
++            if (s == NULL) {
++                mp_sym_t *ns = mp_define(p, t->text, t->text_len,
++                                         p->owner_mode && !mp_frozen_of(p, n->b),
++                                         false, 'L');
++                if (ns != NULL) {
++                    ns->decl = false;
++                }
++            } else if (!s->decl) {
++                if (p->owner_mode && n->op != VELO_TOK_PLUSEQ &&
++                    n->op != VELO_TOK_MINUSEQ) {
++                    s->mut = !mp_frozen_of(p, n->b);
++                }
++            } else if (s->mut && n->op != VELO_TOK_PLUSEQ &&
++                       n->op != VELO_TOK_MINUSEQ && n->b != NULL &&
++                       mp_is_ref(n->b->rtype)) {
++                mp_sym_t *o = mp_rooted(p, n->b);
++                if (o != NULL && o != s) {
++                    mp_report(p, n,
++                              mp_has_interior(p, n->b->rtype) ? "2n" : "2", o);
++                    s = mp_find(p, t->text, t->text_len);
++                    s->alias = '2';
++                } else if (o == NULL) {
++                    s = mp_find(p, t->text, t->text_len);
++                    s->taint = mp_inner(p, n->b) != NULL;
++                    s->alias = 0;
++                }
++            }
++            return;
++        }
++        mp_walk(p, t->a);
++        mp_walk(p, t->b);
++        if (t->kind == VELO_AST_ATTR || t->kind == VELO_AST_INDEX) {
++            mp_mutation_of(p, t->a, n);
++            mp_store(p, t->a, n->b, n);
++        }
++        return;
++    }
++    case VELO_AST_FOR: {
++        mp_walk(p, n->b);
++        bool em = p->owner_mode && !mp_elem_frozen(p, n->b);
++        mp_sym_t *fs = mp_define(p, n->text, n->text_len, em, false, 'F');
++        if (fs != NULL) {
++            fs->decl = false;
++        }
++        for (size_t i = 0; i < n->items.count; i++) {
++            const velo_ast_node_t *v = n->items.items[i];
++            if (v != NULL && v->kind == VELO_AST_IDENT) {
++                fs = mp_define(p, v->text, v->text_len, em, false, 'F');
++                if (fs != NULL) {
++                    fs->decl = false;
++                }
++            }
++        }
++        mp_walk(p, n->c);
++        return;
++    }
++    case VELO_AST_MATCH: {
++        mp_walk(p, n->a);
++        bool saved = p->subj_frozen;
++        bool fr = mp_elem_frozen(p, n->a);
++        if (n->a != NULL && mp_chain_root(n->a, NULL) != NULL) {
++            fr = mp_rooted_at(p, n->a, 0) != NULL; /* the subject itself */
++        }
++        for (size_t i = 0; i < n->items.count; i++) {
++            p->subj_frozen = fr;
++            mp_walk(p, n->items.items[i]);
++        }
++        p->subj_frozen = saved;
++        return;
++    }
++    case VELO_AST_MATCH_CASE:
++        mp_pattern(p, n->a);
++        mp_walk(p, n->b);
++        mp_walk(p, n->c);
++        return;
++    case VELO_AST_SPAWN: {
++        const velo_ast_node_t *saved = p->spawn_call;
++        p->spawn_call = n->a;
++        mp_children(p, n);
++        p->spawn_call = saved;
++        return;
++    }
++    case VELO_AST_RETURN:
++    case VELO_AST_YIELD:
++        mp_walk(p, n->a);
++        if (n->a != NULL) {
++            mp_sym_t *o = mp_rooted(p, n->a);
++            if (o != NULL) {
++                mp_report(p, n, "R", o);
++            }
++        }
++        return;
++    case VELO_AST_CALL:
++        mp_children(p, n);
++        mp_call(p, n);
++        return;
++    default:
++        mp_children(p, n);
++        return;
++    }
++}
++
++static void
++mp_decl(mp_t *p, const velo_ast_node_t *d, const velo_ast_node_t *owner)
++{
++    if (d == NULL || d->kind != VELO_AST_TASK_DECL || d->b == NULL) {
++        return;
++    }
++    p->decl = d;
++    p->owner = owner;
++    p->n = 0;
++    p->spawn_call = NULL;
++    for (size_t i = 0; i < d->items.count; i++) {
++        const velo_ast_node_t *pp = d->items.items[i];
++        if (pp == NULL || pp->kind != VELO_AST_PARAM) {
++            continue;
++        }
++        if (owner != NULL && i == 0) {
++            bool ms = pp->flag != 0 || mp_mutates_self(p, d, owner);
++            if (ms && pp->flag == 0 && !method_is_readonly_dunder(d) &&
++                !ro_name_is(d, "__setitem__")) {
++                mp_report(p, d, "4d", NULL);
++            }
++            mp_define(p, pp->text, pp->text_len, ms, false, 'S');
++            continue;
++        }
++        mp_define(p, pp->text, pp->text_len, pp->flag != 0, false, 'P');
++    }
++    mp_walk(p, d->b);
++}
++
++void tc_mutprobe(tc_t *tc, const velo_ast_node_t *program);
++
++void
++tc_mutprobe(tc_t *tc, const velo_ast_node_t *program)
++{
++    const char *mode = getenv("VELO_MUTPROBE");
++    if (mode == NULL || tc->failed || tc->types == NULL) {
++        return;
++    }
++    mp_t p = {.tc = tc, .program = program};
++    p.ro.tc = tc;
++    p.ro.program = program;
++    p.fail = strcmp(mode, "fail") == 0;
++    p.owner_mode = getenv("VELO_MUTPROBE_OWNER") != NULL;
++    if (!p.fail) {
++        const char *lp = getenv("VELO_MUTPROBE_LOG");
++        if (lp == NULL) {
++            return;
++        }
++        p.log = fopen(lp, "a");
++        if (p.log == NULL) {
++            return;
++        }
++        setvbuf(p.log, NULL, _IOLBF, 0);
++    }
++    for (size_t i = 0; i < program->items.count && !p.done; i++) {
++        const velo_ast_node_t *d = program->items.items[i];
++        if (d->kind == VELO_AST_TASK_DECL) {
++            mp_decl(&p, d, NULL);
++        } else if (d->kind == VELO_AST_STRUCT_DECL && d->b != NULL) {
++            for (size_t m = 0; m < d->b->items.count && !p.done; m++) {
++                mp_decl(&p, d->b->items.items[m], d);
++            }
++        }
++    }
++    free(p.syms);
++    free((void *)p.ro.seen);
++    if (p.log != NULL) {
++        fclose(p.log);
++    }
++}

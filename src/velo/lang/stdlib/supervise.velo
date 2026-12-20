@@ -1,0 +1,287 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later WITH AdditionRef-Velo-Runtime
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# The `supervise` standard-library module: supervision trees written in velo
+# (docs/supervision-lang-design.md, docs/lang/supervise.md).
+#
+# Shape of a running supervisor: `Supervisor.run` opens one Domain and
+# spawns a watcher `_watch` per live child. A watcher runs ONE start of its
+# child in its own `Domain(isolate=True)`, so a fault reaches it as a
+# `TaskFault` value and never cancels a sibling, and reports how the start
+# ended on the supervisor's one `events` channel, tagged with the child's
+# index and its start generation. A report whose generation is not the
+# child's current one is stale and dropped. Each start has its own stop
+# channel, so a stop sent to a start that already ended cannot stop the
+# next one.
+#
+# A start runs a COPY of the spec's value (the spawn copies its arguments):
+# what one start changes in its own fields is gone at the next; state that
+# must outlive a restart lives in what the value shares (a channel, a
+# `shared` collection).
+"""Supervision trees: a `Supervisor` runs `Child` values and starts one
+again after it exits, by its restart type, until too many restarts fall in
+one period; then it stops the rest and faults, so its own supervisor sees a
+crash. A `Supervisor` is a `Child` itself, so a tree is composition.
+
+@author Velo"""
+
+from datetime import monotonic_ns
+import logging
+
+
+protocol Child:
+    """One start of a supervised child. `run` returning is a normal exit;
+    a fault is a crash."""
+    def run(self) -> None
+
+
+enum Restart:
+    """When an exited child is started again."""
+    PERMANENT = 0   # after any exit
+    TRANSIENT = 1   # after a fault only
+    TEMPORARY = 2   # never
+
+
+enum Strategy:
+    """Which children a restart starts again."""
+    ONE_FOR_ONE = 0    # the child that exited
+    ONE_FOR_ALL = 1    # every child
+    REST_FOR_ONE = 2   # the child that exited and every child after it
+
+
+struct ChildSpec:
+    """A child of a supervisor: the value whose `run` each start calls, its
+    restart type and the name logs use (its index when empty)."""
+    child: Child
+    restart: Restart = Restart.PERMANENT
+    name: str = ""
+
+
+struct Control:
+    """A handle on a running supervisor: `send(ctl.stop, 1)` asks it to stop
+    its children youngest first and return; `counters` holds `restarts`,
+    `gave_up` and `<child>.restarts` while it runs."""
+    stop: Chan[int]
+    counters: shared Dict[str, int]
+
+
+task control() -> Control:
+    """A new handle: a stop channel nobody has sent on and no counters."""
+    return Control(Chan(), shared Dict[str, int]({}))
+
+
+struct _Exit:
+    """How one start of child `index` ended: a fault (with its text), a
+    stop the supervisor asked for, or a normal return."""
+    index: int
+    gen: int
+    faulted: bool
+    stopped: bool
+    text: str
+
+
+task _start(c: Child) -> None:
+    """One start of a child."""
+    c.run()
+
+
+task _watch(c: Child, i: int, gen: int, stop: Chan[int],
+            events: Chan[_Exit]) -> None:
+    """Runs one start of child `i` and reports how it ended, once the start
+    and everything it spawned have ended (the block's join)."""
+    mut x: _Exit = _Exit(i, gen, False, True, "")
+    with Domain(isolate=True) as d:
+        h = spawn _start(c) inside d
+        select:
+            case r = await h ! TaskFault:
+                match r:
+                    case TaskFault(name, text, code, line, spawn_line):
+                        x = _Exit(i, gen, True, False, text)
+                    case _:
+                        x = _Exit(i, gen, False, False, "")
+                d.cancel()
+            case k = recv(stop):
+                d.cancel()
+    send(events, x)
+
+
+task _relay_stop(stop: Chan[int], events: Chan[_Exit]) -> None:
+    """Turns a stop request into an exit report with index -1."""
+    k = recv(stop)
+    send(events, _Exit(-1, 0, False, True, ""))
+
+
+task _bump(ctl: Control | None, key: str) -> None:
+    """Adds one to counter `key` of `ctl`, if there is one."""
+    if ctl is not None:
+        ctl.counters[key] = ctl.counters.get(key, 0) + 1
+
+
+task _warranted(r: Restart, faulted: bool) -> bool:
+    """Whether an exit asks for a restart under restart type `r`."""
+    if r == Restart.PERMANENT:
+        return True
+    if r == Restart.TRANSIENT:
+        return faulted
+    return False
+
+
+task _youngest(seqs: List[int], live: List[bool], lo: int, hi: int) -> int:
+    """The index of the live child in `lo..hi` started last, or -1."""
+    mut best: int = -1
+    for i in range(lo, hi + 1):
+        if live[i] and (best < 0 or seqs[i] > seqs[best]):
+            best = i
+    return best
+
+
+task _drain(lo: int, hi: int, stops: List[Chan[int]], gens: List[int],
+           seqs: List[int], kinds: List[Restart], mut live: List[bool],
+           mut down: List[bool], events: Chan[_Exit],
+           mut pending: List[_Exit]) -> None:
+    """Stops the live children `lo..hi`, youngest first: each one's exit is
+    received before the next is stopped. A current exit of another child
+    that arrives meanwhile ends it (it is not stopped, and is down for good
+    when its exit warrants no restart); one of a child outside the range is
+    also kept in `pending`, to be handled after the group, unless a later
+    group restart starts that child again first (the entry is then stale)."""
+    mut j: int = _youngest(seqs, live, lo, hi)
+    while j >= 0:
+        send(stops[j], 1)
+        while live[j]:
+            mut x: _Exit = recv(events)
+            if x.index < 0:
+                pending.append(x)
+                continue
+            if x.gen != gens[x.index]:
+                continue
+            live[x.index] = False
+            if not x.stopped and not _warranted(kinds[x.index], x.faulted):
+                down[x.index] = True
+            if x.index < lo or x.index > hi:
+                pending.append(x)
+        j = _youngest(seqs, live, lo, hi)
+
+
+task _count(live: List[bool]) -> int:
+    """How many children are live."""
+    mut k: int = 0
+    for b in live:
+        if b:
+            k = k + 1
+    return k
+
+
+struct Supervisor:
+    """A supervisor named `name` over `children`, started in list order. It
+    gives up when a restart would make more than `max_restarts` in any
+    `period` milliseconds (a sliding window). `run` returns once no child is
+    live, or once a stop request on `control` has stopped every child, the
+    youngest first, and faults when it gives up."""
+    name: str
+    children: List[ChildSpec]
+    strategy: Strategy = Strategy.ONE_FOR_ONE
+    max_restarts: int = 3
+    period: int = 5000
+    control: Control | None = None
+
+    def run(self) -> None:
+        """Supervises until no child is live, or until a stop request on
+        its `control`. Each restart logs a WARNING on the `supervise`
+        logger. Giving up logs one more, stops the live children youngest
+        first and FAULTS with `<name>: gave up (<max_restarts> in <period>
+        ms): <the last exit>`."""
+        log = logging.get_logger("supervise")
+        n = len(self.children)
+        mut stops: List[Chan[int]] = []
+        mut gens: List[int] = []
+        mut seqs: List[int] = []
+        mut kinds: List[Restart] = []
+        mut live: List[bool] = []
+        mut down: List[bool] = []
+        mut stamps: List[int] = []
+        mut pending: List[_Exit] = []
+        events: Chan[_Exit] = Chan()
+        period_ns: int = self.period * 1000000
+        mut seq: int = 0
+        with Domain() as d:
+            for i in range(n):
+                stops.append(Chan())
+                gens.append(0)
+                seqs.append(seq)
+                seq = seq + 1
+                kinds.append(self.children[i].restart)
+                live.append(True)
+                down.append(False)
+                spawn _watch(self.children[i].child, i, 0, stops[i],
+                             events) inside d
+            ctl = self.control
+            if ctl is not None:
+                spawn _relay_stop(ctl.stop, events) inside d
+            while _count(live) > 0 or len(pending) > 0:
+                mut e: _Exit = _Exit(0, 0, False, False, "")
+                if len(pending) > 0:
+                    e = pending.pop(0)
+                else:
+                    e = recv(events)
+                if e.index < 0:
+                    _drain(0, n - 1, stops, gens, seqs, kinds, live, down,
+                           events, pending)
+                    break
+                if e.gen != gens[e.index]:
+                    continue
+                live[e.index] = False
+                spec = self.children[e.index]
+                if not _warranted(spec.restart, e.faulted):
+                    down[e.index] = True
+                    continue
+                now = monotonic_ns()
+                mut keep: List[int] = []
+                for t in stamps:
+                    if now - t < period_ns:
+                        keep.append(t)
+                keep.append(now)
+                stamps = keep
+                why = e.text if e.faulted else "a normal exit"
+                if len(stamps) > self.max_restarts:
+                    gave = (f"{self.name}: gave up ({self.max_restarts} in "
+                            + f"{self.period} ms): {why}")
+                    log.warning(gave)
+                    _bump(self.control, "gave_up")
+                    _drain(0, n - 1, stops, gens, seqs, kinds, live, down,
+                           events, pending)
+                    fault(gave)
+                cname = spec.name if spec.name != "" else str(e.index)
+                _bump(self.control, "restarts")
+                _bump(self.control, f"{cname}.restarts")
+                log.warning(f"{self.name}: restarting {cname} "
+                            + f"({len(stamps)} in the last {self.period} ms) "
+                            + f"after: {why}")
+                mut lo: int = e.index
+                mut hi: int = e.index
+                if self.strategy == Strategy.ONE_FOR_ALL:
+                    lo = 0
+                    hi = n - 1
+                elif self.strategy == Strategy.REST_FOR_ONE:
+                    hi = n - 1
+                _drain(lo, hi, stops, gens, seqs, kinds, live, down, events,
+                       pending)
+                for j in range(lo, hi + 1):
+                    if j != e.index and (down[j] or
+                                         kinds[j] == Restart.TEMPORARY):
+                        down[j] = True
+                        continue
+                    gens[j] = gens[j] + 1
+                    stops[j] = Chan()
+                    seqs[j] = seq
+                    seq = seq + 1
+                    live[j] = True
+                    spawn _watch(self.children[j].child, j, gens[j],
+                                 stops[j], events) inside d
+            d.cancel()
+
+
+task run(s: Supervisor) -> None:
+    """Runs supervisor `s` until no child is live, or until a stop request
+    on its `control`: the task to spawn (a method cannot be). FAULTS when
+    `s` gives up."""
+    s.run()

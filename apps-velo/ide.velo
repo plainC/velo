@@ -1,0 +1,729 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# velo-ide (gitea #1362, docs/ide-design.md): velo's terminal IDE, the video
+# mode. The editor pane is velo.editor's Editor drawn into the top rect; the
+# shell strip below it takes `[ide] shell_percent` of velo.toml.
+# `velo apps-velo/ide.velo [file]` runs it on the VM; `velo --emit-exe -o
+# velo-ide apps-velo/ide.velo` builds it. Its tests are ide_test.velo.
+"""velo-ide: an editor pane over a shell strip, in a terminal."""
+
+import datetime
+import fs
+import path
+import subprocess
+import sys
+import term
+import toml
+import tui
+from ide_shell import ShellPane, enter, feed, render_pane, shell_pane
+from velo import conf
+from velo.editor import Editor, EditorMode, Loaded, editor, load, note_saved, paste, press, resize, save, set_color_level, text_of
+
+
+enum Focus:
+    """The pane the keys go to."""
+    EDITOR, SHELL
+
+
+struct Ide:
+    """The IDE's state: the editor, the two shell panes (the second shown
+    and started only in the two-shell mode), the screen's size, the shell
+    strip's share of the height in percent, `two_shells` while the strip
+    shows two shells, the pane in `focus` and, for a shell, `active` its index,
+    `outbox` the text typed for each shell and not yet sent to it,
+    `run_dir` the private directory F6 builds into (made at the first F6,
+    removed when the IDE ends), `repaint` once Ctrl-L asks for the next frame
+    to redraw every cell, `quit` once the IDE should stop, and `lost` when the
+    input ended on a modified buffer (its edits are lost)."""
+    ed: Editor
+    shells: List[ShellPane]
+    width: int
+    height: int
+    shell_percent: int
+    two_shells: bool = False
+    focus: Focus = Focus.EDITOR
+    active: int = 0
+    outbox: List[List[str]] = [[], []]
+    run_dir: str = ""
+    repaint: bool = False
+    quit: bool = False
+    lost: bool = False
+
+
+task areas(width: int, height: int, shell_percent: int) -> List[tui.Rect]:
+    """The editor rect, the status row and the shell strip of a `width` x
+    `height` screen, top to bottom. The strip is `shell_percent` of the
+    height but at least 5 rows, while the editor keeps at least 4."""
+    strip: int = max(min(max(5, height * shell_percent // 100), height - 5), 0)
+    top: int = max(height - strip - 1, 0)
+    return [tui.Rect(0, 0, width, top), tui.Rect(0, top, width, min(1, height)),
+            tui.Rect(0, top + 1, width, strip)]
+
+
+task shell_areas(strip: tui.Rect, two_shells: bool) -> List[tui.Rect]:
+    """The shell panes' rects in the `strip`: the whole of it, or for
+    `two_shells` its left and right halves (DEC-IDE-1), the right one the
+    wider by the odd column."""
+    if not two_shells:
+        return [strip]
+    half: int = strip.width // 2
+    return [tui.Rect(strip.x, strip.y, half, strip.height),
+            tui.Rect(strip.x + half, strip.y, strip.width - half, strip.height)]
+
+
+task ide(name: str, lines: List[str], width: int, height: int,
+         shell_percent: int, two_shells: bool = False) -> Ide:
+    """An IDE editing `lines` (the file `name`'s) on a `width` x `height`
+    screen, with two shells from the start when `two_shells`."""
+    rs: List[tui.Rect] = areas(width, height, shell_percent)
+    return Ide(editor(name, lines, rs[0].width, rs[0].height),
+               [shell_pane(), shell_pane()], width, height, shell_percent,
+               two_shells)
+
+
+task resize_to(mut s: Ide, width: int, height: int) -> None:
+    """The screen is now `width` x `height`: the panes follow."""
+    s.width = width
+    s.height = height
+    rs: List[tui.Rect] = areas(width, height, s.shell_percent)
+    resize(s.ed, rs[0].width, rs[0].height)
+
+
+task _is_ctrl(k: term.Key, lower: char) -> bool:
+    """Ctrl and the letter `lower` (either case)."""
+    if (k.mods & term.KeyModifier.CTRL) == term.KeyModifier.NONE:
+        return False
+    match k.code:
+        case term.Char(c):
+            return c == lower or int(c) + 32 == int(lower)
+        case _:
+            return False
+
+
+task _is_fkey(k: term.Key, n: int) -> bool:
+    """The function key F`n`, with no modifier."""
+    if k.mods != term.KeyModifier.NONE:
+        return False
+    match k.code:
+        case term.FKey(m):
+            return m == n
+        case _:
+            return False
+
+
+task _shell_key(mut s: Ide, k: term.Key) -> None:
+    """A key in the shell pane in focus: Enter sends the line, the rest edit
+    it."""
+    match k.code:
+        case term.Special(term.SpecialKey.ENTER):
+            s.outbox[s.active].append(enter(s.shells[s.active]))
+        case _:
+            _ = s.shells[s.active].input.handle(k)
+
+
+task handle_output(mut s: Ide, text: str, at: int = 0) -> None:
+    """Shell `at` (0 or 1) wrote `text`."""
+    feed(s.shells[at], text)
+
+
+task next_focus(mut s: Ide) -> None:
+    """Ctrl-T: the editor, then each shell shown, then the editor again."""
+    if s.focus == Focus.EDITOR:
+        s.focus = Focus.SHELL
+        s.active = 0
+    elif s.two_shells and s.active == 0:
+        s.active = 1
+    else:
+        s.focus = Focus.EDITOR
+
+
+task toggle_shells(mut s: Ide) -> None:
+    """F2: one shell or two. The second shell, once started, runs on while
+    it is hidden; the focus on it moves to the first."""
+    s.two_shells = not s.two_shells
+    if not s.two_shells:
+        s.active = 0
+
+
+task shell_word(w: str) -> str:
+    """`w` as one word of a shell line: as it is when it holds only letters,
+    digits and `_-./:+,@%`, else in `'...'` with each `'` in it as `'\\''`
+    (the shell splits words as sh does; a `=` could make an assignment)."""
+    mut plain: bool = len(w) > 0
+    for i in range(len(w)):
+        c: int = ord(w[i])
+        letter: bool = (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+        if not (letter or (c >= 48 and c <= 57) or "_-./:+,@%".find(w[i]) >= 0):
+            plain = False
+    if plain:
+        return w
+    return "'" + w.replace("'", "'\\''") + "'"
+
+
+# The longest line the shell takes (docs/shell.md).
+const _shell_line_max: int = 255
+
+
+task run_command(bin: str, file: str, native: bool, dir: str = "") -> str:
+    """The shell line that runs the program `file` with the velo binary
+    `bin`: `velo <file>` on the VM, or, `native`, a build into the
+    directory `dir` and its run (F5, F6; DEC-IDE-5). The POSIX native line
+    holds `dir` in a subshell variable and names it once, so a long temp
+    directory stays under the shell's line limit; not `cd`, which moves only
+    the shell's own directory and not where a program is built or runs."""
+    velo: str = shell_word(bin)
+    if not native:
+        return f"{velo} {shell_word(file)}"
+    stem: str = str(path.stem(path.make(file)))
+    if path.is_windows():
+        # A Windows temp directory is short: name the executable in full.
+        full: str = str(path.joined(dir, stem)) + ".exe"
+        return f"{velo} --emit-exe -o {shell_word(full)} {shell_word(file)} && {shell_word(full)}"
+    exe: str = shell_word(stem)
+    return f"(d={shell_word(dir)}; {velo} --emit-exe -o \"$d\"/{exe} {shell_word(file)} && \"$d\"/{exe})"
+
+
+task _run_dir(mut s: Ide) -> bool:
+    """The IDE's private directory for native builds, made at the first F6
+    (fs.make_temp_dir: 0o700, a random name); False, told in the editor's
+    note, when it cannot be made."""
+    if s.run_dir != "":
+        return True
+    match fs.make_temp_dir("velo-ide"):
+        case IoError(where, code):
+            s.ed.note = f"Cannot make a directory for the build ({code})"
+            return False
+        case d:
+            s.run_dir = d
+            return True
+
+
+task run_buffer(mut s: Ide, native: bool) -> None:
+    """F5 / F6: a modified buffer is saved, then the run's line, with the
+    file's absolute path (the shell may have changed directory), is typed
+    into the shell last in focus, as if by hand (it shows after the prompt
+    and goes to the outbox; a line being typed there is kept). A buffer
+    with no name, a failed save, an open question in the editor or a line
+    too long for the shell runs nothing; the editor's note says why."""
+    if s.ed.mode != EditorMode.TEXT:
+        return
+    if s.ed.path == "":
+        s.ed.note = "No file to run: ^O writes the buffer first"
+        return
+    if s.ed.modified:
+        note_saved(s.ed, save(s.ed.path, text_of(s.ed)), len(s.ed.lines))
+        if s.ed.modified:
+            return
+    if native and not _run_dir(s):
+        return
+    file: str = str(path.absolute(path.make(s.ed.path)))
+    line: str = run_command(shell_command()[0], file, native, s.run_dir)
+    if len(line) > _shell_line_max:
+        s.ed.note = f"The run's line is over the shell's {_shell_line_max} bytes"
+        return
+    typed: tui.Input = s.shells[s.active].input
+    s.shells[s.active].input = tui.input()
+    s.shells[s.active].input.insert(line)
+    s.outbox[s.active].append(enter(s.shells[s.active]))
+    s.shells[s.active].input = typed
+
+
+task handle(mut s: Ide, ev: term.Event) -> None:
+    """One event. A key goes to the pane in focus; Ctrl-T moves the focus,
+    F2 shows one shell or two, F5 / F6 run the buffer on the VM / natively
+    in the shell last in focus, Ctrl-L redraws the whole screen, Ctrl-Q is
+    the editor's ^X wherever the focus is (so a modified buffer asks first,
+    in the editor); a write the editor asks for is done here."""
+    match ev:
+        case term.Key(code, mods):
+            k: term.Key = term.Key(code, mods)
+            if _is_ctrl(k, 't'):
+                next_focus(s)
+            elif _is_fkey(k, 2):
+                toggle_shells(s)
+            elif _is_fkey(k, 5):
+                run_buffer(s, False)
+            elif _is_fkey(k, 6):
+                run_buffer(s, True)
+            elif _is_ctrl(k, 'l'):
+                s.repaint = True
+            elif _is_ctrl(k, 'q'):
+                s.focus = Focus.EDITOR
+                press(s.ed, term.Key(term.Char('x'), term.KeyModifier.CTRL))
+            elif s.focus == Focus.SHELL:
+                _shell_key(s, k)
+            else:
+                press(s.ed, k)
+        case term.Paste(text):
+            if s.focus == Focus.SHELL:
+                s.shells[s.active].input.insert(text.replace("\r", "").replace("\n", " "))
+            else:
+                paste(s.ed, text)
+        case term.Resize(cols, rows):
+            resize_to(s, cols, rows)
+        case term.Closed(reason):
+            s.quit = True
+            s.lost = s.ed.modified
+        case _:
+            pass
+    if s.ed.save:
+        note_saved(s.ed, save(s.ed.path, text_of(s.ed)), len(s.ed.lines))
+    if s.ed.leave:
+        s.quit = True
+
+
+task status_text(s: Ide) -> str:
+    """The status row's left side: the file, a `*` when modified, the focus."""
+    name: str = s.ed.path if s.ed.path != "" else "(no name)"
+    flag: str = " *" if s.ed.modified else ""
+    return f" {name}{flag}  [{_pane_name(s, s.focus == Focus.SHELL, s.active)}]"
+
+
+task _pane_name(s: Ide, shell: bool, at: int) -> str:
+    """The name of the editor or, when `shell`, of shell `at`: numbered
+    while two are shown."""
+    if not shell:
+        return "editor"
+    if not s.two_shells:
+        return "shell"
+    return f"shell {at + 1}"
+
+
+task render(s: Ide, mut f: tui.Buffer) -> None:
+    """A frame: the editor, the status row, the shell strip with one shell
+    or two side by side."""
+    rs: List[tui.Rect] = areas(s.width, s.height, s.shell_percent)
+    s.ed.render(rs[0], f)
+    rev: term.Style = term.style(mods=term.Modifier.REVERSE)
+    bar: tui.Rect = rs[1]
+    if bar.height > 0:
+        f.fill(bar, " ", rev)
+        left: str = tui.truncate(status_text(s), bar.width)
+        _ = f.put_str(0, bar.y, left, rev)
+        room: int = bar.width - tui.text_width(left)
+        mut keys: str = "F5/F6 run  ^T focus  F2 shells  ^L redraw  ^Q quit "
+        if tui.text_width(keys) >= room:
+            keys = "F5/F6 run  ^T focus  F2 shells  ^Q quit "
+        if tui.text_width(keys) >= room:
+            keys = "^T focus  F2 shells  ^Q quit "
+        if tui.text_width(keys) >= room:
+            keys = "^T focus  ^Q quit "
+        if tui.text_width(keys) >= room:
+            keys = "^Q quit "
+        if tui.text_width(keys) < room:
+            _ = f.put_str(bar.width - tui.text_width(keys), bar.y, keys, rev)
+    panes: List[tui.Rect] = shell_areas(rs[2], s.two_shells)
+    for i in range(len(panes)):
+        focused: bool = s.focus == Focus.SHELL and s.active == i
+        render_pane(s.shells[i], f" {_pane_name(s, True, i)} ", focused, panes[i], f)
+
+
+task _ide_conf() -> conf.IdeConf:
+    """`[ide]` of velo.toml; a file that does not decode is told of once, on
+    stderr, and the defaults are used."""
+    match conf.load():
+        case toml.TomlError(m, f, l, c, k):
+            write(stderr(), f"velo-ide: {str(toml.TomlError(m, f, l, c, k))}\n")
+            return conf.IdeConf()
+        case cfg:
+            return cfg.ide
+
+
+struct TermEvent:
+    """An event of the terminal's."""
+    ev: term.Event
+
+
+struct Output:
+    """Text shell `at` (0 or 1) wrote, on stdout or stderr."""
+    text: str
+    at: int = 0
+
+
+struct ShellEnded:
+    """Shell `at` has ended (or could not start): `note`, for its pane, says
+    how."""
+    note: str
+    at: int = 0
+
+
+# What the IDE's loop waits for: the terminal or the shell.
+type IdeEvent = TermEvent | Output | ShellEnded
+
+
+struct Line:
+    """A line typed for the shell, with its newline."""
+    text: str
+
+
+struct Quit:
+    """The IDE quits: the shell is to end."""
+
+
+struct StreamEnd:
+    """One of the shell's output streams ended."""
+    stream: str
+
+
+# What a shell's task waits for: the IDE or the end of its streams.
+type ShellMsg = Line | Quit | StreamEnd
+
+
+task _forward(keys: Chan[term.Event], out: Chan[IdeEvent]) -> None:
+    """The terminal's events onto the loop's channel, to the end of input."""
+    mut more: bool = True
+    while more:
+        ev: term.Event = recv(keys)
+        match ev:
+            case term.Closed(reason):
+                more = False
+            case _:
+                pass
+        send(out, TermEvent(ev))
+
+
+# VELO_ERROR_SOCKET_READ_TIMEOUT: a timed sock_read ran out.
+const _read_timed_out: int = 1504
+# Milliseconds a pump reads before it looks for a stop.
+const _pump_poll_ms: int = 250
+# Milliseconds the shell has, after the IDE quits, to close its output.
+const _grace_ms: int = 2000
+# subprocess.wait's IoError code when the launcher left no answer; any other
+# code there is the start's failure (no such program, ...).
+const _reply_lost: int = 1902
+
+
+task _pump(s: Socket, name: str, out: Chan[IdeEvent], inbox: Chan[ShellMsg],
+           stop: Chan[bool], at: int) -> None:
+    """The output stream of shell `at` onto the IDE's channel `out`, to its
+    end or until `stop` says to leave (a grandchild may hold the stream
+    open, or the shell write without pause); its end goes to the shell's
+    task, on `inbox`. `stop` is looked at after every read."""
+    mut more: bool = True
+    while more:
+        match sock_read(s, 4096, timeout=_pump_poll_ms):
+            case IoError(where, code):
+                if code != _read_timed_out:
+                    more = False
+            case chunk:
+                if chunk == "":
+                    more = False
+                else:
+                    send(out, Output(chunk, at))
+        if more:
+            match recv(stop, timeout=0):
+                case TimeoutError(w):
+                    pass
+                case v:
+                    more = False
+    send(inbox, StreamEnd(name))
+
+
+task await_streams(inbox: Chan[ShellMsg], open: int, grace_ms: int) -> int:
+    """After a Quit: takes the shell's messages until its `open` streams
+    have ended, for at most `grace_ms` milliseconds (a negative one: no
+    limit); how many are still open. Lines typed meanwhile are dropped."""
+    due: int = datetime.monotonic_ns() + grace_ms * 1000000
+    mut left: int = open
+    while left > 0:
+        mut wait: int = _pump_poll_ms
+        if grace_ms >= 0:
+            wait = (due - datetime.monotonic_ns()) // 1000000
+            if wait <= 0:
+                return left
+        match recv(inbox, timeout=wait):
+            case TimeoutError(w):
+                pass
+            case StreamEnd(name):
+                left = left - 1
+            case _:
+                pass
+    return left
+
+
+struct Ends:
+    """The senders still to end once the IDE quits: `closed` once the
+    terminal's events have, `shells` the shell tasks still running (always
+    the count of True in `up`, which says which of the two are; both move
+    together in launch_second and shell_ended), and `launched` once the
+    second shell's task was told whether to start (it waits for that, see
+    second_shell)."""
+    closed: bool
+    shells: int
+    up: List[bool] = [True, False]
+    launched: bool = False
+
+
+task shell_ended(mut e: Ends, at: int) -> None:
+    """Shell `at`'s task has ended."""
+    e.shells = e.shells - 1
+    e.up[at] = False
+
+
+task drain(events: Chan[IdeEvent], mut e: Ends) -> None:
+    """Takes the IDE's events until every sender of `e` has ended (a shell's
+    task bounds its own end: await_streams)."""
+    while not e.closed or e.shells > 0:
+        match recv(events):
+            case TermEvent(ev):
+                match ev:
+                    case term.Closed(reason):
+                        e.closed = True
+                    case _:
+                        pass
+            case ShellEnded(note, at):
+                shell_ended(e, at)
+            case _:
+                pass
+
+
+task shell_command() -> List[str]:
+    """The shell a pane runs: `$VELO_IDE_SHELL` (a velo binary) or `velo` on
+    the PATH, with `--shell`."""
+    bin: str = sys.getenv("VELO_IDE_SHELL")
+    return [bin if bin != "" else "velo", "--shell"]
+
+
+task _send_out(mut s: Ide, at: int, inbox: Chan[ShellMsg], alive: bool) -> None:
+    """The lines typed for shell `at`, to its task on `inbox` while it is
+    `alive`; else they are dropped, and its pane says so."""
+    if not alive:
+        if len(s.outbox[at]) > 0:
+            feed(s.shells[at], "velo-ide: no shell is running\n")
+    else:
+        for line in s.outbox[at]:
+            send(inbox, Line(line))
+    s.outbox[at] = []
+
+
+task _write_line(stdin: Socket, text: str, out: Chan[IdeEvent], at: int) -> bool:
+    """`text` to the stdin of shell `at`; False, told in its pane, when the
+    write failed."""
+    match sock_write(stdin, text, timeout=1000):
+        case IoError(where, code):
+            send(out, Output(f"velo-ide: the shell's input failed ({code})\n", at))
+            return False
+        case n:
+            return True
+
+
+task end_note(how: subprocess.Exit) -> str:
+    """The pane's last line once the shell has ended `how`."""
+    match how:
+        case subprocess.Exited(code):
+            return f"[the shell ended: exit {code}]"
+        case subprocess.Signaled(signal):
+            return f"[the shell ended: signal {signal}]"
+        case subprocess.TimedOut():
+            return "[the shell ended]"
+    return "[the shell ended]"
+
+
+task _ended(p: subprocess.Process) -> str:
+    """The pane's text once the shell's streams have ended: how it ended.
+    It consumes `p`'s reply (subprocess.wait)."""
+    match subprocess.wait(p):
+        case IoError(where, code):
+            if code == _reply_lost:
+                return f"\nvelo-ide: the shell's end is unknown ({code})\n"
+            return f"\nvelo-ide: cannot run {where} ({code}; set VELO_IDE_SHELL)\n"
+        case how:
+            return "\n" + end_note(how) + "\n"
+
+
+task settle_streams(inbox: Chan[ShellMsg], stop: Chan[bool], open: int,
+                   grace_ms: int) -> None:
+    """The shell's `open` streams have `grace_ms` to end; past it the pumps
+    still reading are told to leave (one stop each), and this waits for
+    just those."""
+    left: int = await_streams(inbox, open, grace_ms)
+    if left == 0:
+        return
+    for i in range(left):
+        send(stop, True)
+    _ = await_streams(inbox, left, -1)
+
+
+task _on_quit(stdin: Socket, inbox: Chan[ShellMsg], stop: Chan[bool],
+            open: int, grace_ms: int) -> None:
+    """The IDE quits: the shell's `stdin` is closed and its streams
+    settle (settle_streams)."""
+    close(stdin)
+    settle_streams(inbox, stop, open, grace_ms)
+
+
+task _session(cmd: List[str], width: int, events: Chan[IdeEvent],
+              inbox: Chan[ShellMsg], grace_ms: int, at: int) -> str ! IoError:
+    """Runs the shell `cmd` as shell `at`, `width` columns wide, until its
+    output ends or the IDE quits: lines from `inbox` go to its stdin, its
+    output to `events`. The note on how it ended. Once its output has ended
+    (or the quit's `grace_ms` has passed) it is stopped, so one that lives
+    on cannot hold the IDE. Fails only when the shell cannot be started."""
+    p: subprocess.Process = subprocess.start(cmd, env={"FORCE_COLOR": "1", "COLUMNS": str(width)}) !
+    stop: Chan[bool] = Chan(2)
+    mut open: int = 2
+    mut broken: bool = False
+    with Domain() as d:
+        spawn _pump(p.stdout, "stdout", events, inbox, stop, at) inside d
+        spawn _pump(p.stderr, "stderr", events, inbox, stop, at) inside d
+        while open > 0:
+            msg: ShellMsg = recv(inbox)
+            match msg:
+                case Line(text):
+                    if not broken:
+                        broken = not _write_line(p.stdin, text, events, at)
+                case StreamEnd(name):
+                    open = open - 1
+                case Quit():
+                    _on_quit(p.stdin, inbox, stop, open, grace_ms)
+                    open = 0
+    # Nothing for a shell that has ended (its exit is kept).
+    subprocess.terminate(p)
+    return _ended(p)
+
+
+task run_shell(cmd: List[str], width: int, events: Chan[IdeEvent],
+               inbox: Chan[ShellMsg], grace_ms: int = _grace_ms,
+               at: int = 0) -> None:
+    """Shell pane `at`'s task: the shell `cmd`'s run (_session), then
+    ShellEnded on `events`, also when it cannot start."""
+    match _session(cmd, width, events, inbox, grace_ms, at):
+        case IoError(where, code):
+            send(events, ShellEnded(f"velo-ide: cannot run {cmd[0]} ({code}; set VELO_IDE_SHELL)\n", at))
+        case note:
+            send(events, ShellEnded(note, at))
+
+
+task second_shell(start: Chan[int], cmd: List[str], events: Chan[IdeEvent],
+             inbox: Chan[ShellMsg]) -> None:
+    """The second shell's task: it waits to be told its width, the first
+    time the strip shows two shells (0: the IDE quit first, and it never
+    starts), then runs the shell."""
+    width: int = recv(start)
+    if width > 0:
+        run_shell(cmd, width, events, inbox, _grace_ms, 1)
+
+
+task launch_second(s: Ide, mut ends: Ends, start: Chan[int]) -> None:
+    """Starts the second shell the first time two are shown, as wide as its
+    half of the strip."""
+    if not s.two_shells or ends.launched:
+        return
+    rs: List[tui.Rect] = shell_areas(areas(s.width, s.height, s.shell_percent)[2], True)
+    send(start, max(rs[1].width - 2, 1))
+    ends.launched = True
+    ends.shells = ends.shells + 1
+    ends.up[1] = True
+
+
+task draw_frame(mut s: Ide, mut t: tui.Terminal) -> None:
+    """Draws the next frame: what changed since the last, or every cell
+    after Ctrl-L (whatever else wrote to the terminal is gone)."""
+    if s.repaint:
+        t.screen.resize(t.screen.width, t.screen.height)
+        s.repaint = False
+    mut f: tui.Buffer = t.frame()
+    render(s, f)
+    tui.draw(t, f)
+
+
+task _loop(mut s: Ide, mut t: tui.Terminal, events: Chan[IdeEvent],
+           mut ends: Ends, inboxes: List[Chan[ShellMsg]],
+           start: Chan[int]) -> None:
+    """The events and a frame after each until the IDE quits."""
+    launch_second(s, ends, start)
+    while not s.quit:
+        draw_frame(s, t)
+        ev: IdeEvent = recv(events)
+        match ev:
+            case TermEvent(e):
+                match e:
+                    case term.Closed(reason):
+                        ends.closed = True
+                    case _:
+                        pass
+                _ = t.handle(e)
+                handle(s, e)
+                launch_second(s, ends, start)
+                for i in range(2):
+                    _send_out(s, i, inboxes[i], ends.up[i])
+            case Output(text, at):
+                handle_output(s, text, at)
+            case ShellEnded(note, at):
+                shell_ended(ends, at)
+                feed(s.shells[at], note)
+
+
+task finish(events: Chan[IdeEvent], mut ends: Ends,
+             inboxes: List[Chan[ShellMsg]], start: Chan[int]) -> None:
+    """The IDE has quit: each running shell is told to end, a second shell
+    never shown not to start, and the terminal's events to stop; then
+    every sender's end, so the domain can join."""
+    for i in range(2):
+        if ends.up[i]:
+            send(inboxes[i], Quit())
+    if not ends.launched:
+        send(start, 0)
+        ends.launched = True
+    if not ends.closed:
+        term.stop_events()
+    drain(events, ends)
+
+
+task _run(mut s: Ide, mut t: tui.Terminal) -> None:
+    """The IDE with its shells until it quits. A shell that cannot start or
+    ends first is told of in its pane, and the IDE runs on without it."""
+    rs: List[tui.Rect] = shell_areas(areas(s.width, s.height, s.shell_percent)[2], s.two_shells)
+    keys: Chan[term.Event] = Chan()
+    events: Chan[IdeEvent] = Chan()
+    # Buffered: a Line or the Quit sent while a shell's task is ending
+    # must not block the IDE.
+    inboxes: List[Chan[ShellMsg]] = [Chan(64), Chan(64)]
+    start: Chan[int] = Chan(1)
+    mut ends: Ends = Ends(False, 1)
+    with Domain() as d:
+        spawn term.events(keys) inside d
+        spawn _forward(keys, events) inside d
+        spawn run_shell(shell_command(), max(rs[0].width - 2, 1), events, inboxes[0]) inside d
+        spawn second_shell(start, shell_command(), events, inboxes[1]) inside d
+        _loop(s, t, events, ends, inboxes, start)
+        finish(events, ends, inboxes, start)
+
+
+task main(argv: List[str]) -> int ! IoError:
+    """`velo-ide [--] [file]`: edits the file over a shell strip; ^Q quits,
+    asking first when the buffer is modified. Needs a terminal. 1 when the
+    input ends on a modified buffer."""
+    mut first: int = 0
+    if len(argv) > 0 and argv[0] == "--":
+        first = 1
+    elif len(argv) > 0 and argv[0].startswith("-"):
+        write(stderr(), "velo-ide: usage: velo-ide [--] [file]\n")
+        return 2
+    if len(argv) > first + 1:
+        write(stderr(), "velo-ide: usage: velo-ide [--] [file]\n")
+        return 2
+    name: str = argv[first] if len(argv) == first + 1 else ""
+    if not (term.is_tty(term.Slot.STDIN) and term.is_tty(term.Slot.STDOUT) and term.is_vt(term.Slot.STDOUT)):
+        write(stderr(), "velo-ide: needs a terminal\n")
+        return 1
+    mut lines: List[str] = []
+    if name != "" and load(name, lines) == Loaded.UNREADABLE:
+        write(stderr(), f"velo-ide: {name}: cannot read\n")
+        return 1
+    cfg: conf.IdeConf = _ide_conf()
+    mut t: tui.Terminal = tui.open_terminal()!
+    defer:
+        tui.close_terminal(t)
+    mut s: Ide = ide(name, lines, t.screen.width, t.screen.height,
+                     cfg.shell_percent, cfg.two_shells)
+    set_color_level(s.ed, t.screen.level)
+    _run(s, t)
+    if s.run_dir != "":
+        # The shells have ended; a build still held open (Windows) stays.
+        match fs.remove_tree(s.run_dir):
+            case IoError(where, code):
+                pass
+            case _:
+                pass
+    return 1 if s.lost else 0

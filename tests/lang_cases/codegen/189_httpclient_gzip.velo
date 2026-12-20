@@ -1,0 +1,447 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# Part of the `codegen` lang-case group, tests/lang_cases/codegen/ (one
+# group split across files by concern; a case name is unique across it).
+# Each case is generated to C, compiled, run and compared to the VM by
+# tests/unit/test_lang_codegen_zlib.c. This file: HTTP Content-Encoding on
+# the client side (docs/zlib-design.md section 6, Z3b): httpclient sends
+# `Accept-Encoding: gzip` and decodes a reply under max_response_bytes,
+# `decompress=False`, `compress_body=True`, against velo's own server
+# answering crafted codings and against Python's http.server. Every row is
+# ABSOLUTE; files are relative.
+
+# @case httpclient_gzip_codings
+"""m"""
+import http
+import httpclient
+import zlib
+
+
+struct H:
+    """Each path answers the text under one coding, or a hostile body."""
+    text: bytes
+    bomb: bytes
+    zbomb: bytes
+    rbomb: bytes
+
+    def handle(self, req: http.Request) -> http.Response:
+        """A crafted reply per path, with what the request's
+        Accept-Encoding was as `x-ae`."""
+        mut ae: str = http.header_get(req, "accept-encoding")
+        if ae == "":
+            ae = "-"
+        p: str = req.path
+        mut body: bytes = self.text
+        mut coding: str = "gzip"
+        if p == "/gzip" or p == "/chunked":
+            body = zlib.compress(self.text, format=zlib.Format.GZIP)
+        elif p == "/xgzip":
+            body = zlib.compress(self.text, format=zlib.Format.GZIP)
+            coding = "X-Gzip"
+        elif p == "/deflate":
+            body = zlib.compress(self.text)
+            coding = "deflate"
+        elif p == "/raw":
+            body = zlib.compress(self.text, format=zlib.Format.RAW)
+            coding = "deflate"
+        elif p == "/members":
+            body = (zlib.compress(self.text[0:3000], format=zlib.Format.GZIP)
+                    + zlib.compress(self.text[3000:], format=zlib.Format.GZIP))
+        elif p == "/br":
+            coding = "br"
+        elif p == "/identity":
+            coding = "identity"
+        elif p == "/two":
+            body = zlib.compress(zlib.compress(self.text, format=zlib.Format.GZIP),
+                                 format=zlib.Format.GZIP)
+            coding = "gzip, gzip"
+        elif p == "/corrupt":
+            body = b"\x1f\x8b\x08\x00garbage"
+        elif p == "/badsum":
+            z: bytes = zlib.compress(self.text)
+            body = z[0:len(z) - 1] + bytes([(z[len(z) - 1] + 1) % 256])
+            coding = "deflate"
+        elif p == "/emptyce" or p == "/ceempty":
+            body = zlib.compress(self.text, format=zlib.Format.GZIP)
+        elif p == "/badraw":
+            body = b"\xff\xff\xff\xff"
+            coding = "deflate"
+        elif p == "/trailing":
+            body = zlib.compress(self.text, format=zlib.Format.GZIP) + b"junk"
+        elif p == "/empty":
+            body = b""
+        elif p == "/bomb" or p == "/bombchunked":
+            body = self.bomb
+        elif p == "/deflatebomb":
+            body = self.zbomb
+            coding = "deflate"
+        elif p == "/rawbomb":
+            body = self.rbomb
+            coding = "deflate"
+        mut r: http.Response = http.response_bytes(200, body)
+        if p == "/chunked" or p == "/bombchunked":
+            mut pieces: List[bytes] = []
+            mut i: int = 0
+            while i < len(body):
+                pieces.append(body[i:min(i + 700, len(body))])
+                i += 700
+            r = http.response_stream_bytes(200, pieces)
+        if p == "/emptyce":
+            r.headers.append(http.Header("content-encoding", ""))
+            r.headers.append(http.Header("content-encoding", coding))
+        else:
+            http.response_set_header(r, "content-encoding", coding)
+        if p == "/ceempty":
+            r.headers.append(http.Header("content-encoding", " "))
+        http.response_set_header(r, "x-ae", ae)
+        return r
+
+
+task show(name: str, got: httpclient.ClientResponse ! httpclient.ClientError) -> None:
+    """The Content-Encoding and Content-Length left, the body's size and
+    CRC-32, and what the server saw in Accept-Encoding; or the error."""
+    match got:
+        case httpclient.ClientError(m, code):
+            print(f"{name} error {code} {m}")
+        case r:
+            mut ce: str = httpclient.response_header(r, "content-encoding")
+            if ce == "":
+                ce = "-"
+            mut cl: str = httpclient.response_header(r, "content-length")
+            if cl == "":
+                cl = "-"
+            b: bytes = httpclient.response_body_bytes(r)
+            ae: str = httpclient.response_header(r, "x-ae")
+            print(f"{name} {r.status} ae={ae} ce={ce} cl={cl} {len(b)} {zlib.crc32(b)}")
+
+
+task bomb(mb: int, format: zlib.Format) -> bytes:
+    """`mb` MiB of zeros compressed, fed 64 KiB at a time."""
+    mut z: bytes = b"\x00"
+    while len(z) < 65536:
+        z = z + z
+    mut d = zlib.deflater(level=9, format=format)
+    mut parts: List[bytes] = []
+    for i in range(mb * 16):
+        parts.append(d.feed(z))
+    parts.append(d.finish())
+    mut out: bytes = b""
+    for p in parts:
+        out = out + p
+    return out
+
+
+task main() -> None:
+    """Each coding decoded, a coding left as sent, a hostile body refused;
+    then what turns the decoding off."""
+    text: bytes = ("payload " * 1000).encode()
+    print(zlib.crc32(text))
+    ready: Chan[int] = Chan(1)
+    stop: Chan[int] = Chan(1)
+    with Domain() as d:
+        srv = spawn http.serve_ready(0, H(text, bomb(32, zlib.Format.GZIP),
+                                       bomb(32, zlib.Format.ZLIB),
+                                       bomb(32, zlib.Format.RAW)),
+                                     ready, stop=stop,
+                                     host="127.0.0.1") inside d
+        port: int = recv(ready)
+        u: str = f"http://127.0.0.1:{port}"
+        for p in ["/gzip", "/xgzip", "/deflate", "/raw", "/chunked",
+                  "/members", "/br", "/identity", "/two", "/empty",
+                  "/emptyce", "/ceempty", "/corrupt", "/badsum", "/badraw", "/trailing", "/bomb",
+                  "/bombchunked", "/deflatebomb", "/rawbomb"]:
+            show(p, httpclient.get(u + p))
+        show("decompress=False", httpclient.get(u + "/gzip", decompress=False))
+        show("own Accept-Encoding",
+             httpclient.request("GET", u + "/gzip",
+                                [http.Header("Accept-Encoding", "gzip")]))
+        show("Range", httpclient.request("GET", u + "/gzip",
+                                         [http.Header("Range", "bytes=0-")]))
+        show("HEAD", httpclient.request("HEAD", u + "/gzip"))
+        show("bytes", httpclient.request_bytes("GET", u + "/deflate"))
+        show("bytes raw", httpclient.request_bytes("GET", u + "/deflate",
+                                                   decompress=False))
+        send(stop, 1)
+        rs = await srv
+
+# @case httpclient_gzip_session
+"""m"""
+import http
+import httpclient
+import zlib
+
+
+struct Echo:
+    """/echo reports the request's Accept-Encoding, Content-Encoding and
+    body length, and the body decoded; anything else is gzipped text."""
+    text: bytes
+
+    def handle(self, req: http.Request) -> http.Response:
+        """The report, or the text."""
+        mut ae: str = http.header_get(req, "accept-encoding")
+        if ae == "":
+            ae = "-"
+        if req.path != "/echo":
+            mut r: http.Response = http.response_bytes(
+                200, zlib.compress(self.text, format=zlib.Format.GZIP))
+            http.response_set_header(r, "content-encoding", "gzip")
+            return r
+        mut ce: str = http.header_get(req, "content-encoding")
+        if ce == "":
+            ce = "-"
+        mut dec: str = ""
+        match http.request_body_decoded(req):
+            case http.HttpError(m, st, pos):
+                dec = f"{st}"
+            case b:
+                dec = f"{len(b)} {zlib.crc32(b)}"
+        return http.response(200, f"ae={ae} ce={ce} {len(req.body)} {dec}")
+
+
+task show(name: str, got: httpclient.ClientResponse ! httpclient.ClientError) -> None:
+    """The coding left, the body (or its size and CRC-32) and reuse."""
+    match got:
+        case httpclient.ClientError(m, code):
+            print(f"{name} error {code} {m}")
+        case r:
+            mut ce: str = httpclient.response_header(r, "content-encoding")
+            if ce == "":
+                ce = "-"
+            if r.body.startswith("ae="):
+                print(f"{name} {r.status} ce={ce} [{r.body}] {r.reused}")
+                return
+            b: bytes = httpclient.response_body_bytes(r)
+            print(f"{name} {r.status} ce={ce} {len(b)} {zlib.crc32(b)} {r.reused}")
+
+
+task main() -> None:
+    """A session decodes as the free calls do; compress_body gzips a
+    request body (an empty one stays empty), refused beside the caller's
+    own Content-Encoding."""
+    text: bytes = ("payload " * 1000).encode()
+    ready: Chan[int] = Chan(1)
+    stop: Chan[int] = Chan(1)
+    with Domain() as d:
+        srv = spawn http.serve_ready(0, Echo(text), ready, stop=stop,
+                                     host="127.0.0.1") inside d
+        port: int = recv(ready)
+        u: str = f"http://127.0.0.1:{port}"
+        show("post", httpclient.request("POST", u + "/echo", [],
+                                        "payload " * 1000))
+        show("post gz", httpclient.request("POST", u + "/echo", [],
+                                           "payload " * 1000,
+                                           compress_body=True))
+        show("post gz bytes", httpclient.request_bytes(
+            "PUT", u + "/echo", [], text, compress_body=True,
+            decompress=False))
+        show("post gz empty", httpclient.request("POST", u + "/echo", [], "",
+                                                 compress_body=True))
+        show("post gz own", httpclient.request(
+            "POST", u + "/echo", [http.Header("Content-Encoding", "br")], "x",
+            compress_body=True))
+        calls: Chan[httpclient.ClientCall] = Chan(1)
+        replies: Chan[httpclient.ClientReply] = Chan(1)
+        sess = spawn httpclient.client_session(calls, replies) inside d
+        show("s get", httpclient.client_get(calls, replies, u + "/"))
+        show("s get", httpclient.client_get(calls, replies, u + "/"))
+        show("s raw", httpclient.client_get(calls, replies, u + "/",
+                                            decompress=False))
+        show("s post gz", httpclient.client_request(
+            calls, replies, "POST", u + "/echo", [], "abc" * 500,
+            compress_body=True))
+        show("s put gz", httpclient.client_request_bytes(
+            calls, replies, "PUT", u + "/echo", [], text,
+            compress_body=True))
+        httpclient.client_stop(calls)
+        n = await sess
+        print(f"reused {n}")
+        send(stop, 1)
+        rs = await srv
+
+# @case httpclient_gzip_bomb_rss
+"""A hostile server's gzip bombs (1 GiB of zeros by default; the argument
+names the MiB) end `err_too_large`, five times each by Content-Length and
+chunked, growing the client's peak resident size by under 64 MiB: the
+decoded body stops at max_response_bytes. Then 20 replies through a
+client_session that each decode to just under 16 MiB grow it by under 128
+MiB: the session loop rewinds, so no decoded reply outlives its pass."""
+import http
+import httpclient
+import zlib
+
+
+struct B:
+    """Answers the bomb, gzip-coded, or on /exact a gzip of 16 MiB - 1."""
+    bomb: bytes
+    exact: bytes
+
+    def handle(self, req: http.Request) -> http.Response:
+        """The bomb, by Content-Length, or chunked on /chunked."""
+        mut r: http.Response = http.response_bytes(200, self.bomb)
+        if req.path == "/exact":
+            r = http.response_bytes(200, self.exact)
+        if req.path == "/chunked":
+            r = http.response_stream_bytes(200, [self.bomb])
+        http.response_set_header(r, "content-encoding", "gzip")
+        return r
+
+
+task peak() -> int ! IoError:
+    """VmHWM, in kB."""
+    f = open("/proc/self/status") !
+    text = read(f)
+    close(f)
+    for line in text.splitlines():
+        if line.startswith("VmHWM:"):
+            match int(line[6:len(line) - 3].strip()):
+                case ValueError(t, c):
+                    return 0
+                case v:
+                    return v
+    return 0
+
+
+task bomb(mb: int) -> bytes:
+    """A gzip member of `mb` MiB of zeros, fed 64 KiB at a time."""
+    mut z: bytes = b"\x00"
+    while len(z) < 65536:
+        z = z + z
+    mut d = zlib.deflater(level=9, format=zlib.Format.GZIP)
+    mut parts: List[bytes] = []
+    for i in range(mb * 16):
+        parts.append(d.feed(z))
+    parts.append(d.finish())
+    mut out: bytes = b""
+    for p in parts:
+        out = out + p
+    return out
+
+
+task got(calls: Chan[httpclient.ClientCall],
+        replies: Chan[httpclient.ClientReply], u: str) -> int:
+    """One session reply's decoded length, or -code."""
+    match httpclient.client_get(calls, replies, u):
+        case httpclient.ClientError(m, code):
+            return -code
+        case r:
+            return len(r.body)
+    return 0
+
+
+task main(args: List[str]) -> None ! IoError | ValueError:
+    """Ten bombs; the errors, then whether the peak stayed in bounds."""
+    mut mb: int = 1024
+    if len(args) > 0:
+        mb = int(args[0]) !
+    b: bytes = bomb(mb)
+    mut z: bytes = b"\x00"
+    while len(z) < 8388608:
+        z = z + z
+    exact: bytes = zlib.compress(z + z[0:8388607], format=zlib.Format.GZIP)
+    ready: Chan[int] = Chan(1)
+    stop: Chan[int] = Chan(1)
+    with Domain() as d:
+        srv = spawn http.serve_ready(0, B(b, exact), ready, stop=stop,
+                                     host="127.0.0.1") inside d
+        port: int = recv(ready)
+        u: str = f"http://127.0.0.1:{port}"
+        before: int = peak() !
+        mut errs: List[str] = []
+        for i in range(5):
+            for p in ["/", "/chunked"]:
+                match httpclient.get(u + p):
+                    case httpclient.ClientError(m, code):
+                        errs.append(f"{code}")
+                    case r:
+                        errs.append(f"got {len(r.body)}")
+        after: int = peak() !
+        print(" ".join(errs), after - before < 65536)
+        calls: Chan[httpclient.ClientCall] = Chan(1)
+        replies: Chan[httpclient.ClientReply] = Chan(1)
+        sess = spawn httpclient.client_session(calls, replies) inside d
+        mut n: int = 0
+        for i in range(20):
+            n += got(calls, replies, u + "/exact")
+        print(n, peak() ! - after < 131072)
+        httpclient.client_stop(calls)
+        k = await sess
+        send(stop, 1)
+        rs = await srv
+
+# @case httpclient_gzip_python
+"""m"""
+import fs
+import http
+import httpclient
+import subprocess
+
+
+task show(name: str, got: httpclient.ClientResponse ! httpclient.ClientError) -> None:
+    """The coding left, the body's length and, when not coded, its
+    start."""
+    match got:
+        case httpclient.ClientError(m, code):
+            print(f"{name} error {code} {m}")
+        case r:
+            ce: str = httpclient.response_header(r, "content-encoding")
+            if ce != "":
+                print(f"{name} {r.status} ce={ce} {len(r.body) < 6500}")
+                return
+            print(f"{name} {r.status} ce=- {len(r.body)} {r.body[0:16]}")
+
+
+task main() -> None ! IoError:
+    """Python's http.server gzips the reply when asked and gunzips an
+    upload; velo asks, decodes and uploads."""
+    with open("velo_hcgz_srv.py", "w") ! as w:
+        write(w, "import gzip, http.server, sys\n" +
+              "class H(http.server.BaseHTTPRequestHandler):\n" +
+              "    def log_message(self, *a): pass\n" +
+              "    def do_GET(self):\n" +
+              "        body = b'hello python ' * 500\n" +
+              "        self.send_response(200)\n" +
+              "        if 'gzip' in self.headers.get('Accept-Encoding', ''):\n" +
+              "            body = gzip.compress(body)\n" +
+              "            self.send_header('Content-Encoding', 'gzip')\n" +
+              "        self.send_header('Content-Length', str(len(body)))\n" +
+              "        self.end_headers()\n" +
+              "        self.wfile.write(body)\n" +
+              "    def do_POST(self):\n" +
+              "        raw = self.rfile.read(int(self.headers['Content-Length']))\n" +
+              "        if self.headers.get('Content-Encoding') == 'gzip':\n" +
+              "            raw = gzip.decompress(raw)\n" +
+              "        body = ('got %d %s' % (len(raw), raw[:5].decode())).encode()\n" +
+              "        self.send_response(200)\n" +
+              "        self.send_header('Content-Length', str(len(body)))\n" +
+              "        self.end_headers()\n" +
+              "        self.wfile.write(body)\n" +
+              "s = http.server.HTTPServer(('127.0.0.1', 0), H)\n" +
+              "print(s.server_address[1], flush=True)\n" +
+              "for i in range(5):\n" +
+              "    s.handle_request()\n")
+    p = subprocess.start(["python3", "velo_hcgz_srv.py"]) !
+    mut line: str = ""
+    while line.find("\n") < 0:
+        chunk: str = sock_read(p.stdout, 64) !
+        if chunk == "":
+            break
+        line = line + chunk
+    match int(line.strip()):
+        case ValueError(t, c):
+            print("no port")
+            subprocess.terminate(p)
+        case port:
+            u: str = f"http://127.0.0.1:{port}/"
+            show("get", httpclient.get(u))
+            show("get raw", httpclient.get(u, decompress=False))
+            show("get own", httpclient.request(
+                "GET", u, [http.Header("Accept-Encoding", "gzip")]))
+            show("post", httpclient.request("POST", u, [], "hello " * 300))
+            show("post gz", httpclient.request("POST", u, [], "hello " * 300,
+                                               compress_body=True))
+    match subprocess.wait(p) !:
+        case subprocess.Exited(code):
+            print(f"exited {code}")
+        case _:
+            print("other")
+    fs.remove_file("velo_hcgz_srv.py") !

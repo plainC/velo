@@ -1,0 +1,584 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# loopboard_plan: milestones, epics and slices on the loop board (gitea #1350).
+# A module of apps-velo/loopboard.velo, not a program: no `task main` here.
+#
+# MODEL. A MILESTONE (`0.1.4`) holds EPICS and an epic holds SLICES (the
+# `plan` table: one landing's work each). An epic mirrors a gitea issue
+# (`source` gitea: an EPIC-labelled issue, or one issue as a one-slice epic)
+# or is the board's own (`source` board, for loose work). A LANE is a worker:
+# one CURRENT epic (state `active`) and a QUEUE of epics behind it
+# (`epic.lane`, `epic.pos`). Nothing advances on its own: `POST
+# /lane/<name>/advance` marks the lane's current epic done and makes its
+# first `queued` epic current (a `parked` one is passed over). An epic turns
+# `active` no other way. Every write is an orchestrator's, on its own rows.
+#
+# MIGRATION. `adopt_plans` gives every slice that has no epic (the plan rows
+# of a board made before epics, and each `POST /plan`, the alias that names a
+# lane) to its lane's current epic, else the lane's first queued one, else a
+# new board epic titled after the lane. A slice only gains an epic: no row is
+# dropped or rewritten otherwise.
+"""loopboard_plan: milestones, epics and slices of the loop board."""
+
+import html
+import json
+import sqlite3
+from http import Response, response_html, response_json
+from loopboard_lanes import brief_link, epic_name, is_slug, issue_link
+from loopboard_lanes import lane_table, name_ok, table_of
+from loopboard_page import lane_class, page, time_el
+from loopboard_records import Epic, EpicIn, EpicPlace, Epics, Lane, Milestone
+from loopboard_records import MilestoneIn, Milestones, Plan, PlanIn, PlanMove
+from loopboard_records import Plans, SliceIn
+from loopboard_store import Writer, add_column, answer, more_rows, or_empty
+from loopboard_store import refusal, rows, run, to_int, writer_for
+
+
+# --- storage ------------------------------------------------------------------
+
+task create_plan_schema(db: sqlite3.Db) -> bool:
+    """The milestone and epic tables and the slice's `epic` column (0: none
+    yet), made when missing. The `plan` table must exist."""
+    ok1: bool = run(db, "CREATE TABLE IF NOT EXISTS milestone(name TEXT PRIMARY KEY, orchestrator TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('open', 'closed')), due TEXT NOT NULL, pos INTEGER NOT NULL, updated_at TEXT NOT NULL, written_by TEXT NOT NULL)", [])
+    ok2: bool = run(db, "CREATE TABLE IF NOT EXISTS epic(id INTEGER PRIMARY KEY AUTOINCREMENT, orchestrator TEXT NOT NULL, title TEXT NOT NULL, milestone TEXT NOT NULL, source TEXT NOT NULL CHECK (source IN ('gitea', 'board')), issue INTEGER NOT NULL CHECK (source = 'board' OR issue > 0), state TEXT NOT NULL CHECK (state IN ('queued', 'active', 'done', 'parked')), brief TEXT NOT NULL, reason TEXT NOT NULL, lane TEXT NOT NULL, pos INTEGER NOT NULL, updated_at TEXT NOT NULL, written_by TEXT NOT NULL)", [])
+    ok3: bool = run(db, "CREATE UNIQUE INDEX IF NOT EXISTS epic_mirror ON epic(orchestrator, issue) WHERE source = 'gitea'", [])
+    ok4: bool = add_column(db, "plan", "epic", "INTEGER NOT NULL DEFAULT 0")
+    return ok1 and ok2 and ok3 and ok4
+
+
+struct Adopted:
+    """What one `adopt_plans` did: whether it ran to its commit, the slices
+    it gave an epic and the board epics it made for them."""
+    ok: bool
+    slices: int
+    epics: int
+
+
+task adopt_plans(db: sqlite3.Db, orchestrator: str, by: str, at: str) -> Adopted:
+    """Gives every slice of `orchestrator` ("" for every orchestrator: the
+    startup migration) with no epic to its lane's current epic, else the
+    lane's first queued one, else a new board epic titled after the lane
+    (`done` when every slice it takes is landed, else `active`), all in one
+    transaction. `by` is the writer recorded."""
+    mut ok: bool = run(db, "BEGIN IMMEDIATE", [])
+    found: List[List[str]] = rows(db, "SELECT DISTINCT orchestrator, lane FROM plan WHERE epic = 0 AND (? = '' OR orchestrator = ?) ORDER BY 1, 2", [orchestrator, orchestrator])
+    mut slices: int = 0
+    mut made: int = 0
+    for r in found:
+        mut target: List[List[str]] = rows(db, "SELECT id FROM epic WHERE orchestrator = ? AND lane = ? AND state IN ('active', 'queued') ORDER BY state = 'queued', pos, id LIMIT 1", [r[0], r[1]])
+        if len(target) == 0:
+            open_n: int = to_int(rows(db, "SELECT count(*) FROM plan WHERE epic = 0 AND orchestrator = ? AND lane = ? AND state != 'landed'", [r[0], r[1]])[0][0])
+            ok = ok and run(db, "INSERT INTO epic(orchestrator, title, milestone, source, issue, state, brief, reason, lane, pos, updated_at, written_by) VALUES (?, ?, '', 'board', 0, ?, '', '', ?, 0, ?, ?)", [r[0], r[1], "active" if open_n > 0 else "done", r[1], at, by])
+            target = rows(db, "SELECT last_insert_rowid()", [])
+            made += 1
+        ok = ok and run(db, "UPDATE plan SET epic = ? WHERE epic = 0 AND orchestrator = ? AND lane = ?", [target[0][0], r[0], r[1]])
+        slices += sqlite3.changes(db)
+    if not ok or not run(db, "COMMIT", []):
+        run(db, "ROLLBACK", [])
+        return Adopted(False, 0, 0)
+    return Adopted(True, slices, made)
+
+
+# A slice's columns; its lane is its epic's (else the one `/plan` named).
+const select_slice: str = "SELECT p.id, p.orchestrator, COALESCE(NULLIF(e.lane, ''), p.lane), p.epic, p.pos, p.issue, p.title, p.model, p.state, p.brief, p.updated_at FROM plan p LEFT JOIN epic e ON e.id = p.epic"
+
+
+task slice_of(r: List[str]) -> Plan:
+    """A `select_slice` row as a record."""
+    return Plan(to_int(r[0]), r[1], r[2], to_int(r[3]), to_int(r[4]), to_int(r[5]), r[6], r[7], r[8], r[9], r[10])
+
+
+task current_plans(db: sqlite3.Db) -> List[Plan]:
+    """The slices not landed, by orchestrator, lane, epic and place."""
+    mut out: List[Plan] = []
+    for r in rows(db, select_slice + " WHERE p.state != 'landed' ORDER BY 2, 3, p.epic, p.pos, p.id", []):
+        out.append(slice_of(r))
+    return out
+
+
+task landed_plans(db: sqlite3.Db, limit: int, offset: int) -> List[Plan]:
+    """`limit` landed slices from row `offset`, the latest first."""
+    mut out: List[Plan] = []
+    for r in rows(db, select_slice + " WHERE p.state = 'landed' ORDER BY p.updated_at DESC, p.id DESC LIMIT ? OFFSET ?", [str(limit), str(offset)]):
+        out.append(slice_of(r))
+    return out
+
+
+# An epic's columns with its slices counted.
+const select_epic: str = "SELECT e.id, e.orchestrator, e.title, e.milestone, e.source, e.issue, e.state, e.brief, e.reason, e.lane, e.pos, (SELECT count(*) FROM plan p WHERE p.epic = e.id), (SELECT count(*) FROM plan p WHERE p.epic = e.id AND p.state = 'landed'), e.updated_at FROM epic e"
+
+
+task epics_where(db: sqlite3.Db, tail: str, params: List[str]) -> List[Epic]:
+    """The epics `select_epic` + `tail` (the program's own text) gives."""
+    mut out: List[Epic] = []
+    for r in rows(db, select_epic + tail, params):
+        out.append(Epic(to_int(r[0]), r[1], r[2], r[3], r[4], to_int(r[5]), r[6], r[7], r[8], r[9], to_int(r[10]), to_int(r[11]), to_int(r[12]), r[13]))
+    return out
+
+
+task live_epics(db: sqlite3.Db) -> List[Epic]:
+    """The epics not done, by orchestrator, lane and place in its queue."""
+    return epics_where(db, " WHERE e.state != 'done' ORDER BY e.orchestrator, e.lane, e.pos, e.id", [])
+
+
+# The order the milestone page lists a milestone's epics in.
+const epic_order: str = " ORDER BY CASE e.state WHEN 'active' THEN 0 WHEN 'queued' THEN 1 WHEN 'parked' THEN 2 ELSE 3 END, e.orchestrator, e.lane, e.pos, e.id"
+
+
+# A milestone's columns with its epics and their slices counted.
+const select_milestone: str = "SELECT m.name, m.orchestrator, m.state, m.due, m.pos, (SELECT count(*) FROM epic e WHERE e.milestone = m.name), (SELECT count(*) FROM epic e WHERE e.milestone = m.name AND e.state = 'done'), (SELECT count(*) FROM plan p JOIN epic e ON e.id = p.epic WHERE e.milestone = m.name), (SELECT count(*) FROM plan p JOIN epic e ON e.id = p.epic WHERE e.milestone = m.name AND p.state = 'landed'), m.updated_at FROM milestone m"
+
+
+task milestones_where(db: sqlite3.Db, tail: str, params: List[str]) -> List[Milestone]:
+    """The milestones `select_milestone` + `tail` gives."""
+    mut out: List[Milestone] = []
+    for r in rows(db, select_milestone + tail, params):
+        out.append(Milestone(r[0], r[1], r[2], r[3], to_int(r[4]), to_int(r[5]), to_int(r[6]), to_int(r[7]), to_int(r[8]), r[9]))
+    return out
+
+
+# --- writes -------------------------------------------------------------------
+
+const lane_rule: str = "a lane name of letters, digits, . _ - is required"
+const active_rule: str = "an epic turns active only by advancing its lane"
+
+
+task int_or(x: int | None, fallback: int) -> int:
+    """An optional field's value, `fallback` when it is absent."""
+    match x:
+        case None:
+            return fallback
+        case n:
+            return n
+
+
+task str_or(x: str | None, fallback: str) -> str:
+    """An optional field's value, `fallback` when it is absent."""
+    match x:
+        case None:
+            return fallback
+        case t:
+            return t
+
+
+task is_date(s: str) -> bool:
+    """Whether `s` has the shape `YYYY-MM-DD`."""
+    if len(s) != 10:
+        return False
+    b: bytes = s.encode()
+    for k in range(10):
+        dash: bool = k == 4 or k == 7
+        if dash and b[k] != 45:
+            return False
+        if not dash and (b[k] < 48 or b[k] > 57):
+            return False
+    return True
+
+
+task post_milestone(db: sqlite3.Db, token: str, body: str, at: str) -> Response:
+    """`POST /milestone`: adds a milestone (open, place 0 unless given), or
+    updates one this orchestrator made, a field left out kept; another's
+    is refused."""
+    w: Writer = writer_for(db, token)
+    if w.role != "orchestrator":
+        return refusal(w, token)
+    match json.decode[MilestoneIn](body):
+        case json.JsonError(m, p):
+            return answer(400, f"not JSON: {m}")
+        case json.JsonPathError(m2, p2):
+            return answer(400, m2)
+        case e:
+            due: str = or_empty(e.due)
+            state: str = or_empty(e.state)
+            if not is_slug(e.name):
+                return answer(400, "a milestone name of letters, digits, . _ - is required")
+            if due != "" and not is_date(due):
+                return answer(400, "a due date is YYYY-MM-DD")
+            keep: List[str] = ["1" if e.state == None else "", "1" if e.due == None else "", "1" if e.pos == None else ""]
+            pos: int = int_or(e.pos, 0)
+            if not run(db, "INSERT INTO milestone(name, orchestrator, state, due, pos, updated_at, written_by) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET state = CASE WHEN ? = '1' THEN milestone.state ELSE excluded.state END, due = CASE WHEN ? = '1' THEN milestone.due ELSE excluded.due END, pos = CASE WHEN ? = '1' THEN milestone.pos ELSE excluded.pos END, updated_at = excluded.updated_at, written_by = excluded.written_by WHERE milestone.orchestrator = excluded.orchestrator", [e.name, w.id, state if state != "" else "open", due, str(pos), at, w.id, keep[0], keep[1], keep[2]]):
+                return answer(400, sqlite3.errmsg(db))
+            if sqlite3.changes(db) == 0:
+                return answer(403, f"milestone {e.name} is another orchestrator's")
+            return answer(200, f"milestone {e.name} " + rows(db, "SELECT state FROM milestone WHERE name = ?", [e.name])[0][0])
+
+
+task post_epic(db: sqlite3.Db, token: str, body: str, at: str) -> Response:
+    """`POST /epic`: adds an epic (`id` 0; a gitea epic this orchestrator
+    mirrors already is updated instead) or updates one of its own. Its lane
+    and place change only through `queue_epic`, `active` only through
+    `advance_lane`."""
+    w: Writer = writer_for(db, token)
+    if w.role != "orchestrator":
+        return refusal(w, token)
+    match json.decode[EpicIn](body):
+        case json.JsonError(m, p):
+            return answer(400, f"not JSON: {m}")
+        case json.JsonPathError(m2, p2):
+            return answer(400, m2)
+        case e:
+            milestone: str = or_empty(e.milestone)
+            brief: str = or_empty(e.brief)
+            state: str = or_empty(e.state)
+            if e.title.strip() == "":
+                return answer(400, "an epic needs a title")
+            if milestone != "" and len(rows(db, "SELECT 1 FROM milestone WHERE name = ?", [milestone])) == 0:
+                return answer(400, f"no milestone {milestone}")
+            if brief != "" and not name_ok(brief, False):
+                return answer(400, "a brief name is a-z, 0-9 and - only")
+            source: str = or_empty(e.source)
+            issue: int = int_or(e.issue, 0)
+            if source != "" and source != "gitea" and source != "board":
+                return answer(400, "an epic's source is gitea or board")
+            mut id: int = e.id
+            if id == 0 and source == "gitea" and issue > 0:
+                for r in rows(db, "SELECT id FROM epic WHERE orchestrator = ? AND source = 'gitea' AND issue = ?", [w.id, str(issue)]):
+                    id = to_int(r[0])
+            if id == 0:
+                if source == "gitea" and issue <= 0:
+                    return answer(400, "a gitea epic names its issue")
+                if state == "active":
+                    return answer(400, active_rule)
+                if not run(db, "INSERT INTO epic(orchestrator, title, milestone, source, issue, state, brief, reason, lane, pos, updated_at, written_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?)", [w.id, e.title, milestone, source if source != "" else "board", str(issue), state if state != "" else "queued", brief, or_empty(e.reason), at, w.id]):
+                    return answer(400, sqlite3.errmsg(db))
+                return answer(201, "epic " + rows(db, "SELECT last_insert_rowid()", [])[0][0])
+            return update_epic(db, w, id, e, at)
+
+
+task update_epic(db: sqlite3.Db, w: Writer, id: int, e: EpicIn, at: str) -> Response:
+    """`post_epic` on an epic of `w`'s own: a field left out keeps its
+    value. A current epic leaves `active` only by advancing its lane; a
+    state change renumbers the epic's lane, and a done epic reopened goes to
+    the end of its queue."""
+    stored: List[List[str]] = rows(db, "SELECT state, lane, source, issue FROM epic WHERE id = ? AND orchestrator = ?", [str(id), w.id])
+    if len(stored) == 0:
+        return answer(404, f"no epic {id} of {w.id}")
+    was: str = stored[0][0]
+    state: str = or_empty(e.state)
+    now_state: str = state if state != "" else was
+    if now_state == "active" and was != "active":
+        return answer(400, active_rule)
+    if was == "active" and now_state != "active":
+        return answer(400, "a current epic leaves its lane only by advancing it")
+    source: str = str_or(e.source, stored[0][2])
+    issue: int = int_or(e.issue, to_int(stored[0][3]))
+    if source == "gitea" and issue <= 0:
+        return answer(400, "a gitea epic names its issue")
+    lane: str = stored[0][1]
+    keep: List[str] = ["1" if e.milestone == None else "", "1" if e.brief == None else "", "1" if e.reason == None else ""]
+    reopened: str = "1" if was == "done" and now_state != "done" else ""
+    mut ok: bool = run(db, "BEGIN", [])
+    ok = ok and run(db, "UPDATE epic SET title = ?, milestone = CASE WHEN ? = '1' THEN milestone ELSE ? END, source = ?, issue = ?, state = ?, brief = CASE WHEN ? = '1' THEN brief ELSE ? END, reason = CASE WHEN ? = '1' THEN reason ELSE ? END, pos = CASE WHEN ? = '1' THEN 1000000 ELSE pos END, updated_at = ?, written_by = ? WHERE id = ? AND orchestrator = ?", [e.title, keep[0], or_empty(e.milestone), source, str(issue), now_state, keep[1], or_empty(e.brief), keep[2], or_empty(e.reason), reopened, at, w.id, str(id), w.id])
+    if lane != "" and now_state != was:
+        ok = ok and reorder(db, w.id, "epic", waiting(db, w.id, lane, ""))
+    if not ok or not run(db, "COMMIT", []):
+        err: str = sqlite3.errmsg(db)
+        run(db, "ROLLBACK", [])
+        return answer(400, err)
+    return answer(200, f"epic {id} {now_state}")
+
+
+task waiting(db: sqlite3.Db, orchestrator: str, lane: str, other_than: str) -> List[str]:
+    """The ids of the lane's waiting (queued or parked) epics but
+    `other_than`, in queue order."""
+    mut out: List[str] = []
+    for r in rows(db, "SELECT id FROM epic WHERE orchestrator = ? AND lane = ? AND state IN ('queued', 'parked') AND id != ? ORDER BY pos, id", [orchestrator, lane, other_than]):
+        out.append(r[0])
+    return out
+
+
+task reorder(db: sqlite3.Db, orchestrator: str, table: str, order: List[str]) -> bool:
+    """Numbers the rows of `orchestrator` that `order` names 1, 2, ... in
+    `table` (the program's own constant)."""
+    mut ok: bool = True
+    for k in range(len(order)):
+        ok = ok and run(db, f"UPDATE {table} SET pos = ? WHERE id = ? AND orchestrator = ?", [str(k + 1), order[k], orchestrator])
+    return ok
+
+
+task queue_epic(db: sqlite3.Db, token: str, which: str, body: str, at: str) -> Response:
+    """`POST /epic/<id>/queue`: the epic takes place `pos` (clamped; 1 is
+    next) among the waiting epics of `lane` (else its own lane), which keep
+    their order around it and are numbered 1, 2, ... again, as are those of
+    the lane it left. A current epic moves as the new lane's current one,
+    refused when that lane has one: a lane never has two."""
+    w: Writer = writer_for(db, token)
+    if w.role != "orchestrator":
+        return refusal(w, token)
+    id: str = str(to_int(which))
+    match json.decode[EpicPlace](body):
+        case json.JsonError(m, p):
+            return answer(400, f"not JSON: {m}")
+        case json.JsonPathError(m2, p2):
+            return answer(400, m2)
+        case pl:
+            found: List[List[str]] = rows(db, "SELECT lane, state FROM epic WHERE id = ? AND orchestrator = ?", [id, w.id])
+            if len(found) == 0:
+                return answer(404, f"no epic {id} of {w.id}")
+            mut lane: str = or_empty(pl.lane)
+            if lane == "":
+                lane = found[0][0]
+            if lane == "":
+                return answer(400, f"epic {id} is in no lane: name one")
+            if not is_slug(lane):
+                return answer(400, lane_rule)
+            if found[0][1] == "done":
+                return answer(400, f"epic {id} is done")
+            if found[0][1] == "active" and lane != found[0][0] and len(rows(db, "SELECT 1 FROM epic WHERE orchestrator = ? AND lane = ? AND state = 'active'", [w.id, lane])) > 0:
+                return answer(400, f"lane {lane} has a current epic already")
+            current: bool = found[0][1] == "active"
+            mut order: List[str] = waiting(db, w.id, lane, id)
+            place: int = max(0, min(pl.pos - 1, len(order)))
+            if not current:
+                order.insert(place, id)
+            mut ok: bool = run(db, "BEGIN", [])
+            ok = ok and run(db, "UPDATE epic SET lane = ?, pos = 0, updated_at = ?, written_by = ? WHERE id = ? AND orchestrator = ?", [lane, at, w.id, id, w.id])
+            ok = ok and reorder(db, w.id, "epic", order)
+            if found[0][0] != lane and found[0][0] != "":
+                ok = ok and reorder(db, w.id, "epic", waiting(db, w.id, found[0][0], id))
+            if not ok:
+                err: str = sqlite3.errmsg(db)
+                run(db, "ROLLBACK", [])
+                return answer(400, err)
+            run(db, "COMMIT", [])
+            return answer(200, f"epic {id} current in {lane}" if current else f"epic {id} at {place + 1} in {lane}")
+
+
+task advance_lane(db: sqlite3.Db, token: str, lane: str, at: str) -> Response:
+    """`POST /lane/<name>/advance`: the lane's current epic is done and its
+    first queued one (by place; a parked one is passed over) is current.
+    Slices the done epic has not landed stay with it, and the answer counts
+    them."""
+    w: Writer = writer_for(db, token)
+    if w.role != "orchestrator":
+        return refusal(w, token)
+    if not is_slug(lane):
+        return answer(400, lane_rule)
+    current: List[List[str]] = rows(db, "SELECT id FROM epic WHERE orchestrator = ? AND lane = ? AND state = 'active' ORDER BY pos, id", [w.id, lane])
+    upcoming: List[List[str]] = rows(db, "SELECT id FROM epic WHERE orchestrator = ? AND lane = ? AND state = 'queued' ORDER BY pos, id LIMIT 1", [w.id, lane])
+    if len(current) == 0 and len(upcoming) == 0:
+        return answer(404, f"lane {lane} of {w.id} has no epic to advance")
+    mut ok: bool = run(db, "BEGIN", [])
+    ok = ok and run(db, "UPDATE epic SET state = 'done', updated_at = ?, written_by = ? WHERE orchestrator = ? AND lane = ? AND state = 'active'", [at, w.id, w.id, lane])
+    if len(upcoming) > 0:
+        ok = ok and run(db, "UPDATE epic SET state = 'active', pos = 0, updated_at = ?, written_by = ? WHERE id = ? AND orchestrator = ?", [at, w.id, upcoming[0][0], w.id])
+    ok = ok and reorder(db, w.id, "epic", waiting(db, w.id, lane, ""))
+    if not ok:
+        err: str = sqlite3.errmsg(db)
+        run(db, "ROLLBACK", [])
+        return answer(400, err)
+    run(db, "COMMIT", [])
+    mut said: List[str] = []
+    for r in current:
+        left: str = rows(db, "SELECT count(*) FROM plan WHERE epic = ? AND state != 'landed'", [r[0]])[0][0]
+        said.append(f"epic {r[0]} done" + (f" (slices not landed: {left})" if left != "0" else ""))
+    said.append(f"epic {upcoming[0][0]} current" if len(upcoming) > 0 else "queue empty")
+    return answer(200, f"lane {lane}: " + ", ".join(said))
+
+
+task post_slice(db: sqlite3.Db, token: str, body: str, at: str) -> Response:
+    """`POST /slice`: adds a slice to one of the orchestrator's epics (`id`
+    0) or updates one of its own slices."""
+    w: Writer = writer_for(db, token)
+    if w.role != "orchestrator":
+        return refusal(w, token)
+    match json.decode[SliceIn](body):
+        case json.JsonError(m, p):
+            return answer(400, f"not JSON: {m}")
+        case json.JsonPathError(m2, p2):
+            return answer(400, m2)
+        case e:
+            brief: str = or_empty(e.brief)
+            if brief != "" and not name_ok(brief, False):
+                return answer(400, "a brief name is a-z, 0-9 and - only")
+            ep: List[List[str]] = rows(db, "SELECT lane FROM epic WHERE id = ? AND orchestrator = ?", [str(e.epic), w.id])
+            if len(ep) == 0:
+                return answer(404, f"no epic {e.epic} of {w.id}")
+            if e.id == 0:
+                if not run(db, "INSERT INTO plan(orchestrator, lane, epic, pos, issue, title, model, state, brief, updated_at, written_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [w.id, ep[0][0], str(e.epic), str(e.pos), str(e.issue), e.title, e.model, e.state, brief, at, w.id]):
+                    return answer(400, sqlite3.errmsg(db))
+                return answer(201, "slice " + rows(db, "SELECT last_insert_rowid()", [])[0][0])
+            if not run(db, "UPDATE plan SET lane = ?, epic = ?, pos = ?, issue = ?, title = ?, model = ?, state = ?, brief = ?, updated_at = ?, written_by = ? WHERE id = ? AND orchestrator = ?", [ep[0][0], str(e.epic), str(e.pos), str(e.issue), e.title, e.model, e.state, brief, at, w.id, str(e.id), w.id]):
+                return answer(400, sqlite3.errmsg(db))
+            if sqlite3.changes(db) == 0:
+                return answer(404, f"no slice {e.id} of {w.id}")
+            return answer(200, f"slice {e.id} {e.state}")
+
+
+task post_plan(db: sqlite3.Db, token: str, body: str, at: str) -> Response:
+    """`POST /plan`, the alias of `POST /slice` that names a lane: the slice
+    goes to that lane's epic by `adopt_plans`; an update naming another lane
+    moves it there the same way."""
+    w: Writer = writer_for(db, token)
+    if w.role != "orchestrator":
+        return refusal(w, token)
+    match json.decode[PlanIn](body):
+        case json.JsonError(m, p):
+            return answer(400, f"not JSON: {m}")
+        case json.JsonPathError(m2, p2):
+            return answer(400, m2)
+        case e:
+            brief: str = or_empty(e.brief)
+            if not is_slug(e.lane):
+                return answer(400, lane_rule)
+            if brief != "" and not name_ok(brief, False):
+                return answer(400, "a brief name is a-z, 0-9 and - only")
+            if e.id == 0:
+                if not run(db, "INSERT INTO plan(orchestrator, lane, pos, issue, title, model, state, brief, updated_at, written_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [w.id, e.lane, str(e.pos), str(e.issue), e.title, e.model, e.state, brief, at, w.id]):
+                    return answer(400, sqlite3.errmsg(db))
+                got: str = rows(db, "SELECT last_insert_rowid()", [])[0][0]
+                if not adopt_plans(db, w.id, w.id, at).ok:
+                    return answer(500, "no epic for the slice: " + sqlite3.errmsg(db))
+                return answer(201, f"planned {got}")
+            if not run(db, "UPDATE plan SET epic = CASE WHEN COALESCE((SELECT NULLIF(lane, '') FROM epic WHERE id = plan.epic), plan.lane) = ? THEN epic ELSE 0 END, lane = ?, pos = ?, issue = ?, title = ?, model = ?, state = ?, brief = ?, updated_at = ?, written_by = ? WHERE id = ? AND orchestrator = ?", [e.lane, e.lane, str(e.pos), str(e.issue), e.title, e.model, e.state, brief, at, w.id, str(e.id), w.id]):
+                return answer(400, sqlite3.errmsg(db))
+            if sqlite3.changes(db) == 0:
+                return answer(404, f"no plan item {e.id} of {w.id}")
+            if not adopt_plans(db, w.id, w.id, at).ok:
+                return answer(500, "no epic for the slice: " + sqlite3.errmsg(db))
+            return answer(200, f"plan item {e.id} {e.state}")
+
+
+task move_slice(db: sqlite3.Db, token: str, which: str, body: str, at: str, noun: str) -> Response:
+    """`POST /slice/<id>/move` (`/plan/<id>/move`, whose answers name a
+    `plan item`): the slice takes place `pos` (clamped) in its epic, the
+    epic's other slices keep their order around it, and the epic is
+    numbered 1, 2, ... again."""
+    w: Writer = writer_for(db, token)
+    if w.role != "orchestrator":
+        return refusal(w, token)
+    id: str = str(to_int(which))
+    match json.decode[PlanMove](body):
+        case json.JsonError(m, p):
+            return answer(400, f"not JSON: {m}")
+        case json.JsonPathError(m2, p2):
+            return answer(400, m2)
+        case mv:
+            found: List[List[str]] = rows(db, "SELECT epic FROM plan WHERE id = ? AND orchestrator = ?", [id, w.id])
+            if len(found) == 0:
+                return answer(404, f"no {noun} {id} of {w.id}")
+            mut order: List[str] = []
+            for r in rows(db, "SELECT id FROM plan WHERE orchestrator = ? AND epic = ? AND id != ? ORDER BY pos, id", [w.id, found[0][0], id]):
+                order.append(r[0])
+            place: int = max(0, min(mv.pos - 1, len(order)))
+            order.insert(place, id)
+            mut ok: bool = run(db, "BEGIN", [])
+            ok = ok and reorder(db, w.id, "plan", order)
+            ok = ok and run(db, "UPDATE plan SET updated_at = ?, written_by = ? WHERE id = ? AND orchestrator = ?", [at, w.id, id, w.id])
+            if not ok:
+                err: str = sqlite3.errmsg(db)
+                run(db, "ROLLBACK", [])
+                return answer(400, err)
+            run(db, "COMMIT", [])
+            return answer(200, f"{noun} {id} at {place + 1}")
+
+
+# --- the milestone page -------------------------------------------------------
+
+task epic_status(e: Epic) -> str:
+    """Where an epic stands: active or queued in its lane, done, or parked
+    with its reason; a reason given beside another state follows it."""
+    lane: str = f"{e.orchestrator}/{e.lane}"
+    if e.state == "parked":
+        return "parked: " + (e.reason if e.reason != "" else "no reason given")
+    mut out: str = e.state
+    if e.state == "active" and e.lane != "":
+        out = f"active in lane {lane}"
+    if e.state == "queued" and e.lane != "":
+        out = f"queued in lane {lane}, place {e.pos}"
+    return out + ("; " + e.reason if e.reason != "" else "")
+
+
+task epic_table(epics: List[Epic], gitea: str) -> html.Element:
+    """Epics, one row each in their lane's colour while in a lane: name,
+    issue, status, slices landed of planned, brief."""
+    mut body = html.tbody()
+    for e in epics:
+        band: str = " " + lane_class(f"{e.orchestrator}/{e.lane}") if e.lane != "" and e.state != "done" else ""
+        mut tr = html.tr().cls(e.state + band)
+        tr.add(html.td().add(epic_name(e, "")))
+        tr.add(html.td().add(issue_link(gitea, e.issue)))
+        tr.add(html.td().text(epic_status(e)))
+        tr.add(html.td().text(f"{e.landed}/{e.slices} landed"))
+        tr.add(html.td().add(brief_link(e.brief)))
+        body.add(tr)
+    return table_of(["epic", "issue", "status", "slices", "brief"], body)
+
+
+task epics_of(epics: List[Epic], milestone: str) -> List[Epic]:
+    """The epics of `milestone` ("" for none), in their order."""
+    mut out: List[Epic] = []
+    for e in epics:
+        if e.milestone == milestone:
+            out.append(e)
+    return out
+
+
+task milestones_page(ms: List[Milestone], epics: List[Epic], gitea: str, who: str) -> str:
+    """`GET /milestones`: each milestone (the open ones first) with its
+    epics done and slices landed, then its epics; then the epics of no
+    milestone."""
+    mut body = html.section()
+    body.add(html.h1().text("Milestones"))
+    if len(ms) == 0:
+        body.add(html.p().text("no milestone yet (board.sh milestone)"))
+    for m in ms:
+        due: str = f", due {m.due}" if m.due != "" else ""
+        body.add(html.h2().id("m-" + m.name).text(f"{m.name} ({m.state}{due})"))
+        body.add(html.p().cls("rec").text(f"epics {m.epics_done}/{m.epics} done, slices {m.slices_landed}/{m.slices} landed; updated ").add(time_el(f"{m.updated_at}")))
+        body.add(epic_table(epics_of(epics, m.name), gitea))
+    loose: List[Epic] = epics_of(epics, "")
+    if len(loose) > 0:
+        body.add(html.h2().id("m-none").text("No milestone"))
+        body.add(epic_table(loose, gitea))
+    return page("Milestones", body, who)
+
+
+# --- routes -------------------------------------------------------------------
+
+task is_plan_route(method: str, route: str) -> bool:
+    """Whether `plan_route` answers `method route`."""
+    if method == "GET":
+        return route in ["/milestones", "/milestones.json", "/epics.json", "/slices.json", "/plan.json"]
+    if method != "POST":
+        return False
+    if route in ["/milestone", "/epic", "/slice", "/plan"]:
+        return True
+    moves: bool = (route.startswith("/slice/") or route.startswith("/plan/")) and route.endswith("/move")
+    return moves or (route.startswith("/epic/") and route.endswith("/queue")) or (route.startswith("/lane/") and route.endswith("/advance"))
+
+
+task plan_route(db: sqlite3.Db, method: str, route: str, history: bool, pg: int, lim: int, token: str, body: str, at: str, gitea: str, who: str) -> Response:
+    """Answers a route `is_plan_route` names: the milestone page, the JSON
+    reads (`history`: page `pg` of `lim` closed milestones, done epics or
+    landed slices) and the writes, made at time `at`."""
+    off: int = (pg - 1) * lim
+    if method == "GET" and route == "/milestones":
+        return response_html(200, milestones_page(milestones_where(db, " ORDER BY m.state = 'closed', m.pos, m.name", []), epics_where(db, epic_order, []), gitea, who))
+    if method == "GET" and route == "/milestones.json":
+        if not history:
+            return response_json(200, json.encode(Milestones(milestones_where(db, " WHERE m.state = 'open' ORDER BY m.pos, m.name", []), 1, False)))
+        return response_json(200, json.encode(Milestones(milestones_where(db, " WHERE m.state = 'closed' ORDER BY m.updated_at DESC, m.name LIMIT ? OFFSET ?", [str(lim), str(off)]), pg, more_rows(db, "milestone", "state = 'closed'", pg, lim))))
+    if method == "GET" and route == "/epics.json":
+        if not history:
+            return response_json(200, json.encode(Epics(live_epics(db), 1, False)))
+        return response_json(200, json.encode(Epics(epics_where(db, " WHERE e.state = 'done' ORDER BY e.updated_at DESC, e.id DESC LIMIT ? OFFSET ?", [str(lim), str(off)]), pg, more_rows(db, "epic", "state = 'done'", pg, lim))))
+    if method == "GET":
+        if not history:
+            return response_json(200, json.encode(Plans(current_plans(db), 1, False)))
+        return response_json(200, json.encode(Plans(landed_plans(db, lim, off), pg, more_rows(db, "plan", "state = 'landed'", pg, lim))))
+    if route == "/milestone":
+        return post_milestone(db, token, body, at)
+    if route == "/epic":
+        return post_epic(db, token, body, at)
+    if route == "/slice":
+        return post_slice(db, token, body, at)
+    if route == "/plan":
+        return post_plan(db, token, body, at)
+    if route.startswith("/epic/"):
+        return queue_epic(db, token, route[6:len(route) - 6], body, at)
+    if route.startswith("/lane/"):
+        return advance_lane(db, token, route[6:len(route) - 8], at)
+    if route.startswith("/slice/"):
+        return move_slice(db, token, route[7:len(route) - 5], body, at, "slice")
+    return move_slice(db, token, route[6:len(route) - 5], body, at, "plan item")

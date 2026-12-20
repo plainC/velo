@@ -1,0 +1,436 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jukka-Pekka Iivonen
+# httpbench -- an HTTP/HTTPS load generator written in velo (gitea #160).
+#
+#   velo apps-velo/httpbench.velo                     self-test (see below)
+#   velo apps-velo/httpbench.velo [--ka] --self [C [N]]
+#                                                     bench the in-process server
+#   velo apps-velo/httpbench.velo [--ka] --self-tls CERT KEY [C [N]]
+#                                                     the same over TLS: an
+#                                                     in-process TLS server with
+#                                                     CERT/KEY (the checked-in
+#                                                     fixture will do), clients
+#                                                     trusting CERT
+#   velo apps-velo/httpbench.velo [--ka] URL [C [N [CA]]]
+#                                                     bench URL
+#   --smoke                                           with a --self mode: print
+#                                                     one timing-free line
+#   --duration MS                                     run for MS milliseconds
+#                                                     instead of N requests per
+#                                                     client (N is then unused)
+#
+# C concurrent clients (spawned tasks, default 8) each issue N sequential
+# requests (default 100). By default each request is `httpclient.get`: a fresh
+# connection every time. With `--ka` each client owns one `client_session` (a
+# keep-alive connection pool of one) and reuses its connection, so the numbers
+# split connection cost from request cost: run both and compare. CA is the PEM
+# trust file an https:// URL is verified against (default: the platform
+# bundle; verification is never off). Reports requests/s over the wall time of
+# the whole run and the p50/p99/max latency of an individual request (connect +
+# send + full reply, or just send + reply on a reused connection), plus how
+# many requests failed and, with --ka, how many rode a reused connection.
+# With --duration every client keeps issuing requests until MS milliseconds
+# after the start (the request in flight finishes), and req/s is every
+# client's requests over the wall time. Fixed work per client lets the slowest
+# client set the wall time, so an uneven client-to-scheduler spread understates
+# the rate; a timed run does not, and the `spread` line (fewest and most
+# requests any one client made) shows how even the clients ran. Without
+# --duration the output keeps its old lines, so old reports stay comparable.
+# Exit status: 0 when every request succeeded with a 2xx, 1 when any failed,
+# 2 on a usage error.
+#
+# NO ARGUMENT is a SELF-TEST: it starts the stdlib server in this process on
+# an ephemeral port (a Chan[int] ready signal, no port literal and no sleep),
+# drives 4 clients x 25 requests through it once per connection and once
+# keep-alive, and prints two DETERMINISTIC lines (no timings), so the loopback
+# smoke can gate the exit status and the codegen-parity gate can diff both
+# backends. `--self` is the same server with the numbers printed -- the
+# measurement to quote is a run of a RELEASE build on an otherwise idle box,
+# never a Debug one or one under load.
+#
+# Both the benchmark and the server it measures are velo; they share the
+# process's schedulers, so a `--self` number is the client+server round trip on
+# one box, not a server-only figure. Point it at an external server for that.
+# Under --cores N the one-shot clients are placed across the cores, but the
+# --ka clients are not: each receives from its `client_session`'s channels,
+# and every receiver stays on its spawner's core (`velo --why-pinned`,
+# body-chan-recv), so a --ka run is bounded by ONE core of client work
+# whatever the server does (gitea #1057).
+# The `--self-tls` server is a minimal one written here (accept, handshake,
+# answer each request `hello` on a keep-alive connection) -- the stdlib's TLS
+# path is close-per-request -- so its numbers measure the CLIENT's TLS cost
+# (handshake per request without --ka, none with it) more than a server's.
+"""httpbench: concurrent HTTP(S) GET load generator with latency percentiles."""
+
+from sys import args
+from datetime import monotonic_ns
+from sort import sorted
+from http import Request, Response, response, serve_ready, Handler
+from tls import TlsContext, TlsConn, TlsError
+from tls import server_context, close_context, accept_tls, close_conn
+from tls import handshake_tls, read_tls, write_tls
+from httpclient import get, client_session, client_get, client_stop
+from httpclient import ClientCall, ClientReply, ClientResponse, ClientError
+import time
+
+struct Stats:
+    """One client's tally: requests answered 2xx, requests failed, how many
+    rode a reused connection, and the per-request latencies in microseconds
+    (successes and failures alike -- a failure's latency is how long it took
+    to fail)."""
+    ok: int
+    failed: int
+    reused: int
+    micros: List[int]
+
+
+struct BenchHandler:
+    """The in-process plain server's one route: every request is answered 200
+    with a fixed small body."""
+    def handle(self, req: Request) -> Response:
+        """Answer 200 `hello`."""
+        return response(200, "hello")
+
+
+task keep_going(i: int, n: int, deadline_ns: int) -> bool:
+    """Whether a client that has made `i` requests issues another: before the
+    `deadline_ns` clock reading when one is set, else while `i < n`."""
+    if deadline_ns > 0:
+        return monotonic_ns() < deadline_ns
+    return i < n
+
+
+task worker(url: str, n: int, deadline_ns: int, timeout_ms: int, ca: str,
+            out: Chan[Stats]) -> int:
+    """`n` sequential GETs of `url` (or as many as fit before `deadline_ns`),
+    one connection each, each one timed; the tally goes to `out`."""
+    mut ok: int = 0
+    mut failed: int = 0
+    mut micros: List[int] = []
+    mut i: int = 0
+    while keep_going(i, n, deadline_ns):
+        t0: int = monotonic_ns()
+        match get(url, timeout_ms, ca):
+            case ClientError(msg, code):
+                failed += 1
+            case r:
+                if r.status >= 200 and r.status < 300:
+                    ok += 1
+                else:
+                    failed += 1
+        micros.append((monotonic_ns() - t0) // 1000)
+        i += 1
+    send(out, Stats(ok, failed, 0, micros))
+    return n
+
+
+task ka_loop(calls: Chan[ClientCall], replies: Chan[ClientReply], url: str,
+             n: int, deadline_ns: int, timeout_ms: int, ca: str,
+             out: Chan[Stats]) -> int:
+    """`worker`'s loop through one `client_session`: the connection is reused
+    whenever the server keeps it open. Stops the session when done."""
+    mut ok: int = 0
+    mut failed: int = 0
+    mut reused: int = 0
+    mut micros: List[int] = []
+    mut i: int = 0
+    while keep_going(i, n, deadline_ns):
+        t0: int = monotonic_ns()
+        match client_get(calls, replies, url, timeout_ms, ca):
+            case ClientError(msg, code):
+                failed += 1
+            case r:
+                if r.status >= 200 and r.status < 300:
+                    ok += 1
+                else:
+                    failed += 1
+                if r.reused:
+                    reused += 1
+        micros.append((monotonic_ns() - t0) // 1000)
+        i += 1
+    client_stop(calls)
+    send(out, Stats(ok, failed, reused, micros))
+    return n
+
+
+task worker_ka(url: str, n: int, deadline_ns: int, timeout_ms: int, ca: str,
+               out: Chan[Stats]) -> int:
+    """A keep-alive worker: its own `client_session` and the loop over it."""
+    calls: Chan[ClientCall] = Chan()
+    replies: Chan[ClientReply] = Chan()
+    mut done: int = 0
+    with Domain() as d:
+        sess = spawn client_session(calls, replies, 1, 30000) inside d
+        lp = spawn ka_loop(calls, replies, url, n, deadline_ns, timeout_ms, ca, out) inside d
+        done = await lp
+    return done
+
+
+task percentile(sorted_micros: List[int], pct: int) -> int:
+    """The `pct`th percentile (nearest rank) of an ascending list; 0 for an
+    empty one."""
+    n: int = len(sorted_micros)
+    if n == 0:
+        return 0
+    mut rank: int = (pct * n + 99) // 100
+    if rank < 1:
+        rank = 1
+    return sorted_micros[rank - 1]
+
+
+task run_bench(url: str, clients: int, n: int, duration_ms: int, ca: str,
+               ka: bool, report: bool) -> int:
+    """Run `clients` workers against `url`, `n` requests each or for
+    `duration_ms` when that is set; print the result; return the number of
+    failed requests."""
+    timeout_ms: int = 30000
+    t0: int = monotonic_ns()
+    mut deadline_ns: int = 0
+    if duration_ms > 0:
+        deadline_ns = t0 + duration_ms * 1000000
+    mut ok: int = 0
+    mut failed: int = 0
+    mut reused: int = 0
+    mut all_micros: List[int] = []
+    mut fewest: int = 0
+    mut most: int = 0
+    with Domain() as d:
+        results: Chan[Stats] = Chan()
+        mut c: int = 0
+        while c < clients:
+            if ka:
+                spawn worker_ka(url, n, deadline_ns, timeout_ms, ca, results) inside d
+            else:
+                spawn worker(url, n, deadline_ns, timeout_ms, ca, results) inside d
+            c += 1
+        c = 0
+        while c < clients:
+            s: Stats = recv(results)
+            c += 1
+            ok += s.ok
+            failed += s.failed
+            reused += s.reused
+            made: int = s.ok + s.failed
+            if c == 1 or made < fewest:
+                fewest = made
+            if made > most:
+                most = made
+            for m in s.micros:
+                all_micros.append(m)
+    wall_us: int = (monotonic_ns() - t0) // 1000
+    mut mode: str = "one connection per request"
+    if ka:
+        mode = "keep-alive"
+    if report:
+        total: int = ok + failed
+        lat: List[int] = sorted(all_micros)
+        mut rps: int = 0
+        if wall_us > 0:
+            rps = total * 1000000 // wall_us
+        print(f"url       {url}")
+        print(f"mode      {mode}")
+        if duration_ms > 0:
+            print(f"clients   {clients} for {duration_ms} ms")
+        else:
+            print(f"clients   {clients} x {n} requests")
+        print(f"ok        {ok}")
+        print(f"failed    {failed}")
+        if ka:
+            print(f"reused    {reused}")
+        print(f"wall      {wall_us // 1000} ms")
+        print(f"req/s     {rps}")
+        print(f"p50       {percentile(lat, 50)} us")
+        print(f"p99       {percentile(lat, 99)} us")
+        print(f"max       {percentile(lat, 100)} us")
+        if duration_ms > 0:
+            print(f"spread    {fewest} to {most} requests per client")
+    else:
+        # The smoke is deterministic against our own servers: every request
+        # after a client's first must have reused its connection.
+        if ka and reused != clients * (n - 1):
+            failed += 1
+        print(f"httpbench self-test ({mode}): {clients} clients x {n} requests: {ok} ok, {failed} failed, {reused} reused")
+    return failed
+
+
+task run_self(clients: int, n: int, duration_ms: int, ka: bool,
+              report: bool) -> int:
+    """Start the in-process plain server on an ephemeral port, bench it, stop
+    it. Returns the number of failed requests (or 1 if the server never came
+    up)."""
+    h = BenchHandler()
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut failed: int = 1
+    with Domain() as d:
+        srv = spawn serve_ready(0, h, ready, 0, 30000, 30000, stop, 50) inside d
+        port: int = recv(ready)
+        failed = run_bench("http://127.0.0.1:" + str(port) + "/", clients, n, duration_ms, "", ka, report)
+        send(stop, 1)
+        rs = await srv
+    return failed
+
+
+task tls_conn(ctx: TlsContext, c: Socket) -> int:
+    """One keep-alive TLS connection of the in-process TLS server: handshake,
+    then answer every request read `hello` until the peer closes. Returns the
+    requests answered."""
+    sess = accept_tls(ctx, c)
+    mut tc: TlsConn = None
+    match sess:
+        case TlsError(m, d):
+            close(c)
+            return 0
+        case t:
+            tc = t
+    mut served: int = 0
+    mut live: bool = True
+    hs = handshake_tls(tc)
+    match hs:
+        case TlsError(m2, d2):
+            live = False
+        case ok:
+            pass
+    while live:
+        rq = read_tls(tc, 4096)
+        match rq:
+            case TlsError(m3, d3):
+                live = False
+            case data:
+                if data == "":
+                    live = False
+                else:
+                    w = write_tls(tc, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                    served += 1
+    close_conn(tc)
+    close(c)
+    return served
+
+
+task tls_server(cert: str, key: str, ready: Chan[int], stop: Chan[int]) -> int ! IoError:
+    """The in-process TLS server: accept connections (each served by its own
+    child) until `stop` has a message; the listener is polled every 50 ms so
+    the stop is noticed. Returns the connections accepted, or -1 if the
+    certificate/key would not load."""
+    ctx: TlsContext = server_context(cert, key)
+    if ctx == None:
+        send(ready, 0)
+        return 0 - 1
+    s: Socket = listen(0) !
+    send(ready, sock_port(s))
+    mut accepted: int = 0
+    with Domain() as d:
+        while len(stop) == 0:
+            match accept(s, timeout=50ms):
+                case IoError(p, code):
+                    # 1506 is the poll tick; a failed take backs off.
+                    if code != 1506:
+                        time.sleep(100ms)
+                case c:
+                    accepted += 1
+                    h = spawn tls_conn(ctx, c) inside d
+    close(s)
+    close_context(ctx)
+    return accepted
+
+
+task run_self_tls(cert: str, key: str, clients: int, n: int,
+                  duration_ms: int, ka: bool, report: bool) -> int:
+    """Start the in-process TLS server, bench it over https (trusting `cert`),
+    stop it. Returns the number of failed requests (1 if it never came up)."""
+    ready: Chan[int] = Chan()
+    stop: Chan[int] = Chan()
+    mut failed: int = 1
+    with Domain() as d:
+        srv = spawn tls_server(cert, key, ready, stop) inside d
+        port: int = recv(ready)
+        if port > 0:
+            failed = run_bench("https://localhost:" + str(port) + "/", clients, n, duration_ms, cert, ka, report)
+        send(stop, 1)
+        rs = await srv
+    return failed
+
+
+task arg_int(a: List[str], i: int, dflt: int) -> int:
+    """`a[i]` as a positive int, `dflt` when absent, -1 when malformed."""
+    if i >= len(a):
+        return dflt
+    s: str = a[i]
+    if len(s) == 0 or len(s) > 9:
+        return -1
+    mut v: int = 0
+    for ch in s:
+        if not ch.isdigit():
+            return -1
+        v = v * 10 + (ord(ch) - 48)
+    if v < 1:
+        return -1
+    return v
+
+
+task usage() -> int:
+    """Print the usage text; the usage-error exit status."""
+    print("usage: httpbench [--ka] [--smoke] [--duration MS] [--self [C [N]] | --self-tls CERT KEY [C [N]] | URL [C [N [CA]]]]")
+    return 2
+
+
+task main(argv: List[str]) -> int:
+    """Dispatch on the arguments (see the file comment)."""
+    if len(argv) == 0:
+        f1: int = run_self(4, 25, 0, False, False)
+        f2: int = run_self(4, 25, 0, True, False)
+        if f1 == 0 and f2 == 0:
+            return 0
+        return 1
+    mut ka: bool = False
+    mut smoke: bool = False
+    mut dur: int = 0
+    mut rest: List[str] = []
+    mut ai: int = 0
+    while ai < len(argv):
+        a: str = argv[ai]
+        if a == "--ka":
+            ka = True
+        elif a == "--smoke":
+            smoke = True
+        elif a == "--duration":
+            dur = arg_int(argv, ai + 1, -1)
+            if dur < 0:
+                return usage()
+            ai += 1
+        else:
+            rest.append(a)
+        ai += 1
+    if len(rest) == 0 or (smoke and dur > 0):
+        return usage()
+    if rest[0] == "--self":
+        sc: int = arg_int(rest, 1, 8)
+        sn: int = arg_int(rest, 2, 100)
+        if sc < 0 or sn < 0:
+            return usage()
+        sf: int = run_self(sc, sn, dur, ka, not smoke)
+        if sf == 0:
+            return 0
+        return 1
+    if rest[0] == "--self-tls":
+        if len(rest) < 3:
+            return usage()
+        tc: int = arg_int(rest, 3, 8)
+        tn: int = arg_int(rest, 4, 100)
+        if tc < 0 or tn < 0:
+            return usage()
+        tf: int = run_self_tls(rest[1], rest[2], tc, tn, dur, ka, not smoke)
+        if tf == 0:
+            return 0
+        return 1
+    uc: int = arg_int(rest, 1, 8)
+    un: int = arg_int(rest, 2, 100)
+    if uc < 0 or un < 0:
+        return usage()
+    mut ca: str = ""
+    if len(rest) > 3:
+        ca = rest[3]
+    uf: int = run_bench(rest[0], uc, un, dur, ca, ka, not smoke)
+    if uf == 0:
+        return 0
+    return 1
