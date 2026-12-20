@@ -74,14 +74,14 @@ if(NOT WIN32)
         VELO_CC="${CMAKE_C_COMPILER}"
         VELO_CG_INCLUDE="${CMAKE_SOURCE_DIR}/include"
         VELO_BENCH_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-        VELO_CG_LIBS="${VELO_RUNTIME_ARCHIVES_ARGS} ${VELO_CBLAS_LINK} ${VELO_TLS_LINK} ${VELO_METAL_LINK}")
+        VELO_CG_LIBS="${VELO_RUNTIME_ARCHIVES_ARGS} ${VELO_CBLAS_LINK_ARGS} ${VELO_TLS_LINK} ${VELO_METAL_LINK}")
 elseif(MSVC)
     # cl builds the column (gitea #1501): the runtime libraries' CRT, and the
     # import libraries `velo --link-libs` names (Winsock always, crypt32 for
     # OpenSSL). It runs in cl's environment, which ctest's launcher
     # (systest/msvc.py) or tools/bench_report.py provides.
     set(_velo_bench_libs
-        "${VELO_RUNTIME_ARCHIVES_ARGS} ${VELO_CBLAS_LINK} ${VELO_TLS_LINK} ws2_32.lib")
+        "${VELO_RUNTIME_ARCHIVES_ARGS} ${VELO_CBLAS_LINK_ARGS} ${VELO_TLS_LINK} ws2_32.lib")
     if(VELO_HAVE_TLS)
         string(APPEND _velo_bench_libs " crypt32.lib")
     endif()

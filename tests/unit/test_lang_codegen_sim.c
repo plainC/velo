@@ -68,6 +68,7 @@ test_sim_chdir_reads_and_discard(void)
 void
 test_sim_extern_faults_unless_contained(void)
 {
+#if defined(VELO_LANG_HAVE_FFI)
     assert_codegen_loaded_pure_out(
         "sim_extern_refused",
         "2 2 True 4\narg -3\n"
@@ -85,6 +86,9 @@ test_sim_extern_faults_unless_contained(void)
     assert_codegen_loaded_pure_out(
         "sim_extern_faulting_args",
         "fault division by zero\nfault index out of range\n0\n");
+#else
+    TEST_IGNORE_MESSAGE("no libffi: the VM oracle cannot call the C function");
+#endif
 }
 
 /* A session made inside a World is in that World. */

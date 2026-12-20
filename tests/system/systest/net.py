@@ -114,7 +114,7 @@ def _http_get_raw(port, path="/", timeout=5.0):
     return None
 
 
-def run_tls_round_trip_test(binary_path, have_tls=True):
+def run_tls_round_trip_test(binary_path, have_tls=True, have_ffi=True):
     """A real TLS handshake and echo, on BOTH backends (gitea #126 / C15).
 
     THE ONLY ROW THAT RUNS THE SHIM FROM velo, and it goes through
@@ -150,6 +150,11 @@ def run_tls_round_trip_test(binary_path, have_tls=True):
     if not have_tls:
         print("\n🔐 TLS round trip — SKIPPED (velo built without a TLS "
               "backend).\n")
+        return 0
+    if not have_ffi:
+        # Both sides are needed and the VM reaches the shim through @extern.
+        print("\n🔐 TLS round trip — SKIPPED (velo built without libffi: "
+              "the VM cannot reach the TLS shim).\n")
         return 0
     root = SYSTEM_TEST_DIR.parent.parent
     parity_sh = root / "tools" / "parity.sh"
@@ -1056,7 +1061,7 @@ def _ws_stream_roundtrip(port, cafile, text):
 
 
 def run_classifier_serve_test(binary_path, have_tls=True, cc=None,
-                              include=None, libs=None):
+                              include=None, libs=None, have_ffi=True):
     """gitea #109 classifier epic slice C19: `examples/classifier_serve.velo`
     -- the model `classifier_train.velo` wrote (same corpus, same `--seed 7`
     as `run_classifier_train_test`, so the served answers are the vendored
@@ -1270,8 +1275,13 @@ def run_classifier_serve_test(binary_path, have_tls=True, cc=None,
                 print("   (HTTPS mode skipped: no TLS backend in this build "
                       "-- plain HTTP still runs)")
 
-            # Backend 1: the VM interpreter.
+            # Backend 1: the VM interpreter. Its HTTPS mode needs libffi:
+            # the VM reaches the `tls` module's shim through @extern.
+            if run_tls and not have_ffi:
+                print("   (VM HTTPS mode skipped: no libffi in this build)")
             for prefix, tls in modes:
+                if tls and not have_ffi:
+                    continue
                 run_one_backend(prefix + "vm",
                                 [binary_path, "--quiet", serve_prog], tls=tls)
 

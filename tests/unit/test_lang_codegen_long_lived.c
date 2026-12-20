@@ -84,11 +84,13 @@ test_long_lived_stores(void)
                        "p0p7p14p21p28p35p42p49p56\n");
     assert_codegen_out("scope_rewind_ll_acc_spawn_shares",
                        "2975 155 start<0><1><\n");
+#if defined(VELO_LANG_HAVE_FFI) /* the VM side calls C */
     assert_codegen_out("scope_rewind_ll_acc_c_pointer", "6 abc0c1c2x0x1x2\n");
     assert_codegen_out("scope_rewind_ll_acc_c_pointer_per_call",
                        "206 308 410\n");
     assert_codegen_out("scope_rewind_ll_acc_c_pointer_spawn",
                        "2 1\nabccxyzc\n");
+#endif
     assert_fault_position_after("scope_rewind_ll_acc_fault", "print(xs[i])",
                                 "1\n2\n3\n");
     /* gitea #1300: an append onto a field, an element or a dict value. */
@@ -98,8 +100,10 @@ test_long_lived_stores(void)
                        "1380 <00><11><22><33><44> 988><119999>\n"
                        "2 x0\n2002 x0x1\n4002 x0x1\n2 qz\n1002 qzzz\n"
                        "2002 qzzz\n");
+#if defined(VELO_LANG_HAVE_FFI) /* the VM side calls C */
     assert_codegen_out("scope_rewind_ll_field_append_parks",
                        "288 1\n106197\n603 0x1x2x3x4x5x\n");
+#endif
     assert_fault_position_after("scope_rewind_ll_field_append_invariant",
                                 ".cap = -1", "801 xyyyy\n");
     /* gitea #1373: a pass that deep-copies an outer value rewinds. */
@@ -111,10 +115,12 @@ test_long_lived_stores(void)
     assert_fault_position_after("scope_rewind_ll_field_append_fault",
                                 "[\"b\"] = d", "0\n01\n012\n0123\n01234\n");
     /* gitea #1407: accumulators appended to in turn, each on its own tail. */
+#if defined(VELO_LANG_HAVE_FFI) /* the VM side calls C */
     assert_codegen_out("scope_rewind_interleaved_appends",
                        "2100 2100 0123456789xxx 14000 aaa|012aaa|012 767 667\n"
                        "2000 ddd eeeeeee\n1 a\n2 a!\n501 aa\n502 a!\n"
                        "1001 aa\n1002 a!\n1501 aa\n1502 a!\n");
+#endif
     assert_codegen_out("scope_rewind_ll_param_crossings",
                        "21 6 1 row-20-padding-padding-padding "
                        "row-190-padding-padding-padding\n");

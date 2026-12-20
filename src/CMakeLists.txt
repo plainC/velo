@@ -311,18 +311,19 @@ if(APPLE)
                                 HEADER_FILE_ONLY ON)
     target_link_libraries(velo_lib PUBLIC "-framework Metal"
                                           "-framework Foundation")
-    set(_velo_metal_link "-Wl,-framework,Metal -Wl,-framework,Foundation")
+    set(_velo_metal_items "-Wl,-framework,Metal" "-Wl,-framework,Foundation")
 else()
     set_source_files_properties(velo/lib/metal.m PROPERTIES
                                 HEADER_FILE_ONLY ON)
-    set(_velo_metal_link "")
+    set(_velo_metal_items "")
 endif()
 # The frameworks again for the gates that link the runtime archives by PATH
 # (CMake's usage requirements do not travel with a path), VELO_TLS_LINK's
-# class: space-joined for a compile definition, `;`-joined for a tool argument.
+# class: quoted for a compile definition, `;`-joined for a tool argument.
+velo_c_quoted_args(_velo_metal_link ${_velo_metal_items})
 set(VELO_METAL_LINK "${_velo_metal_link}"
     CACHE INTERNAL "the Metal frameworks a generated unit must link, or empty")
-string(REPLACE " " "$<SEMICOLON>" _velo_metal_list "${_velo_metal_link}")
+string(REPLACE ";" "$<SEMICOLON>" _velo_metal_list "${_velo_metal_items}")
 set(VELO_METAL_LINK_LIST "${_velo_metal_list}"
     CACHE INTERNAL "VELO_METAL_LINK for a `;`-separated tool argument")
 
@@ -386,12 +387,10 @@ if(OpenSSL_FOUND AND TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
     # this, a lang case that binds anything from velo/tls.h fails to link in
     # tests/unit/test_lang_codegen_*.c with an undefined `SSL_new`, while the
     # same case passes through tools/parity.sh (which asks --link-libs).
-    # SPACE-joined, not `;`-joined like VELO_CBLAS_LINK: this one is pasted
-    # into a COMPILE DEFINITION (tests/unit/CMakeLists.txt's VELO_CG_LIBS),
-    # where a `;` is CMake's list separator and splits the definition in two —
-    # the compiler then gets an unterminated string. CBLAS never hit it
-    # because find_library yields a single path.
-    set(_velo_tls_link "${_velo_ssl_path} ${_velo_crypto_path}")
+    # Quoted through velo_c_quoted_args for a compile definition (OpenSSL
+    # may sit under `C:/Program Files`); `;`-joined for a tool argument
+    # (VELO_TLS_LINK_LIST).
+    set(_velo_tls_items "${_velo_ssl_path}" "${_velo_crypto_path}")
     # The directory `velo --link-libs` names with -L when the C compiler does
     # not search it by itself (Homebrew's /opt/homebrew/lib on Apple Silicon).
     get_filename_component(_velo_tls_dir "${_velo_ssl_path}" DIRECTORY)
@@ -424,12 +423,13 @@ if(OpenSSL_FOUND AND TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
     # The `-l` spelling is GNU ld's; MSVC builds no generated-unit gate that
     # reads VELO_TLS_LINK (test_lang_codegen is POSIX-only).
     if(MINGW)
-        string(APPEND _velo_tls_link
-               " -lws2_32 -lcrypt32 -lgdi32 -luser32 -ladvapi32")
+        list(APPEND _velo_tls_items -lws2_32 -lcrypt32 -lgdi32 -luser32
+             -ladvapi32)
     endif()
+    velo_c_quoted_args(_velo_tls_link ${_velo_tls_items})
     set(VELO_TLS_LINK "${_velo_tls_link}"
         CACHE INTERNAL "the TLS libraries a generated unit must link, or empty")
-    string(REPLACE " " "$<SEMICOLON>" _velo_tls_list "${_velo_tls_link}")
+    string(REPLACE ";" "$<SEMICOLON>" _velo_tls_list "${_velo_tls_items}")
     set(VELO_TLS_LINK_LIST "${_velo_tls_list}"
         CACHE INTERNAL "VELO_TLS_LINK for a `;`-separated tool argument")
     # PUBLIC, for the same reason VELO_LANG_HAVE_CBLAS is: main_emit.c's
@@ -547,12 +547,14 @@ add_library(velo_lang_rt STATIC
             velo/lang/velolang.c)
 target_link_libraries(velo_lang_rt PUBLIC velo_lib)
 # The ONE CMake copy of the archive list a generated program links, as a path
-# list for a compile definition (ARGS) and for a `;`-separated tool argument
-# (LIST). tools/runtime_archives.sh is the shell copy. CACHE INTERNAL because
-# the tests and bench directories are siblings of this one.
-set(VELO_RUNTIME_ARCHIVES_ARGS
-    "$<TARGET_FILE:velo_lang_rt> $<TARGET_FILE:velo_lib> $<TARGET_FILE:velo_core>"
-    CACHE INTERNAL "the runtime archives, space-separated")
+# list for a compile definition (ARGS, quoted: a build directory may hold a
+# space) and for a `;`-separated tool argument (LIST).
+# tools/runtime_archives.sh is the shell copy. CACHE INTERNAL because the
+# tests and bench directories are siblings of this one.
+velo_c_quoted_args(_velo_archives_args "$<TARGET_FILE:velo_lang_rt>"
+                   "$<TARGET_FILE:velo_lib>" "$<TARGET_FILE:velo_core>")
+set(VELO_RUNTIME_ARCHIVES_ARGS "${_velo_archives_args}"
+    CACHE INTERNAL "the runtime archives, each quoted, space-separated")
 set(VELO_RUNTIME_ARCHIVES_LIST
     "$<TARGET_FILE:velo_lang_rt>$<SEMICOLON>$<TARGET_FILE:velo_lib>$<SEMICOLON>$<TARGET_FILE:velo_core>"
     CACHE INTERNAL "the runtime archives, `;`-separated")
@@ -1167,6 +1169,9 @@ if(VELO_TENSOR_ACCEL AND CBLAS_LIBRARY AND CBLAS_INCLUDE_DIR)
     # to tell that apart from a library name.
     set(VELO_CBLAS_LINK "${CBLAS_LIBRARY}" CACHE INTERNAL
         "the CBLAS a generated unit must link, or empty")
+    velo_c_quoted_args(_velo_cblas_args "${CBLAS_LIBRARY}")
+    set(VELO_CBLAS_LINK_ARGS "${_velo_cblas_args}" CACHE INTERNAL
+        "VELO_CBLAS_LINK quoted for a compile definition, or empty")
     message(STATUS "velo: CBLAS found (${CBLAS_LIBRARY}) — the tensor "
                    "kernels' elementwise ops delegate to it, and matmul "
                    "via a.matmul_accel(b)")
@@ -1176,6 +1181,8 @@ else()
         "the -l name of the CBLAS the emitted C must link")
     set(VELO_CBLAS_LINK "" CACHE INTERNAL
         "the CBLAS a generated unit must link, or empty")
+    set(VELO_CBLAS_LINK_ARGS "" CACHE INTERNAL
+        "VELO_CBLAS_LINK quoted for a compile definition, or empty")
     message(STATUS "velo: no CBLAS — the tensor kernels run their pure-C core "
                    "(the same answers, and every test still runs)")
 endif()

@@ -688,7 +688,8 @@ bench_cage(const char *cmd,
 }
 
 /* The compiler of the native column: VELO_BENCH_CC when set (the clang
- * comparison in docs/bench-method.md), else the one CMake built with. */
+ * comparison in docs/bench-method.md), else the one CMake built with. One
+ * path or name, quoted as one word on the compile line: it carries no flags. */
 static const char *
 bench_cc(void)
 {
@@ -932,11 +933,12 @@ c_build(const velo_ast_node_t *prog, c_build_t *b)
         bench_cc(), VELO_CG_INCLUDE, VELO_BENCH_DIR, b->cpath, b->exe, b->cpath,
         (unsigned)VELO_CONFIG_SCHEDULER_STACK_BYTES, VELO_CG_LIBS);
 #else
-    int n = snprintf(cmd, sizeof cmd,
-                     "%s -std=gnu11 -pedantic-errors -O2 -I \"%s\" -I \"%s\" "
-                     "\"%s\" %s -lm -lpthread -o \"%s\" 2>/dev/null",
-                     bench_cc(), VELO_CG_INCLUDE, VELO_BENCH_DIR, b->cpath,
-                     VELO_CG_LIBS, b->exe);
+    int n =
+        snprintf(cmd, sizeof cmd,
+                 "\"%s\" -std=gnu11 -pedantic-errors -O2 -I \"%s\" -I \"%s\" "
+                 "\"%s\" %s -lm -lpthread -o \"%s\" 2>/dev/null",
+                 bench_cc(), VELO_CG_INCLUDE, VELO_BENCH_DIR, b->cpath,
+                 VELO_CG_LIBS, b->exe);
 #endif
     if (n <= 0 || (size_t)n >= sizeof cmd) {
         fprintf(stderr, "bench: the compile line does not fit\n");

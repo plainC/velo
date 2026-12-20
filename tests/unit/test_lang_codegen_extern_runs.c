@@ -128,7 +128,7 @@ test_codegen_extern_runs(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -I \"%s\" -I \"%s\" \"%s\" "
+                        "\"%s\" %s -I \"%s\" -I \"%s\" \"%s\" "
                         "\"%s\" %s -lm -lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), dir, VELO_CG_INCLUDE, cpath,
                         fixpath, VELO_CG_LIBS, exe);
@@ -215,7 +215,7 @@ test_codegen_extern_handle_nonpointer_rejected(void)
 
     char cmd[1024];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -Werror=int-conversion "
+                        "\"%s\" %s -Werror=int-conversion "
                         "-I \"%s\" -c -o /dev/null \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), VELO_CG_INCLUDE, cpath);
     CG_CMD_FITS(cmdn, cmd);
@@ -379,8 +379,8 @@ test_codegen_extern_two_outs(void)
     snprintf(sopath, sizeof sopath, "%s/libtwoout.so", dir);
     char socmd[600];
     snprintf(socmd, sizeof socmd,
-             "%s -shared -fPIC -I \"%s\" \"%s\" -o \"%s\" 2>&1", VELO_CC, dir,
-             fixpath, sopath);
+             "\"%s\" -shared -fPIC -I \"%s\" \"%s\" -o \"%s\" 2>&1", VELO_CC,
+             dir, fixpath, sopath);
     TEST_ASSERT_EQUAL_INT_MESSAGE(0, cg_system(socmd),
                                   "two-out fixture .so failed to build");
 
@@ -433,7 +433,7 @@ test_codegen_extern_two_outs(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -I \"%s\" -I \"%s\" \"%s\" "
+                        "\"%s\" %s -I \"%s\" -I \"%s\" \"%s\" "
                         "\"%s\" %s -lm -lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), dir, VELO_CG_INCLUDE, cpath,
                         fixpath, VELO_CG_LIBS, exe);
@@ -528,8 +528,8 @@ test_codegen_extern_u8_array_then_struct(void)
     snprintf(sopath, sizeof sopath, "%s/libu8s.so", dir);
     char socmd[600];
     snprintf(socmd, sizeof socmd,
-             "%s -shared -fPIC -I \"%s\" \"%s\" -o \"%s\" 2>&1", VELO_CC, dir,
-             fixpath, sopath);
+             "\"%s\" -shared -fPIC -I \"%s\" \"%s\" -o \"%s\" 2>&1", VELO_CC,
+             dir, fixpath, sopath);
     TEST_ASSERT_EQUAL_INT_MESSAGE(0, cg_system(socmd),
                                   "u8-array-then-struct fixture .so failed "
                                   "to build");
@@ -576,7 +576,7 @@ test_codegen_extern_u8_array_then_struct(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -I \"%s\" -I \"%s\" \"%s\" "
+                        "\"%s\" %s -I \"%s\" -I \"%s\" \"%s\" "
                         "\"%s\" %s -lm -lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), dir, VELO_CG_INCLUDE, cpath,
                         fixpath, VELO_CG_LIBS, exe);
@@ -693,7 +693,7 @@ test_codegen_extern_struct_ptr(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -I \"%s\" -I \"%s\" \"%s\" "
+                        "\"%s\" %s -I \"%s\" -I \"%s\" \"%s\" "
                         "\"%s\" %s -lm -lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), dir, VELO_CG_INCLUDE, cpath,
                         fixpath, VELO_CG_LIBS, exe);
@@ -792,7 +792,7 @@ test_codegen_extern_struct_return_runs(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -I \"%s\" -I \"%s\" \"%s\" "
+                        "\"%s\" %s -I \"%s\" -I \"%s\" \"%s\" "
                         "\"%s\" %s -lm -lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), dir, VELO_CG_INCLUDE, cpath,
                         fixpath, VELO_CG_LIBS, exe);
@@ -905,7 +905,7 @@ test_codegen_extern_mixed(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -I \"%s\" -I \"%s\" \"%s\" "
+                        "\"%s\" %s -I \"%s\" -I \"%s\" \"%s\" "
                         "\"%s\" %s -lm -lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), dir, VELO_CG_INCLUDE, cpath,
                         fixpath, VELO_CG_LIBS, exe);
@@ -1020,7 +1020,7 @@ test_codegen_extern_divergent_header(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -I \"%s\" -I \"%s\" \"%s\" "
+                        "\"%s\" %s -I \"%s\" -I \"%s\" \"%s\" "
                         "\"%s\" %s -lm -lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), dir, VELO_CG_INCLUDE, cpath,
                         fixpath, VELO_CG_LIBS, exe);
@@ -1140,8 +1140,8 @@ test_vm_extern_runs(void)
           ff);
     fclose(ff);
     char cmd[1024];
-    snprintf(cmd, sizeof cmd, "%s -shared -fPIC \"%s\" -o \"%s\" 2>&1", VELO_CC,
-             srcpath, sopath);
+    snprintf(cmd, sizeof cmd, "\"%s\" -shared -fPIC \"%s\" -o \"%s\" 2>&1",
+             VELO_CC, srcpath, sopath);
     TEST_ASSERT_EQUAL_INT_MESSAGE(0, cg_system(cmd),
                                   "fixture .so failed to build");
 
@@ -1542,7 +1542,7 @@ test_codegen_coroutine_spawn_runs(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -I \"%s\" \"%s\" \"%s\" %s "
+                        "\"%s\" %s -I \"%s\" \"%s\" \"%s\" %s "
                         "-lm -lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), VELO_CG_INCLUDE, cpath, fixpath,
                         VELO_CG_LIBS, exe);
@@ -1653,7 +1653,7 @@ test_codegen_extern_str_runs(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -I \"%s\" -I \"%s\" \"%s\" "
+                        "\"%s\" %s -I \"%s\" -I \"%s\" \"%s\" "
                         "\"%s\" %s -lm -lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), dir, VELO_CG_INCLUDE, cpath,
                         fixpath, VELO_CG_LIBS, exe);
@@ -1765,7 +1765,7 @@ test_codegen_extern_str_unsigned_runs(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -Werror=pointer-sign "
+                        "\"%s\" %s -Werror=pointer-sign "
                         "-I \"%s\" -I \"%s\" \"%s\" \"%s\" %s -lm "
                         "-lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), dir, VELO_CG_INCLUDE, cpath,
@@ -1866,7 +1866,7 @@ test_codegen_extern_struct_str_runs(void)
     snprintf(exe, sizeof exe, "%s.x", cpath);
     char cmd[2048];
     int cmdn = snprintf(cmd, sizeof cmd,
-                        "%s %s -I \"%s\" -I \"%s\" \"%s\" "
+                        "\"%s\" %s -I \"%s\" -I \"%s\" \"%s\" "
                         "\"%s\" %s -lm -lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                         VELO_CC, cg_cflags(), dir, VELO_CG_INCLUDE, cpath,
                         fixpath, VELO_CG_LIBS, exe);

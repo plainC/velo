@@ -116,6 +116,18 @@ set_tests_properties(runtime_link_boundary PROPERTIES TIMEOUT 900
                      SKIP_RETURN_CODE 77
                      ENVIRONMENT "VELO_RUNTIME_GATE_SQLITE3=${VELO_HAVE_SQLITE3}")
 
+# A library list a harness pastes into a link line keeps a path with a space
+# one word (gitea #2353; cmake/velo_quoted_args.cmake): a fixture archive in a
+# build directory named with spaces, linked through the quoted list.
+add_test(
+    NAME link_path_space
+    COMMAND sh ${CMAKE_SOURCE_DIR}/tools/check_link_path_space.sh
+            ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}
+            "${CMAKE_GENERATOR}" "${CMAKE_C_COMPILER}"
+)
+set_tests_properties(link_path_space PROPERTIES TIMEOUT 300
+                     SKIP_RETURN_CODE 77)
+
 # THE COMPILER QUERIES (docs/compiler-queries.md): byte goldens from two
 # cwds, then a caged sweep of every stdlib module and example.
 add_test(

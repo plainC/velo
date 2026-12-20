@@ -121,7 +121,11 @@ test_reserved_libc_names(void)
 void
 test_reserved_unit_c_functions(void)
 {
+#if defined(VELO_LANG_HAVE_FFI)
     assert_codegen_out("reserved_unit_c_functions", "7 65 12 13\n");
+#else
+    TEST_IGNORE_MESSAGE("no libffi: the VM oracle cannot call the C function");
+#endif
 }
 
 /* An `@extern` symbol holding a digit is one symbol: a local of that name
@@ -172,7 +176,9 @@ test_reserved_field_keeps_spelling(void)
     TEST_ASSERT_NULL(strstr(c, "llabs_"));
     free(c);
     velo_lang_loaded_free(&loaded);
+#if defined(VELO_LANG_HAVE_FFI) /* the VM side calls C */
     assert_codegen_out("reserved_field_keeps_spelling", "3\n");
+#endif
 }
 
 /* A local spelled like a declaration's C name under the unit's `@abi`
@@ -195,13 +201,13 @@ static void
 check_header_macros(const char *std)
 {
     char cmd[2048];
-    int n =
-        snprintf(cmd, sizeof cmd,
-                 "cd \"%s\" && for h in $(grep -rl --include='*.h' "
-                 "'AdditionRef-Velo-Runtime' velo | sort); do "
-                 "printf '#include \"%%s\"\\n' \"$h\" | "
-                 "%s -std=%s -I . -E -dM -x c - 2>/dev/null; done | sort -u",
-                 VELO_CG_INCLUDE, VELO_CC, std);
+    int n = snprintf(
+        cmd, sizeof cmd,
+        "cd \"%s\" && for h in $(grep -rl --include='*.h' "
+        "'AdditionRef-Velo-Runtime' velo | sort); do "
+        "printf '#include \"%%s\"\\n' \"$h\" | "
+        "\"%s\" -std=%s -I . -E -dM -x c - 2>/dev/null; done | sort -u",
+        VELO_CG_INCLUDE, VELO_CC, std);
     CG_CMD_FITS(n, cmd);
     FILE *p = cg_popen(cmd);
     TEST_ASSERT_NOT_NULL(p);

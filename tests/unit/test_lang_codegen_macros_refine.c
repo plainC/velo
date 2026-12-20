@@ -2849,11 +2849,13 @@ test_codegen_fault_positions_agree(void)
      * its job, not a reason to fudge it. This case is the pin on the refusal
      * existing at all: the boundary used to DEGRADE to an empty buffer and
      * fault nowhere. */
+#if defined(VELO_LANG_HAVE_FFI) /* the VM side calls C */
     assert_fault_position("extern_u8_buf_strided_faults",
                           "rc: int = _write(None, b.slice[0, 8, 2]())");
     /* gitea #426: the uncounted Array[T] twin. */
     assert_fault_position("extern_array_ptr_strided_faults",
                           "_memset(b.slice[0, 8, 2](), 0, 16)");
+#endif
     /* Each arming case above faults before it can disarm itself, so the
      * process-global guard is ARMED here; anything appended below this line
      * would inherit it. Disarm at the site (tearDown also catches it, but
@@ -4380,6 +4382,7 @@ test_codegen_textless_latch_texts(void)
     /* A runtime="complex" @extern with no dedicated scheduler booted: native
      * used to fprintf its own differently-worded line beside a textless
      * fault; both now latch the one row, remedy included. */
+#if defined(VELO_LANG_HAVE_FFI) /* the VM side calls C */
     assert_fault_position_msg(
         "fault_text_extern_no_scheduler", "v: float = slow_sin(0.0)",
         "@extern: no dedicated scheduler is free for runtime=\"complex\" "
@@ -4393,6 +4396,7 @@ test_codegen_textless_latch_texts(void)
         "v: float = slow_sin(0.0)",
         "@extern: no dedicated scheduler is free for runtime=\"complex\" "
         "'sin' (--extern-schedulers / VELO_EXTE\xE2\x80\xA6");
+#endif
 }
 
 /* Gitea #577: a SEND blocked on a full channel when the Domain's deadline

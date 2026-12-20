@@ -889,7 +889,12 @@ if(NOT WIN32 OR VELO_CG_ON_MSVC)
     # so CMake's usage requirements do not travel with them and the runtime's
     # system dependencies are repeated here.
     #
-    # ${VELO_CBLAS_LINK} is one (T6-2): the tensor kernels' delegate lives in
+    # Each path is QUOTED inside the string (velo_c_quoted_args,
+    # src/CMakeLists.txt): a build directory or a library under a path with a
+    # space stays one word on the shell or cmd.exe line the harness pastes it
+    # into; the `link_path_space` ctest case pins it.
+    #
+    # ${VELO_CBLAS_LINK_ARGS} is one (T6-2): the tensor kernels' delegate lives in
     # velo_lang_rt. Empty on a default build, where the delegate is not
     # compiled at all.
     #
@@ -897,12 +902,22 @@ if(NOT WIN32 OR VELO_CG_ON_MSVC)
     # `tls` module's shim lives in velo_lib and calls OpenSSL, so any case
     # binding something from velo/tls.h pulls tls.o into the generated
     # program's link. Empty on a build with no OpenSSL, where the shim's
-    # not-supported arm calls nothing. SPACE-joined (see its definition):
-    # a `;` here is CMake's list separator and would split this define.
+    # not-supported arm calls nothing. Never `;`-joined: a `;` here is
+    # CMake's list separator and would split this define.
     # ${VELO_METAL_LINK} is velo/metal.h's: the Metal and Foundation
     # frameworks on macOS (src/velo/lib/metal.m), empty elsewhere.
     set(VELO_CG_LIBS_BASE
-        "${VELO_RUNTIME_ARCHIVES_ARGS} ${VELO_CBLAS_LINK} ${VELO_TLS_LINK} ${VELO_METAL_LINK}")
+        "${VELO_RUNTIME_ARCHIVES_ARGS} ${VELO_CBLAS_LINK_ARGS} ${VELO_TLS_LINK} ${VELO_METAL_LINK}")
+    # Held at configure time (the FIRST item of each part only): an unquoted
+    # list links on a box whose paths hold no space and fails on every other,
+    # so no build here would see it.
+    foreach(_v VELO_RUNTIME_ARCHIVES_ARGS VELO_CBLAS_LINK_ARGS VELO_TLS_LINK
+            VELO_METAL_LINK)
+        if(NOT "${${_v}}" STREQUAL "" AND NOT "${${_v}}" MATCHES "^\\\\\"")
+            message(FATAL_ERROR "${_v} must quote each item "
+                                "(velo_c_quoted_args)")
+        endif()
+    endforeach()
     # Under MSVC the harness builds with cl (DEC-MSVC-1..4): the CRT is the one
     # the runtime libraries were built with, and the system rows are the
     # import libraries `velo --link-libs` names (Winsock for every program,
@@ -975,8 +990,12 @@ if(NOT WIN32)
     if(APPLE)
         set(_velo_probe_link "$<TARGET_FILE:velo_extern_probe>")
     endif()
+    velo_c_quoted_args(_velo_probe_args
+        "-I${CMAKE_SOURCE_DIR}/tests/fixtures/extern_abi"
+        "-L${VELO_EXTERN_PROBE_DIR}" "-Wl,-rpath,${VELO_EXTERN_PROBE_DIR}"
+        "${_velo_probe_link}")
     target_compile_definitions(test_lang_codegen_extern_abi PRIVATE
-        VELO_CG_LIBS="${VELO_CG_LIBS_BASE} -I${CMAKE_SOURCE_DIR}/tests/fixtures/extern_abi -L${VELO_EXTERN_PROBE_DIR} -Wl,-rpath,${VELO_EXTERN_PROBE_DIR} ${_velo_probe_link}")
+        VELO_CG_LIBS="${VELO_CG_LIBS_BASE} ${_velo_probe_args}")
     add_dependencies(test_lang_codegen_extern_abi velo_extern_probe)
     set_target_properties(test_lang_codegen_extern_abi PROPERTIES
         BUILD_RPATH "${VELO_EXTERN_PROBE_DIR}")

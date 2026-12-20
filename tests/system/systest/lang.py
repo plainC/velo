@@ -1853,13 +1853,14 @@ NEEDS_FFI_DIAG = {"lang_extern_complex_dispatch",
                   # reason — it RUNS the fixture through the VM's
                   # dispatch.
                   "lang_extern_complex_callee_native_arg_runs",
-                  # CPLX-LOOP-ROOT: the four container-position run rows
-                  # dispatch on the tier too; the nonroot decline row
-                  # does not.
+                  # CPLX-LOOP-ROOT: the container-position run rows and
+                  # the nested-expression (nonroot) row dispatch on the
+                  # tier too.
                   "lang_extern_complex_callee_loop",
                   "lang_extern_complex_callee_loop_domain",
                   "lang_extern_complex_callee_branch",
                   "lang_extern_complex_callee_for",
+                  "lang_extern_complex_callee_nonroot",
                   # scheduler-scale Slice A: the two "_runs" rows actually
                   # DISPATCH a runtime="complex" call through the VM (the
                   # divergence-catching fixture and its ordinary

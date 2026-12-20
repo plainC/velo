@@ -647,6 +647,12 @@ def _pipe_env():
     return dict(os.environ, VSH_TEST_VAR="seen")
 
 
+def shell_backends():
+    """The backends the shell rows run on: the VM-hosted shell calls its host
+    through @extern, so a build without libffi runs the native shell only."""
+    return ("native", "vm") if common.HAVE_FFI else ("native",)
+
+
 def _pipe_argv(binary, vsh, backend, line):
     if backend == "native":
         return [binary, "--quiet", "--cores", "2", "--shell-cmd", line]
@@ -701,7 +707,7 @@ def _script_rows(binary, vsh, tmp):
     left = os.path.join(tmp, "left.velosh")
     with open(left, "w", encoding="utf-8") as f:
         f.write(f"dbg run {prog} > /dev/null\n")
-    for backend in ("native", "vm"):
+    for backend in shell_backends():
         for name, path, want, status in rows:
             _pipe_prepare(tmp)
             try:
@@ -758,6 +764,8 @@ def _device_root_row(binary, vsh, tmp):
             ("native", [binary, "--quiet", "--cores", "2", "--file-root", box,
                         "--shell-cmd", line]),
             ("vm", [binary, "--quiet", "--file-root", box, vsh, "-c", line])):
+        if backend not in shell_backends():
+            continue
         r = run_capped(argv, input="", cwd=tmp, timeout=t(30), **TEXT_UTF8)
         ok = r.returncode == 0 and r.stdout == want
         print(("✅" if ok else "❌") + f" {backend} devices_under_a_root")
@@ -797,7 +805,7 @@ def _sh_rows(binary, vsh, tmp):
             continue
         r = run_capped([ref, path], input="", cwd=tmp, timeout=t(30),
                        **TEXT_UTF8)
-        for backend in ("native", "vm"):
+        for backend in shell_backends():
             n = run_capped(_script_argv(binary, vsh, backend, path), input="",
                            cwd=tmp, timeout=t(30), **TEXT_UTF8)
             errs = []
@@ -817,7 +825,7 @@ def _strict_rows(binary, vsh, tmp):
     """STRICT_POSIX_CASES on both backends: status 2, one stderr line, no
     stdout."""
     failures = 0
-    for backend in ("native", "vm"):
+    for backend in shell_backends():
         for name, line in STRICT_POSIX_CASES:
             r = run_capped(_pipe_argv(binary, vsh, backend, line), input="",
                            cwd=tmp, timeout=t(30), **TEXT_UTF8)
@@ -846,6 +854,8 @@ def _glob_root_row(binary, vsh, tmp):
             ("native", [binary, "--quiet", "--cores", "2", "--file-root", box,
                         "--shell-cmd", line]),
             ("vm", [binary, "--quiet", "--file-root", box, vsh, "-c", line])):
+        if backend not in shell_backends():
+            continue
         r = run_capped(argv, input="", cwd=tmp, timeout=t(30), **TEXT_UTF8)
         ok = r.returncode == 0 and r.stdout == want
         print(("✅" if ok else "❌") + f" {backend} glob_under_a_root")
@@ -923,6 +933,8 @@ def _quiet_rows(binary, tmp):
 def _vm_cores_row(binary, vsh, tmp):
     """A VM-hosted shell is told the VM's cores: `proc 1` is no scheduler on
     one core and a scheduler under `--cores 2`. Failed rows' count."""
+    if "vm" not in shell_backends():
+        return 0
     errs = []
     for extra, want in (([], 1), (["--cores", "2"], 0)):
         r = run_capped([binary, "--quiet", *extra, vsh, "-c",
@@ -1992,11 +2004,11 @@ def _session_lines_row(binary, tmp):
 def _rss_rows(binary, vsh, tmp):
     """The peak-RSS rows: pipelines, then scripts. Failed rows' count."""
     failures = 0
-    bounds = {b: _rss_bound(binary, vsh, b, tmp) for b in ("native", "vm")}
+    bounds = {b: _rss_bound(binary, vsh, b, tmp) for b in shell_backends()}
     with open(os.path.join(tmp, "big.txt"), "w", encoding="utf-8") as f:
         for _ in range(800):  # In chunks: wait4's floor is this runner's peak.
             f.write("0123456789\n" * 10000)
-    for backend in ("native", "vm"):
+    for backend in shell_backends():
         for name, line, want in PIPE_RSS_CASES:
             err, rss = _pipe_rss_row(_pipe_argv(binary, vsh, backend, line),
                                      want, tmp, t(120))
@@ -2011,7 +2023,7 @@ def _rss_rows(binary, vsh, tmp):
                 failures += 1
                 print(f"   -> {err}")
 
-    for backend in ("native", "vm"):
+    for backend in shell_backends():
         for name, text, want in SCRIPT_RSS_CASES:
             path = os.path.join(tmp, "rss.velosh")
             with open(path, "w", encoding="utf-8") as f:
@@ -2085,6 +2097,9 @@ def run_shell_pipe_tests(binary_path):
 
 def run_shell_pipes_vm_tests(binary_path, which):
     """The pipeline table on the VM: part @p which (`a` to `e`)."""
+    if "vm" not in shell_backends():
+        print("no VM shell without libffi: the group skips")
+        return 0
     part = _part(PIPE_TEST_CASES, VM_PIPE_PARTS[which], len(VM_PIPE_PARTS))
     return _run_part(
         binary_path, "vm",

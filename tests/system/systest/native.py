@@ -194,7 +194,7 @@ def _tls_fixture_args():
 
 
 def run_cores_tests(binary_path, cc=None, include=None, libs=None,
-                    have_tls=True):
+                    have_tls=True, have_ffi=True):
     """`velo --cores N prog.velo` (gitea #447 S1/S4): checksums, the burst,
     print atomicity, the boot line and the --debug forcing — and the same
     rows for the emitted native binary under VELO_CORES (S1n) when @p cc,
@@ -685,6 +685,9 @@ def run_cores_tests(binary_path, cc=None, include=None, libs=None,
     https = str(SCRIPT_DIR / "cores_https.velo")
     if not have_tls:
         print("⏭️  SKIP: cores_https_* (this build has no TLS backend)")
+    elif not have_ffi:
+        # The VM reaches the `tls` module's shim through @extern.
+        print("⏭️  SKIP: cores_https_* (this build has no libffi)")
     else:
         for name, cores in (("cores_https_1", "1"), ("cores_https_2", "2"),
                             ("cores_https_4", "4")):

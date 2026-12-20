@@ -478,7 +478,7 @@ cg_compile_cmd(char *cmd, size_t cap, const char *cpath, const char *exe)
                     (unsigned)VELO_CONFIG_SCHEDULER_STACK_BYTES, VELO_CG_LIBS);
 #else
     return snprintf(cmd, cap,
-                    "%s %s -I \"%s\" \"%s\" %s -lm "
+                    "\"%s\" %s -I \"%s\" \"%s\" %s -lm "
                     "-lpthread" VELO_CG_SAN " -o \"%s\" 2>&1",
                     VELO_CC, cg_cflags(), VELO_CG_INCLUDE, cpath, VELO_CG_LIBS,
                     exe);
@@ -923,7 +923,7 @@ codegen_compile_run_driver(const velo_ast_node_t *prog, const char *driver,
      * A same-source comparison would prove nothing here. */
     for (int ai = 0; ai < g_cg_argc && rn > 0 && (size_t)rn < sizeof runcmd;
          ai++) {
-        rn += snprintf(runcmd + rn, sizeof runcmd - (size_t)rn, " %s",
+        rn += snprintf(runcmd + rn, sizeof runcmd - (size_t)rn, " \"%s\"",
                        g_cg_argv[ai]);
     }
     TEST_ASSERT_TRUE_MESSAGE(rn > 0 && (size_t)rn < sizeof runcmd,

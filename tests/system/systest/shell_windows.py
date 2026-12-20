@@ -18,7 +18,7 @@ from .common import (SCRIPT_DIR, TEXT_UTF8, die_with_harness, run_capped, t,
     timeout_note)
 from .shell import (FAULT_PROGRAM, LINES_PROGRAM, NEWLINES_PROGRAM,
     NEWLINES_STDOUT, PROC_BAD, SLOT_PROGRAM, WIN_JOB, _pipe_argv,
-    _pipe_prepare)
+    _pipe_prepare, shell_backends)
 
 # (name, line, expected stdout, status, {file: expected text})
 WINDOWS_PIPE_CASES = [
@@ -174,7 +174,7 @@ def _windows_run(argv, tmp, name, env=None, empty_ok=False):
 
 def _windows_shell_rows(binary, vsh, tmp):
     failures = 0
-    for backend in ("native", "vm"):
+    for backend in shell_backends():
         for name, line, want_out, want_status, files in WINDOWS_PIPE_CASES:
             _pipe_prepare(tmp)
             name = f"{backend} {name}"
@@ -215,7 +215,7 @@ def _windows_cd_row(binary, vsh, tmp):
             "(cd rd && cmd /c type here.txt); "
             "cd rd && findstr /r \"^\" < here.txt")
     failures = 0
-    for backend in ("native", "vm"):
+    for backend in shell_backends():
         _pipe_prepare(tmp)
         name = f"{backend} cd_moves_a_program"
         r = _windows_run(_pipe_argv(binary, vsh, backend, line), tmp, name)
@@ -427,7 +427,7 @@ def _windows_newline_rows(binary, vsh, tmp):
                                    [binary, "--quiet", fault], tmp, None,
                                    b"range\r\n")
     failures += _windows_message_rows(binary, prog, tmp)
-    for backend in ("native", "vm"):
+    for backend in shell_backends():
         failures += _windows_bytes_row(
             f"{backend} crlf_to_stdout_bytes",
             _pipe_argv(binary, vsh, backend, "cat crlf.txt"), tmp,
@@ -465,7 +465,7 @@ def _run_windows_pipe_tests(binary, vsh):
     """Pipes on Windows, where one is a socket (velo_ipc_pipe)."""
     tmp = common.mkdtemp()
     print(f"\n🐚 Running {len(WINDOWS_PIPE_CASES)} Windows pipeline rows on "
-          "two backends.\n")
+          f"{' and '.join(shell_backends())}.\n")
     with open(os.path.join(tmp, "big.txt"), "w", encoding="utf-8",
               newline="") as f:
         f.write("line\n" * WINDOWS_BIG_LINES)

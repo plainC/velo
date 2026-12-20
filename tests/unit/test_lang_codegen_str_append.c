@@ -71,6 +71,7 @@ test_str_append_edges(void)
 void
 test_str_append_c_readers(void)
 {
+#if defined(VELO_LANG_HAVE_FFI)
     assert_codegen_out(
         "str_append_c_readers_of_an_old_value",
         "123 12345 12345 12345.5\n3 123 5 12345 7\n2\n3 3 12345\n");
@@ -78,13 +79,20 @@ test_str_append_c_readers(void)
                        "5\nabcdefg\n");
     assert_codegen_out("str_append_c_pointer_into_a_spawn_shared_value",
                        "3 1\nabcdefg\n");
+#else
+    TEST_IGNORE_MESSAGE("no libffi: the VM oracle cannot call the C function");
+#endif
 }
 
 /* A file line aliases the read buffer: C must still read its own length. */
 void
 test_str_lines_of_a_file_to_c(void)
 {
+#if defined(VELO_LANG_HAVE_FFI)
     assert_codegen_out("str_lines_of_a_file_to_c", "2 5 1 12345 7\n");
+#else
+    TEST_IGNORE_MESSAGE("no libffi: the VM oracle cannot call the C function");
+#endif
 }
 
 /* A spawn must close the tail before a child can reach a str: what that

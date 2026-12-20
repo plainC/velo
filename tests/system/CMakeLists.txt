@@ -227,8 +227,9 @@ set_tests_properties(httpbench_smoke PROPERTIES TIMEOUT 300)
 # each through a `client_session` (a pooled, reused TLS connection per
 # client). `--smoke` prints one timing-free line; the exit status is the
 # gate. Skipped without a TLS backend (the module then has nothing to
-# shake hands with).
-if(VELO_HAVE_TLS)
+# shake hands with) or without libffi (the VM reaches the module's shim
+# through @extern).
+if(VELO_HAVE_TLS AND VELO_HAVE_FFI)
     add_test(
         NAME httpbench_tls_smoke
         COMMAND $<TARGET_FILE:velo> --quiet

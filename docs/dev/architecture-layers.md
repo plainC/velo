@@ -62,7 +62,8 @@ the runtime alone. A host that calls the compiler (`test_lang_astexport`) names
 `velo_lang` itself.
 
 **One copy of the list per language**: `tools/runtime_archives.sh <dir>` for
-shell, `VELO_RUNTIME_ARCHIVES_ARGS` / `_LIST` in `src/CMakeLists.txt` for CMake.
+shell, `VELO_RUNTIME_ARCHIVES_ARGS` (each path quoted for a compile
+definition) / `_LIST` in `src/CMakeLists.txt` for CMake.
 A consumer never globs `libvelo_*.a`: that names the compiler.
 
 **The rest of an app's link line is `velo --link-libs <prog>`**, plus `-lm

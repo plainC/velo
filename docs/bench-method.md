@@ -153,7 +153,8 @@ needs the VM's `@extern` support (libffi) only when its own program does (rows
 
 Knobs: `VELO_BENCH_MIN_MS`, `VELO_BENCH_WARM_MS`, `VELO_BENCH_BATCHES`,
 `VELO_BENCH_QUICK`; `VELO_BENCH_CC` replaces the compiler of the native column
-(the clang comparison in Results); `--only <prefix>` runs only the rows whose title
+(the clang comparison in Results; one compiler path or name, no flags, as
+`velo --emit-exe`'s `VELO_CC`); `--only <prefix>` runs only the rows whose title
 starts with it (`--only 5.` is the ackermann row).
 
 ## Daemon mode

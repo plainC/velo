@@ -206,6 +206,7 @@ if __name__ == "__main__":
     # Whether the built VM can call C (CMake found libffi). Absent => assume it
     # can, so a hand-run of this script still exercises the FFI cases.
     have_ffi = opts.get("have-ffi", "1") == "1"
+    common.HAVE_FFI = have_ffi
     # Whether this system has the optional sqlite3 library. Absent => assume it
     # does, so a hand-run still exercises the cases (the same default as
     # have-ffi, and for the same reason).
@@ -294,7 +295,7 @@ if __name__ == "__main__":
         ("lang", lambda: run_lang_tests(binary, have_ffi, have_sqlite3)),
         ("diag", lambda: run_lang_diag_tests(binary, have_ffi, have_sqlite3)),
         ("cores", lambda: run_cores_tests(binary, cc, include, libs,
-                                          have_tls)),
+                                          have_tls, have_ffi)),
         ("codegen_parity", lambda: run_codegen_parity_tests(
             binary, cc, include, libs, have_ffi, have_sqlite3)),
         ("arena_oom", lambda: run_arena_oom_tests(binary, cc, include, libs)),
@@ -316,7 +317,7 @@ if __name__ == "__main__":
         ("dap", lambda: run_dap_tests(binary)),
         ("dap_exec", lambda: run_dap_execution_control_tests(binary)),
         ("dap_inspect", lambda: run_dap_inspection_tests(binary)),
-        ("tls", lambda: run_tls_round_trip_test(binary, have_tls)),
+        ("tls", lambda: run_tls_round_trip_test(binary, have_tls, have_ffi)),
         ("http_hello", lambda: run_http_hello_client_test(binary)),
         ("http_accept_loops", lambda: (
             run_http_accept_loops_test(binary)
@@ -331,7 +332,7 @@ if __name__ == "__main__":
         ("pq_wire", lambda: run_pq_wire_tests(binary, have_ffi)),
         ("classifier_train", lambda: run_classifier_train_test(binary)),
         ("classifier_serve", lambda: run_classifier_serve_test(
-            binary, have_tls, cc, include, libs)),
+            binary, have_tls, cc, include, libs, have_ffi)),
     ]
     names = [n for n, _ in groups]
     if "list-groups" in bare_flags:

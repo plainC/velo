@@ -115,13 +115,13 @@ IFS=';'
 for l in $libs; do
     case $l in
     *.a)
-        archives="$archives $l"
+        archives="$archives \"$l\""
         case $l in */libvelo_lang_rt.a) rt=$l ;; esac
         ;;
-    /*) syslibs="$syslibs $l" ;;
+    /*) syslibs="$syslibs \"$l\"" ;;
     '') ;;
-    -*) syslibs="$syslibs $l" ;;
-    *) syslibs="$syslibs -l$l" ;;
+    -*) syslibs="$syslibs \"$l\"" ;;
+    *) syslibs="$syslibs \"-l$l\"" ;;
     esac
 done
 IFS=$old_ifs
@@ -172,7 +172,7 @@ for sample in $samples; do
         fail=1
         continue
     }
-    extra=$(tr '\n' ' ' <"$base.libs")
+    extra=$(sed -e '/^$/d' -e 's/.*/"&"/' "$base.libs" | tr '\n' ' ')
     if ! step "\"$cc\" $cflags -I \"$incdir\" $base.c ${map_flag}$base.map \
         $group_open $archives $group_close -lm -lpthread $extra \
         -o $base.bin >$base.out 2>&1"; then

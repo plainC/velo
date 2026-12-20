@@ -597,6 +597,11 @@ def box_clock_default():
 # (codegen_parity.py's NATIVE_NEEDS_CUDA).
 HAVE_CUDA = False
 
+# Whether the built VM can call C (run_tests.py's --have-ffi). The velo shell
+# reaches its host through @extern, so without libffi only the native shell
+# runs: the shell groups' VM rows skip (shell.py's shell_backends).
+HAVE_FFI = True
+
 # Whether this harness runs on macOS, where the `gpu.metal` shim is the real
 # one (src/velo/lib/metal.m): the Metal example's no-device rows skip there,
 # since tools/metal_gate.sh runs it under the `gpu` resource lock.

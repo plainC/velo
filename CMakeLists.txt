@@ -34,6 +34,9 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/VeloLibrary.cmake)
 # reason for including it here; src/CMakeLists.txt's VELO_MODULES loop shares
 # its emit helpers, so both spellings run one emitter with one set of edges.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/VeloModule.cmake)
+# velo_c_quoted_args: the quoted library lists src/, tests/unit and bench/
+# paste into a harness's link line.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/velo_quoted_args.cmake)
 
 # Force C11 standard across all compilers
 set(CMAKE_C_STANDARD 11)
