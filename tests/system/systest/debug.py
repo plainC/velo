@@ -544,7 +544,7 @@ def run_dap_tests(binary_path):
     )
     try:
         wire = DAPFramed(proc)
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + t(20.0)
 
         # The canned v0 sequence. Each request carries its own client seq; the
         # server echoes it back as `request_seq`.
@@ -802,7 +802,7 @@ def run_dap_execution_control_tests(binary_path):
     tmpdir, prog, proc, wire = _dap_start(binary_path, DAP_BP_FIXTURE,
                                           "dap_bp_fixture.velo")
     try:
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + t(20.0)
         seen = []
         wire.send(1, "initialize")
         wire.send(2, "launch", {"program": prog})
@@ -882,7 +882,7 @@ def run_dap_execution_control_tests(binary_path):
     tmpdir, prog, proc, wire = _dap_start(binary_path, DAP_STEP_FIXTURE,
                                           "dap_step_fixture.velo")
     try:
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + t(20.0)
         seen = []
         wire.send(1, "initialize")
         wire.send(2, "launch", {"program": prog})
@@ -924,7 +924,7 @@ def run_dap_execution_control_tests(binary_path):
     tmpdir, prog, proc, wire = _dap_start(binary_path, DAP_PAUSE_FIXTURE,
                                           "dap_pause_fixture.velo")
     try:
-        deadline = time.monotonic() + 30.0
+        deadline = time.monotonic() + t(30.0)
         seen = []
         wire.send(1, "initialize")
         wire.send(2, "launch", {"program": prog})
@@ -1080,7 +1080,7 @@ def run_dap_inspection_tests(binary_path):
     tmpdir, prog, proc, wire = _dap_start(binary_path, DAP_INSPECT_FIXTURE,
                                           "dap_inspect_fixture.velo")
     try:
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + t(20.0)
         seen = []
         wire.send(1, "initialize")
         wire.send(2, "launch", {"program": prog})
@@ -1252,7 +1252,7 @@ def run_dap_inspection_tests(binary_path):
     tmpdir, prog, proc, wire = _dap_start(
         binary_path, DEBUG_REPL_TAIL_ACC, "dap_tail_acc.velo")
     try:
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + t(20.0)
         seen = []
         wire.send(1, "initialize")
         wire.send(2, "launch", {"program": prog})
@@ -1282,7 +1282,7 @@ def run_dap_inspection_tests(binary_path):
     tmpdir, prog, proc, wire = _dap_start(
         binary_path, DEBUG_REPL_TAIL_STR, "dap_tail_str.velo")
     try:
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + t(20.0)
         seen = []
         wire.send(1, "initialize")
         wire.send(2, "launch", {"program": prog})
@@ -2660,7 +2660,7 @@ def run_debug_shell_tests(binary_path):
         # with the debuggee PAUSED — which is the only interesting moment.
         stopped = re.compile(stop.encode())
         seen = b""
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + t(20.0)
         while not stopped.search(seen) and time.monotonic() < deadline:
             ready, _, _ = select.select([proc.stdout], [], [], 0.2)
             if ready:

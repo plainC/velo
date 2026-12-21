@@ -286,7 +286,7 @@ def run_http_hello_client_test(binary_path):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
-                deadline = time.monotonic() + 5.0
+                deadline = time.monotonic() + t(5.0)
                 out = None
                 while time.monotonic() < deadline:
                     # -H "Connection: close" (gitea #195): the server
@@ -342,7 +342,7 @@ def run_http_hello_client_test(binary_path):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
-                deadline = time.monotonic() + 5.0
+                deadline = time.monotonic() + t(5.0)
                 out3 = None
                 while time.monotonic() < deadline:
                     r3 = run_capped(
