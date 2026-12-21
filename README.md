@@ -9,7 +9,7 @@ and a bullet-point tour of the codebase.
 
 - Website: [velolang.org](https://velolang.org)
 - Video introduction: [I Built a Programming Language That Looks Like Python
-  and Runs Like C](https://www.youtube.com/watch?v=8uxkFboXXTo)
+  and Runs Like C](https://www.youtube.com/watch?v=OUvkPq8J3Bw)
 
 ## Versions
 
