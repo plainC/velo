@@ -247,7 +247,7 @@ def run_http_hello_client_test(binary_path):
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
-            reply = _http_get_raw(port)
+            reply = _http_get_raw(port, timeout=t(5.0))
             check(f"http_hello_client_response_{port}",
                   reply is not None and "200" in reply.splitlines()[0]
                   and "hello from velo" in reply,
